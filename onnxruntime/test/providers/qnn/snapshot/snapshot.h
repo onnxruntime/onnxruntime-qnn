@@ -36,6 +36,7 @@
 #include "nlohmann/json.hpp"
 
 #include "core/providers/qnn/builder/qnn_def.h"
+#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 

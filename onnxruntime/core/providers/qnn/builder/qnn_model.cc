@@ -526,11 +526,8 @@ Ort::Status QnnModel::ApplyRuntimeGraphConfigs(const HtpGraphConfigs_t& configs,
   if (!set_config_status.IsOK()) {
     // QNN_GRAPH_ERROR_GRAPH_FINALIZED here means an option in the set is not runtime-settable
     // on this SDK and must move back to compile-time wiring in InitQnnHtpGraphConfigs.
-    const std::string message = "Failed to apply runtime graph configs for graph: " +
-                                graph_info_->Name() + ". " +
-                                set_config_status.GetErrorMessage();
-    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_ERROR, message.c_str());
-    return MAKE_EP_FAIL(message.c_str());
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_ERROR, set_config_status.GetErrorMessage().c_str());
+    return MAKE_EP_FAIL(set_config_status.GetErrorMessage().c_str());
   }
 
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
@@ -607,6 +604,14 @@ Ort::Status QnnModel::BindQnnTensorMemoryToOrtValueMemory(const Ort::Logger& log
   return Ort::Status();
 }
 
+Ort::Status QnnModel::RetrieveGraph(GraphInfo& graph_info, Qnn_ContextHandle_t context) {
+  // RetrieveGraph leaves the emitter unchanged on failure, so metadata remains
+  // attached to the same graph/context pair until a replacement succeeds.
+  RETURN_IF_ERROR(QnnGraph().RetrieveGraph(context, graph_info.Name()));
+  graph_info.ResetHandles(QnnGraph().Graph(), QnnGraph().Context());
+  return Ort::Status();
+}
+
 Ort::Status QnnModel::RecoverFromSSR(const Ort::Logger& logger, const qnn::EpContextIoDispatch& io_dispatch) {
 #ifdef USE_QAIRT_API
   if (qairt_backend_manager_) {
@@ -618,7 +623,6 @@ Ort::Status QnnModel::RecoverFromSSR(const Ort::Logger& logger, const qnn::EpCon
               ("SSR recovery: reloading QNN context for graph: " + graph_info_->Name()).c_str());
 
   Qnn_ContextHandle_t old_context = graph_info_->GraphContext();
-  std::string graph_name = graph_info_->Name();
 
   // Clear tensor I/O metadata (will be rebuilt after recovery).
   qnn_input_infos_.clear();
@@ -645,11 +649,8 @@ Ort::Status QnnModel::RecoverFromSSR(const Ort::Logger& logger, const qnn::EpCon
     }
   }  // release recovery_lock
 
-  // Retrieve our graph from the (new or reused) context.
-  RETURN_IF_ERROR(QnnGraph().RetrieveGraph(new_context, graph_name));
-
-  // Update graph_info_ with the new handles (tensor metadata is preserved).
-  graph_info_->ResetHandles(QnnGraph().Graph(), QnnGraph().Context());
+  // Retrieve our graph and replace both handle pairs (tensor metadata is preserved).
+  RETURN_IF_ERROR(RetrieveGraph(*graph_info_, new_context));
 
   // Re-build the tensor I/O metadata against the new graph handles.
   RETURN_IF_ERROR(SetupQnnInputOutput(logger));
@@ -1242,13 +1243,13 @@ Ort::Status QnnModel::DeserializeGraphInfoFromBinaryInfo(const QnnSystemContext_
     output_tensor_wrappers.push_back(std::move(tensorwrapper));
   }
 
-  RETURN_IF_ERROR(QnnGraph().RetrieveGraph(context, graph_name));
-
-  graph_info_ = std::make_unique<GraphInfo>(QnnGraph().Graph(),
-                                            graph_name,
-                                            QnnGraph().Context(),
-                                            std::move(input_tensor_wrappers),
-                                            std::move(output_tensor_wrappers));
+  auto graph_info = std::make_unique<GraphInfo>(nullptr,
+                                                graph_name,
+                                                nullptr,
+                                                std::move(input_tensor_wrappers),
+                                                std::move(output_tensor_wrappers));
+  RETURN_IF_ERROR(RetrieveGraph(*graph_info, context));
+  graph_info_ = std::move(graph_info);
 
   return Ort::Status();
 }

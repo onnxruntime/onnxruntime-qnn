@@ -28,13 +28,13 @@ class QnnGraphProfile final : public IGraphProfile {
 class QnnGraphEmitter final : public IGraphEmitter {
  public:
   using OpValidator = std::function<Ort::Status(const Qnn_OpConfig_t&)>;
-  explicit QnnGraphEmitter(const QNN_INTERFACE_VER_TYPE& qnn_interface, OpValidator validator);
+  explicit QnnGraphEmitter(const QNN_INTERFACE_VER_TYPE& qnn_interface, OpValidator validator = {});
   ~QnnGraphEmitter() override = default;
 
-  Ort::Status InitializeGraph(Qnn_ContextHandle_t context,
-                              const QnnGraph_Config_t** graph_configs) override;
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnGraphEmitter);
 
-  Ort::Status CreateGraph(const char* name) override;
+  Ort::Status CreateGraph(Qnn_ContextHandle_t context, const char* name,
+                          const QnnGraph_Config_t** graph_configs = nullptr) override;
   Ort::Status CreateTensor(Qnn_Tensor_t& tensor) override;
   Ort::Status AddNode(const Qnn_OpConfig_t& op) override;
   Ort::Status ValidateOp(const Qnn_OpConfig_t& op) override;
@@ -46,6 +46,13 @@ class QnnGraphEmitter final : public IGraphEmitter {
                       const IGraphProfile* profile,
                       GraphExecutionResult& result) override;
   Ort::Status SetConfig(const QnnGraph_Config_t** graph_configs);
+
+  // Preserve the QNN-only entry points used by graph-emitter component tests.
+  // The common interface adapts profiling objects to these native handles.
+  Ort::Status Finalize(Qnn_ProfileHandle_t profile);
+  Qnn_ErrorHandle_t Execute(Qnn_Tensor_t* inputs, uint32_t num_inputs,
+                            Qnn_Tensor_t* outputs, uint32_t num_outputs,
+                            Qnn_ProfileHandle_t profile, Qnn_SignalHandle_t signal) const;
 
   // Compatibility adapters for existing qnn_def unit-test entry points.
   // Keeping the SDK calls here preserves a single graph API boundary.
@@ -68,7 +75,6 @@ class QnnGraphEmitter final : public IGraphEmitter {
   const QNN_INTERFACE_VER_TYPE& qnn_interface_;
   OpValidator validator_;
   Qnn_ContextHandle_t context_ = nullptr;
-  const QnnGraph_Config_t** graph_configs_ = nullptr;
   Qnn_GraphHandle_t graph_ = nullptr;
   std::string name_;
 };

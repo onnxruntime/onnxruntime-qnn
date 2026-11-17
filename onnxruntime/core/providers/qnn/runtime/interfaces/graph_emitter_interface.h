@@ -29,9 +29,8 @@ class IGraphEmitter {
  public:
   virtual ~IGraphEmitter() = default;
 
-  virtual Ort::Status InitializeGraph(Qnn_ContextHandle_t context,
-                                      const QnnGraph_Config_t** graph_configs) = 0;
-  virtual Ort::Status CreateGraph(const char* name) = 0;
+  virtual Ort::Status CreateGraph(Qnn_ContextHandle_t context, const char* name,
+                                  const QnnGraph_Config_t** graph_configs = nullptr) = 0;
   virtual Ort::Status CreateTensor(Qnn_Tensor_t& tensor) = 0;
   virtual Ort::Status AddNode(const Qnn_OpConfig_t& op) = 0;
   virtual Ort::Status ValidateOp(const Qnn_OpConfig_t& op) = 0;

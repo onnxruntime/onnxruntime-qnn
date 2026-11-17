@@ -229,8 +229,7 @@ TEST(QairtRuntimeTests, ConfigurationHooksAndRetrievedGraphLifetime) {
   auto manager = std::make_shared<qnn::QairtBackendManager>(std::move(config));
   ASSERT_TRUE(manager->Setup().IsOK());
   auto emitter = manager->CreateGraphEmitter();
-  ASSERT_TRUE(emitter->InitializeGraph(nullptr, nullptr).IsOK());
-  ASSERT_TRUE(emitter->CreateGraph("hook_graph").IsOK());
+  ASSERT_TRUE(emitter->CreateGraph(nullptr, "hook_graph").IsOK());
   uint32_t shape[] = {1, 4};
   Qnn_Tensor_t inputs[] = {QNN_TENSOR_INIT}, outputs[] = {QNN_TENSOR_INIT};
   inputs[0].v1.name = "input";

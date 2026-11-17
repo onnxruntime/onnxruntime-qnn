@@ -17,25 +17,6 @@ namespace qnn {
 QairtGraphEmitter::QairtGraphEmitter(Dependencies dependencies)
     : dependencies_(std::move(dependencies)) {}
 
-Ort::Status QairtGraphEmitter::InitializeGraph(Qnn_ContextHandle_t context,
-                                               const QnnGraph_Config_t** graph_configs) {
-  ORT_UNUSED_PARAMETER(context);
-  RETURN_IF(graph_configs != nullptr && graph_configs[0] != nullptr,
-            "QNN graph configurations cannot be passed to a QAIRT graph; use QAIRT configuration callbacks.");
-  try {
-    qairt_context_ = dependencies_.get_context();
-    RETURN_IF(qairt_context_ == nullptr, "QAIRT context is not initialized.");
-    qairt_graph_.reset();
-    registered_tensors_.clear();
-    input_tensors_.clear();
-    output_tensors_.clear();
-    io_metadata_initialized_ = false;
-    return Ort::Status();
-  } catch (const std::exception& e) {
-    return MAKE_EP_FAIL(e.what());
-  }
-}
-
 Ort::Status QairtGraphEmitter::RetrieveGraph(std::shared_ptr<qairt::Context> context, const std::string& name) {
   RETURN_IF(context == nullptr, "QAIRT context is not initialized.");
   RETURN_IF(name.empty(), "Empty QAIRT graph name.");
@@ -55,16 +36,20 @@ Ort::Status QairtGraphEmitter::RetrieveGraph(std::shared_ptr<qairt::Context> con
   }
 }
 
-Ort::Status QairtGraphEmitter::CreateGraph(const char* name) {
+Ort::Status QairtGraphEmitter::CreateGraph(Qnn_ContextHandle_t context, const char* name,
+                                           const QnnGraph_Config_t** graph_configs) {
+  ORT_UNUSED_PARAMETER(context);
+  RETURN_IF(graph_configs != nullptr && graph_configs[0] != nullptr,
+            "QNN graph configurations cannot be passed to a QAIRT graph; use QAIRT configuration callbacks.");
   RETURN_IF(name == nullptr || name[0] == '\0', "Empty QAIRT graph name.");
   try {
     RETURN_IF(qairt_graph_, "A QAIRT emitter already owns a graph.");
-    if (!qairt_context_) {
-      qairt_context_ = dependencies_.get_context();
-    }
-    RETURN_IF(qairt_context_ == nullptr, "QAIRT context is not initialized.");
+    auto qairt_context = dependencies_.get_context();
+    RETURN_IF(qairt_context == nullptr, "QAIRT context is not initialized.");
     auto config = dependencies_.create_graph_config();
-    qairt_graph_ = std::make_shared<qairt::Graph>(qairt_context_->createGraph(name, config));
+    auto graph = std::make_shared<qairt::Graph>(qairt_context->createGraph(name, config));
+    qairt_graph_ = std::move(graph);
+    qairt_context_ = std::move(qairt_context);
     return Ort::Status();
   } catch (const std::exception& e) {
     return MAKE_EP_FAIL(e.what());
