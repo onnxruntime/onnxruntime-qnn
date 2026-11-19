@@ -4,9 +4,12 @@
 #if !defined(ORT_MINIMAL_BUILD)
 
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <gsl/gsl_util>
 #include "gtest/gtest.h"
@@ -622,8 +625,8 @@ static GetTestQDQModelFn<OutputQType> BuildQDQConvMixedDtypeTestCase(
   };
 }
 
-template <typename ActivationQType, typename WeightQType>
-static GetTestQDQModelFn<ActivationQType> BuildQDQPerChannelConvTestCase(
+template <typename ActivationQType, typename WeightQType, typename OutputQType = ActivationQType>
+static GetTestQDQModelFn<OutputQType> BuildQDQPerChannelConvTestCase(
     const std::string& conv_op_type,
     const TestInputDef<float>& input_def,
     const TestInputDef<float>& weights_def,
@@ -640,7 +643,7 @@ static GetTestQDQModelFn<ActivationQType> BuildQDQPerChannelConvTestCase(
   return [conv_op_type, input_def, weights_def, bias_def, strides, pads,
           dilations, group, auto_pad, use_contrib_qdq, use_float_bias,
           weight_quant_axis, output_activation](ModelTestBuilder& builder,
-                                                std::vector<QuantParams<ActivationQType>>& output_qparams) {
+                                                std::vector<QuantParams<OutputQType>>& output_qparams) {
     std::vector<std::string> conv_input_names;
 
     // input -> Q/DQ ->
@@ -772,7 +775,7 @@ static GetTestQDQModelFn<ActivationQType> BuildQDQPerChannelConvTestCase(
       q_input_name = "act_out";
     }
 
-    AddQDQNodePairWithOutputAsGraphOutput<ActivationQType>(
+    AddQDQNodePairWithOutputAsGraphOutput<OutputQType>(
         builder, "qdq_out", q_input_name, output_qparams[0].scale, output_qparams[0].zero_point, use_contrib_qdq);
   };
 }
@@ -1804,6 +1807,476 @@ TEST_F(QnnHTPBackendTests, Conv2D_U16Act_U16Weight_AcceptedOnV73) {
       BuildQDQConvMixedDtypeTestCase<uint16_t, uint16_t, uint16_t>(
           "Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
       provider_options, 21, ExpectedEPNodeAssignment::All);
+}
+
+// A Conv with a u8 activation and a u16 output has its activation widened to u16, which makes the activation scale
+// 257x finer. The bias is (re)quantized to int32 at widened_bias_scale = widened_activation_scale * weight_scale, so
+// it overflows once |bias| > INT32_MAX * widened_bias_scale.
+// With the input in [0, 1] (widened activation scale 1/65535 = 1.53e-5) and the weights in [-0.5, 0.5]:
+//  - s16 weight (scale 0.5/32767 = 1.53e-5): widened_bias_scale = 2.3e-10, so |bias| above about 0.5 overflows.
+//  - s8 weight (scale 0.5/127 = 3.9e-3): widened_bias_scale = 6.0e-8, so |bias| above about 129 overflows.
+// Per-channel weights have a smaller scale (and so a lower limit) on channels with a smaller weight range.
+
+// One u8-activation / u16-output Conv (or ConvTranspose) test case.
+struct U8ToU16ConvCase {
+  std::string op_type = "Conv";
+  std::vector<int64_t> input_shape;
+  std::vector<int64_t> weight_shape;
+  bool weight_is_initializer = true;
+  int64_t group = 1;
+  float weight_range = 0.5f;  // Weights are evenly spaced in [-weight_range, weight_range].
+  std::vector<float> bias;    // One value per output channel.
+};
+
+static size_t NumOutputChannels(const U8ToU16ConvCase& c) {
+  // Conv weight is [OC, IC/group, ...]; ConvTranspose weight is [IC, OC/group, ...].
+  return c.op_type == "ConvTranspose" ? static_cast<size_t>(c.weight_shape[1] * c.group)
+                                      : static_cast<size_t>(c.weight_shape[0]);
+}
+
+static ProviderOptions U8ToU16ConvProviderOptions(const std::optional<std::filesystem::path>& json_dir) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8550);
+#endif
+  if (json_dir.has_value()) {
+    provider_options["dump_json_qnn_graph"] = "1";
+    provider_options["json_qnn_graph_dir"] = json_dir->string();
+  }
+  return provider_options;
+}
+
+// Per-tensor weight and an int32 QDQ bias.
+template <typename WeightQType>
+static void RunU8ToU16ConvTest(const U8ToU16ConvCase& c,
+                               ExpectedEPNodeAssignment expected_ep_assignment,
+                               const std::optional<std::filesystem::path>& json_dir = std::nullopt) {
+  const size_t spatial_rank = c.input_shape.size() - 2;
+  const std::vector<int64_t> strides(spatial_rank, 1);
+  const std::vector<int64_t> pads(2 * spatial_rank, 0);
+  const std::vector<int64_t> dilations(spatial_rank, 1);
+
+  ASSERT_EQ(c.bias.size(), NumOutputChannels(c));
+  TestInputDef<float> input_def(c.input_shape, false, GetFloatDataInRange(0.0f, 1.0f, SizeOfShape(c.input_shape)));
+  TestInputDef<float> weight_def(c.weight_shape, c.weight_is_initializer,
+                                 GetFloatDataInRange(-c.weight_range, c.weight_range, SizeOfShape(c.weight_shape)));
+  TestInputDef<float> bias_def({static_cast<int64_t>(c.bias.size())}, true, c.bias);
+
+  TestQDQModelAccuracy(
+      BuildF32ConvTestCase(c.op_type, input_def, weight_def, bias_def, strides, pads, dilations, c.group, "NOTSET"),
+      BuildQDQConvMixedDtypeTestCase<uint8_t, WeightQType, uint16_t>(
+          c.op_type, input_def, weight_def, bias_def, strides, pads, dilations, c.group, "NOTSET"),
+      U8ToU16ConvProviderOptions(json_dir), 21, expected_ep_assignment);
+}
+
+// Per-channel weight (quantized along the output-channel axis: 0 for Conv, 1 for ConvTranspose), with an int32 QDQ
+// bias or a plain float bias.
+template <typename WeightQType>
+static void RunU8ToU16PerChannelConvTest(const U8ToU16ConvCase& c,
+                                         bool use_float_bias,
+                                         ExpectedEPNodeAssignment expected_ep_assignment,
+                                         const std::optional<std::filesystem::path>& json_dir = std::nullopt) {
+  const size_t spatial_rank = c.input_shape.size() - 2;
+  const std::vector<int64_t> strides(spatial_rank, 1);
+  const std::vector<int64_t> pads(2 * spatial_rank, 0);
+  const std::vector<int64_t> dilations(spatial_rank, 1);
+  const int64_t weight_quant_axis = c.op_type == "ConvTranspose" ? 1 : 0;
+
+  ASSERT_EQ(c.group, 1);  // Per-channel bias scales below assume one weight scale per output channel.
+  ASSERT_EQ(c.bias.size(), NumOutputChannels(c));
+  TestInputDef<float> input_def(c.input_shape, false, GetFloatDataInRange(0.0f, 1.0f, SizeOfShape(c.input_shape)));
+  TestInputDef<float> weight_def(c.weight_shape, true,
+                                 GetFloatDataInRange(-c.weight_range, c.weight_range, SizeOfShape(c.weight_shape)));
+  TestInputDef<float> bias_def({static_cast<int64_t>(c.bias.size())}, true, c.bias);
+
+  TestQDQModelAccuracy(
+      BuildF32ConvTestCase(c.op_type, input_def, weight_def, bias_def, strides, pads, dilations, c.group, "NOTSET"),
+      BuildQDQPerChannelConvTestCase<uint8_t, WeightQType, uint16_t>(
+          c.op_type, input_def, weight_def, bias_def, weight_quant_axis, strides, pads, dilations, c.group,
+          "NOTSET", /*use_contrib_qdq=*/false, /*output_activation=*/std::nullopt, use_float_bias),
+      U8ToU16ConvProviderOptions(json_dir), 21, expected_ep_assignment);
+}
+
+// Kept for the existing callers: a per-tensor weight and an evenly spaced bias in [-bias_magnitude, bias_magnitude].
+template <typename WeightQType>
+static void RunU8ToU16ConvBiasTest(const std::vector<int64_t>& input_shape,
+                                   const std::vector<int64_t>& weight_shape,
+                                   bool weight_is_initializer,
+                                   float bias_magnitude,
+                                   ExpectedEPNodeAssignment expected_ep_assignment,
+                                   const std::optional<std::filesystem::path>& json_dir = std::nullopt) {
+  U8ToU16ConvCase c;
+  c.input_shape = input_shape;
+  c.weight_shape = weight_shape;
+  c.weight_is_initializer = weight_is_initializer;
+  c.bias = GetFloatDataInRange(-bias_magnitude, bias_magnitude, NumOutputChannels(c));
+  RunU8ToU16ConvTest<WeightQType>(c, expected_ep_assignment, json_dir);
+}
+
+// Creates a fresh QNN JSON dump directory and removes it when the test ends.
+class ScopedQnnJsonDir {
+ public:
+  explicit ScopedQnnJsonDir(std::filesystem::path path) : path_(std::move(path)) {
+    std::filesystem::remove_all(path_);
+    std::filesystem::create_directory(path_);
+  }
+  ~ScopedQnnJsonDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
+
+// The overflowing-bias fallback graph: u8 activation -> Dequantize -> `qnn_conv_op` (FP16 activation, weight, bias
+// and output) -> Quantize (u16), with no widening Convert. `qnn_conv_op` is the QNN op the Conv maps to: Conv2d,
+// DepthWiseConv2d, Conv3d, TransposeConv2d or TransposeConv3d.
+static void AssertFp16ConvFallbackGraph(const std::filesystem::path& json_dir,
+                                        const std::string& qnn_conv_op = "Conv2d") {
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(json_dir, qnn_conv_op, 1);
+  AssertOpInQnnGraph(json_dir, "Convert", 0);
+  AssertOpInputInQnnGraph(json_dir, qnn_conv_op, 0, QNN_DATATYPE_FLOAT_16);  // activation
+  AssertOpInputInQnnGraph(json_dir, qnn_conv_op, 1, QNN_DATATYPE_FLOAT_16);  // weight
+  AssertOpInputInQnnGraph(json_dir, qnn_conv_op, 2, QNN_DATATYPE_FLOAT_16);  // bias
+  AssertOpOutputInQnnGraph(json_dir, qnn_conv_op, QNN_DATATYPE_FLOAT_16);
+  // offload_graph_io_quantization=0 keeps the graph-IO Q/DQ in the QNN graph, so there are two of each: the graph
+  // input Quantize and the fallback's output Quantize, the fallback's activation Dequantize and the graph output
+  // Dequantize. The Conv's FP16 activation can only come from a Dequantize.
+  AssertOpInQnnGraph(json_dir, "Quantize", 2);
+  AssertOpInQnnGraph(json_dir, "Dequantize", 2);
+  // The fallback's Quantize emits the Conv's declared u16 output. In the QNN graph that tensor is named after the
+  // test builders' output QuantizeLinear node ("qdq_out_q", from AddQDQNodePairWithOutputAsGraphOutput("qdq_out")).
+  AssertOpOutputInQnnGraph(json_dir, "Quantize", QNN_DATATYPE_UFIXED_POINT_16, std::nullopt, "qdq_out_q");
+}
+
+// The regular mixed-precision graph: the u8 activation is widened by a Convert and the Conv2d emits u16 directly.
+static void AssertWidenedQuantizedConvGraph(const std::filesystem::path& json_dir) {
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(json_dir, "Conv2d", 1);
+  AssertOpInQnnGraph(json_dir, "Convert", 1);
+  AssertOpInputInQnnGraph(json_dir, "Conv2d", 0, QNN_DATATYPE_UFIXED_POINT_16);
+  AssertOpInputInQnnGraph(json_dir, "Conv2d", 2, QNN_DATATYPE_SFIXED_POINT_32);
+  AssertOpOutputInQnnGraph(json_dir, "Conv2d", QNN_DATATYPE_UFIXED_POINT_16);
+}
+
+// The widened bias does not fit int32, so the Conv runs in FP16 (Dequantize -> Conv -> Quantize) instead of
+// widening the activation with a Convert and clamping the bias.
+TEST_F(QnnHTPBackendTests, Conv2D_U8In_S16Weight_U16Out_BiasOverflow_RunsInFp16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ScopedQnnJsonDir json_dir("Conv2D_U8In_S16Weight_U16Out_BiasOverflow_RunsInFp16");
+  RunU8ToU16ConvBiasTest<int16_t>({1, 2, 4, 4}, {3, 2, 2, 2}, /*weight_is_initializer=*/true,
+                                  /*bias_magnitude=*/3.0f, ExpectedEPNodeAssignment::All, json_dir.path());
+  AssertFp16ConvFallbackGraph(json_dir.path());
+}
+
+// Per-channel s16 weight with different scales across output channels: the FP16 weight must be dequantized with each
+// channel's own scale after the OIHW -> HWIO transpose moves the quantization axis.
+TEST_F(QnnHTPBackendTests, Conv2D_U8In_S16PerChannelWeight_U16Out_BiasOverflow_RunsInFp16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ScopedQnnJsonDir json_dir("Conv2D_U8In_S16PerChannelWeight_U16Out_BiasOverflow_RunsInFp16");
+  U8ToU16ConvCase c;
+  c.input_shape = {1, 2, 4, 4};
+  c.weight_shape = {3, 2, 2, 2};  // Channel weight ranges about [-0.5, -0.17], [-0.15, 0.15], [0.17, 0.5].
+  c.bias = {-3.0f, 0.5f, 3.0f};
+  RunU8ToU16PerChannelConvTest<int16_t>(c, /*use_float_bias=*/false, ExpectedEPNodeAssignment::All, json_dir.path());
+  AssertFp16ConvFallbackGraph(json_dir.path());
+}
+
+// A plain float bias. With the default graph optimizations, ORT's WeightBiasQuantization transformer turns it into an
+// int32 QDQ bias (at the unwidened scale) before QNN EP sees it, so this covers that end-to-end path; QNN EP also
+// checks a float bias directly (BiasRequantizationSaturates) for sessions where that transformer does not run.
+// A small float bias keeps the widened quantized Conv; an overflowing one runs in FP16.
+TEST_F(QnnHTPBackendTests, Conv2D_U8In_S16PerChannelWeight_U16Out_FloatBias) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  U8ToU16ConvCase c;
+  c.input_shape = {1, 2, 4, 4};
+  c.weight_shape = {3, 2, 2, 2};
+  {
+    SCOPED_TRACE("small float bias");
+    ScopedQnnJsonDir json_dir("Conv2D_U8In_S16PerChannelWeight_U16Out_FloatBias_small");
+    c.bias = {-0.05f, 0.01f, 0.05f};
+    RunU8ToU16PerChannelConvTest<int16_t>(c, /*use_float_bias=*/true, ExpectedEPNodeAssignment::All,
+                                          json_dir.path());
+    AssertWidenedQuantizedConvGraph(json_dir.path());
+  }
+  {
+    SCOPED_TRACE("overflowing float bias");
+    ScopedQnnJsonDir json_dir("Conv2D_U8In_S16PerChannelWeight_U16Out_FloatBias_overflow");
+    c.bias = {-3.0f, 0.5f, 3.0f};
+    RunU8ToU16PerChannelConvTest<int16_t>(c, /*use_float_bias=*/true, ExpectedEPNodeAssignment::All,
+                                          json_dir.path());
+    AssertFp16ConvFallbackGraph(json_dir.path());
+  }
+}
+
+// The FP16 weight and bias must be finite in FP16. A bias that overflows int32 at the widened scale and is also
+// larger than FP16's largest finite value (65504) cannot use the fallback, so the Conv stays on CPU.
+// Weights in [-50, 50] (s8 scale 0.39) give an unwidened bias scale of 1.5e-3, so a bias of 1e5 still fits the
+// model's own int32 bias (limit about 3.3e6), but the widened scale (/257) lowers the limit to about 1.3e4.
+TEST_F(QnnHTPBackendTests, Conv2D_U8In_S8Weight_U16Out_BiasOutsideFp16Range_StaysOnCpu) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  U8ToU16ConvCase c;
+  c.input_shape = {1, 2, 4, 4};
+  c.weight_shape = {3, 2, 2, 2};
+  c.weight_range = 50.0f;
+  {
+    SCOPED_TRACE("overflowing bias inside the FP16 range");
+    c.bias = {-2.0e4f, 0.0f, 2.0e4f};
+    RunU8ToU16ConvTest<int8_t>(c, ExpectedEPNodeAssignment::All);
+  }
+  {
+    SCOPED_TRACE("overflowing bias outside the FP16 range");
+    c.bias = {-1.0e5f, 0.0f, 1.0e5f};
+    RunU8ToU16ConvTest<int8_t>(c, ExpectedEPNodeAssignment::None);
+  }
+}
+
+// Runs `c` with a small bias (the widened quantized Conv is kept) and an overflowing bias (the Conv runs in FP16 as
+// `qnn_conv_op`). The s8 weights in [-0.5, 0.5] overflow from |bias| of about 129, so 1 fits and 400 does not.
+static void RunU8ToU16SmallAndOverflowingBiasTest(U8ToU16ConvCase c,
+                                                  const std::vector<float>& small_bias,
+                                                  const std::vector<float>& overflowing_bias,
+                                                  const std::string& qnn_conv_op,
+                                                  const std::string& test_name) {
+  {
+    SCOPED_TRACE("small bias");
+    c.bias = small_bias;
+    RunU8ToU16ConvTest<int8_t>(c, ExpectedEPNodeAssignment::All);
+  }
+  {
+    SCOPED_TRACE("overflowing bias");
+    ScopedQnnJsonDir json_dir(test_name);
+    c.bias = overflowing_bias;
+    RunU8ToU16ConvTest<int8_t>(c, ExpectedEPNodeAssignment::All, json_dir.path());
+    AssertFp16ConvFallbackGraph(json_dir.path(), qnn_conv_op);
+  }
+}
+
+// Depthwise Conv (group == channels) maps to DepthWiseConv2d, which HTP also runs in FP16.
+TEST_F(QnnHTPBackendTests, Conv2D_Depthwise_U8In_S8Weight_U16Out_BiasOverflow_RunsInFp16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  U8ToU16ConvCase c;
+  c.input_shape = {1, 2, 4, 4};
+  c.weight_shape = {2, 1, 2, 2};
+  c.group = 2;
+  RunU8ToU16SmallAndOverflowingBiasTest(c, {-1.0f, 1.0f}, {-400.0f, 400.0f}, "DepthWiseConv2d",
+                                        "Conv2D_Depthwise_U8In_S8Weight_U16Out_BiasOverflow_RunsInFp16");
+}
+
+// A grouped Conv that is not depthwise stays a Conv2d with a group parameter, in FP16.
+TEST_F(QnnHTPBackendTests, Conv2D_Grouped_U8In_S8Weight_U16Out_BiasOverflow_RunsInFp16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  U8ToU16ConvCase c;
+  c.input_shape = {1, 4, 4, 4};
+  c.weight_shape = {4, 2, 2, 2};
+  c.group = 2;
+  RunU8ToU16SmallAndOverflowingBiasTest(c, {-1.0f, -0.5f, 0.5f, 1.0f}, {-400.0f, -100.0f, 100.0f, 400.0f},
+                                        "Conv2d", "Conv2D_Grouped_U8In_S8Weight_U16Out_BiasOverflow_RunsInFp16");
+}
+
+// ConvTranspose maps to TransposeConv2d, which HTP also runs in FP16. Its weight is [IC, OC, kH, kW], so this also
+// checks the FP16 weight is built after the IOHW -> HWIO transpose.
+TEST_F(QnnHTPBackendTests, ConvTranspose2D_U8In_S8Weight_U16Out_BiasOverflow_RunsInFp16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  U8ToU16ConvCase c;
+  c.op_type = "ConvTranspose";
+  c.input_shape = {1, 2, 4, 4};
+  c.weight_shape = {2, 3, 2, 2};
+  RunU8ToU16SmallAndOverflowingBiasTest(c, {-1.0f, 0.0f, 1.0f}, {-400.0f, 0.0f, 400.0f}, "TransposeConv2d",
+                                        "ConvTranspose2D_U8In_S8Weight_U16Out_BiasOverflow_RunsInFp16");
+}
+
+// 3D ConvTranspose maps to TransposeConv3d, which HTP also runs in FP16.
+TEST_F(QnnHTPBackendTests, ConvTranspose3D_U8In_S8Weight_U16Out_BiasOverflow_RunsInFp16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  U8ToU16ConvCase c;
+  c.op_type = "ConvTranspose";
+  c.input_shape = {1, 2, 4, 4, 4};
+  c.weight_shape = {2, 3, 2, 2, 2};
+  RunU8ToU16SmallAndOverflowingBiasTest(c, {-1.0f, 0.0f, 1.0f}, {-400.0f, 0.0f, 400.0f}, "TransposeConv3d",
+                                        "ConvTranspose3D_U8In_S8Weight_U16Out_BiasOverflow_RunsInFp16");
+}
+
+// Per-channel ConvTranspose weight: ConvTranspose quantizes along axis 1 of its [IC, OC, kH, kW] weight, and the
+// IOHW -> HWIO transpose moves that axis differently from Conv's OIHW -> HWIO, so the FP16 weight must be dequantized
+// with each output channel's own scale on the transposed layout. The evenly spaced weights give the three output
+// channels different ranges (about 0.5, 0.33 and 0.5), so a wrong axis shows up in the accuracy check.
+TEST_F(QnnHTPBackendTests, ConvTranspose2D_U8In_S8PerChannelWeight_U16Out_BiasOverflow_RunsInFp16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  U8ToU16ConvCase c;
+  c.op_type = "ConvTranspose";
+  c.input_shape = {1, 2, 4, 4};
+  c.weight_shape = {2, 3, 2, 2};
+  {
+    SCOPED_TRACE("small bias");
+    c.bias = {-1.0f, 0.0f, 1.0f};
+    RunU8ToU16PerChannelConvTest<int8_t>(c, /*use_float_bias=*/false, ExpectedEPNodeAssignment::All);
+  }
+  {
+    SCOPED_TRACE("overflowing bias");
+    ScopedQnnJsonDir json_dir("ConvTranspose2D_U8In_S8PerChannelWeight_U16Out_BiasOverflow_RunsInFp16");
+    c.bias = {-400.0f, 0.0f, 400.0f};
+    RunU8ToU16PerChannelConvTest<int8_t>(c, /*use_float_bias=*/false, ExpectedEPNodeAssignment::All,
+                                         json_dir.path());
+    AssertFp16ConvFallbackGraph(json_dir.path(), "TransposeConv2d");
+  }
+}
+
+// Regression guard for Conv1D. The QDQ selector does not group a rank-3 Conv whose activation and output precisions
+// differ (ProcessConv1DInputs never widens the activation or requantizes the bias), so a u8-in / u16-out Conv1D is
+// never built as a widened quantized Conv and its bias is never requantized to an overflowing int32. If 1D mixed
+// precision is enabled later, this test fails and the bias-overflow handling must be extended to 1D.
+TEST_F(QnnHTPBackendTests, Conv1D_U8In_S16Weight_U16Out_BiasOverflow_NotBuiltAsWidenedQuantizedConv) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ScopedQnnJsonDir json_dir("Conv1D_U8In_S16Weight_U16Out_BiasOverflow_NotBuiltAsWidenedQuantizedConv");
+  U8ToU16ConvCase c;
+  c.input_shape = {1, 2, 8};
+  c.weight_shape = {3, 2, 2};
+  c.bias = {-3.0f, 0.0f, 3.0f};  // Would overflow int32 at the widened scale (s16 limit about 0.5).
+  // The ungrouped int32 bias DequantizeLinear stays on CPU, so only some nodes are assigned to QNN.
+  RunU8ToU16ConvTest<int16_t>(c, ExpectedEPNodeAssignment::Some, json_dir.path());
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(json_dir.path(), "Convert", 0);  // No widening Convert.
+  // The Conv runs on float inputs from standalone Dequantize nodes, not on a requantized int32 bias.
+  AssertOpInputInQnnGraph(json_dir.path(), "Conv2d", 2, QNN_DATATYPE_FLOAT_32);
+}
+
+// Biases just inside and just outside both int32 limits at the widened scale. Inside, the Conv stays a widened
+// quantized Conv; outside (positive or negative), it runs in FP16.
+//
+// The margin is 1e-4 of the limit (about 2.1e5 int32 steps). It has to exceed what the EP's arithmetic can move a
+// bias by: the test's int32 QDQ bias is quantized at the unwidened scale, so its real value is only known to 257
+// widened steps; it is then dequantized in float32 (about 1.2e-7 relative); and the EP derives the widened activation
+// scale from the u8 range in float32, which can differ from 1/65535 in the last bit.
+TEST_F(QnnHTPBackendTests, Conv2D_U8In_S16Weight_U16Out_BiasNearInt32Limit) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  U8ToU16ConvCase c;
+  c.input_shape = {1, 2, 4, 4};
+  c.weight_shape = {2, 2, 2, 2};
+
+  // Same quantization parameters as BuildQDQConvMixedDtypeTestCase derives for these inputs.
+  const TestInputDef<float> input_def(c.input_shape, false,
+                                      GetFloatDataInRange(0.0f, 1.0f, SizeOfShape(c.input_shape)));
+  const TestInputDef<float> weight_def(c.weight_shape, true,
+                                       GetFloatDataInRange(-0.5f, 0.5f, SizeOfShape(c.weight_shape)));
+  const float widened_act_scale = GetTestInputQuantParams<uint16_t>(input_def).scale;
+  const float weight_scale = GetTestInputQuantParams<int16_t>(weight_def, /*symmetric=*/true).scale;
+  const double limit = static_cast<double>(std::numeric_limits<int32_t>::max()) *
+                       static_cast<double>(widened_act_scale * weight_scale);
+  constexpr double kMargin = 1e-4;
+  const float inside = static_cast<float>(limit * (1.0 - kMargin));
+  const float outside = static_cast<float>(limit * (1.0 + kMargin));
+
+  {
+    SCOPED_TRACE("inside both limits");
+    ScopedQnnJsonDir json_dir("Conv2D_U8In_S16Weight_U16Out_BiasNearInt32Limit_inside");
+    c.bias = {inside, -inside};
+    RunU8ToU16ConvTest<int16_t>(c, ExpectedEPNodeAssignment::All, json_dir.path());
+    AssertWidenedQuantizedConvGraph(json_dir.path());
+  }
+  {
+    SCOPED_TRACE("outside the positive limit");
+    ScopedQnnJsonDir json_dir("Conv2D_U8In_S16Weight_U16Out_BiasNearInt32Limit_positive");
+    c.bias = {outside, 0.0f};
+    RunU8ToU16ConvTest<int16_t>(c, ExpectedEPNodeAssignment::All, json_dir.path());
+    AssertFp16ConvFallbackGraph(json_dir.path());
+  }
+  {
+    SCOPED_TRACE("outside the negative limit");
+    ScopedQnnJsonDir json_dir("Conv2D_U8In_S16Weight_U16Out_BiasNearInt32Limit_negative");
+    c.bias = {0.0f, -outside};
+    RunU8ToU16ConvTest<int16_t>(c, ExpectedEPNodeAssignment::All, json_dir.path());
+    AssertFp16ConvFallbackGraph(json_dir.path());
+  }
+}
+
+// A 5D Conv maps to Conv3d, which HTP also runs in FP16.
+TEST_F(QnnHTPBackendTests, Conv3D_U8In_S8Weight_U16Out_BiasOverflow_RunsInFp16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  U8ToU16ConvCase c;
+  c.input_shape = {1, 2, 4, 4, 4};
+  c.weight_shape = {3, 2, 2, 2, 2};
+  RunU8ToU16SmallAndOverflowingBiasTest(c, {-1.0f, 0.0f, 1.0f}, {-400.0f, 0.0f, 400.0f}, "Conv3d",
+                                        "Conv3D_U8In_S8Weight_U16Out_BiasOverflow_RunsInFp16");
+}
+
+// The FP16 fallback dequantizes the weight when the graph is built, so it needs a constant weight. A weight that
+// is a graph input with an overflowing bias leaves the Conv on CPU. The weight's standalone Q/DQ pair can still be
+// assigned to QNN, so the assertion is that the QNN graph holds no Conv, not that nothing is assigned.
+TEST_F(QnnHTPBackendTests, Conv2D_U8In_S8DynamicWeight_U16Out_BiasOverflow_StaysOnCpu) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  {
+    SCOPED_TRACE("small bias");
+    RunU8ToU16ConvBiasTest<int8_t>({1, 2, 4, 4}, {3, 2, 2, 2}, /*weight_is_initializer=*/false,
+                                   /*bias_magnitude=*/1.0f, ExpectedEPNodeAssignment::All);
+  }
+
+  const std::filesystem::path json_dir = "Conv2D_U8In_S8DynamicWeight_U16Out_BiasOverflow_StaysOnCpu";
+  std::filesystem::remove_all(json_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_dir));
+  auto cleanup = gsl::finally([&json_dir]() { std::filesystem::remove_all(json_dir); });
+  {
+    SCOPED_TRACE("overflowing bias");
+    RunU8ToU16ConvBiasTest<int8_t>({1, 2, 4, 4}, {3, 2, 2, 2}, /*weight_is_initializer=*/false,
+                                   /*bias_magnitude=*/400.0f, ExpectedEPNodeAssignment::Some, json_dir);
+  }
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(json_dir, "Conv2d", 0);
+}
+
+// A per-channel 4-bit weight is dequantized to FP16 like an 8/16-bit one (the EP unpacks it to one byte per element
+// first). The input is in [0, 1] and the weights in [-0.5, 0.5], so a bias of 10000 overflows at the 4-bit weight
+// scales and 1 does not.
+TEST_F(QnnHTPBackendTests, Conv2D_U8In_Int4Weight_U16Out_BiasOverflow_RunsInFp16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8550);
+#endif
+
+  const std::vector<int64_t> input_shape = {1, 2, 4, 4};
+  const std::vector<int64_t> weight_shape = {3, 2, 2, 2};
+  TestInputDef<float> input_def(input_shape, false, GetFloatDataInRange(0.0f, 1.0f, SizeOfShape(input_shape)));
+  TestInputDef<float> weight_def(weight_shape, true, GetFloatDataInRange(-0.5f, 0.5f, SizeOfShape(weight_shape)));
+
+  const auto run = [&](float bias_magnitude) {
+    TestInputDef<float> bias_def({3}, true, GetFloatDataInRange(-bias_magnitude, bias_magnitude, 3));
+    TestQDQModelAccuracy(
+        BuildF32ConvTestCase("Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+        BuildQDQPerChannelConvTestCase<uint8_t, Int4x2, uint16_t>("Conv", input_def, weight_def, bias_def,
+                                                                  /*weight_quant_axis=*/0, {1, 1}, {0, 0, 0, 0},
+                                                                  {1, 1}, 1, "NOTSET"),
+        provider_options, 21, ExpectedEPNodeAssignment::All);
+  };
+
+  {
+    SCOPED_TRACE("small bias");
+    run(1.0f);
+  }
+  {
+    SCOPED_TRACE("overflowing bias");
+    ScopedQnnJsonDir json_dir("Conv2D_U8In_Int4Weight_U16Out_BiasOverflow_RunsInFp16");
+    provider_options["dump_json_qnn_graph"] = "1";
+    provider_options["json_qnn_graph_dir"] = json_dir.path().string();
+    run(10000.0f);
+    AssertFp16ConvFallbackGraph(json_dir.path());
+  }
 }
 
 // Tests QDQ Conv where activation and weight are per-tensor quantized but bias is a plain float
