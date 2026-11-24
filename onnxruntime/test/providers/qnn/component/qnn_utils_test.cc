@@ -418,6 +418,19 @@ TEST(QnnUnit_UtilsTest, QnnTensorHasDynamicShape_V2OneDynamicDim) {
 // operator<< for Qnn types
 // =============================================================================
 
+TEST(QnnUnit_UtilsTest, OstreamQnnStringScalar) {
+  Qnn_Scalar_t scalar{};
+  scalar.dataType = QNN_DATATYPE_STRING;
+  scalar.stringValue = "NONE";
+  std::ostringstream output;
+  output << scalar.dataType << ':' << scalar;
+  EXPECT_EQ(output.str(), "QNN_DATATYPE_STRING:NONE");
+  scalar.stringValue = nullptr;
+  std::ostringstream null_output;
+  null_output << scalar;
+  EXPECT_EQ(null_output.str(), "NULL");
+}
+
 TEST(QnnUnit_UtilsTest, OstreamQnnScalar_INT64PrintsNotSupported) {
   Qnn_Scalar_t s{};
   s.dataType = QNN_DATATYPE_INT_64;

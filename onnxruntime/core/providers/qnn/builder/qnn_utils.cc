@@ -219,6 +219,9 @@ bool QnnTensorHasDynamicShape(const Qnn_Tensor_t& tensor) {
 
 std::ostream& operator<<(std::ostream& out, const Qnn_Scalar_t& scalar) {
   switch (scalar.dataType) {
+    case QNN_DATATYPE_STRING:
+      out << (scalar.stringValue ? scalar.stringValue : "NULL");
+      break;
     case QNN_DATATYPE_INT_8:
       out << static_cast<int32_t>(scalar.int8Value);
       break;
@@ -273,6 +276,9 @@ std::ostream& operator<<(std::ostream& out, const Qnn_Scalar_t& scalar) {
 
 std::ostream& operator<<(std::ostream& out, const Qnn_DataType_t& data_type) {
   switch (data_type) {
+    case QNN_DATATYPE_STRING:
+      out << "QNN_DATATYPE_STRING";
+      break;
     case QNN_DATATYPE_INT_8:
       out << "QNN_DATATYPE_INT_8";
       break;
