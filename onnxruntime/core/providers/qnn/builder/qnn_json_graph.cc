@@ -235,6 +235,9 @@ static nlohmann::json GetQnnScalarParamJSON(const Qnn_Scalar_t& param) {
   ss << static_cast<uint64_t>(param.dataType);
 
   switch (param.dataType) {
+    case QNN_DATATYPE_STRING:
+      param_json[ss.str()] = param.stringValue ? nlohmann::json(param.stringValue) : nlohmann::json(nullptr);
+      break;
     case QNN_DATATYPE_BOOL_8:  // Print bool the same as int8 (0 or 1)
     case QNN_DATATYPE_INT_8:
       param_json[ss.str()] = param.int8Value;
