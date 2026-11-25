@@ -42,7 +42,7 @@ All test code in this directory is guarded by `#if !defined(ORT_MINIMAL_BUILD) &
 | `qnn_model_wrapper_test.cc` | `QnnUnit_ModelWrapperTest` | `builder/qnn_model_wrapper.cc` |
 | `qnn_node_group_test.cc` | `QnnUnit_FusionValidation/QnnUnit_NodeGroupFusionValidationTest` (parameterized) | `builder/qnn_node_group/qnn_node_group.cc` |
 | `qnn_quant_params_wrapper_test.cc` | `QnnUnit_QuantParamsWrapperTest` | `builder/qnn_quant_params_wrapper.cc` |
-| `qnn_model_test.cc` | `QnnUnit_ModelTest` | `builder/qnn_model.cc` |
+| `qnn_model_test.cc` | `QnnUnit_ModelTest` / `QnnUnitModelExecutionTest` | `builder/qnn_model.cc` (including partition-contract validation before binding/execution) |
 | `qnn_utils_test.cc` | `QnnUnit_UtilsTest` | `builder/qnn_utils.cc` |
 | `qdq_node_group_selector_test.cc` | `QnnUnit_QdqNodeGroupSelectorTest` | `qdq_node_group_selector.cc` |
 | `qnn_ep_profiler_test.cc` | `QnnUnit_EpProfilerTest` | `qnn_ep_profiler.cc` (ORT API v25+) |
@@ -54,6 +54,12 @@ All test code in this directory is guarded by `#if !defined(ORT_MINIMAL_BUILD) &
 | `onnx_ctx_model_helper_test.cc` | `QnnUnit_OnnxCtxModelHelperTest` | `builder/onnx_ctx_model_helper.cc` |
 | `qnn_execution_provider_test.cc` | `QnnUnit_ExecutionProviderTest` | `qnn_execution_provider.cc` |
 | `qnn_execution_provider_test.cc` | `QnnUnit_ExecutionProviderHtpTest` | `qnn_execution_provider.cc` (real HTP backend paths) |
+| `qnn_shape_inference_test.cc` | `QnnUnit_ShapeInferenceTest` / `QnnUnit_ShapeContractTest` | `builder/shape_inference/qnn_shape_inference.cc`, `qnn_shape_contract.cc`, `qnn_shape_ort_adapter.cc` (real, load-only ORT standard inference; no QNN execution) |
+
+The standard adapter reuses Core-inferred output element types because the public Model Editor
+requires typed outputs. Missing shapes are inferred in the disposable view; missing types,
+unsupported attributes/subgraphs or lost symbolic identities remain unresolved. Capacity-view
+results are separate candidates, not logical facts or proof of padding-safe execution.
 
 Op-builder tests use `component/builder/opbuilder/<builder>_op_test.cc`, following
 the actual implementation owner and the shared

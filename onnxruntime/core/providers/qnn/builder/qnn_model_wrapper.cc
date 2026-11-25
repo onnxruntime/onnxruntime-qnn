@@ -13,13 +13,14 @@
 
 #include "QnnInterface.h"
 
-#include "core/providers/qnn/runtime/interfaces/backend_manager_interface.h"
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
-#include "core/providers/qnn/runtime/interfaces/graph_emitter_interface.h"
 #include "core/providers/qnn/builder/qnn_json_graph.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_ort_adapter.h"
 #include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "core/providers/qnn/ort_api.h"
+#include "core/providers/qnn/runtime/interfaces/backend_manager_interface.h"
+#include "core/providers/qnn/runtime/interfaces/graph_emitter_interface.h"
 
 namespace onnxruntime {
 namespace qnn {
@@ -945,21 +946,75 @@ Ort::Status QnnModelWrapper::IsPerChannelQuantized(const OrtNodeUnitIODef& io_de
   return Ort::Status();
 }
 
+const shape::TensorFact* QnnModelWrapper::GetCompileTensorFact(const std::string& tensor_name) const {
+  const shape::TensorFact* fact = shape_inference_context_ != nullptr ? shape_inference_context_->GetFact(tensor_name) : nullptr;
+  if (fact == nullptr) {
+    return nullptr;
+  }
+
+  // Branch definitions shadow main-graph facts. Only genuine captures may use the main context;
+  // unreadable scope metadata cannot prove that a same-named value is a capture.
+  const OrtApi& api = api_ptrs_.ort_api;
+  for (auto it = branch_graph_scope_stack_.rbegin(); it != branch_graph_scope_stack_.rend(); ++it) {
+    size_t count = 0;
+    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNumInputs(*it, &count), api);
+    std::vector<const OrtValueInfo*> definitions(count);
+    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetInputs(*it, definitions.data(), count), api);
+
+    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNumInitializers(*it, &count), api);
+    size_t offset = definitions.size();
+    definitions.resize(offset + count);
+    if (count > 0) {
+      ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetInitializers(*it, definitions.data() + offset, count), api);
+    }
+
+    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNumNodes(*it, &count), api);
+    std::vector<const OrtNode*> nodes(count);
+    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNodes(*it, nodes.data(), count), api);
+    for (const OrtNode* node : nodes) {
+      ORT_RETURN_NULLPTR_ON_ERROR(api.Node_GetNumOutputs(node, &count), api);
+      offset = definitions.size();
+      definitions.resize(offset + count);
+      if (count > 0) {
+        ORT_RETURN_NULLPTR_ON_ERROR(api.Node_GetOutputs(node, definitions.data() + offset, count), api);
+      }
+    }
+    for (const OrtValueInfo* value : definitions) {
+      if (value == nullptr) {
+        continue;
+      }
+      const char* name = nullptr;
+      ORT_RETURN_NULLPTR_ON_ERROR(api.GetValueInfoName(value, &name), api);
+      if (name != nullptr && tensor_name == name) {
+        return nullptr;
+      }
+    }
+  }
+  return fact;
+}
+
 Ort::Status QnnModelWrapper::GetTensorInfo(const OrtNodeUnitIODef& tensor, TensorInfo& tensor_info) const {
   const std::string& name = tensor.name;
+  OrtNodeUnitIODef resolved = tensor;
+  if (const shape::TensorFact* fact = GetCompileTensorFact(name)) {
+    RETURN_IF(fact->padding.kind == shape::Padding::Kind::kUnresolved ||
+                  (fact->HasCapacityDims() && fact->padding.kind == shape::Padding::Kind::kNone),
+              ("Unqualified capacity/padding behavior for tensor " + name).c_str());
+    RefineCompileShape(resolved, *shape_inference_context_);
+  }
 
   // Fill in quantization param info.
-  RETURN_IF_ERROR(tensor_info.quant_param.Init(*this, tensor));
+  RETURN_IF_ERROR(tensor_info.quant_param.Init(*this, resolved));
 
   // Fill in QNN data type.
   tensor_info.qnn_data_type = QNN_DATATYPE_FLOAT_32;
-  RETURN_IF_ERROR(utils::GetQnnDataType(tensor.quant_param.has_value(),
-                                        tensor.type,
+  RETURN_IF_ERROR(utils::GetQnnDataType(resolved.quant_param.has_value(),
+                                        resolved.type,
                                         tensor_info.qnn_data_type,
                                         GetQnnBackendType()));
 
   // Fill in shape.
-  RETURN_IF_NOT(GetOnnxShape(tensor.shape, tensor_info.shape), "Cannot get shape");
+  RETURN_IF_NOT(GetOnnxShape(resolved.shape, tensor_info.shape), "Cannot get shape");
 
   // Fill in initializer info.
   tensor_info.is_initializer = IsConstantInput(name);
@@ -1196,8 +1251,9 @@ void QnnModelWrapper::GetGraphInputOutputTensorWrapper(const std::vector<std::st
   for (const auto& tensor_name : tensor_name_list) {
     auto it = model_tensors_map_.find(tensor_name);
     if (it == model_tensors_map_.end()) {
-      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, ("Model input or output name not exist: " + tensor_name + ". Could cause execution error.").c_str());
-      break;
+      // An elided input must not prevent collecting subsequent physical tensors.
+      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, ("No physical tensor for graph I/O: " + tensor_name).c_str());
+      continue;
     }
 
     if (const std::string* name = model_settings_.offload_graph_io_quantization

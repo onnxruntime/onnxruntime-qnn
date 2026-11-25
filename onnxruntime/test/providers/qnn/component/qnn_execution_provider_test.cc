@@ -1,28 +1,9 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 //
-// Component-level unit tests for QnnEp (qnn_execution_provider.cc).
-//
-// Exercises:
-//   - Constructor option parsing: backend_type, profiling_level, htp_performance_mode,
-//     qnn_context_priority, htp_graph_finalization_optimization_mode, htp_arch, vtcm_mb,
-//     soc_model, device_id, file-mapped weights, share-resource-optimization, embed_mode,
-//     disable_cpu_ep_fallback / offload_graph_io_quantization conflict, fp16/bf16 validation,
-//     enable_htp_monolithic_lstm, enable_htp_matmul_lut, json dump path warning, ep_input_graph dump,
-//     ir DLC dump warnings, rpc_control_latency.
-//   - Constructor early throws: prepare_only without context_cache, bf16 without soc_model,
-//     bf16 with soc_model<88, fp16 without soc_model (Linux x86_64), backend_type +
-//     backend_path both set.
-//   - Static impl methods: GetName, GetPreferredDataLayout, ShouldConvertDataLayoutForOp.
-//   - GetCompiledModelCompatibilityInfoImpl default-info empty path.
-//   - ValidateCompiledModelCompatibilityInfo early-return error paths.
-//   - SetDynamicOptionsImpl: prepare_only early return, kvcache_rewind without genie
-//     manager, HTP perf mode on CPU backend (no-op), unsupported key error.
-//   - GetHardwareDeviceIncompatibilityDetails: non-existent backend path → MISSING_DEPENDENCY.
-//
-// All tests run without loading any real QNN backend shared library and without
-// constructing a real ORT session. QnnBackendManager::Create stores config only —
-// the backend .so is loaded lazily in SetupBackend, which is never called here.
+// Component tests for QnnEp configuration, compatibility and shape-contract initialization.
+// Tests use stubbed APIs or deliberate setup failures; no real QNN backend is required.
+// Shape cases use public Model Editor load-only views, not initialized execution sessions.
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
@@ -33,20 +14,33 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "core/providers/qnn/builder/qnn_model.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_contract.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_inference.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_ort_adapter.h"
 #include "core/providers/qnn/ort_api.h"
-#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 #include "core/providers/qnn/qnn_execution_provider.h"
 #include "core/providers/qnn/qnn_provider_factory.h"
+#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 #include "core/providers/qnn/shared_context.h"
+#include "test/providers/qnn/infra/qnn_fake_ort_graph.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#include "test/providers/qnn/infra/stub_backend_manager.h"
 
 namespace onnxruntime {
 namespace test {
+
+static_assert(!std::is_copy_constructible_v<qnn::QnnEpShape>);
+static_assert(!std::is_move_constructible_v<qnn::QnnEpShape>);
+static_assert(!std::is_copy_constructible_v<qnn::QnnModelShape>);
+static_assert(!std::is_move_constructible_v<qnn::QnnModelShape>);
 
 // ---------------------------------------------------------------------------
 // Internal types
@@ -2059,6 +2053,637 @@ TEST_F(QnnUnit_ExecutionProviderHtpTest, GetHardwareDeviceIncompatibilityDetails
 
   EXPECT_EQ(s, nullptr);
   EXPECT_EQ(ctx_.last_incompatibility_reason, OrtDeviceEpIncompatibility_NONE);
+}
+
+// Group 14: shape-contract initialization errors using fake graphs.
+// Capability mismatches keep declarations; accepted partition or artifact failures
+// propagate through Compile and fail session initialization.
+
+namespace {
+
+struct QnnEpShapeTag {
+  using type = qnn::QnnEpShape QnnEp::*;
+  friend type GetQnnEpPrivateMember(QnnEpShapeTag);
+};
+template struct QnnEpPrivateMember<QnnEpShapeTag, &QnnEp::shape_>;
+
+struct EpLoggerTag {
+  using type = const Ort::Logger QnnEp::*;
+  friend type GetQnnEpPrivateMember(EpLoggerTag);
+};
+template struct QnnEpPrivateMember<EpLoggerTag, &QnnEp::logger_>;
+
+struct GetOnnxGraphCapabilityTag {
+  using type = OrtStatus* (QnnEp::*)(const OrtGraph*, OrtEpGraphSupportInfo*, size_t, bool);
+  friend type GetQnnEpPrivateMember(GetOnnxGraphCapabilityTag);
+};
+template struct QnnEpPrivateMember<GetOnnxGraphCapabilityTag, &QnnEp::GetOnnxGraphCapability>;
+
+struct QnnBackendManagerTag {
+  using type = std::shared_ptr<qnn::QnnBackendManager> QnnEp::*;
+  friend type GetQnnEpPrivateMember(QnnBackendManagerTag);
+};
+template struct QnnEpPrivateMember<QnnBackendManagerTag, &QnnEp::qnn_backend_manager_>;
+
+struct BackendManagerTag {
+  using type = std::shared_ptr<qnn::IBackendManager> QnnEp::*;
+  friend type GetQnnEpPrivateMember(BackendManagerTag);
+};
+template struct QnnEpPrivateMember<BackendManagerTag, &QnnEp::backend_manager_>;
+
+struct RecordFatalInitErrorTag {
+  using type = void (QnnEp::*)(const std::string&);
+  friend type GetQnnEpPrivateMember(RecordFatalInitErrorTag);
+};
+template struct QnnEpPrivateMember<RecordFatalInitErrorTag, &QnnEp::RecordFatalInitError>;
+
+struct FatalInitErrorTag {
+  using type = std::string QnnEp::*;
+  friend type GetQnnEpPrivateMember(FatalInitErrorTag);
+};
+template struct QnnEpPrivateMember<FatalInitErrorTag, &QnnEp::fatal_init_error_>;
+
+// Adds the graph-walk stubs the shape adapter needs on top of the EP ctor stubs.
+void InstallShapeGraphStubs(EpStubContext& ctx) {
+  InstallFakeGraphApiStubs(ctx.stub_ort_api);
+  ctx.stub_ort_api.GetOnnxTypeFromTypeInfo = [](const OrtTypeInfo*, ONNXType* out) noexcept -> OrtStatus* {
+    *out = ONNX_TYPE_TENSOR;
+    return nullptr;
+  };
+  ctx.stub_ort_api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo*, bool* out) noexcept -> OrtStatus* {
+    *out = false;
+    return nullptr;
+  };
+}
+
+// x -> <op> -> y, used both as a full graph and as a fused partition view.
+struct ShapeTestGraph {
+  FakeValueInfo x;
+  FakeValueInfo y;
+  FakeGraph graph;
+  FakeNode fused;
+
+  ShapeTestGraph(const std::string& op, std::vector<int64_t> x_shape, std::vector<int64_t> y_shape)
+      : x{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::move(x_shape)},
+        y{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::move(y_shape)} {
+    graph.nodes.push_back(FakeNode{"node", op, "", 13, {&x}, {&y}});
+    graph.inputs = {&x};
+    graph.outputs = {&y};
+    fused = FakeNode{"QNNExecutionProvider_QNN_0", "QNN_fused", "", 1, {&x}, {&y}};
+  }
+};
+
+// Keep real type objects so the production Model Editor adapter can infer missing shapes.
+// Only the callback graph/node walk is fake; ordinary inference and its API calls are real.
+struct ShapeTestValue : FakeValueInfo {
+  Ort::TypeInfo type_info{nullptr};
+
+  ShapeTestValue(const std::string& name, std::optional<std::vector<int64_t>> dims)
+      : FakeValueInfo{name, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, dims.value_or(std::vector<int64_t>{})} {
+    const OrtApi& api = Ort::GetApi();
+    OrtTensorTypeAndShapeInfo* raw = nullptr;
+    Ort::ThrowOnError(api.CreateTensorTypeAndShapeInfo(&raw));
+    Ort::TensorTypeAndShapeInfo tensor(raw);
+    Ort::ThrowOnError(api.SetTensorElementType(tensor, elem_type));
+    if (dims) {
+      Ort::ThrowOnError(api.SetDimensions(tensor, dims->data(), dims->size()));
+    }
+    type_info = Ort::TypeInfo::CreateTensorInfo(tensor.GetConst());
+  }
+
+  ORT_DISALLOW_COPY_AND_ASSIGNMENT(ShapeTestValue);
+  ShapeTestValue(ShapeTestValue&&) = default;
+  ShapeTestValue& operator=(ShapeTestValue&&) = default;
+};
+
+void InstallRealShapeTypeStubs(EpStubContext& ctx) {
+  const OrtApi& api = Ort::GetApi();
+  ctx.stub_ort_api = api;
+  InstallShapeGraphStubs(ctx);
+  ctx.stub_ort_api.CreateStatus = api.CreateStatus;
+  ctx.stub_ort_api.ReleaseStatus = api.ReleaseStatus;
+  ctx.stub_ort_api.GetErrorCode = api.GetErrorCode;
+  ctx.stub_ort_api.GetErrorMessage = api.GetErrorMessage;
+  ctx.stub_ort_api.ReleaseTypeInfo = api.ReleaseTypeInfo;
+  ctx.stub_ort_api.ReleaseTensorTypeAndShapeInfo = api.ReleaseTensorTypeAndShapeInfo;
+  ctx.stub_ort_api.GetValueInfoTypeInfo = [](const OrtValueInfo* value, const OrtTypeInfo** out) noexcept -> OrtStatus* {
+    *out = reinterpret_cast<const ShapeTestValue*>(value)->type_info;
+    return nullptr;
+  };
+  ctx.stub_ort_api.GetOnnxTypeFromTypeInfo = api.GetOnnxTypeFromTypeInfo;
+  ctx.stub_ort_api.CastTypeInfoToTensorInfo = api.CastTypeInfoToTensorInfo;
+  ctx.stub_ort_api.GetTensorElementType = api.GetTensorElementType;
+  ctx.stub_ort_api.GetDimensionsCount = api.GetDimensionsCount;
+  ctx.stub_ort_api.GetDimensions = api.GetDimensions;
+  ctx.stub_ort_api.GetSymbolicDimensions = api.GetSymbolicDimensions;
+  ctx.stub_ort_api.TensorTypeAndShape_HasShape = api.TensorTypeAndShape_HasShape;
+  ctx.stub_ort_api.Node_GetEpName = [](const OrtNode*, const char** out) noexcept -> OrtStatus* {
+    *out = "";
+    return nullptr;
+  };
+  ctx.stub_ort_api.ValueInfo_IsGraphOutput = [](const OrtValueInfo* value, bool* out) noexcept -> OrtStatus* {
+    *out = reinterpret_cast<const ShapeTestValue*>(value)->name == "y";
+    return nullptr;
+  };
+}
+
+}  // namespace
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapeCapability_Mismatch_KeepsDeclarationAndIsNotFatal) {
+  ShapeTestValue x("x", std::vector<int64_t>{2, 3});
+  ShapeTestValue y("y", std::vector<int64_t>{2, -1});
+  ShapeTestValue good_y("y", std::vector<int64_t>{3, 2});
+  FakeGraph bad{{{"transpose", "Transpose", "", 13, {&x}, {&y}}}, {&x}, {&y}, {}};
+  FakeGraph good{{{"transpose", "Transpose", "", 13, {&x}, {&good_y}}}, {&x}, {&good_y}, {}};
+  EpStubContext ctx;
+  ctx.log_severity = ORT_LOGGING_LEVEL_WARNING;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  const auto log_message = ctx.stub_ort_api.Logger_LogMessage;
+  InstallRealShapeTypeStubs(ctx);
+  ctx.stub_ort_api.Logger_LogMessage = log_message;
+  UseGlobalEpStubs use(ctx);
+  auto& shape_state = (*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{});
+  const auto& shape_logger = (*ep).*GetQnnEpPrivateMember(EpLoggerTag{});
+  const auto& context = ((*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{})).capability_context;
+  const auto& snapshot = ((*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{})).snapshot;
+
+  // The unknown axis forces standard inference; [3,2] conflicts with declared axis 0.
+  ctx.log_records.clear();
+  shape_state.BuildCapabilityShapeContext(ctx.stub_ort_api, bad.AsGraph(), shape_logger);
+  ASSERT_NE(context, nullptr);
+  ASSERT_EQ(context->Diagnostics().size(), 1u);
+  EXPECT_EQ(context->Diagnostics()[0].severity, qnn::shape::InferenceSeverity::kMismatch);
+  EXPECT_EQ(context->Diagnostics()[0].value_or_node, "transpose");
+  EXPECT_NE(context->Diagnostics()[0].message.find("y: inferred [3,2]"), std::string::npos);
+  ASSERT_TRUE(snapshot.has_value());
+  const auto* fact = snapshot->Find({"main", "y"});
+  ASSERT_NE(fact, nullptr);
+  EXPECT_EQ(fact->dims, std::vector<qnn::shape::Dim>({qnn::shape::Dim::Exact(2), qnn::shape::Dim::Unknown()}));
+  EXPECT_FALSE(fact->HasExactShape());
+  EXPECT_EQ(y.type_info.GetTensorTypeAndShapeInfo().GetShape(), std::vector<int64_t>({2, -1}));
+  ASSERT_EQ(ctx.log_records.size(), 1u);
+  ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "Shape inference kept 1 graph declaration(s)");
+  EXPECT_TRUE(((*ep).*GetQnnEpPrivateMember(FatalInitErrorTag{})).empty());
+
+  ctx.log_records.clear();
+  shape_state.BuildCapabilityShapeContext(ctx.stub_ort_api, good.AsGraph(), shape_logger);
+  EXPECT_EQ(context, nullptr);
+  EXPECT_FALSE(snapshot.has_value());
+  EXPECT_FALSE(shape_state.requires_shape_handling);
+  EXPECT_EQ(shape_state.standard_inference, nullptr);
+  EXPECT_TRUE(shape_state.signature.inputs.empty());
+  EXPECT_TRUE(ctx.log_records.empty());
+  EXPECT_TRUE(((*ep).*GetQnnEpPrivateMember(FatalInitErrorTag{})).empty());
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapeCapability_RebuildsEveryView) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  InstallShapeGraphStubs(ctx);
+  UseGlobalEpStubs use(ctx);
+  auto& shape_state = (*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{});
+  const auto& shape_logger = (*ep).*GetQnnEpPrivateMember(EpLoggerTag{});
+  const auto& context = ((*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{})).capability_context;
+
+  // One capability pass is enough to publish facts.
+  ShapeTestGraph first("NonZero", {2, 3}, {2, 6});
+  shape_state.BuildCapabilityShapeContext(ctx.stub_ort_api, first.graph.AsGraph(), shape_logger);
+  ASSERT_NE(context, nullptr);
+  const qnn::shape::InferenceContext* built = context.get();
+  EXPECT_EQ(built->GetFact("y")->ExactShape(), std::vector<int64_t>({2, 6}));
+
+  // Even an unchanged capability view is rebuilt; there is no inference-result cache.
+  shape_state.BuildCapabilityShapeContext(ctx.stub_ort_api, first.graph.AsGraph(), shape_logger);
+  ASSERT_NE(context, nullptr);
+  EXPECT_NE(context.get(), built);
+  EXPECT_EQ(context->GetFact("y")->ExactShape(), std::vector<int64_t>({2, 6}));
+
+  // A changed view rebuilds it; no stale facts survive.
+  ShapeTestGraph changed("NonZero", {4, 5}, {2, 20});
+  shape_state.BuildCapabilityShapeContext(ctx.stub_ort_api, changed.graph.AsGraph(), shape_logger);
+  ASSERT_NE(context, nullptr);
+  EXPECT_EQ(context->GetFact("y")->ExactShape(), std::vector<int64_t>({2, 20}));
+  EXPECT_TRUE(shape_state.requires_shape_handling);
+
+  ShapeTestGraph fixed("Identity", {4, 5}, {4, 5});
+  shape_state.BuildCapabilityShapeContext(ctx.stub_ort_api, fixed.graph.AsGraph(), shape_logger);
+  EXPECT_FALSE(shape_state.requires_shape_handling);
+  EXPECT_EQ(context, nullptr);
+  EXPECT_FALSE(shape_state.snapshot.has_value());
+  EXPECT_EQ(shape_state.standard_inference, nullptr);
+  EXPECT_TRUE(shape_state.signature.inputs.empty());
+
+  shape_state.BuildCapabilityShapeContext(ctx.stub_ort_api, changed.graph.AsGraph(), shape_logger);
+  EXPECT_TRUE(shape_state.requires_shape_handling);
+  ASSERT_NE(context, nullptr);
+  EXPECT_EQ(context->GetFact("y")->ExactShape(), std::vector<int64_t>({2, 20}));
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapeCapability_StaticSkipsInference) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  InstallShapeGraphStubs(ctx);
+  ctx.stub_ort_api.GetModelEditorApi = []() noexcept -> const OrtModelEditorApi* {
+    ADD_FAILURE() << "static graphs must not invoke the inference adapter";
+    return nullptr;
+  };
+  ctx.stub_ort_api.Node_GetNumAttributes = [](const OrtNode*, size_t* count) noexcept -> OrtStatus* {
+    ADD_FAILURE() << "static graphs must not build an inference graph";
+    *count = 0;
+    return nullptr;
+  };
+  UseGlobalEpStubs use(ctx);
+  auto& state = (*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{});
+  const auto& logger = (*ep).*GetQnnEpPrivateMember(EpLoggerTag{});
+  for (const auto& dims : {std::vector<int64_t>{}, std::vector<int64_t>{0, 3}, std::vector<int64_t>{2, 3}}) {
+    ShapeTestGraph graph("Identity", dims, dims);
+    graph.graph.nodes[0].inputs.push_back(nullptr);
+    EXPECT_FALSE(qnn::NeedsShapeHandling(*graph.graph.AsGraph()));
+    state.BuildCapabilityShapeContext(ctx.stub_ort_api, graph.graph.AsGraph(), logger);
+    EXPECT_FALSE(state.requires_shape_handling);
+    EXPECT_EQ(state.capability_context, nullptr);
+    EXPECT_FALSE(state.snapshot.has_value());
+    EXPECT_TRUE(state.signature.inputs.empty());
+    EXPECT_EQ(state.standard_inference, nullptr);
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapeCapability_UnresolvedAndDataDependentFactsRequireHandling) {
+  EpStubContext ctx;
+  InstallShapeGraphStubs(ctx);
+  UseGlobalEpStubs use(ctx);
+  for (const char* op : {"NonZero", "NonMaxSuppression", "Compress"}) {
+    ShapeTestGraph graph(op, {2, 3}, {2, 6});
+    EXPECT_TRUE(qnn::NeedsShapeHandling(*graph.graph.AsGraph())) << op;
+  }
+  ShapeTestGraph graph("Identity", {-1, 3}, {2, 3});
+  EXPECT_TRUE(qnn::NeedsShapeHandling(*graph.graph.AsGraph()));
+  graph.x.shape = {2, 3};
+  graph.y.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+  EXPECT_TRUE(qnn::NeedsShapeHandling(*graph.graph.AsGraph()));
+  graph.y.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  ctx.stub_ort_api.TensorTypeAndShape_HasShape = [](const OrtTensorTypeAndShapeInfo*) noexcept { return false; };
+  EXPECT_TRUE(qnn::NeedsShapeHandling(*graph.graph.AsGraph()));
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapeCapability_ControlValuesMustBeImmutable) {
+  EpStubContext ctx;
+  InstallShapeGraphStubs(ctx);
+  UseGlobalEpStubs use(ctx);
+  FakeValueInfo control{"control", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {1}};
+  for (const char* op : {"Reshape", "Expand", "Tile", "TopK", "Resize", "Slice", "Split", "Range", "ConstantOfShape", "OneHot", "Pad"}) {
+    SCOPED_TRACE(op);
+    ShapeTestGraph graph(op, {2, 3}, {2, 3});
+    const bool all_controls = std::string(op) == "Range" || std::string(op) == "ConstantOfShape";
+    if (all_controls) {
+      graph.graph.nodes[0].inputs = {&control};
+    } else if (std::string(op) == "Resize") {
+      graph.graph.nodes[0].inputs.push_back(nullptr);
+      graph.graph.nodes[0].inputs.push_back(&control);
+    } else {
+      graph.graph.nodes[0].inputs.push_back(&control);
+    }
+    ctx.stub_ort_api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo*, bool* out) noexcept -> OrtStatus* {
+      *out = false;
+      return nullptr;
+    };
+    EXPECT_TRUE(qnn::NeedsShapeHandling(*graph.graph.AsGraph()));
+    ctx.stub_ort_api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo* input, bool* out) noexcept -> OrtStatus* {
+      *out = reinterpret_cast<const FakeValueInfo*>(input)->name == "control";
+      return nullptr;
+    };
+    EXPECT_FALSE(qnn::NeedsShapeHandling(*graph.graph.AsGraph()));
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapeCapability_SubgraphsAndUnreadableMetadataAreNotStatic) {
+  EpStubContext ctx;
+  InstallShapeGraphStubs(ctx);
+  UseGlobalEpStubs use(ctx);
+  ShapeTestGraph graph("Identity", {2, 3}, {2, 3});
+  ctx.stub_ort_api.Node_GetNumSubgraphs = [](const OrtNode*, size_t* count) noexcept -> OrtStatus* {
+    *count = 1;
+    return nullptr;
+  };
+  ctx.stub_ort_api.Node_GetSubgraphs = [](const OrtNode*, const OrtGraph** graphs, size_t,
+                                          const char** names) noexcept -> OrtStatus* {
+    graphs[0] = nullptr;
+    names[0] = "body";
+    return nullptr;
+  };
+  EXPECT_TRUE(qnn::NeedsShapeHandling(*graph.graph.AsGraph()));
+  ctx.stub_ort_api.GetValueInfoTypeInfo = [](const OrtValueInfo*, const OrtTypeInfo**) noexcept -> OrtStatus* {
+    return Ort::GetApi().CreateStatus(ORT_FAIL, "unreadable type");
+  };
+  EXPECT_TRUE(qnn::NeedsShapeHandling(*graph.graph.AsGraph()));
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapeCapability_MissingFactsReachSupportAndCompose) {
+  ShapeTestValue x("x", std::vector<int64_t>{2, 3});
+  ShapeTestValue t("t", std::nullopt);
+  ShapeTestValue y("y", std::nullopt);
+  FakeGraph graph{{{"transpose", "Transpose", "", 13, {&x}, {&t}},
+                   {"relu", "Relu", "", 13, {&t}, {&y}}},
+                  {&x},
+                  {&y},
+                  {}};
+  graph.nodes[1].id = 1;
+  x.consumers = {&graph.nodes[0]};
+  t.producer = &graph.nodes[0];
+  t.consumers = {&graph.nodes[1]};
+  y.producer = &graph.nodes[1];
+  FakeNode fused{"QNNExecutionProvider_QNN_0", "QNN_fused", "", 1, {&x}, {&y}};
+  EpStubContext ctx;
+  ctx.session_config["session.disable_cpu_ep_fallback"] = "1";
+  ctx.session_config[EPKey("offload_graph_io_quantization")] = "0";
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  const OrtApi saved_api = ctx.stub_ort_api;
+  auto restore_api = gsl::finally([&]() { ctx.stub_ort_api = saved_api; });
+  InstallRealShapeTypeStubs(ctx);
+  UseGlobalEpStubs use(ctx);
+  ASSERT_FALSE(qnn::ShapeFactFromValueInfo(Ort::ConstValueInfo(t.AsValueInfo())).rank_known);
+  ASSERT_FALSE(qnn::ShapeFactFromValueInfo(Ort::ConstValueInfo(y.AsValueInfo())).rank_known);
+
+  const Ort::Logger logger = MakeNullLogger();
+  StubBackendManager backend(ctx.MakeApiPtrs(), logger);
+  backend.BackendType() = qnn::QnnBackendType::HTP;
+  auto shared_backend = std::shared_ptr<qnn::QnnBackendManager>(backend.GetMutable(), [](auto*) {});
+  (*ep).*GetQnnEpPrivateMember(QnnBackendManagerTag{}) = shared_backend;
+  (*ep).*GetQnnEpPrivateMember(BackendManagerTag{}) = shared_backend;
+  auto release_ep = gsl::finally([&]() { ep.reset(); });
+  int context_token = 0;
+  ASSERT_TRUE(backend.GetMutable()->AddQnnContextHandle(&context_token).IsOK());
+  backend.QnnInterface().backendValidateOpConfig = [](Qnn_BackendHandle_t, Qnn_OpConfig_t) -> Qnn_ErrorHandle_t {
+    return QNN_SUCCESS;
+  };
+  backend.QnnInterface().contextFree = [](Qnn_ContextHandle_t, Qnn_ProfileHandle_t) -> Qnn_ErrorHandle_t {
+    return QNN_SUCCESS;
+  };
+  backend.QnnInterface().graphCreate = [](Qnn_ContextHandle_t context, const char*, const QnnGraph_Config_t**,
+                                          Qnn_GraphHandle_t* out) -> Qnn_ErrorHandle_t {
+    *out = context;
+    return QNN_SUCCESS;
+  };
+  backend.QnnInterface().tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) -> Qnn_ErrorHandle_t {
+    return QNN_SUCCESS;
+  };
+  static size_t composed_nodes;
+  composed_nodes = 0;
+  backend.QnnInterface().graphAddNode = [](Qnn_GraphHandle_t, Qnn_OpConfig_t) -> Qnn_ErrorHandle_t {
+    ++composed_nodes;
+    return QNN_SUCCESS;
+  };
+  static size_t claimed_nodes;
+  claimed_nodes = 0;
+  ctx.stub_ep_api.EpGraphSupportInfo_AddNodesToFuse = [](OrtEpGraphSupportInfo*, const OrtNode* const*, size_t count,
+                                                         const OrtNodeFusionOptions*) noexcept -> OrtStatus* {
+    claimed_nodes += count;
+    return nullptr;
+  };
+  const auto capability = GetQnnEpPrivateMember(GetOnnxGraphCapabilityTag{});
+  Ort::Status status(((*ep).*capability)(graph.AsGraph(), nullptr, graph.nodes.size(), false));
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(claimed_nodes, 2u);
+  EXPECT_EQ((((*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{})).capability_context), nullptr);
+  const auto& snapshot = ((*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{})).snapshot;
+  ASSERT_TRUE(snapshot.has_value());
+  ASSERT_NE(snapshot->Find({"main", "t"}), nullptr);
+  EXPECT_EQ(snapshot->Find({"main", "t"})->ExactShape(), std::vector<int64_t>({3, 2}));
+
+  const qnn::shape::RuleRegistry registry;
+  qnn::OrtShapeInference adapter(ctx.stub_ort_api);
+  qnn::shape::InferenceContext partition(registry, adapter.CompileInference());
+  qnn::shape::ShapeContract contract;
+  auto& shape_state = (*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{});
+  const auto& shape_logger = (*ep).*GetQnnEpPrivateMember(EpLoggerTag{});
+  status = shape_state.BuildPartitionShapeContract(ctx.stub_ort_api, *graph.AsGraph(), *fused.AsNode(), partition, contract,
+                                                   qnn::QnnBackendType::HTP, shape_logger);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_EQ(contract.outputs.size(), 1u);
+  EXPECT_EQ(qnn::shape::FixedShape(contract.outputs[0].dims), std::vector<int64_t>({3, 2}));
+  qnn::QnnModel model(backend.GetMutable(), ctx.MakeApiPtrs());
+  std::vector<std::string> inputs{"x"};
+  std::vector<std::string> outputs{"y"};
+  qnn::ModelSettings settings;
+  qnn::QnnModelContext composition{*graph.AsGraph(), *fused.AsNode(), logger,
+                                   &inputs, &outputs, &settings};
+  composition.shape_context = &partition;
+  composition.shape_contract = &contract;
+  status = model.ComposeGraph(composition);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(composed_nodes, 2u);
+  EXPECT_EQ(model.GetOutputsInfo().at("y").shape_, std::vector<int64_t>({3, 2}));
+  EXPECT_FALSE(qnn::ShapeFactFromValueInfo(Ort::ConstValueInfo(y.AsValueInfo())).rank_known);
+
+  // A later zero-claim view must not retain the previous handoff or compile-only context.
+  graph.nodes[0].op_type = "UnsupportedShapeTestOp";
+  graph.nodes[1].op_type = "UnsupportedShapeTestOp";
+  status = Ort::Status(((*ep).*capability)(graph.AsGraph(), nullptr, graph.nodes.size(), false));
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_FALSE(snapshot.has_value());
+  EXPECT_EQ((((*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{})).capability_context), nullptr);
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapeSignature_UnusedUnknownRankIsNotAnExecutedScalar) {
+  EpStubContext ctx;
+  InstallShapeGraphStubs(ctx);
+  ctx.stub_ort_api.TensorTypeAndShape_HasShape = [](const OrtTensorTypeAndShapeInfo* info) noexcept {
+    return reinterpret_cast<const FakeValueInfo*>(info)->name != "unused";
+  };
+  ctx.stub_ort_api.ValueInfo_IsGraphOutput = [](const OrtValueInfo*, bool* out) noexcept -> OrtStatus* {
+    *out = false;
+    return nullptr;
+  };
+  UseGlobalEpStubs use(ctx);
+  FakeValueInfo x{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2, 3}};
+  FakeValueInfo unused{"unused", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
+  FakeValueInfo y{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2, 3}};
+  qnn::shape::ShapeContract contract;
+  contract.signature.inputs = {{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2, 3}, {}},
+                               {"unused", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}, {}, false}};
+  FakeOpAttr attr = FakeOpAttr::MakeString("qnn_shape_contract", qnn::shape::SerializeContract(contract));
+  FakeGraph graph{{{"context", "EPContext", "com.microsoft", 1, {&x}, {&y}, {{"qnn_shape_contract", &attr}}}},
+                  {&x, &unused},
+                  {&y},
+                  {}};
+  EXPECT_TRUE(qnn::ValidateArtifactSignatures(graph.AsGraph()).IsOK());
+  unused.consumers = {&graph.nodes[0]};
+  Ort::Status status = qnn::ValidateArtifactSignatures(graph.AsGraph());
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_NE(status.GetErrorMessage().find("not an unused input"), std::string::npos);
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapePartition_ReadFailure_RequiresExactFusedIo) {
+  EpStubContext ctx;
+  ctx.log_severity = ORT_LOGGING_LEVEL_WARNING;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  InstallShapeGraphStubs(ctx);
+  UseGlobalEpStubs use(ctx);
+  ctx.stub_ort_api.Graph_GetNodes = [](const OrtGraph*, const OrtNode**, size_t) noexcept -> OrtStatus* {
+    return Ort::GetApi().CreateStatus(ORT_FAIL, "partition nodes unreadable");
+  };
+  auto& shape_state = (*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{});
+  const auto& shape_logger = (*ep).*GetQnnEpPrivateMember(EpLoggerTag{});
+  const qnn::shape::RuleRegistry registry;
+
+  for (const std::string& unresolved : {std::string{}, std::string{"input"}, std::string{"output"}}) {
+    SCOPED_TRACE(unresolved);
+    ShapeTestGraph graph("Identity", {2, 3}, {2, 3});
+    if (unresolved == "input") {
+      graph.x.shape[0] = -1;
+    } else if (unresolved == "output") {
+      graph.y.shape[0] = -1;
+    }
+    ctx.log_records.clear();
+    qnn::shape::InferenceContext partition(registry);
+    qnn::shape::ShapeContract contract;
+    Ort::Status status = shape_state.BuildPartitionShapeContract(ctx.stub_ort_api, *graph.graph.AsGraph(),
+                                                                 *graph.fused.AsNode(), partition, contract,
+                                                                 qnn::QnnBackendType::HTP, shape_logger);
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "using exact fused-node metadata");
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "partition nodes unreadable");
+    EXPECT_EQ(partition.GetFact("x"), nullptr);
+    if (unresolved.empty()) {
+      ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+      EXPECT_TRUE(contract.Validate().IsOK());
+      EXPECT_EQ(contract.graph_name, graph.fused.name);
+      EXPECT_EQ(contract.backend, "htp");
+      ASSERT_EQ(contract.inputs.size(), 1u);
+      ASSERT_EQ(contract.outputs.size(), 1u);
+      EXPECT_EQ(qnn::shape::FixedShape(contract.inputs[0].dims), std::vector<int64_t>({2, 3}));
+      EXPECT_EQ(qnn::shape::FixedShape(contract.outputs[0].dims), std::vector<int64_t>({2, 3}));
+    } else {
+      ASSERT_FALSE(status.IsOK());
+      EXPECT_NE(status.GetErrorMessage().find(unresolved == "input" ? "input x axis 0" : "non-static output: y"),
+                std::string::npos)
+          << status.GetErrorMessage();
+    }
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapePartition_InheritedContradiction_FailsCompile) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  InstallShapeGraphStubs(ctx);
+  UseGlobalEpStubs use(ctx);
+  auto& shape_state = (*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{});
+  const auto& shape_logger = (*ep).*GetQnnEpPrivateMember(EpLoggerTag{});
+  auto& snapshot = ((*ep).*GetQnnEpPrivateMember(QnnEpShapeTag{})).snapshot;
+  const qnn::shape::RuleRegistry registry;
+  ShapeTestGraph partition("Identity", {2, 3}, {2, 3});
+
+  // A consistent snapshot yields an owned exact-static contract.
+  {
+    qnn::shape::InferenceContext full(registry);
+    qnn::shape::InferenceGraph full_graph;
+    full_graph.scope = "main";
+    full_graph.input_names = {"x"};
+    qnn::shape::TensorFact x;
+    x.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+    x.rank_known = true;
+    x.dims = {qnn::shape::Dim::Exact(2), qnn::shape::Dim::Exact(3)};
+    full_graph.declared["x"] = x;
+    ASSERT_TRUE(full.Build(full_graph));
+    snapshot = full.Snapshot();
+  }
+  {
+    qnn::shape::InferenceContext partition_ctx(registry);
+    qnn::shape::ShapeContract contract;
+    Ort::Status ok = shape_state.BuildPartitionShapeContract(ctx.stub_ort_api, *partition.graph.AsGraph(), *partition.fused.AsNode(),
+                                                             partition_ctx, contract, qnn::QnnBackendType::HTP, shape_logger);
+    ASSERT_TRUE(ok.IsOK()) << ok.GetErrorMessage();
+    EXPECT_EQ(contract.graph_name, "QNNExecutionProvider_QNN_0");
+    ASSERT_EQ(contract.outputs.size(), 1u);
+    EXPECT_EQ(qnn::shape::FixedShape(contract.outputs[0].dims), std::vector<int64_t>({2, 3}));
+  }
+
+  // The accepted partition's view contradicts the inherited fact: initialization must fail.
+  snapshot->facts[{"main", "x"}].dims[1] = qnn::shape::Dim::Exact(4);
+  qnn::shape::InferenceContext partition_ctx(registry);
+  qnn::shape::ShapeContract contract;
+  Ort::Status status = shape_state.BuildPartitionShapeContract(ctx.stub_ort_api, *partition.graph.AsGraph(), *partition.fused.AsNode(),
+                                                               partition_ctx, contract, qnn::QnnBackendType::HTP, shape_logger);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_NE(status.GetErrorMessage().find("failed revalidation"), std::string::npos) << status.GetErrorMessage();
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapeRestore_InvalidContract_IsRejected) {
+  EpStubContext ctx;
+  InstallShapeGraphStubs(ctx);
+  UseGlobalEpStubs use(ctx);
+  StubApiEnv env;
+  StubBackendManager backend(env.api_ptrs, env.logger);
+  qnn::QnnModel model(backend.GetMutable(), env.api_ptrs);
+  ShapeTestGraph wrapper("EPContext", {2, 3}, {2, 3});
+
+  auto restore_with = [&](const std::string& encoded) {
+    FakeOpAttr attr = FakeOpAttr::MakeString("qnn_shape_contract", encoded);
+    FakeNode ep_context = wrapper.graph.nodes[0];
+    ep_context.attrs["qnn_shape_contract"] = &attr;
+    Ort::Status status = qnn::RestoreShapeContract(model, *wrapper.graph.AsGraph(), *wrapper.fused.AsNode(),
+                                                   *ep_context.AsNode(), "original_graph", "HTP", env.logger);
+    return status.IsOK() ? std::string{} : status.GetErrorMessage();
+  };
+
+  EXPECT_NE(restore_with("{not json").find("[shape artifact]"), std::string::npos);
+  EXPECT_NE(restore_with("").find("empty shape contract"), std::string::npos);
+
+  qnn::shape::ShapeContract contract;
+  contract.graph_name = "another_graph";
+  contract.backend = "HTP";
+  const std::string wrong_graph = restore_with(qnn::shape::SerializeContract(contract));
+  EXPECT_NE(wrong_graph.find("contract belongs to graph 'another_graph'"), std::string::npos) << wrong_graph;
+
+  contract.graph_name = "original_graph";
+  contract.backend = "GPU";
+  const std::string wrong_backend = restore_with(qnn::shape::SerializeContract(contract));
+  EXPECT_NE(wrong_backend.find("contract was generated for backend GPU, not HTP"), std::string::npos) << wrong_backend;
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapeRestore_StaticWithoutContract) {
+  EpStubContext ctx;
+  InstallShapeGraphStubs(ctx);
+  UseGlobalEpStubs use(ctx);
+  StubApiEnv env;
+  StubBackendManager backend(env.api_ptrs, env.logger);
+  qnn::QnnModel model(backend.GetMutable(), env.api_ptrs);
+  ShapeTestGraph wrapper("EPContext", {2, 3}, {2, 3});
+  auto restore = [&]() {
+    return qnn::RestoreShapeContract(model, *wrapper.graph.AsGraph(), *wrapper.fused.AsNode(),
+                                     *wrapper.graph.nodes[0].AsNode(), "original_graph", "HTP", env.logger);
+  };
+  auto status = restore();
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(model.GetShapeContract(), nullptr);
+  wrapper.y.shape = {2, -1};
+  status = restore();
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_NE(status.GetErrorMessage().find("requires static I/O"), std::string::npos);
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, ShapeFatalError_FailsCompile) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  auto* ep_ptr = static_cast<OrtEp*>(ep.get());
+
+  auto record = GetQnnEpPrivateMember(RecordFatalInitErrorTag{});
+  ((*ep).*record)("[shape signature] first");
+  ((*ep).*record)("[shape signature] second");  // The first error is kept.
+
+  auto expect_fatal = [&](OrtStatus* s, const char* where) {
+    ASSERT_NE(s, nullptr) << where;
+    EXPECT_EQ(reinterpret_cast<const StatusRecord*>(s)->code, ORT_EP_FAIL) << where;
+    EXPECT_EQ(reinterpret_cast<const StatusRecord*>(s)->msg, "[shape signature] first") << where;
+    ctx.stub_ort_api.ReleaseStatus(s);
+  };
+  expect_fatal(ep_ptr->Compile(ep_ptr, nullptr, nullptr, 0, nullptr, nullptr), "Compile");
 }
 
 }  // namespace test
