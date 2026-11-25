@@ -3,6 +3,7 @@
 
 #include "core/providers/qnn/builder/onnx_ctx_model_helper.h"
 
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -556,6 +557,23 @@ Ort::Status CreateEPContextNodes(const OrtNode** fused_nodes,
       }
       attr = nullptr;
       ORT_CXX_RETURN_ON_API_FAIL(ort_api.CreateOpAttr(IO_NAME_OVERRIDES.c_str(),
+                                                      encoded.c_str(),
+                                                      static_cast<int>(encoded.length()),
+                                                      ORT_OP_ATTR_STRING,
+                                                      &attr));
+      attributes.push_back(attr);
+    }
+
+    // Persist the frozen I/O contract and compile signature for AOT loading without native inference.
+    if (const shape::ShapeContract* contract = qnn_model->GetShapeContract()) {
+      std::string encoded;
+      try {
+        encoded = shape::SerializeContract(*contract);
+      } catch (const std::exception& e) {
+        return MAKE_EP_FAIL((std::string("[shape artifact] could not serialize shape contract: ") + e.what()).c_str());
+      }
+      attr = nullptr;
+      ORT_CXX_RETURN_ON_API_FAIL(ort_api.CreateOpAttr(SHAPE_CONTRACT.c_str(),
                                                       encoded.c_str(),
                                                       static_cast<int>(encoded.length()),
                                                       ORT_OP_ATTR_STRING,

@@ -340,6 +340,12 @@ class OrtNodeUnit {
   const std::vector<OrtNodeUnitIODef>& Inputs() const noexcept { return inputs_; }
   const std::vector<OrtNodeUnitIODef>& Outputs() const noexcept { return outputs_; }
 
+  // Updates copied I/O metadata without modifying the original graph.
+  void SetIODefs(std::vector<OrtNodeUnitIODef> inputs, std::vector<OrtNodeUnitIODef> outputs) {
+    inputs_ = std::move(inputs);
+    outputs_ = std::move(outputs);
+  }
+
   std::string Domain() const noexcept { return Ort::ConstNode(target_node_).GetDomain(); }
   std::string OpType() const noexcept { return Ort::ConstNode(target_node_).GetOperatorType(); }
   std::string Name() const noexcept { return Ort::ConstNode(target_node_).GetName(); }

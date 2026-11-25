@@ -121,7 +121,7 @@ OrtStatus* QnnEp::GetQairtCapability(const OrtGraph* graph, OrtEpGraphSupportInf
     PartitionCtxModel(graph, support);
     return nullptr;
   }
-  return GetOnnxGraphCapability(graph, support, count, false);
+  return GetOnnxGraphCapability(graph, support, count, false, /*enable_shape_inference=*/false);
 } catch (const std::exception& e) {
   return ort_api.CreateStatus(ORT_EP_FAIL, e.what());
 } catch (...) {

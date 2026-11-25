@@ -43,6 +43,16 @@ class QnnQuantParamsWrapper;
 
 namespace utils {
 
+// Maps internal tensor names to original/external names; missing overrides return nullptr.
+inline const std::string* GetTensorNameOverride(
+    const std::string& internal, const std::unordered_map<std::string, std::string>* overrides) {
+  if (overrides == nullptr) {
+    return nullptr;
+  }
+  auto it = overrides->find(internal);
+  return it != overrides->end() ? &it->second : nullptr;
+}
+
 template <typename T>
 inline bool IsCompatibleFcBiasShape(const std::vector<T>& bias_shape, T output_channels) {
   return (bias_shape.empty() && output_channels == 1) ||

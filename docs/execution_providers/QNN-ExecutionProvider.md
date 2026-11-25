@@ -964,6 +964,8 @@ This section provides instructions for quantizing a model and then running the q
 ### Model requirements
 QNN EP does not support models with dynamic shapes (e.g., a dynamic batch size). Dynamic shapes must be fixed to a specific value. Refer to the documentation for [making dynamic input shapes fixed](https://onnxruntime.ai/docs/tutorials/mobile/helpers/make-dynamic-shape-fixed.html) for more information.
 
+Named symbolic inputs can also be specialized to one concrete shape set using free-dimension overrides before session initialization. Run the model with the same input dtypes, ranks, and dimensions used to compile it. This does not enable arbitrary runtime shapes or profile switching.
+
 Additionally, QNN EP supports a subset of ONNX operators (e.g., Loops and Ifs are not supported). Refer to the [list of supported ONNX operators](./QNN-ExecutionProvider.md#supported-onnx-operators).
 
 ### Generating a quantized model (x64 only)
@@ -1343,6 +1345,8 @@ file *per unique graph name* and run the matcher per graph.
 ## QNN context binary cache feature
 There's a QNN context which contains QNN graphs after converting, compiling, finalizing the model. QNN can serialize the context into binary file, so that user can use it for futher inference directly (without the QDQ model) to improve the model loading cost.
 The QNN Execution Provider supports a number of session options to configure this.
+
+Generated EPContext models may contain `qnn_shape_contract` metadata preserving their fixed compiled I/O contract. When loading a wrapper with symbolic inputs, apply the same free-dimension overrides used at export. The native QNN EP fails initialization if the wrapper does not match the saved signature or I/O, the contract is malformed or uses an unsupported version, or a context without a contract has non-static partition I/O. Use a compatible native QNN EP to enforce this metadata; older EP versions and the QAIRT API path do not enforce it.
 
 ### Dump QNN context binary
 1. Create session option, set "ep.context_enable" to "1" to enable QNN context dump. The key "ep.context_enable" is defined as kOrtSessionOptionEpContextEnable in [onnxruntime_session_options_config_keys.h](https://github.com/microsoft/onnxruntime/blob/8931854528b1b2a3f320d012c78d37186fbbdab8/include/onnxruntime/core/session/onnxruntime_session_options_config_keys.h#L239-L252).
