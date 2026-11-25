@@ -6,6 +6,7 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -17,10 +18,12 @@
 
 #include "HTP/QnnHtpDevice.h"
 
-#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 #include "core/providers/qnn/builder/qnn_model.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_ort_adapter.h"
 #include "core/providers/qnn/ort_api.h"
+#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 
 #include "test/providers/qnn/infra/qnn_fake_ort_graph.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
@@ -93,18 +96,21 @@ void InstallModelGraphStubs(QNN_INTERFACE_VER_TYPE& qnn_interface) {
   };
 }
 
-Ort::Status DeserializeStubGraph(qnn::QnnModel& model, ModelGraphContextStub& context) {
+Ort::Status DeserializeStubGraph(qnn::QnnModel& model, ModelGraphContextStub& context, bool two_inputs = false,
+                                 const std::vector<uint32_t>& input_dims = {4}) {
   qnn::QnnTensorWrapper input("x", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
-                              qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
+                              qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>(input_dims));
   qnn::QnnTensorWrapper output("y", QNN_TENSOR_TYPE_APP_READ, QNN_DATATYPE_FLOAT_32,
                                qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
-  Qnn_Tensor_t input_tensor = input.GetQnnTensor();
+  qnn::QnnTensorWrapper second_input("z", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
+                                     qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>(input_dims));
+  Qnn_Tensor_t input_tensors[] = {input.GetQnnTensor(), second_input.GetQnnTensor()};
   Qnn_Tensor_t output_tensor = output.GetQnnTensor();
   QnnSystemContext_GraphInfo_t info{};
   info.version = QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1;
   info.graphInfoV1.graphName = const_cast<char*>("graph");
-  info.graphInfoV1.numGraphInputs = 1;
-  info.graphInfoV1.graphInputs = &input_tensor;
+  info.graphInfoV1.numGraphInputs = two_inputs ? 2 : 1;
+  info.graphInfoV1.graphInputs = input_tensors;
   info.graphInfoV1.numGraphOutputs = 1;
   info.graphInfoV1.graphOutputs = &output_tensor;
   return model.DeserializeGraphInfoFromBinaryInfo(info, &context);
@@ -130,9 +136,12 @@ class QnnUnitModelExecutionTest : public ::testing::Test {
     Qnn_GraphHandle_t original_graph = nullptr;
     Qnn_GraphHandle_t replacement_graph = nullptr;
     void* input_buffer = nullptr;
+    size_t input_buffer_size = 4u * sizeof(float);
+    void* second_input_buffer = nullptr;
     void* output_buffer = nullptr;
     std::vector<Qnn_ErrorHandle_t> results{QNN_GRAPH_NO_ERROR};
     size_t calls = 0;
+    size_t memory_registrations = 0;
     bool recover_context = false;
   } execution_;
 
@@ -141,11 +150,16 @@ class QnnUnitModelExecutionTest : public ::testing::Test {
     ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(KernelContext);
 
     float input_data[4]{};
+    float second_input_data[4]{};
     float output_data[4]{};
     int64_t shape[1]{4};
     Ort::MemoryInfo memory_info{Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)};
     Ort::Value input{Ort::Value::CreateTensor<float>(memory_info, input_data, 4, shape, 1)};
+    Ort::Value second_input{Ort::Value::CreateTensor<float>(memory_info, second_input_data, 4, shape, 1)};
     Ort::Value output{Ort::Value::CreateTensor<float>(memory_info, output_data, 4, shape, 1)};
+    bool two_inputs = false;
+    size_t output_allocations = 0;
+    std::vector<int64_t> requested_output_shape;
   } kernel_;
 
   struct GraphStub {
@@ -159,14 +173,16 @@ class QnnUnitModelExecutionTest : public ::testing::Test {
   std::unique_ptr<qnn::QnnModel> model_;
 
   static constexpr Qnn_ErrorHandle_t kTrackingBits = Qnn_ErrorHandle_t{0x12345678} << 32;
+  inline static size_t tensor_memory_reads_ = 0;
 
-  static void ExpectTensorBuffer(const Qnn_Tensor_t* tensors, uint32_t count, void* buffer) {
+  static void ExpectTensorBuffer(const Qnn_Tensor_t* tensors, uint32_t count, void* buffer,
+                                 size_t expected_size = 4u * sizeof(float)) {
     ASSERT_EQ(count, 1u);
     ASSERT_NE(tensors, nullptr);
     EXPECT_EQ(qnn::GetQnnTensorMemType(tensors[0]), QNN_TENSORMEMTYPE_RAW);
     const auto& client_buffer = qnn::GetQnnTensorClientBuf(tensors[0]);
     EXPECT_EQ(client_buffer.data, buffer);
-    EXPECT_EQ(client_buffer.dataSize, 4u * sizeof(float));
+    EXPECT_EQ(client_buffer.dataSize, expected_size);
   }
 
   void SetUp() override {
@@ -180,7 +196,11 @@ class QnnUnitModelExecutionTest : public ::testing::Test {
                                     Qnn_SignalHandle_t) -> Qnn_ErrorHandle_t {
       auto& execution = *static_cast<GraphStub*>(graph)->execution;
       EXPECT_EQ(graph, execution.calls == 0 ? execution.original_graph : execution.replacement_graph);
-      EXPECT_NO_FATAL_FAILURE(ExpectTensorBuffer(inputs, num_inputs, execution.input_buffer));
+      EXPECT_EQ(num_inputs, execution.second_input_buffer != nullptr ? 2u : 1u);
+      EXPECT_NO_FATAL_FAILURE(ExpectTensorBuffer(inputs, 1, execution.input_buffer, execution.input_buffer_size));
+      if (num_inputs == 2) {
+        EXPECT_NO_FATAL_FAILURE(ExpectTensorBuffer(inputs + 1, 1, execution.second_input_buffer));
+      }
       EXPECT_NO_FATAL_FAILURE(ExpectTensorBuffer(outputs, num_outputs, execution.output_buffer));
       const auto result = execution.results.at(execution.calls++);
       if (execution.recover_context && execution.calls == 1) {
@@ -189,6 +209,12 @@ class QnnUnitModelExecutionTest : public ::testing::Test {
         execution.backend->ReleaseSpecificContextHandle(execution.original_context);
       }
       return result;
+    };
+    qnn_interface.memRegister = [](Qnn_ContextHandle_t context, const Qnn_MemDescriptor_t*, uint32_t,
+                                   Qnn_MemHandle_t*) -> Qnn_ErrorHandle_t {
+      const auto& stub = *static_cast<ModelGraphContextStub*>(context);
+      ++static_cast<GraphStub*>(stub.graph)->execution->memory_registrations;
+      return QNN_COMMON_ERROR_INVALID_ARGUMENT;
     };
     qnn_interface.errorGetMessage = [](Qnn_ErrorHandle_t error, const char** message) -> Qnn_ErrorHandle_t {
       *message = QNN_GET_ERROR_CODE(error) == QNN_COMMON_ERROR_SYSTEM_COMMUNICATION
@@ -204,42 +230,102 @@ class QnnUnitModelExecutionTest : public ::testing::Test {
     execution_.output_buffer = kernel_.output_data;
     ASSERT_TRUE(backend_.GetMutable()->AddQnnContextHandle(&original_context_).IsOK());
     ASSERT_TRUE(backend_.GetMutable()->AddQnnContextHandle(&replacement_context_).IsOK());
-    model_ = std::make_unique<qnn::QnnModel>(backend_.GetMutable(), env_.api_ptrs);
-
     InstallFakeGraphApiStubs(env_.stub_ort_api);
+    ASSERT_NO_FATAL_FAILURE(ConfigureModel());
+
+    // Bind real ORT tensors, while the QNN stub controls execution results.
+    env_.stub_ort_api = Ort::GetApi();
+    env_.stub_ort_api.KernelContext_GetInputCount = [](const OrtKernelContext* context, size_t* count) noexcept -> OrtStatus* {
+      *count = static_cast<const KernelContext*>(static_cast<const void*>(context))->two_inputs ? 2 : 1;
+      return nullptr;
+    };
+    env_.stub_ort_api.KernelContext_GetOutputCount = [](const OrtKernelContext*, size_t* count) noexcept -> OrtStatus* {
+      *count = 1;
+      return nullptr;
+    };
+    env_.stub_ort_api.KernelContext_GetInput = [](const OrtKernelContext* context, size_t index,
+                                                  const OrtValue** input) noexcept -> OrtStatus* {
+      const auto& kernel = *static_cast<const KernelContext*>(static_cast<const void*>(context));
+      *input = index == 0 ? kernel.input : kernel.second_input;
+      return nullptr;
+    };
+    env_.stub_ort_api.KernelContext_GetOutput = [](OrtKernelContext* context, size_t, const int64_t* dims, size_t rank,
+                                                   OrtValue** output) noexcept -> OrtStatus* {
+      auto& kernel = *static_cast<KernelContext*>(static_cast<void*>(context));
+      ++kernel.output_allocations;
+      kernel.requested_output_shape.assign(dims, dims + rank);
+      *output = kernel.output;
+      EXPECT_EQ(kernel.requested_output_shape, kernel.output.GetTensorTypeAndShapeInfo().GetShape());
+      return nullptr;
+    };
+    tensor_memory_reads_ = 0;
+    env_.stub_ort_api.GetTensorMemoryInfo = [](const OrtValue* value, const OrtMemoryInfo** info) noexcept -> OrtStatus* {
+      ++tensor_memory_reads_;
+      return Ort::GetApi().GetTensorMemoryInfo(value, info);
+    };
+  }
+
+  void ConfigureModel(bool two_inputs = false, const std::vector<int64_t>& input_shape = {4},
+                      bool elide_second_input = false) {
+    model_ = std::make_unique<qnn::QnnModel>(backend_.GetMutable(), env_.api_ptrs);
     {
+      const OrtApi saved_api = env_.stub_ort_api;
+      auto restore = gsl::finally([&]() { env_.stub_ort_api = saved_api; });
+      InstallFakeGraphApiStubs(env_.stub_ort_api);
       OrtGlobalApiOverride api_override(&env_.stub_ort_api);
-      FakeValueInfo x{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+      FakeValueInfo x{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, input_shape};
+      FakeValueInfo z{"z", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, input_shape};
       FakeValueInfo y{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
-      FakeGraph graph{{}, {&x}, {&y}, {}};
-      FakeNode fused{"fused", "QnnPartition_0", "", 13, {&x}, {&y}};
+      std::vector<FakeValueInfo*> inputs{&x};
       std::vector<std::string> input_names{"x"};
+      if (two_inputs) {
+        inputs.push_back(&z);
+        input_names.push_back("z");
+      }
+      FakeGraph graph{{}, inputs, {&y}, {}};
+      FakeNode fused{"fused", "QnnPartition_0", "", 13, inputs, {&y}};
       std::vector<std::string> output_names{"y"};
       qnn::ModelSettings settings{};
       qnn::QnnModelContext model_context{*graph.AsGraph(), *fused.AsNode(), env_.logger,
                                          &input_names, &output_names, &settings};
       ASSERT_TRUE(model_->SetGraphInputOutputInfo(model_context).IsOK());
     }
-    ASSERT_TRUE(DeserializeStubGraph(*model_, original_context_).IsOK());
+    std::vector<uint32_t> input_dims;
+    input_dims.reserve(input_shape.size());
+    for (int64_t dim : input_shape) {
+      ASSERT_GE(dim, 0);
+      ASSERT_LE(dim, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
+      input_dims.push_back(static_cast<uint32_t>(dim));
+    }
+    ASSERT_TRUE(DeserializeStubGraph(*model_, original_context_, two_inputs && !elide_second_input, input_dims).IsOK());
     ASSERT_TRUE(model_->SetupQnnInputOutput(env_.logger).IsOK());
+    kernel_.two_inputs = two_inputs;
+    execution_.second_input_buffer = two_inputs && !elide_second_input ? kernel_.second_input_data : nullptr;
+  }
 
-    // Bind real ORT tensors, while the QNN stub controls execution results.
-    env_.stub_ort_api = Ort::GetApi();
-    env_.stub_ort_api.KernelContext_GetInputCount = [](const OrtKernelContext*, size_t* count) noexcept -> OrtStatus* {
-      *count = 1;
-      return nullptr;
-    };
-    env_.stub_ort_api.KernelContext_GetOutputCount = env_.stub_ort_api.KernelContext_GetInputCount;
-    env_.stub_ort_api.KernelContext_GetInput = [](const OrtKernelContext* context, size_t,
-                                                  const OrtValue** input) noexcept -> OrtStatus* {
-      *input = static_cast<const KernelContext*>(static_cast<const void*>(context))->input;
-      return nullptr;
-    };
-    env_.stub_ort_api.KernelContext_GetOutput = [](OrtKernelContext* context, size_t, const int64_t*, size_t,
-                                                   OrtValue** output) noexcept -> OrtStatus* {
-      *output = static_cast<KernelContext*>(static_cast<void*>(context))->output;
-      return nullptr;
-    };
+  void AttachExactShapeContract(const std::vector<int64_t>& input_shape = {4}) {
+    using namespace qnn::shape;
+    ShapeContract contract;
+    std::vector<Dim> dims;
+    for (int64_t d : input_shape) {
+      dims.push_back(Dim::Exact(d));
+    }
+    contract.inputs.push_back({"x", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, dims});
+    if (kernel_.two_inputs) {
+      contract.inputs.push_back({"z", 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, dims});
+    }
+    contract.outputs.push_back({"y", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}});
+    ASSERT_TRUE(model_->AttachShapeContract(std::move(contract), qnn::QnnModel::PhysicalBindingMode::kCapture).IsOK());
+  }
+
+  void ExpectShapeRejectedBeforeBinding() {
+    const auto status = Execute();
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_NE(status.GetErrorMessage().find("[shape binding]"), std::string::npos);
+    EXPECT_EQ(tensor_memory_reads_, 0u);
+    EXPECT_EQ(execution_.memory_registrations, 0u);
+    EXPECT_EQ(kernel_.output_allocations, 0u);
+    EXPECT_EQ(execution_.calls, 0u);
   }
 
   void EnableRecovery() {
@@ -305,6 +391,606 @@ TEST_F(QnnUnitModelExecutionTest, SuccessfulSsrRecoveryReturnsSuccess) {
 TEST_F(QnnUnitModelExecutionTest, SuccessfulExecutionReturnsSuccess) {
   EXPECT_TRUE(Execute().IsOK());
   EXPECT_EQ(execution_.calls, 1u);
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractClearRestoresStaticExecution) {
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract());
+  ASSERT_NE(model_->GetShapeContract(), nullptr);
+  model_->ClearShapeContract();
+  EXPECT_EQ(model_->GetShapeContract(), nullptr);
+  const auto status = Execute();
+  EXPECT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(kernel_.requested_output_shape, std::vector<int64_t>({4}));
+  EXPECT_EQ(execution_.calls, 1u);
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractRejectsLogicalPhysicalMismatchAtAttachment) {
+  ASSERT_NO_FATAL_FAILURE(ConfigureModel(false, {2, 2}));
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract({2, 2}));
+  const auto original = *model_->GetShapeContract();
+  using Mode = qnn::QnnModel::PhysicalBindingMode;
+  for (Mode mode : {Mode::kCapture, Mode::kVerify}) {
+    for (bool is_input : {true, false}) {
+      for (bool change_dtype : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "verify=" << (mode == Mode::kVerify)
+                                          << " input=" << is_input << " dtype=" << change_dtype);
+        auto inconsistent = original;
+        auto& io = is_input ? inconsistent.inputs[0] : inconsistent.outputs[0];
+        if (change_dtype) {
+          io.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;  // Same element width as FLOAT.
+        } else {
+          // Same bytes: change the input's dimensions or the output's rank.
+          io.dims = {qnn::shape::Dim::Exact(is_input ? 1 : 2), qnn::shape::Dim::Exact(is_input ? 4 : 2)};
+        }
+        const auto status = model_->AttachShapeContract(std::move(inconsistent), mode);
+        ASSERT_FALSE(status.IsOK());
+        EXPECT_NE(status.GetErrorMessage().find(change_dtype ? "logical dtype" : "logical shape"),
+                  std::string::npos)
+            << status.GetErrorMessage();
+        EXPECT_EQ(qnn::shape::SerializeContract(*model_->GetShapeContract()), qnn::shape::SerializeContract(original));
+      }
+    }
+  }
+  EXPECT_EQ(kernel_.output_allocations, 0u);
+  EXPECT_EQ(execution_.calls, 0u);
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractSingletonInputRemovalRoundTrip) {
+  using namespace qnn::shape;
+  using Mode = qnn::QnnModel::PhysicalBindingMode;
+  for (const auto& logical_shape : std::vector<std::vector<int64_t>>{{1, 4}, {1, 1, 4}, {1, 4, 1}}) {
+    SCOPED_TRACE(::testing::Message() << "logical rank=" << logical_shape.size());
+    ASSERT_NO_FATAL_FAILURE(ConfigureModel());
+    ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract(logical_shape));
+    const auto original = *model_->GetShapeContract();
+    EXPECT_EQ(FixedShape(original.inputs[0].dims), logical_shape);
+    ASSERT_EQ(original.physical.size(), 2u);
+    EXPECT_EQ(original.physical[0].dims, std::vector<uint32_t>({4}));
+    const std::string encoded = SerializeContract(original);
+
+    ASSERT_NO_FATAL_FAILURE(ConfigureModel());
+    ShapeContract restored;
+    ASSERT_TRUE(DeserializeContract(encoded, restored).IsOK());
+    auto status = model_->AttachShapeContract(restored, Mode::kVerify);
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    EXPECT_EQ(SerializeContract(*model_->GetShapeContract()), encoded);
+
+    restored.physical[0].dims = {1, 4};
+    status = model_->AttachShapeContract(restored, Mode::kVerify);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_NE(status.GetErrorMessage().find("physical binding mismatch"), std::string::npos);
+    EXPECT_EQ(SerializeContract(*model_->GetShapeContract()), encoded);
+  }
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractSingletonInputRemovalKeepsRunShape) {
+  const std::vector<int64_t> logical_shape{1, 4};
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract(logical_shape));
+  ASSERT_NO_FATAL_FAILURE(ExpectShapeRejectedBeforeBinding());  // The original fixture input is [4].
+
+  kernel_.input = Ort::Value::CreateTensor<float>(kernel_.memory_info, kernel_.input_data, 4,
+                                                  logical_shape.data(), logical_shape.size());
+  EXPECT_TRUE(Execute().IsOK());
+  EXPECT_EQ(execution_.calls, 1u);
+  EXPECT_EQ(qnn::shape::FixedShape(model_->GetShapeContract()->inputs[0].dims), logical_shape);
+  EXPECT_EQ(model_->GetShapeContract()->physical[0].dims, std::vector<uint32_t>({4}));
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractScalarInputNormalizationRoundTrip) {
+  using namespace qnn::shape;
+  using Mode = qnn::QnnModel::PhysicalBindingMode;
+  ASSERT_NO_FATAL_FAILURE(ConfigureModel(false, {}));
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract({1}));
+  const auto original = *model_->GetShapeContract();
+  EXPECT_EQ(FixedShape(original.inputs[0].dims), std::vector<int64_t>({1}));
+  ASSERT_EQ(original.physical.size(), 2u);
+  EXPECT_TRUE(original.physical[0].dims.empty());
+  const std::string encoded = SerializeContract(original);
+
+  ASSERT_NO_FATAL_FAILURE(ConfigureModel(false, {}));
+  ShapeContract restored;
+  ASSERT_TRUE(DeserializeContract(encoded, restored).IsOK());
+  auto status = model_->AttachShapeContract(restored, Mode::kVerify);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(SerializeContract(*model_->GetShapeContract()), encoded);
+
+  restored.physical[0].dims = {1};
+  status = model_->AttachShapeContract(restored, Mode::kVerify);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_EQ(SerializeContract(*model_->GetShapeContract()), encoded);
+
+  kernel_.input = Ort::Value::CreateTensor<float>(kernel_.memory_info, kernel_.input_data, 1, nullptr, 0);
+  ASSERT_NO_FATAL_FAILURE(ExpectShapeRejectedBeforeBinding());
+  const std::vector<int64_t> logical_shape{1};
+  kernel_.input = Ort::Value::CreateTensor<float>(kernel_.memory_info, kernel_.input_data, 1,
+                                                  logical_shape.data(), logical_shape.size());
+  execution_.input_buffer_size = sizeof(float);
+  status = Execute();
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(execution_.calls, 1u);
+  EXPECT_EQ(SerializeContract(*model_->GetShapeContract()), encoded);
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractScalarInputRejectsNonSingletonAndCapacityDims) {
+  using namespace qnn::shape;
+  using Mode = qnn::QnnModel::PhysicalBindingMode;
+  ASSERT_NO_FATAL_FAILURE(ConfigureModel(false, {}));
+  for (Mode mode : {Mode::kCapture, Mode::kVerify}) {
+    for (bool capacity_input : {true, false}) {
+      SCOPED_TRACE(::testing::Message() << "verify=" << (mode == Mode::kVerify) << " capacity input=" << capacity_input);
+      ShapeContract contract;
+      contract.inputs.push_back({"x", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {capacity_input ? Dim::Capacity(1) : Dim::Exact(2)}});
+      if (capacity_input) {
+        contract.inputs[0].padding = Padding::Fill(-1);
+      }
+      contract.outputs.push_back({"y", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}});
+      contract.physical = model_->GetPhysicalBindings();
+      const auto status = model_->AttachShapeContract(std::move(contract), mode);
+      ASSERT_FALSE(status.IsOK());
+      EXPECT_NE(status.GetErrorMessage().find("logical shape"), std::string::npos);
+      EXPECT_EQ(model_->GetShapeContract(), nullptr);
+    }
+  }
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractSingletonRemovalDoesNotRelaxCapacitiesOrOutputs) {
+  using namespace qnn::shape;
+  using Mode = qnn::QnnModel::PhysicalBindingMode;
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract());
+  const auto original = *model_->GetShapeContract();
+  for (Mode mode : {Mode::kCapture, Mode::kVerify}) {
+    for (bool capacity_input : {true, false}) {
+      SCOPED_TRACE(::testing::Message() << "verify=" << (mode == Mode::kVerify) << " capacity input=" << capacity_input);
+      auto inconsistent = original;
+      if (capacity_input) {
+        inconsistent.inputs[0].dims = {Dim::Capacity(1), Dim::Exact(4)};
+        inconsistent.inputs[0].padding = Padding::Fill(-1);
+      } else {
+        inconsistent.outputs[0].dims = {Dim::Exact(1), Dim::Exact(4)};
+      }
+      const auto status = model_->AttachShapeContract(std::move(inconsistent), mode);
+      ASSERT_FALSE(status.IsOK());
+      EXPECT_NE(status.GetErrorMessage().find("logical shape"), std::string::npos);
+      EXPECT_EQ(SerializeContract(*model_->GetShapeContract()), SerializeContract(original));
+    }
+  }
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractAcceptsScalarQuantizationAndNameMapping) {
+  std::vector<qnn::QnnTensorWrapper> inputs;
+  std::vector<qnn::QnnTensorWrapper> outputs;
+  inputs.emplace_back("physical_x", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_SFIXED_POINT_8,
+                      qnn::QnnQuantParamsWrapper::PerTensor(0.5f, 0), std::vector<uint32_t>{1});
+  // IR export can retain an unused graph input that is not part of the partition contract.
+  inputs.emplace_back("unused", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
+                      qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{1});
+  outputs.emplace_back("physical_y", QNN_TENSOR_TYPE_APP_READ, QNN_DATATYPE_SFIXED_POINT_8,
+                       qnn::QnnQuantParamsWrapper::PerTensor(0.5f, 0), std::vector<uint32_t>{4});
+  (*model_).*GetQnnModelPrivateMember(GraphInfoTag{}) = std::make_unique<qnn::GraphInfo>(
+      &original_graph_, "graph", &original_context_, std::move(inputs), std::move(outputs));
+  qnn::shape::ShapeContract contract;
+  contract.inputs.push_back({"x", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, {}});
+  contract.outputs.push_back({"y", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, {qnn::shape::Dim::Exact(4)}});
+  const std::unordered_map<std::string, std::string> names{{"physical_x", "x"}, {"physical_y", "y"}};
+  using Mode = qnn::QnnModel::PhysicalBindingMode;
+  auto status = model_->AttachShapeContract(contract, Mode::kCapture, &names);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_TRUE(model_->GetShapeContract()->inputs[0].dims.empty());
+  contract = *model_->GetShapeContract();
+  status = model_->AttachShapeContract(contract, Mode::kVerify, &names);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+
+  // JIT contracts can retain internal names while the QNN bindings use their external aliases.
+  auto internal_names = contract;
+  internal_names.inputs[0].name = "physical_x";
+  internal_names.outputs[0].name = "physical_y";
+  status = model_->AttachShapeContract(internal_names, Mode::kVerify, &names);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+
+  // An older artifact can still use the existing positional aliases in capture mode.
+  status = model_->AttachShapeContract(contract, Mode::kCapture);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  status = model_->AttachShapeContract(*model_->GetShapeContract(), Mode::kVerify);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  contract.outputs[0].dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+  status = model_->AttachShapeContract(std::move(contract), Mode::kCapture);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_NE(status.GetErrorMessage().find("logical dtype"), std::string::npos);
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractReloadMapsReorderedRenamedOutputs) {
+  const OrtApi saved_api = env_.stub_ort_api;
+  auto restore_api = gsl::finally([&]() { env_.stub_ort_api = saved_api; });
+  InstallFakeGraphApiStubs(env_.stub_ort_api);
+  OrtGlobalApiOverride api_override(&env_.stub_ort_api);
+  FakeValueInfo x{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+  FakeValueInfo a{"internal_a", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+  FakeValueInfo b{"internal_b", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+  FakeGraph graph{{}, {&x}, {&a, &b}, {}};
+  FakeNode fused{"fused", "QnnPartition_0", "", 13, {&x}, {&a, &b}};
+  std::vector<std::string> inputs{"x"};
+  std::vector<std::string> outputs{"a", "b"};
+  std::unordered_map<std::string, std::string> names{{"internal_a", "a"}, {"internal_b", "b"}};
+  std::vector<qnn::QnnTensorWrapper> qnn_inputs;
+  qnn_inputs.emplace_back("x", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
+                          qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
+  std::vector<qnn::QnnTensorWrapper> qnn_outputs;
+  for (const std::string& name : {std::string("b"), std::string("a")}) {
+    qnn_outputs.emplace_back(name, QNN_TENSOR_TYPE_APP_READ, QNN_DATATYPE_FLOAT_32,
+                             qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
+  }
+  (*model_).*GetQnnModelPrivateMember(GraphInfoTag{}) = std::make_unique<qnn::GraphInfo>(
+      &replacement_graph_, "fused", &replacement_context_, std::move(qnn_inputs), std::move(qnn_outputs));
+  using namespace qnn::shape;
+  ShapeContract contract;
+  contract.inputs.push_back({"x", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}});
+  contract.outputs = {{"internal_a", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}},
+                      {"internal_b", 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}}};
+  contract.physical = {{"x", true, QNN_DATATYPE_FLOAT_32, {4}},
+                       {"a", false, QNN_DATATYPE_FLOAT_32, {4}},
+                       {"b", false, QNN_DATATYPE_FLOAT_32, {4}}};
+  auto status = model_->AttachShapeContract(std::move(contract), qnn::QnnModel::PhysicalBindingMode::kVerify, &names);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  status = model_->SetGraphInputOutputInfo({*graph.AsGraph(), *fused.AsNode(), env_.logger, &inputs, &outputs, nullptr, nullptr, &names, {}});
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_TRUE(model_->SetupQnnInputOutput(env_.logger).IsOK());
+  EXPECT_EQ(model_->GetOutputIndex("a"), 0u);
+  EXPECT_EQ(model_->GetOutputIndex("b"), 1u);
+  EXPECT_EQ(model_->GetOutputsInfo().at("a").shape_, FixedShape(model_->GetShapeContract()->outputs[0].dims));
+  EXPECT_EQ(model_->GetOutputsInfo().at("b").shape_, FixedShape(model_->GetShapeContract()->outputs[1].dims));
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractReloadPreservesMixedLegacyBindings) {
+  struct LegacyGraph {
+    std::unordered_map<std::string, void*> input_buffers;
+    void* output_buffer;
+    size_t calls = 0;
+  } legacy_graph{{{"legacy_x", kernel_.input_data}, {"z", kernel_.second_input_data}}, kernel_.output_data};
+  float third_input_data[4]{3, 4, 5, 6};
+  Ort::Value third_input = Ort::Value::CreateTensor<float>(kernel_.memory_info, third_input_data, 4, kernel_.shape, 1);
+  legacy_graph.input_buffers.emplace("w", third_input_data);
+  ModelGraphContextStub context{&legacy_graph};
+
+  auto load_graph = [&](qnn::QnnModel& model) {
+    std::vector<qnn::QnnTensorWrapper> tensors;
+    // Only named bindings are reordered. The unnamed legacy binding keeps its position.
+    for (const char* name : {"legacy_x", "w", "z"}) {
+      tensors.emplace_back(name, QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
+                           qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
+    }
+    qnn::QnnTensorWrapper output("legacy_y", QNN_TENSOR_TYPE_APP_READ, QNN_DATATYPE_FLOAT_32,
+                                 qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
+    std::vector<Qnn_Tensor_t> inputs;
+    for (const auto& tensor : tensors) {
+      inputs.push_back(tensor.GetQnnTensor());
+    }
+    Qnn_Tensor_t output_tensor = output.GetQnnTensor();
+    QnnSystemContext_GraphInfo_t info{};
+    info.version = QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1;
+    info.graphInfoV1.graphName = const_cast<char*>("graph");
+    info.graphInfoV1.numGraphInputs = static_cast<uint32_t>(inputs.size());
+    info.graphInfoV1.graphInputs = inputs.data();
+    info.graphInfoV1.numGraphOutputs = 1;
+    info.graphInfoV1.graphOutputs = &output_tensor;
+    return model.DeserializeGraphInfoFromBinaryInfo(info, &context);
+  };
+
+  using namespace qnn::shape;
+  ShapeContract contract;
+  contract.inputs = {{"x", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}},
+                     {"z", 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}},
+                     {"w", 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}}};
+  contract.outputs = {{"y", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}}};
+  std::string encoded;
+  {
+    qnn::QnnModel source(backend_.GetMutable(), env_.api_ptrs);
+    ASSERT_TRUE(load_graph(source).IsOK());
+    const auto status = source.AttachShapeContract(contract, qnn::QnnModel::PhysicalBindingMode::kCapture);
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    encoded = SerializeContract(*source.GetShapeContract());
+  }
+
+  qnn::QnnModel loaded(backend_.GetMutable(), env_.api_ptrs);
+  ASSERT_TRUE(load_graph(loaded).IsOK());
+  ShapeContract restored;
+  ASSERT_TRUE(DeserializeContract(encoded, restored).IsOK());
+  auto status = loaded.AttachShapeContract(restored, qnn::QnnModel::PhysicalBindingMode::kVerify);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_EQ(loaded.GetShapeContract()->physical.size(), 4u);
+  EXPECT_EQ(loaded.GetShapeContract()->physical[0].name, "legacy_x");
+  EXPECT_EQ(loaded.GetShapeContract()->physical[1].name, "w");
+  EXPECT_EQ(loaded.GetShapeContract()->physical[2].name, "z");
+  {
+    const OrtApi saved_api = env_.stub_ort_api;
+    auto restore_api = gsl::finally([&]() { env_.stub_ort_api = saved_api; });
+    InstallFakeGraphApiStubs(env_.stub_ort_api);
+    OrtGlobalApiOverride api_override(&env_.stub_ort_api);
+    FakeValueInfo x{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+    FakeValueInfo z{"z", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+    FakeValueInfo w{"w", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+    FakeValueInfo y{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+    FakeGraph graph{{}, {&x, &z, &w}, {&y}, {}};
+    FakeNode fused{"fused", "QnnPartition_0", "", 13, {&x, &z, &w}, {&y}};
+    std::vector<std::string> inputs{"x", "z", "w"};
+    std::vector<std::string> outputs{"y"};
+    status = loaded.SetGraphInputOutputInfo({*graph.AsGraph(), *fused.AsNode(), env_.logger,
+                                             &inputs, &outputs, nullptr});
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  }
+  ASSERT_TRUE(loaded.SetupQnnInputOutput(env_.logger).IsOK());
+  EXPECT_EQ(loaded.GetInputsInfo().at("legacy_x").index_, 0u);
+  EXPECT_EQ(loaded.GetInputsInfo().at("w").index_, 2u);
+  EXPECT_EQ(loaded.GetInputsInfo().at("z").index_, 1u);
+  EXPECT_EQ(loaded.GetOutputIndex("legacy_y"), 0u);
+
+  struct LegacyKernel {
+    const OrtValue* inputs[3];
+    OrtValue* output;
+    size_t output_allocations = 0;
+  } kernel{{kernel_.input, kernel_.second_input, third_input}, kernel_.output};
+  const OrtApi saved_api = env_.stub_ort_api;
+  auto restore_api = gsl::finally([&]() { env_.stub_ort_api = saved_api; });
+  env_.stub_ort_api.KernelContext_GetInputCount = [](const OrtKernelContext*, size_t* count) noexcept -> OrtStatus* {
+    *count = 3;
+    return nullptr;
+  };
+  env_.stub_ort_api.KernelContext_GetInput = [](const OrtKernelContext* context, size_t index,
+                                                const OrtValue** input) noexcept -> OrtStatus* {
+    if (index >= 3) {
+      return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "unexpected legacy input index");
+    }
+    *input = reinterpret_cast<const LegacyKernel*>(context)->inputs[index];
+    return nullptr;
+  };
+  env_.stub_ort_api.KernelContext_GetOutput = [](OrtKernelContext* context, size_t index, const int64_t* dims,
+                                                 size_t rank, OrtValue** output) noexcept -> OrtStatus* {
+    auto& kernel = *reinterpret_cast<LegacyKernel*>(context);
+    EXPECT_EQ(index, 0u);
+    EXPECT_EQ(std::vector<int64_t>(dims, dims + rank), std::vector<int64_t>({4}));
+    ++kernel.output_allocations;
+    *output = kernel.output;
+    return nullptr;
+  };
+  const auto saved_execute = backend_.QnnInterface().graphExecute;
+  auto restore_execute = gsl::finally([&]() { backend_.QnnInterface().graphExecute = saved_execute; });
+  backend_.QnnInterface().graphExecute = [](Qnn_GraphHandle_t graph, const Qnn_Tensor_t* inputs, uint32_t num_inputs,
+                                            Qnn_Tensor_t* outputs, uint32_t num_outputs, Qnn_ProfileHandle_t,
+                                            Qnn_SignalHandle_t) -> Qnn_ErrorHandle_t {
+    auto& legacy = *static_cast<LegacyGraph*>(graph);
+    EXPECT_EQ(num_inputs, 3u);
+    EXPECT_EQ(num_outputs, 1u);
+    if (num_inputs != 3 || num_outputs != 1) {
+      return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+      const auto buffer = legacy.input_buffers.find(qnn::GetQnnTensorName(inputs[i]));
+      EXPECT_NE(buffer, legacy.input_buffers.end());
+      if (buffer == legacy.input_buffers.end()) {
+        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+      }
+      EXPECT_NO_FATAL_FAILURE(ExpectTensorBuffer(inputs + i, 1, buffer->second));
+    }
+    EXPECT_NO_FATAL_FAILURE(ExpectTensorBuffer(outputs, num_outputs, legacy.output_buffer));
+    ++legacy.calls;
+    return QNN_GRAPH_NO_ERROR;
+  };
+  status = loaded.ExecuteGraph(reinterpret_cast<OrtKernelContext*>(&kernel), env_.logger, qnn::EpContextIoDispatch());
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(legacy_graph.calls, 1u);
+  EXPECT_EQ(kernel.output_allocations, 1u);
+}
+
+TEST_F(QnnUnitModelExecutionTest, LegacyOutputRankMustBeProvenBeforeScalarNormalization) {
+  const OrtApi saved_api = env_.stub_ort_api;
+  auto restore_api = gsl::finally([&]() { env_.stub_ort_api = saved_api; });
+  InstallFakeGraphApiStubs(env_.stub_ort_api);
+  env_.stub_ort_api.GetOnnxTypeFromTypeInfo = [](const OrtTypeInfo*, ONNXType* type) noexcept -> OrtStatus* {
+    *type = ONNX_TYPE_TENSOR;
+    return nullptr;
+  };
+  env_.stub_ort_api.TensorTypeAndShape_HasShape = [](const OrtTensorTypeAndShapeInfo* info) noexcept {
+    return reinterpret_cast<const FakeValueInfo*>(info)->name != "unknown";
+  };
+  OrtGlobalApiOverride api_override(&env_.stub_ort_api);
+  FakeValueInfo x{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+  FakeValueInfo y{"unknown", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
+  FakeGraph graph{{}, {&x}, {&y}, {}};
+  FakeNode fused{"fused", "QnnPartition_0", "", 13, {&x}, {&y}};
+  std::vector<qnn::shape::IoContract> inputs;
+  std::vector<qnn::shape::IoContract> outputs;
+  ASSERT_TRUE(qnn::GetNodeIo(*graph.AsGraph(), *fused.AsNode(), inputs, outputs).IsOK());
+  ASSERT_EQ(outputs.size(), 1u);
+  EXPECT_FALSE(outputs[0].rank_known);
+  qnn::shape::ShapeContract contract;
+  EXPECT_FALSE(qnn::MakeExactStaticShapeContract(inputs, outputs, contract).IsOK());
+  y.name = "scalar";
+  ASSERT_TRUE(qnn::GetNodeIo(*graph.AsGraph(), *fused.AsNode(), inputs, outputs).IsOK());
+  EXPECT_TRUE(outputs[0].rank_known);
+  EXPECT_TRUE(qnn::MakeExactStaticShapeContract(inputs, outputs, contract).IsOK());
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractOutputAllocationDoesNotDependOnEarlierMetadata) {
+  {
+    const OrtApi saved_api = env_.stub_ort_api;
+    auto restore_api = gsl::finally([&]() { env_.stub_ort_api = saved_api; });
+    InstallFakeGraphApiStubs(env_.stub_ort_api);
+    OrtGlobalApiOverride api_override(&env_.stub_ort_api);
+    FakeValueInfo x{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+    FakeValueInfo y{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2, 2}};
+    FakeGraph graph{{}, {&x}, {&y}, {}};
+    FakeNode fused{"fused", "QnnPartition_0", "", 13, {&x}, {&y}};
+    std::vector<std::string> inputs{"x"};
+    std::vector<std::string> outputs{"y"};
+    ASSERT_TRUE(model_->SetGraphInputOutputInfo({*graph.AsGraph(), *fused.AsNode(), env_.logger,
+                                                 &inputs, &outputs, nullptr})
+                    .IsOK());
+  }
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract());
+  EXPECT_EQ(model_->GetOutputsInfo().at("y").shape_, std::vector<int64_t>({2, 2}));
+  EXPECT_EQ(qnn::shape::FixedShape(model_->GetShapeContract()->outputs[0].dims), std::vector<int64_t>({4}));
+  EXPECT_TRUE(Execute().IsOK());
+  EXPECT_EQ(kernel_.requested_output_shape, std::vector<int64_t>({4}));
+}
+
+TEST_F(QnnUnitModelExecutionTest, CapacityOutputRestorePublishesAndAllocatesFixedShape) {
+  using namespace qnn::shape;
+  ShapeContract contract;
+  contract.graph_name = "graph";
+  contract.backend = "htp";
+  contract.inputs.push_back({"x", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}});
+  contract.outputs.push_back({"y", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Capacity(4)}, Padding::Fill(0)});
+  auto status = model_->AttachShapeContract(std::move(contract), qnn::QnnModel::PhysicalBindingMode::kCapture);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  const std::string encoded = SerializeContract(*model_->GetShapeContract());
+  model_.reset();
+  model_ = std::make_unique<qnn::QnnModel>(backend_.GetMutable(), env_.api_ptrs);
+  ASSERT_TRUE(DeserializeStubGraph(*model_, original_context_).IsOK());
+  {
+    const OrtApi saved_api = env_.stub_ort_api;
+    auto restore_api = gsl::finally([&]() { env_.stub_ort_api = saved_api; });
+    InstallFakeGraphApiStubs(env_.stub_ort_api);
+    env_.stub_ort_api.GetOnnxTypeFromTypeInfo = [](const OrtTypeInfo*, ONNXType* type) noexcept -> OrtStatus* {
+      *type = ONNX_TYPE_TENSOR;
+      return nullptr;
+    };
+    OrtGlobalApiOverride api_override(&env_.stub_ort_api);
+    FakeValueInfo x{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+    FakeValueInfo y{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {-1}};
+    FakeGraph graph{{}, {&x}, {&y}, {}};
+    FakeNode fused{"fused", "QnnPartition_0", "", 13, {&x}, {&y}};
+    auto attr = FakeOpAttr::MakeString("qnn_shape_contract", encoded);
+    FakeNode context{"graph", "EPContext", "com.microsoft", 1, {&x}, {&y}, {{"qnn_shape_contract", &attr}}};
+    status = qnn::RestoreShapeContract(*model_, *graph.AsGraph(), *fused.AsNode(), *context.AsNode(),
+                                       "graph", "htp", env_.logger);
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    ASSERT_NE(model_->GetShapeContract(), nullptr);
+    EXPECT_EQ(SerializeContract(*model_->GetShapeContract()), encoded);
+    EXPECT_EQ(model_->GetShapeContract()->outputs[0].dims[0], Dim::Capacity(4));
+    EXPECT_EQ(model_->GetShapeContract()->outputs[0].padding, Padding::Fill(0));
+    std::vector<std::string> inputs{"x"};
+    std::vector<std::string> outputs{"y"};
+    status = model_->SetGraphInputOutputInfo({*graph.AsGraph(), *fused.AsNode(), env_.logger, &inputs, &outputs, nullptr});
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    EXPECT_EQ(model_->GetOutputsInfo().at("y").shape_, std::vector<int64_t>({4}));
+    EXPECT_EQ(y.shape, std::vector<int64_t>({-1}));
+
+    auto mismatched = *model_->GetShapeContract();
+    mismatched.outputs[0].dims[0] = Dim::Capacity(3);
+    attr.string_value = SerializeContract(mismatched);
+    status = qnn::RestoreShapeContract(*model_, *graph.AsGraph(), *fused.AsNode(), *context.AsNode(),
+                                       "graph", "htp", env_.logger);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_NE(status.GetErrorMessage().find("logical shape does not match physical output y"), std::string::npos);
+    EXPECT_EQ(SerializeContract(*model_->GetShapeContract()), encoded);
+  }
+  ASSERT_TRUE(model_->SetupQnnInputOutput(env_.logger).IsOK());
+  status = Execute();
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(kernel_.requested_output_shape, std::vector<int64_t>({4}));
+  EXPECT_EQ(kernel_.output_allocations, 1u);
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractRejectsSameByteShapeAndRankBeforeBinding) {
+  ASSERT_NO_FATAL_FAILURE(ConfigureModel(false, {2, 2}));
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract({2, 2}));
+  for (const std::vector<int64_t>& shape : std::vector<std::vector<int64_t>>{{1, 4}, {4}}) {
+    kernel_.input = Ort::Value::CreateTensor<float>(kernel_.memory_info, kernel_.input_data, 4,
+                                                    shape.data(), shape.size());
+    ASSERT_NO_FATAL_FAILURE(ExpectShapeRejectedBeforeBinding());
+  }
+  const std::vector<int64_t> matching_shape{2, 2};
+  kernel_.input = Ort::Value::CreateTensor<float>(kernel_.memory_info, kernel_.input_data, 4,
+                                                  matching_shape.data(), matching_shape.size());
+  EXPECT_TRUE(Execute().IsOK());
+  EXPECT_EQ(execution_.calls, 1u);
+  EXPECT_EQ(tensor_memory_reads_, 2u);
+  EXPECT_EQ(kernel_.requested_output_shape, std::vector<int64_t>({4}));
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractRejectsSameByteDtypeBeforeBinding) {
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract());
+  int32_t wrong_dtype_data[4]{};
+  kernel_.input = Ort::Value::CreateTensor<int32_t>(kernel_.memory_info, wrong_dtype_data, 4, kernel_.shape, 1);
+  ASSERT_NO_FATAL_FAILURE(ExpectShapeRejectedBeforeBinding());
+  kernel_.input = Ort::Value::CreateTensor<float>(kernel_.memory_info, kernel_.input_data, 4, kernel_.shape, 1);
+  EXPECT_TRUE(Execute().IsOK());
+  EXPECT_EQ(execution_.calls, 1u);
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractValidatesAllInputsBeforeFirstBinding) {
+  ASSERT_NO_FATAL_FAILURE(ConfigureModel(true));
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract());
+  const std::vector<int64_t> wrong_shape{2, 2};
+  kernel_.second_input = Ort::Value::CreateTensor<float>(kernel_.memory_info, kernel_.second_input_data, 4,
+                                                         wrong_shape.data(), wrong_shape.size());
+  ASSERT_NO_FATAL_FAILURE(ExpectShapeRejectedBeforeBinding());
+  kernel_.second_input = Ort::Value::CreateTensor<float>(kernel_.memory_info, kernel_.second_input_data, 4,
+                                                         kernel_.shape, 1);
+  EXPECT_TRUE(Execute().IsOK());
+  EXPECT_EQ(execution_.calls, 1u);
+  EXPECT_EQ(tensor_memory_reads_, 3u);
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractElidedInputSurvivesCaptureAndReload) {
+  // Lowering consumes x but deliberately omits z, as Gemm does for C when beta=0.
+  ASSERT_NO_FATAL_FAILURE(ConfigureModel(true, {4}, /*elide_second_input=*/true));
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract());
+  const auto original = *model_->GetShapeContract();
+  ASSERT_EQ(original.inputs.size(), 2u);
+  ASSERT_EQ(original.physical.size(), 2u);  // One physical input and one output.
+
+  qnn::shape::ShapeContract restored;
+  ASSERT_TRUE(qnn::shape::DeserializeContract(qnn::shape::SerializeContract(original), restored).IsOK());
+  auto status = model_->AttachShapeContract(restored, qnn::QnnModel::PhysicalBindingMode::kVerify);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_TRUE(Execute().IsOK());
+  EXPECT_EQ(execution_.calls, 1u);
+
+  // Removing a required physical descriptor remains an artifact error.
+  restored.physical.erase(restored.physical.begin());
+  status = model_->AttachShapeContract(restored, qnn::QnnModel::PhysicalBindingMode::kVerify);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_EQ(qnn::shape::SerializeContract(*model_->GetShapeContract()), qnn::shape::SerializeContract(original));
+
+  auto missing_output = original;
+  missing_output.outputs.push_back({"absent", 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {qnn::shape::Dim::Exact(4)}});
+  EXPECT_FALSE(model_->AttachShapeContract(std::move(missing_output),
+                                           qnn::QnnModel::PhysicalBindingMode::kCapture)
+                   .IsOK());
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractValidatesElidedInputBeforeBinding) {
+  ASSERT_NO_FATAL_FAILURE(ConfigureModel(true, {4}, /*elide_second_input=*/true));
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract());
+  const std::vector<int64_t> wrong_shape{2, 2};
+  kernel_.second_input = Ort::Value::CreateTensor<float>(kernel_.memory_info, kernel_.second_input_data, 4,
+                                                         wrong_shape.data(), wrong_shape.size());
+  ASSERT_NO_FATAL_FAILURE(ExpectShapeRejectedBeforeBinding());
+  int32_t wrong_dtype[4]{};
+  kernel_.second_input = Ort::Value::CreateTensor<int32_t>(kernel_.memory_info, wrong_dtype, 4, kernel_.shape, 1);
+  ASSERT_NO_FATAL_FAILURE(ExpectShapeRejectedBeforeBinding());
+  kernel_.second_input = Ort::Value::CreateTensor<float>(kernel_.memory_info, kernel_.second_input_data, 4,
+                                                         kernel_.shape, 1);
+  EXPECT_TRUE(Execute().IsOK());
+  EXPECT_EQ(execution_.calls, 1u);
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractElidedInputDoesNotStealLaterBinding) {
+  ASSERT_NO_FATAL_FAILURE(ConfigureModel(true));
+  ASSERT_NO_FATAL_FAILURE(AttachExactShapeContract());
+  const auto original = *model_->GetShapeContract();
+  for (size_t position = 0; position <= original.inputs.size(); ++position) {
+    SCOPED_TRACE(position);
+    auto contract = original;
+    contract.inputs.insert(contract.inputs.begin() + position,
+                           {"empty", 2, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {qnn::shape::Dim::Exact(0)}});
+    auto status = model_->AttachShapeContract(contract, qnn::QnnModel::PhysicalBindingMode::kCapture);
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    contract = *model_->GetShapeContract();
+    status = model_->AttachShapeContract(contract, qnn::QnnModel::PhysicalBindingMode::kVerify);
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    EXPECT_EQ(contract.physical, original.physical);
+  }
 }
 
 TEST_F(QnnUnitModelExecutionTest, TrackedOrdinaryFailurePreservesFullHandle) {

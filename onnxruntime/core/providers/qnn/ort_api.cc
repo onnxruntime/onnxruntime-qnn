@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_ort_adapter.h"
 #include "core/providers/qnn/ort_api.h"
 
 #include <fcntl.h>
@@ -228,6 +229,15 @@ std::vector<OrtNodeUnitIODef> GetQDQIODefs(const OrtNode* target_node,
 }
 
 }  // namespace
+
+void OrtNodeUnit::RefineShapes(const qnn::shape::InferenceContext& context) {
+  for (auto& input : inputs_) {
+    qnn::RefineCompileShape(input, context);
+  }
+  for (auto& output : outputs_) {
+    qnn::RefineCompileShape(output, context);
+  }
+}
 
 OrtNodeUnit::OrtNodeUnit(const OrtNode* node, const OrtApi& ort_api) : target_node_(node), type_(Type::SingleNode) {
   OrtStatus* status = InitForSingleNode(ort_api);
