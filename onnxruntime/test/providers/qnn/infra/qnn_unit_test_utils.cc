@@ -68,6 +68,7 @@ QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnHtpArchTag, QnnHtpDevice_Arch_t, htp
 QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnBackendSetupTag, bool, backend_setup_completed_);
 QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnBackendPartialSetupTag, bool, backend_partial_setup_completed_);
 QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnSystemDlcCreatedTag, bool, system_dlc_created_);
+QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(EpContextHandleMapMutexTag, std::mutex, ep_context_handle_map_mutex_);
 
 }  // namespace
 
@@ -125,6 +126,10 @@ bool& StubBackendManager::BackendPartialSetupCompleted() {
 
 bool& StubBackendManager::SystemDlcCreated() {
   return (*manager_).*GetPrivateMemberPtr(QnnSystemDlcCreatedTag{});
+}
+
+std::mutex& StubBackendManager::EpContextHandleMapMutex() {
+  return (*manager_).*GetPrivateMemberPtr(EpContextHandleMapMutexTag{});
 }
 
 }  // namespace test
