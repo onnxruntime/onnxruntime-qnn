@@ -1596,6 +1596,9 @@ bool OrtGemmNodeGroupSelector::Check(const OrtGraph* graph, const OrtApi& ort_ap
                                      const OrtNode* redundant_clip_node,
                                      const std::vector<const OrtNode*>& dq_nodes,
                                      const std::vector<const OrtNode*>& q_nodes) const {
+  if (IsPerChannelConstantWeightOnlyGroup(graph, ort_api, node, dq_nodes, q_nodes)) {
+    return true;
+  }
   if (!CheckQDQNodes(graph, ort_api, node, redundant_clip_node, dq_nodes, q_nodes, -1 /*num_dq_inputs*/,
                      true /*is_empty_q_nodes_allowed*/)) {
     return false;
@@ -2076,7 +2079,15 @@ std::optional<OrtNodeGroup> GetOrtQDQSelection(const OrtGraph* graph, const OrtA
 
   // 4. Delegate accept/reject to the op-specific selector.
   if (!selector->Check(graph, ort_api, node, clip_node, dq_nodes, q_nodes)) {
-    return std::nullopt;
+    // 4a. A weight-only Gemm runs in float, so it cannot absorb a quantized output. Group it without its
+    //     output Q, which becomes a standalone node unit. A folded Clip or absorbed Reshape is only valid with
+    //     the Q, so those groups are not retried.
+    if (q_nodes.empty() || clip_node != nullptr || output_reshape_node != nullptr ||
+        Ort::ConstNode(node).GetOperatorType() != "Gemm" ||
+        !IsPerChannelConstantWeightOnlyGroup(graph, ort_api, node, dq_nodes, /*q_nodes=*/{})) {
+      return std::nullopt;
+    }
+    q_nodes.clear();
   }
   OrtNodeGroup node_group;
   node_group.target_node = node;
