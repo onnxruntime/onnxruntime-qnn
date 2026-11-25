@@ -4,12 +4,14 @@
 #pragma once
 
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "core/providers/qnn/builder/ep_context_io_dispatch.h"
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_graph_emitter.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_contract.h"
 #include "core/providers/qnn/builder/qnn_backend_manager.h"
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing_types.h"
 #include "core/providers/qnn/ort_api.h"
@@ -47,6 +49,12 @@ struct QnnModelContext {
   OpTraceInfo* op_trace_output = nullptr;
 
   const std::vector<UnconsumedGraphInput>* unconsumed_inputs = nullptr;
+
+  // Partition-level inference facts shared with builders/fusions during ComposeGraph.
+  const shape::InferenceContext* shape_context = nullptr;
+  // Frozen partition contract; supplies the fixed (exact or capacity) shape of outputs whose
+  // declaration is not static. When null, the contract already attached to the model is used.
+  const shape::ShapeContract* shape_contract = nullptr;
 };
 
 class QnnModel {
@@ -161,6 +169,24 @@ class QnnModel {
 
   const std::string& Name() const { return graph_info_->Name(); }
 
+  // Physical QNN I/O descriptors. `name_overrides` (offload_graph_io_quantization) maps compile-time
+  // names to the external names stored in the context binary.
+  std::vector<shape::PhysicalBinding> GetPhysicalBindings(
+      const std::unordered_map<std::string, std::string>* name_overrides = nullptr) const;
+
+  // kCapture records this graph's bindings (new compile, or an artifact without a contract);
+  // kVerify requires the contract's recorded bindings to match this graph exactly.
+  enum class PhysicalBindingMode { kCapture,
+                                   kVerify };
+
+  // Freezes the owned shape contract, independently of SetupQnnInputOutput.
+  Ort::Status AttachShapeContract(shape::ShapeContract contract, PhysicalBindingMode mode,
+                                  const std::unordered_map<std::string, std::string>* name_overrides = nullptr);
+
+  const shape::ShapeContract* GetShapeContract() const {
+    return shape_contract_ ? &*shape_contract_ : nullptr;
+  }
+
   // Store info needed to reload the QNN context from disk after an SSR.
   // Only applicable to embed_mode=0 (external context binary file); the filepath is empty
   // for embed_mode=1, which disables SSR recovery for that model.
@@ -244,6 +270,11 @@ class QnnModel {
   // BindAndExecuteGraph is serialized by graph_exec_mutex_, so one boolean is
   // sufficient to emit a single fallback warning for this model/session.
   bool zero_copy_fallback_warned_ = false;
+
+  // Owned runtime shape contract; immutable after initialization.
+  std::optional<shape::ShapeContract> shape_contract_;
+  // Compiled exact/capacity output shapes from the contract, keyed by ORT output index.
+  std::unordered_map<size_t, std::vector<int64_t>> contract_output_shapes_;
 };
 
 }  // namespace qnn

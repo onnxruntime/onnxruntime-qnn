@@ -21,6 +21,8 @@
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_model.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_contract.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_inference.h"
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing_types.h"
 #include "core/providers/qnn/builder/onnx_ctx_model_helper.h"
@@ -144,6 +146,34 @@ class QnnEp : public OrtEp, public ApiPtrs {
                                     size_t count,
                                     OrtNodeComputeInfo** node_compute_infos);
 
+  // Builds/reuses the full-graph inference context before shape-dependent capability checks.
+  // Never fails the session: unreadable graphs and disagreements leave facts unresolved.
+  void BuildCapabilityShapeContext(const OrtGraph* graph);
+
+  // One WARNING per context for inferred facts that disagree with kept declarations.
+  void LogShapeMismatches(const qnn::shape::InferenceContext& context, const std::string& where) const;
+
+  // Revalidates an accepted partition from inherited facts and builds its owned contract.
+  Ort::Status BuildPartitionShapeContract(const OrtGraph& graph,
+                                          const OrtNode& fused_node,
+                                          qnn::shape::InferenceContext& partition_context,
+                                          qnn::shape::ShapeContract& contract);
+
+  // Restores and validates the current wrapper's contract onto a loaded/shared model.
+  Ort::Status RestoreShapeContract(qnn::QnnModel& qnn_model,
+                                   const OrtGraph& graph,
+                                   const OrtNode& fused_node,
+                                   const OrtNode& ep_context_node,
+                                   const std::string& expected_graph_name);
+
+  // AOT load: checks each EPContext contract's S against the full graph's effective input metadata,
+  // which Core uses for Run validation. Contracts without S (legacy) are skipped.
+  Ort::Status ValidateArtifactSignatures(const OrtGraph* graph) const;
+
+  void RecordFatalInitError(const std::string& message);
+
+  uint64_t ShapeSettingsFingerprint() const;
+
   OrtStatus* CreateEPContextNodes(const OrtGraph* graph,
                                   const OrtNode** fused_nodes,
                                   size_t count,
@@ -187,6 +217,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
     std::unique_ptr<qnn::QnnModel> model;
     Ort::Status result;
     size_t graph_idx;
+    qnn::shape::ShapeContract shape_contract;
 
   } GraphFinalizationInfo_t;
 
@@ -334,6 +365,17 @@ class QnnEp : public OrtEp, public ApiPtrs {
   mutable std::unordered_map<std::string, std::string> tensor_name_overrides_;
   // ONNX graph I/O in declaration order.
   mutable std::optional<qnn::OnnxGraphIo> onnx_graph_io_;
+
+  // === Shape inference / contract (dynamic input shapes) ===
+  // Registry must outlive contexts that reference it.
+  const qnn::shape::RuleRegistry shape_rule_registry_ = qnn::shape::RuleRegistry::CreateDefault();
+  // Full-graph context of the latest capability pass; reused only for an unchanged identity.
+  std::unique_ptr<qnn::shape::InferenceContext> capability_shape_context_;
+  // Owned facts and external S handed from capability to Compile (no graph handles).
+  std::optional<qnn::shape::InferenceSnapshot> shape_snapshot_;
+  qnn::shape::CompileSignature shape_signature_;
+  // Fatal artifact error found in GetCapability (EPContext S mismatch); CompileImpl reports it.
+  std::string fatal_init_error_;
 
   // Genie pathway-specific variables
   std::shared_ptr<qnn::GenieBackendManager> genie_backend_manager_;
