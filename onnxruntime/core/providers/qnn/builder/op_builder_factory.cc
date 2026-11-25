@@ -22,6 +22,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateCastOpBuilder("CastLike", *this);
   CreateClipOpBuilder("Clip", *this);
   CreateConcatOpBuilder("Concat", *this);
+  CreateConstantOfShapeOpBuilder("ConstantOfShape", *this);
   CreateConvOpBuilder("Conv", *this);
   CreateConvOpBuilder("ConvTranspose", *this);
   CreateCumSumOpBuilder("CumSum", *this);
