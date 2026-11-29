@@ -387,6 +387,17 @@ Levels `'1'` and `'2'` require sequential graph execution and conflict with `ep.
 |'0'|Default. Disabled.|
 |'1'|Enable BFloat16 precision on the HTP backend. Requires `soc_model` to be set to a value >= 88 (e.g., SM8750). An error is raised at session creation if `soc_model` is unset or below 88.|
 
+|`"enable_padded_dynamic_outputs"`|Description|
+|---|---|
+|'0'|Default. NonZero with a dynamically declared output is not assigned to QNN. With CPU fallback enabled, it retains its actual-sized output.|
+|'1'|Assign NonZero graph outputs with no consumers to the HTP backend using their proven capacity. The input must have a nonempty, concrete shape of rank 1 to 4, established by model metadata or Core input specialization. For example, a `[2, 3]` input returns `[2, 6]`, with valid indices first and `-1` in every unused slot, including when there are no nonzero elements. The application must read only the valid entries.|
+
+The output capacity stays fixed across runs with the same input shape. Session output metadata may retain the original dynamic declaration; returned tensors use the compiled capacity. Exported EPContext models preserve this contract and do not require the option to be enabled again when loaded.
+
+Immutable-input NonZero nodes may be folded by ORT before QNN placement. If the node remains and its QNN graph has no runtime inputs, the EP's existing zero-input graph restriction applies.
+
+HTP NonZero casts `float32` inputs to `float16`. Values that round to zero in this conversion are treated as zero, so valid indices can differ from an ORT CPU reference using `float32` precision.
+
 |`"enable_htp_prepare_only"`|Description|
 |---|---|
 |'0'|Default. Disabled.|

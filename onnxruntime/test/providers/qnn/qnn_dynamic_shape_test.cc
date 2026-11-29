@@ -3,7 +3,7 @@
 //
 // Dynamic-input-shape integration tests (public API only): static and shape-specialized JIT,
 // AOT contract export/restore, preparation paths and fatal-initialization propagation.
-// NonZero and other data-dependent count paths are not covered here.
+// NonZero is covered only as an opt-in padded graph output.
 
 #if !defined(ORT_MINIMAL_BUILD)
 
@@ -293,6 +293,73 @@ void ExpectInferredReshapeRuns(Ort::Session& session) {
     std::vector<int64_t> shape;
     EXPECT_THAT(RunChain(session, input, {6}, &shape), testing::Pointwise(testing::FloatEq(), input));
     EXPECT_EQ(shape, std::vector<int64_t>({2, 3}));
+  }
+}
+
+// X float [2,3] -> NonZero -> Y int64 [2,-1] (dynamic declaration, as in source models).
+std::string BuildNonZeroModel(int64_t first_dim = 2, bool constant_input = false) {
+  ONNX_NAMESPACE::ModelProto model;
+  model.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+  auto* opset = model.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(13);
+  auto* graph = model.mutable_graph();
+  graph->set_name("dynamic_shape_padded_nonzero");
+  if (constant_input) {
+    auto* input = graph->add_initializer();
+    input->set_name("X");
+    input->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    input->add_dims(2);
+    input->add_dims(3);
+    for (float value : {1.0f, 0.0f, 3.0f, 0.0f, 5.0f, 0.0f}) {
+      input->add_float_data(value);
+    }
+  } else {
+    SetTensorType(graph->add_input(), "X", ONNX_NAMESPACE::TensorProto_DataType_FLOAT, {first_dim, 3},
+                  {first_dim < 0 ? "N" : "", ""});
+  }
+  SetTensorType(graph->add_output(), "Y", ONNX_NAMESPACE::TensorProto_DataType_INT64, {2, -1});
+  auto* nonzero = graph->add_node();
+  nonzero->set_op_type("NonZero");
+  nonzero->set_name("nonzero");
+  nonzero->add_input("X");
+  nonzero->add_output("Y");
+  std::string data;
+  model.SerializeToString(&data);
+  return data;
+}
+
+// Same-S data with C = 0, 3 and 6: the output keeps capacity P = 6, valid indices first, -1 after.
+void ExpectPaddedNonZeroRuns(Ort::Session& session, bool check_wrong_shape = false) {
+  const std::vector<std::vector<float>> inputs = {
+      {0, 0, 0, 0, 0, 0}, {1, 0, 3, 0, 5, 0}, {1, 1, 1, 1, 1, 1}};
+  Ort::MemoryInfo info = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+  const std::vector<int64_t> x_shape = {2, 3};
+  if (check_wrong_shape) {
+    std::vector<float> x(6, 1.0f);
+    const std::vector<int64_t> wrong_shape = {3, 2};
+    Ort::Value input = Ort::Value::CreateTensor<float>(info, x.data(), x.size(), wrong_shape.data(), wrong_shape.size());
+    const char* input_names[] = {"X"};
+    const char* output_names[] = {"Y"};
+    EXPECT_THROW(session.Run(Ort::RunOptions{}, input_names, &input, 1, output_names, 1), Ort::Exception);
+  }
+  for (std::vector<float> x : inputs) {
+    std::vector<int64_t> expected(12, -1);
+    int64_t c = 0;
+    for (int64_t i = 0; i < 6; ++i) {
+      if (x[static_cast<size_t>(i)] != 0) {
+        expected[static_cast<size_t>(c)] = i / 3;
+        expected[static_cast<size_t>(6 + c)] = i % 3;
+        ++c;
+      }
+    }
+    Ort::Value input = Ort::Value::CreateTensor<float>(info, x.data(), x.size(), x_shape.data(), x_shape.size());
+    const char* input_names[] = {"X"};
+    const char* output_names[] = {"Y"};
+    std::vector<Ort::Value> outputs = session.Run(Ort::RunOptions{}, input_names, &input, 1, output_names, 1);
+    EXPECT_EQ(outputs[0].GetTensorTypeAndShapeInfo().GetShape(), std::vector<int64_t>({2, 6}));
+    const int64_t* y = outputs[0].GetTensorData<int64_t>();
+    EXPECT_EQ(std::vector<int64_t>(y, y + 12), expected) << "C = " << c;
   }
 }
 
@@ -866,6 +933,201 @@ TEST_F(QnnHTPBackendTests, DynamicShape_OffloadGraphIo_JitAotPrepareAndLoad) {
       run_session(Serialize(ctx_model), load_so);
     }
   }
+}
+
+// Opt-in padded NonZero: the dynamic [2,-1] graph output is published with capacity P = 6 in JIT,
+// from a freshly loaded AOT artifact (the wrapper keeps [2,-1]; the contract holds P) and through
+// prepare_and_load.
+TEST_F(QnnHTPBackendTests, DynamicShape_PaddedNonZero_JitAotPrepareAndLoad) {
+  const std::string model = BuildNonZeroModel();
+  ProviderOptions padded = HtpOptions();
+  padded["enable_padded_dynamic_outputs"] = "1";
+  {
+    Ort::SessionOptions so;
+    so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    RegisteredEpDeviceUniquePtr ep;
+    RegisterQnnEpLibrary(ep, so, kQnnExecutionProvider, padded);
+    ScopedOrtSession scoped(std::move(ep), Ort::Session(*ort_env, model.data(), model.size(), so));
+    ExpectPaddedNonZeroRuns(scoped.session());
+
+    // A different S (same element count) is rejected without recompiling; the next matching Run works.
+    std::vector<float> x(6, 1.0f);
+    const std::vector<int64_t> wrong_shape = {3, 2};
+    Ort::MemoryInfo info = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+    Ort::Value input = Ort::Value::CreateTensor<float>(info, x.data(), x.size(), wrong_shape.data(), wrong_shape.size());
+    const char* input_names[] = {"X"};
+    const char* output_names[] = {"Y"};
+    EXPECT_THROW(scoped.session().Run(Ort::RunOptions{}, input_names, &input, 1, output_names, 1), Ort::Exception);
+    ExpectPaddedNonZeroRuns(scoped.session());
+  }
+
+  const std::string ctx_path = "./qnn_dynamic_shape_padded_nonzero_ctx.onnx";
+  std::remove(ctx_path.c_str());
+  {
+    Ort::SessionOptions so;
+    so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    so.AddConfigEntry(kOrtSessionOptionEpContextEnable, "1");
+    so.AddConfigEntry(kOrtSessionOptionEpContextFilePath, ctx_path.c_str());
+    so.AddConfigEntry(kOrtSessionOptionEpContextEmbedMode, "1");
+    RegisteredEpDeviceUniquePtr ep;
+    RegisterQnnEpLibrary(ep, so, kQnnExecutionProvider, padded);
+    ScopedOrtSession scoped(std::move(ep), Ort::Session(*ort_env, model.data(), model.size(), so));
+  }
+  ONNX_NAMESPACE::ModelProto ctx_model = LoadModel(ctx_path);
+  std::remove(ctx_path.c_str());
+  ONNX_NAMESPACE::AttributeProto* contract = FindContractAttr(ctx_model);
+  ASSERT_NE(contract, nullptr);
+  const auto output = nlohmann::json::parse(contract->s()).at("outputs").at(0);
+  EXPECT_EQ(output.at("dims").at(1), nlohmann::json({{"k", "p"}, {"v", 6}}));
+  EXPECT_EQ(output.at("qualification"), "qualified");
+  {
+    // The artifact is self-describing: loading needs no opt-in.
+    const std::string ctx_data = Serialize(ctx_model);
+    Ort::SessionOptions so;
+    so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    RegisteredEpDeviceUniquePtr ep;
+    RegisterQnnEpLibrary(ep, so, kQnnExecutionProvider, HtpOptions());
+    ScopedOrtSession scoped(std::move(ep), Ort::Session(*ort_env, ctx_data.data(), ctx_data.size(), so));
+    ExpectPaddedNonZeroRuns(scoped.session(), true);
+  }
+
+  {
+    Ort::SessionOptions so;
+    so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    so.AddConfigEntry("ep.qnnexecutionprovider.enable_htp_prepare_and_load", "1");
+    RegisteredEpDeviceUniquePtr ep;
+    RegisterQnnEpLibrary(ep, so, kQnnExecutionProvider, padded);
+    ScopedOrtSession scoped(std::move(ep), Ort::Session(*ort_env, model.data(), model.size(), so));
+    ExpectPaddedNonZeroRuns(scoped.session());
+  }
+}
+
+TEST_F(QnnHTPBackendTests, DynamicShape_PaddedNonZero_SymbolicInput_JitAot) {
+  const std::string model = BuildNonZeroModel(-1);
+  ProviderOptions padded = HtpOptions();
+  padded["enable_padded_dynamic_outputs"] = "1";
+  const std::string ctx_path = "./qnn_dynamic_shape_symbolic_nonzero_ctx.onnx";
+  std::remove(ctx_path.c_str());
+  {
+    Ort::SessionOptions so;
+    so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    so.AddFreeDimensionOverrideByName("N", 2);
+    so.AddConfigEntry(kOrtSessionOptionEpContextEnable, "1");
+    so.AddConfigEntry(kOrtSessionOptionEpContextFilePath, ctx_path.c_str());
+    so.AddConfigEntry(kOrtSessionOptionEpContextEmbedMode, "1");
+    RegisteredEpDeviceUniquePtr ep;
+    RegisterQnnEpLibrary(ep, so, kQnnExecutionProvider, padded);
+    ScopedOrtSession scoped(std::move(ep), Ort::Session(*ort_env, model.data(), model.size(), so));
+    ExpectPaddedNonZeroRuns(scoped.session(), true);
+  }
+  const ONNX_NAMESPACE::ModelProto ctx_model = LoadModel(ctx_path);
+  std::remove(ctx_path.c_str());
+  const std::string ctx_data = Serialize(ctx_model);
+  Ort::SessionOptions so;
+  so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  so.AddFreeDimensionOverrideByName("N", 2);
+  RegisteredEpDeviceUniquePtr ep;
+  RegisterQnnEpLibrary(ep, so, kQnnExecutionProvider, HtpOptions());
+  ScopedOrtSession scoped(std::move(ep), Ort::Session(*ort_env, ctx_data.data(), ctx_data.size(), so));
+  ExpectPaddedNonZeroRuns(scoped.session(), true);
+}
+
+TEST_F(QnnHTPBackendTests, DynamicShape_ConstantNonZero_CoreFoldsActualOutput) {
+  const std::string model = BuildNonZeroModel(2, true);
+  Ort::SessionOptions so;
+  so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_BASIC);
+  // Core's default size estimate skips dynamic-output folds. This tiny fixture explicitly
+  // enables the existing fold route without an output-size limit.
+  so.AddConfigEntry(kOrtSessionOptionsConstantFoldingMaxOutputSizeInBytes, "0");
+  so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  RegisteredEpDeviceUniquePtr ep;
+  RegisterQnnEpLibrary(ep, so, kQnnExecutionProvider, HtpOptions());
+  ScopedOrtSession scoped(std::move(ep), Ort::Session(*ort_env, model.data(), model.size(), so));
+  const char* names[] = {"Y"};
+  const auto outputs = scoped.session().Run(Ort::RunOptions{}, nullptr, nullptr, 0, names, 1);
+  ASSERT_EQ(outputs.size(), 1u);
+  EXPECT_EQ(outputs[0].GetTensorTypeAndShapeInfo().GetShape(), std::vector<int64_t>({2, 3}));
+  const int64_t* indices = outputs[0].GetTensorData<int64_t>();
+  EXPECT_EQ(std::vector<int64_t>(indices, indices + 6), std::vector<int64_t>({0, 0, 1, 0, 2, 1}));
+}
+
+TEST_F(QnnHTPBackendTests, DynamicShape_PaddedNonZero_NoRuntimeInputsRejected) {
+  const std::string model = BuildNonZeroModel(2, true);
+  ProviderOptions padded = HtpOptions();
+  padded["enable_padded_dynamic_outputs"] = "1";
+  Ort::SessionOptions so;
+  so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  RegisteredEpDeviceUniquePtr ep;
+  RegisterQnnEpLibrary(ep, so, kQnnExecutionProvider, padded);
+  try {
+    Ort::Session session(*ort_env, model.data(), model.size(), so);
+    FAIL() << "Expected the existing no-runtime-input QNN graph restriction";
+  } catch (const Ort::Exception& e) {
+    EXPECT_THAT(e.what(), testing::HasSubstr("Having zero graph inputs is not supported"));
+  }
+}
+
+TEST_F(QnnHTPBackendTests, DynamicShape_PaddedNonZero_Fp16PredicatePrecision) {
+  const std::string model = BuildNonZeroModel();
+  ProviderOptions padded = HtpOptions();
+  padded["enable_padded_dynamic_outputs"] = "1";
+  Ort::SessionOptions so;
+  so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  RegisteredEpDeviceUniquePtr ep;
+  RegisterQnnEpLibrary(ep, so, kQnnExecutionProvider, padded);
+  ScopedOrtSession scoped(std::move(ep), Ort::Session(*ort_env, model.data(), model.size(), so));
+  std::vector<float> data{1e-8f, 1e-30f, 1.0f, 0, 0, 0};
+  const std::vector<int64_t> shape{2, 3};
+  Ort::MemoryInfo info = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+  auto input = Ort::Value::CreateTensor<float>(info, data.data(), data.size(), shape.data(), shape.size());
+  const char* input_names[] = {"X"};
+  const char* output_names[] = {"Y"};
+  const auto outputs = scoped.session().Run(Ort::RunOptions{}, input_names, &input, 1, output_names, 1);
+  // HTP's fp32 -> fp16 mapping rounds the first two values to zero; capacity remains six.
+  EXPECT_EQ(outputs[0].GetTensorTypeAndShapeInfo().GetShape(), std::vector<int64_t>({2, 6}));
+  const int64_t* indices = outputs[0].GetTensorData<int64_t>();
+  EXPECT_EQ(std::vector<int64_t>(indices, indices + 12),
+            std::vector<int64_t>({0, -1, -1, -1, -1, -1, 2, -1, -1, -1, -1, -1}));
+}
+
+TEST_F(QnnHTPBackendTests, DynamicShape_PaddedNonZero_UnknownOutputRank) {
+  ONNX_NAMESPACE::ModelProto source;
+  ASSERT_TRUE(source.ParseFromString(BuildNonZeroModel()));
+  source.mutable_graph()->mutable_output(0)->mutable_type()->mutable_tensor_type()->clear_shape();
+  const std::string model = Serialize(source);
+  ProviderOptions padded = HtpOptions();
+  padded["enable_padded_dynamic_outputs"] = "1";
+  Ort::SessionOptions so;
+  so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  RegisteredEpDeviceUniquePtr ep;
+  RegisterQnnEpLibrary(ep, so, kQnnExecutionProvider, padded);
+  ScopedOrtSession scoped(std::move(ep), Ort::Session(*ort_env, model.data(), model.size(), so));
+  ExpectPaddedNonZeroRuns(scoped.session(), true);
+}
+
+TEST_F(QnnHTPBackendTests, DynamicShape_PaddedNonZero_ConsumerRejectedWithoutFallback) {
+  ONNX_NAMESPACE::ModelProto source;
+  ASSERT_TRUE(source.ParseFromString(BuildNonZeroModel()));
+  auto* graph = source.mutable_graph();
+  auto* transpose = graph->add_node();
+  transpose->set_op_type("Transpose");
+  transpose->add_input("Y");
+  transpose->add_output("I");
+  auto* perm = transpose->add_attribute();
+  perm->set_name("perm");
+  perm->set_type(ONNX_NAMESPACE::AttributeProto_AttributeType_INTS);
+  perm->add_ints(1);
+  perm->add_ints(0);
+  graph->mutable_output(0)->mutable_type()->mutable_tensor_type()->clear_shape();
+  SetTensorType(graph->mutable_output(0), "I", ONNX_NAMESPACE::TensorProto_DataType_INT64, {-1, 2});
+  const std::string model = Serialize(source);
+  ProviderOptions padded = HtpOptions();
+  padded["enable_padded_dynamic_outputs"] = "1";
+  Ort::SessionOptions so;
+  so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  RegisteredEpDeviceUniquePtr ep;
+  RegisterQnnEpLibrary(ep, so, kQnnExecutionProvider, padded);
+  EXPECT_THROW(Ort::Session(*ort_env, model.data(), model.size(), so), Ort::Exception);
 }
 
 // Keeps the platform default prepare-thread count (multithreaded finalize on Windows ARM64).

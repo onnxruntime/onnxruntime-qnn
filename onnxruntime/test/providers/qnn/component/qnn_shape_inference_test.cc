@@ -1,8 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 //
-// Component tests for the shared inference and contract infrastructure. Synthetic capacity facts do
-// not imply production NonZero support.
+// Component tests for shared inference, NonZero capacity facts and partition contracts.
 
 #include "gtest/gtest.h"
 
@@ -603,6 +602,79 @@ TEST(QnnUnit_ShapeInferenceTest, CapacityQualificationRequiresAnExplicitResult) 
   incoming.capacity_qualification = CapacityQualification::kQualified;
   ASSERT_TRUE(MergeFacts(fact, incoming, reason)) << reason;
   EXPECT_EQ(fact.capacity_qualification, CapacityQualification::kQualified);
+}
+
+namespace {
+bool HasDiagnostic(const InferenceContext& ctx, InferenceSeverity severity) {
+  return std::any_of(ctx.Diagnostics().begin(), ctx.Diagnostics().end(),
+                     [severity](const InferenceDiagnostic& d) { return d.severity == severity; });
+}
+
+InferenceGraph NonZeroGraph(const TensorFact& x, const TensorFact& y_decl) {
+  InferenceGraph g;
+  g.scope = "main";
+  g.input_names = {"X"};
+  g.output_names = {"Y"};
+  g.declared["X"] = x;
+  g.declared["Y"] = y_decl;
+  g.nodes.push_back(Node("", "NonZero", {"X"}, {"Y"}));
+  return g;
+}
+}  // namespace
+
+TEST(QnnUnit_ShapeInferenceTest, NonZeroCapacityNeedsProvenExtents) {
+  const RuleRegistry registry = RuleRegistry::CreateDefault();
+
+  InferenceContext scalar(registry);
+  ASSERT_TRUE(scalar.Build(NonZeroGraph(Decl(kFloat, {}), UnknownDecl(kDtypeInt64))).IsOK());
+  EXPECT_EQ(scalar.GetFact("Y")->dims[1], Dim::Capacity(1));
+  EXPECT_EQ(scalar.GetFact("Y")->capacity_qualification, CapacityQualification::kQualified);
+
+  InferenceContext symbolic(registry);
+  ASSERT_TRUE(symbolic.Build(NonZeroGraph(Decl(kFloat, {-1, 3}, {"N", ""}), UnknownDecl(kDtypeInt64))).IsOK());
+  const TensorFact* y = symbolic.GetFact("Y");
+  ASSERT_EQ(y->dims.size(), 2u);
+  EXPECT_EQ(y->dims[1], Dim::Unknown());
+  EXPECT_TRUE(HasDiagnostic(symbolic, InferenceSeverity::kUnresolved));
+
+  // Core-applied input specialization proves the extent.
+  InferenceContext specialized(registry);
+  ASSERT_TRUE(specialized.Build(NonZeroGraph(Decl(kFloat, {4, 3}, {"N", ""}), UnknownDecl(kDtypeInt64))).IsOK());
+  EXPECT_EQ(specialized.GetFact("Y")->dims[1], Dim::Capacity(12));
+
+  InferenceContext unknown_rank(registry);
+  ASSERT_TRUE(unknown_rank.Build(NonZeroGraph(UnknownDecl(kFloat), UnknownDecl(kDtypeInt64))).IsOK());
+  EXPECT_FALSE(unknown_rank.GetFact("Y")->rank_known);
+}
+
+TEST(QnnUnit_ShapeInferenceTest, NonZeroCapacityDependsOnShapeRatherThanValues) {
+  const RuleRegistry registry = RuleRegistry::CreateDefault();
+  for (bool immutable : {true, false}) {
+    InferenceGraph g;
+    g.scope = "main";
+    g.output_names = {"Y"};
+    g.initializers.push_back(IntInit("v", {0, 3, 0, 5}, immutable));
+    g.nodes.push_back(Node("nz", "NonZero", {"v"}, {"Y"}));
+    InferenceContext ctx(registry);
+    ASSERT_TRUE(ctx.Build(g).IsOK());
+    EXPECT_EQ(ctx.GetFact("Y")->dims[1], Dim::Capacity(4));
+    EXPECT_EQ(ctx.GetFact("Y")->capacity_qualification, CapacityQualification::kQualified);
+  }
+}
+
+TEST(QnnUnit_ShapeInferenceTest, NonZeroDeclaredCapacityKeepsDeclaration) {
+  const RuleRegistry registry = RuleRegistry::CreateDefault();
+
+  InferenceContext legacy(registry);
+  ASSERT_TRUE(legacy.Build(NonZeroGraph(Decl(kFloat, {2, 3}), Decl(kDtypeInt64, {2, 6}))).IsOK());
+  EXPECT_EQ(legacy.GetFact("Y")->ExactShape(), std::vector<int64_t>({2, 6}));
+  EXPECT_EQ(legacy.GetFact("Y")->capacity_qualification, CapacityQualification::kNone);
+  EXPECT_FALSE(HasDiagnostic(legacy, InferenceSeverity::kMismatch));
+
+  InferenceContext dynamic(registry);
+  ASSERT_TRUE(dynamic.Build(NonZeroGraph(Decl(kFloat, {2, 3}), Decl(kDtypeInt64, {2, -1}))).IsOK());
+  EXPECT_EQ(dynamic.GetFact("Y")->dims[1], Dim::Capacity(6));
+  EXPECT_FALSE(HasDiagnostic(dynamic, InferenceSeverity::kMismatch));
 }
 
 TEST(QnnUnit_ShapeInferenceTest, StandardInferenceSpecializesExactChain) {

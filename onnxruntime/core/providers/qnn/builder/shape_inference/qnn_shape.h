@@ -43,7 +43,7 @@ class QnnEpShape {
 
  private:
   // Registry and adapter must outlive the inference contexts that reference them.
-  const shape::RuleRegistry registry;
+  const shape::RuleRegistry registry = shape::RuleRegistry::CreateDefault();
   std::unique_ptr<OrtShapeInference> standard_inference;
   std::unique_ptr<shape::InferenceContext> capability_context;
   std::optional<shape::InferenceSnapshot> snapshot;
