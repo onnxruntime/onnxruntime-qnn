@@ -366,6 +366,11 @@ Levels `'1'` and `'2'` require sequential graph execution and conflict with `ep.
 |'0'|Default. Disabled.|
 |'1'|Enable BFloat16 precision on the HTP backend. Requires `soc_model` to be set to a value >= 88 (e.g., SM8750). An error is raised at session creation if `soc_model` is unset or below 88.|
 
+|`"enable_padded_dynamic_outputs"`|Description|
+|---|---|
+|'0'|Default. An operator whose output shape is declared dynamic (e.g. NonZero `[rank, -1]`) is not assigned to QNN, so the output keeps its actual size.|
+|'1'|Assign such operators to QNN on the HTP backend using their inferred capacity, and publish the output padded to that capacity. For example, NonZero over a `[2, 3]` input always returns `[2, 6]`, with valid indices first and `-1` in every unused slot. The application must read only the valid entries. Currently NonZero is supported when its output is a graph output with no consumers.|
+
 |`"enable_htp_prepare_only"`|Description|
 |---|---|
 |'0'|Default. Disabled.|

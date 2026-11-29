@@ -45,29 +45,38 @@ Ort::Status NonZeroOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
   RETURN_IF_NOT(qnn_model_wrapper.GetQnnBackendType() == QnnBackendType::HTP,
                 "NonZero is only supported on HTP backend.");
 
-  // NonZero output must have a static shape (no dynamic dims).
-  // The ONNX model should set the output shape to [rank, num_elements] where num_elements
-  // is the total number of elements in the input.
   const auto& output = node_unit.Outputs()[0];
-  std::vector<uint32_t> output_shape;
-  RETURN_IF_NOT(QnnModelWrapper::GetOnnxShape(output.shape, output_shape),
-                "NonZero output shape must be static. Set shape to [rank, num_elements].");
-
   const std::string& output_name = output.name;
-  if (qnn_model_wrapper.IsGraphOutput(output_name)) {
-    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
-                "NonZero output is a graph output. QNN HTP pads unused elements with -1.");
-  }
-
-  // QNN HTP NonZero pads unused output elements with -1. Only these consumer ops handle -1 indices correctly.
-  static const std::unordered_set<std::string> allowed_consumers = {
-      "Gather", "GatherElements", "GatherND", "ScatterElements", "ScatterND", "Reshape", "Transpose"};
-
   const OrtApi& ort_api = qnn_model_wrapper.GetOrtApi();
-  for (const OrtNode* consumer : node_unit.GetOutputNodes(ort_api)) {
-    std::string op = Ort::ConstNode(consumer).GetOperatorType();
-    RETURN_IF_NOT(allowed_consumers.count(op) == 1,
-                  ("NonZero consumer op '" + op + "' does not support -1 padded indices.").c_str());
+  std::vector<uint32_t> output_shape;
+  if (QnnModelWrapper::GetOnnxShape(output.shape, output_shape)) {
+    // Legacy convention: the model declares the padded [rank, num_elements] output itself.
+    if (qnn_model_wrapper.IsGraphOutput(output_name)) {
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                  "NonZero output is a graph output. QNN HTP pads unused elements with -1.");
+    }
+
+    // QNN HTP NonZero pads unused output elements with -1. Only these consumer ops handle -1 indices correctly.
+    static const std::unordered_set<std::string> allowed_consumers = {
+        "Gather", "GatherElements", "GatherND", "ScatterElements", "ScatterND", "Reshape", "Transpose"};
+    for (const OrtNode* consumer : node_unit.GetOutputNodes(ort_api)) {
+      std::string op = Ort::ConstNode(consumer).GetOperatorType();
+      RETURN_IF_NOT(allowed_consumers.count(op) == 1,
+                    ("NonZero consumer op '" + op + "' does not support -1 padded indices.").c_str());
+    }
+  } else {
+    // Dynamic declaration: use the inferred [rank, C] with capacity P, published as a padded
+    // [rank, P] application output. Consumers would read padding as actual-sized data, so none
+    // are admitted until padding-safe consumers are qualified.
+    RETURN_IF_NOT(qnn_model_wrapper.GetModelSettings().enable_padded_dynamic_outputs,
+                  "NonZero output shape must be static ([rank, num_elements]) unless "
+                  "enable_padded_dynamic_outputs is set.");
+    const shape::TensorFact* fact = qnn_model_wrapper.GetLogicalTensorFact(output_name);
+    RETURN_IF_NOT(fact != nullptr && fact->rank_known && fact->dims.size() == 2 && fact->dims[0].IsExact() &&
+                      fact->dims[1].kind == shape::Dim::Kind::kCount && fact->dims[1].upper_bound.has_value(),
+                  "NonZero output has a dynamic shape and no proven capacity.");
+    RETURN_IF_NOT(qnn_model_wrapper.IsGraphOutput(output_name) && node_unit.GetOutputNodes(ort_api).empty(),
+                  "NonZero output with an inferred capacity must be a graph output without consumers.");
   }
 
   // QNN HTP NonZero supported input types:

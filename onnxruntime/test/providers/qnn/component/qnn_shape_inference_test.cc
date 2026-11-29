@@ -1,8 +1,8 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 //
-// Component tests for builder/qnn_shape_inference.cc and builder/qnn_shape_contract.cc
-// (dynamic input shapes). Synthetic count rules stand in for NonZero; no NonZero support is claimed.
+// Component tests for builder/shape_inference/qnn_shape_inference.cc and qnn_shape_contract.cc
+// (dynamic input shapes).
 
 #include "gtest/gtest.h"
 
@@ -67,28 +67,7 @@ InferenceInitializer IntInit(const std::string& name, std::vector<int64_t> value
   return init;
 }
 
-// Test-only NonZero-like producer: output [rank, C] with C <= product of input dims (P).
-RuleRegistry RegistryWithSyntheticCount() {
-  RuleRegistry registry = RuleRegistry::CreateDefault();
-  registry.Register("test", "CountProducer", 1, 1, [](RuleContext& ctx, std::vector<std::optional<TensorFact>>& outputs) {
-    const TensorFact* in = ctx.Input(0);
-    if (in == nullptr || !in->rank_known) {
-      return true;
-    }
-    TensorFact out;
-    out.dtype = kDtypeInt64;
-    out.rank_known = true;
-    out.dims = {Dim::Exact(static_cast<int64_t>(in->dims.size())),
-                Dim::Count("count:" + ctx.Node().name, in->CapacityElementCount())};
-    out.padding = Padding::Fill(-1);
-    out.provenance = Provenance::kRule;
-    outputs[0] = std::move(out);
-    return true;
-  });
-  return registry;
-}
-
-// X float32 [2,3] -> CountProducer -> Y [2,C] -> Transpose -> I [C,2]; S = Shape(Y).
+// X float32 [2,3] -> NonZero -> Y [2,C] -> Transpose -> I [C,2]; S = Shape(Y).
 InferenceGraph DiagramExampleGraph() {
   InferenceGraph g;
   g.scope = "main";
@@ -98,7 +77,7 @@ InferenceGraph DiagramExampleGraph() {
   g.declared["Y"] = UnknownDecl(kDtypeInt64);
   g.declared["I"] = UnknownDecl(kDtypeInt64);
   g.declared["S"] = UnknownDecl(kDtypeInt64);
-  g.nodes.push_back(Node("nz", "CountProducer", {"X"}, {"Y"}, 1, "test"));
+  g.nodes.push_back(Node("nz", "NonZero", {"X"}, {"Y"}));
   InferenceNode transpose = Node("tr", "Transpose", {"Y"}, {"I"});
   transpose.attributes["perm"].ints = std::vector<int64_t>{1, 0};
   g.nodes.push_back(transpose);
@@ -133,7 +112,7 @@ TEST(QnnUnit_ShapeInferenceTest, CheckedArithmeticRejectsOverflow) {
 
 // LWD diagram example: logical shapes keep C; P is a separate capacity fact.
 TEST(QnnUnit_ShapeInferenceTest, CountIsNotReplacedByCapacity) {
-  const RuleRegistry registry = RegistryWithSyntheticCount();
+  const RuleRegistry registry = RuleRegistry::CreateDefault();
   InferenceContext ctx(registry);
   ASSERT_TRUE(ctx.Build(DiagramExampleGraph(), {}, 0));
 
@@ -147,7 +126,7 @@ TEST(QnnUnit_ShapeInferenceTest, CountIsNotReplacedByCapacity) {
 
   const TensorFact* i = ctx.GetFact("I");
   ASSERT_NE(i, nullptr);
-  EXPECT_EQ(i->ShapeString(), "[count:nz<=6,2]");
+  EXPECT_EQ(i->ShapeString(), "[nonzero:Y<=6,2]");
   EXPECT_EQ(i->CapacityElementCount(), 12);
 
   // The tail travels with the count through Transpose; Shape(Y) has no padded region.
@@ -167,7 +146,7 @@ TEST(QnnUnit_ShapeInferenceTest, CountIsNotReplacedByCapacity) {
 // A fill value survives Reshape and integer Casts that represent it; any other Cast leaves the tail
 // unspecified.
 TEST(QnnUnit_ShapeInferenceTest, PaddingFollowsRulesConservatively) {
-  const RuleRegistry registry = RegistryWithSyntheticCount();
+  const RuleRegistry registry = RuleRegistry::CreateDefault();
   InferenceGraph g = DiagramExampleGraph();
   g.output_names = {"R", "I32", "F"};
   g.initializers.push_back(IntInit("flat", {-1}));
@@ -183,6 +162,85 @@ TEST(QnnUnit_ShapeInferenceTest, PaddingFollowsRulesConservatively) {
   EXPECT_EQ(ctx.GetFact("R")->padding, Padding::Fill(-1));
   EXPECT_EQ(ctx.GetFact("I32")->padding, Padding::Fill(-1));
   EXPECT_EQ(ctx.GetFact("F")->padding, Padding::Unspecified());
+}
+
+namespace {
+bool HasDiagnostic(const InferenceContext& ctx, InferenceSeverity severity) {
+  return std::any_of(ctx.Diagnostics().begin(), ctx.Diagnostics().end(),
+                     [severity](const InferenceDiagnostic& d) { return d.severity == severity; });
+}
+
+InferenceGraph NonZeroGraph(const TensorFact& x, const TensorFact& y_decl) {
+  InferenceGraph g;
+  g.scope = "main";
+  g.input_names = {"X"};
+  g.output_names = {"Y"};
+  g.declared["X"] = x;
+  g.declared["Y"] = y_decl;
+  g.nodes.push_back(Node("", "NonZero", {"X"}, {"Y"}));  // Unnamed node: the count id uses the output.
+  return g;
+}
+}  // namespace
+
+// P comes only from proven extents; without one the count stays unbounded and unresolved.
+TEST(QnnUnit_ShapeInferenceTest, NonZeroCapacityNeedsProvenExtents) {
+  const RuleRegistry registry = RuleRegistry::CreateDefault();
+
+  InferenceContext scalar(registry);
+  ASSERT_TRUE(scalar.Build(NonZeroGraph(Decl(kFloat, {}), UnknownDecl(kDtypeInt64)), {}, 0));
+  EXPECT_EQ(scalar.GetFact("Y")->ShapeString(), "[0,nonzero:Y<=1]");
+  EXPECT_EQ(scalar.GetFact("Y")->padding, Padding::Fill(-1));
+
+  InferenceContext symbolic(registry);
+  ASSERT_TRUE(symbolic.Build(NonZeroGraph(Decl(kFloat, {-1, 3}, {"N", ""}), UnknownDecl(kDtypeInt64)), {}, 0));
+  const TensorFact* y = symbolic.GetFact("Y");
+  ASSERT_EQ(y->dims.size(), 2u);
+  EXPECT_EQ(y->dims[1].kind, Dim::Kind::kCount);
+  EXPECT_FALSE(y->dims[1].upper_bound.has_value());
+  EXPECT_TRUE(HasDiagnostic(symbolic, InferenceSeverity::kUnresolved));
+
+  // A named-symbol seed (free-dimension override) proves the extent.
+  InferenceSeeds seeds;
+  seeds.symbols["N"] = 4;
+  InferenceContext seeded(registry);
+  ASSERT_TRUE(seeded.Build(NonZeroGraph(Decl(kFloat, {-1, 3}, {"N", ""}), UnknownDecl(kDtypeInt64)), seeds, 0));
+  EXPECT_EQ(seeded.GetFact("Y")->dims[1].upper_bound, 12);
+
+  InferenceContext unknown_rank(registry);
+  ASSERT_TRUE(unknown_rank.Build(NonZeroGraph(UnknownDecl(kFloat), UnknownDecl(kDtypeInt64)), {}, 0));
+  EXPECT_FALSE(unknown_rank.GetFact("Y")->rank_known);
+}
+
+// Only immutable contents fold to an exact count; overridable initializers stay run-dependent.
+TEST(QnnUnit_ShapeInferenceTest, NonZeroFoldsOnlyImmutableValues) {
+  const RuleRegistry registry = RuleRegistry::CreateDefault();
+  for (bool immutable : {true, false}) {
+    InferenceGraph g;
+    g.scope = "main";
+    g.output_names = {"Y"};
+    g.initializers.push_back(IntInit("v", {0, 3, 0, 5}, immutable));
+    g.nodes.push_back(Node("nz", "NonZero", {"v"}, {"Y"}));
+    InferenceContext ctx(registry);
+    ASSERT_TRUE(ctx.Build(g, {}, 0));
+    EXPECT_EQ(ctx.GetFact("Y")->ShapeString(), immutable ? "[1,2]" : "[1,nonzero:Y<=4]");
+    // An exact count has no padded region.
+    EXPECT_EQ(ctx.GetFact("Y")->padding, immutable ? Padding{} : Padding::Fill(-1));
+  }
+}
+
+// The legacy static [rank,P] declaration is kept (with a warning); an unknown one is refined.
+TEST(QnnUnit_ShapeInferenceTest, NonZeroDeclaredCapacityKeepsDeclaration) {
+  const RuleRegistry registry = RuleRegistry::CreateDefault();
+
+  InferenceContext legacy(registry);
+  ASSERT_TRUE(legacy.Build(NonZeroGraph(Decl(kFloat, {2, 3}), Decl(kDtypeInt64, {2, 6})), {}, 0));
+  EXPECT_EQ(legacy.GetFact("Y")->ExactShape(), std::vector<int64_t>({2, 6}));
+  EXPECT_TRUE(HasDiagnostic(legacy, InferenceSeverity::kMismatch));
+
+  InferenceContext dynamic(registry);
+  ASSERT_TRUE(dynamic.Build(NonZeroGraph(Decl(kFloat, {2, 3}), Decl(kDtypeInt64, {2, -1})), {}, 0));
+  EXPECT_EQ(dynamic.GetFact("Y")->ShapeString(), "[2,nonzero:Y<=6]");
+  EXPECT_FALSE(HasDiagnostic(dynamic, InferenceSeverity::kMismatch));
 }
 
 TEST(QnnUnit_ShapeInferenceTest, ExactReshapeInfersMinusOneAndKeepsDeclarations) {
@@ -370,10 +428,10 @@ TEST(QnnUnit_ShapeInferenceTest, NestedGraphCapturesOuterValues) {
 
 namespace {
 
-// Full graph: X -> CountProducer -> Y -> Transpose -> I [C,2]; the receiving partition is
+// Full graph: X -> NonZero -> Y -> Transpose -> I [C,2]; the receiving partition is
 // I -> Identity -> Z and does not contain the producer.
 struct HandoffFixture {
-  RuleRegistry registry = RegistryWithSyntheticCount();
+  RuleRegistry registry = RuleRegistry::CreateDefault();
   InferenceSnapshot snapshot;
 
   HandoffFixture() {
@@ -425,7 +483,7 @@ TEST(QnnUnit_ShapeContractTest, InheritedCapacityIsFixedAtRun) {
 }
 
 TEST(QnnUnit_ShapeContractTest, PartitionWithoutInheritedBoundIsNotInvented) {
-  const RuleRegistry registry = RegistryWithSyntheticCount();
+  const RuleRegistry registry = RuleRegistry::CreateDefault();
   InferenceContext partition(registry);
   ASSERT_TRUE(partition.Build(HandoffFixture::Partition(), {}, 0, /*inherited=*/nullptr));
   ShapeContract contract;
@@ -443,7 +501,7 @@ TEST(QnnUnit_ShapeContractTest, InheritedContradictionFailsRevalidation) {
 }
 
 TEST(QnnUnit_ShapeContractTest, EveryDimNeedsExactValueOrCapacity) {
-  const RuleRegistry registry = RegistryWithSyntheticCount();
+  const RuleRegistry registry = RuleRegistry::CreateDefault();
   // The producer is inside the partition: its output is exposed with fixed capacity P = 6.
   InferenceContext ctx(registry);
   ASSERT_TRUE(ctx.Build(DiagramExampleGraph(), {}, 0));

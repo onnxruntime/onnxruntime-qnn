@@ -46,6 +46,8 @@ struct ModelSettings {
   bool enable_block_quant_weight_optimization = false;
   bool use_native_matmul = false;
   bool enable_htp_monolithic_lstm = false;
+  // Opt-in: lower dynamically declared outputs with their inferred capacity and publish them padded.
+  bool enable_padded_dynamic_outputs = false;
   OpAffinityMap op_affinity;  // default-constructed = unconfigured; always safe to query.
 };
 
