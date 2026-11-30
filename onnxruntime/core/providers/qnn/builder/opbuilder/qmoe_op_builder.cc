@@ -121,7 +121,8 @@ Ort::Status QMoEOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
   RETURN_IF_ERROR(GetIODataType(inputs[kInputIdx], backend_type, input_type));
   RETURN_IF_NOT(IsFloat(input_type), "QMoE: input must be float32 or float16");
   for (size_t idx : {kRouterProbsIdx, kFc1BiasIdx, kFc2BiasIdx}) {
-    if (!inputs[idx].Exists()) {
+    // Trailing optional inputs may be omitted entirely, so kFc2BiasIdx can be past the end.
+    if (idx >= inputs.size() || !inputs[idx].Exists()) {
       continue;
     }
     Qnn_DataType_t data_type{};

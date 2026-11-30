@@ -47,7 +47,8 @@ struct QMoETestParams {
   std::optional<float> swiglu_limit{7.0f};  // nullopt: omit the attribute (no clamp)
   bool fc1_bias{true};
   bool fc2_bias{true};
-  bool input_2d{false};  // (num_tokens, hidden_size) instead of (batch, seq, hidden_size)
+  bool omit_trailing_optional_inputs{false};  // drop trailing empty inputs, e.g. a node with only 7 inputs
+  bool input_2d{false};                       // (num_tokens, hidden_size) instead of (batch, seq, hidden_size)
   // Optional input slots >= 14 to populate with a real tensor. Supported: 14 (router_weights) and
   // 15/16 (fc1/fc2_global_scale).
   std::vector<int> extra_optional_inputs{};
@@ -194,6 +195,12 @@ static void RunQMoETest(const QMoETestParams& params,
       input_names.push_back(name);
     }
 
+    if (params.omit_trailing_optional_inputs) {
+      while (!input_names.empty() && input_names.back().empty()) {
+        input_names.pop_back();
+      }
+    }
+
     builder.MakeOutput("output");
 
     std::vector<ONNX_NAMESPACE::AttributeProto> attrs;
@@ -240,6 +247,16 @@ TEST_F(QnnGPUBackendTests, QMoE_DefaultAttributes) {
   QMoETestParams params;
   params.k = std::nullopt;
   params.expert_weight_bits = std::nullopt;
+  RunQMoETest(params);
+}
+
+// Both biases absent and all trailing optional inputs omitted: the node has only 7 inputs, so the
+// fc2_experts_bias slot (index 7) is past the end of the input list.
+TEST_F(QnnGPUBackendTests, QMoE_NoBiases_TrailingInputsOmitted) {
+  QMoETestParams params;
+  params.fc1_bias = false;
+  params.fc2_bias = false;
+  params.omit_trailing_optional_inputs = true;
   RunQMoETest(params);
 }
 
