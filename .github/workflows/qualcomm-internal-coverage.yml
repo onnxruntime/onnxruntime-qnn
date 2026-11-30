@@ -25,8 +25,8 @@ on:
         description: "Pre-computed QA tag from the caller; leave blank to auto-generate from today's date + SHA"
         type: string
         default: ''
-      abs_migration_baseline:
-        description: "Temporary branch only: collect the two Abs legacy cases instead of the full report"
+      abs_migration_validation:
+        description: "Temporary branch only: collect Abs legacy/focused parity with the standard coverage build"
         type: boolean
         default: false
   workflow_dispatch:
@@ -90,18 +90,18 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         run: git submodule update --init --recursive
 
-      - name: Verify standard runner setup for Abs baseline
-        if: steps.gate.outputs.run == 'true' && inputs.abs_migration_baseline
+      - name: Verify standard runner setup for Abs validation
+        if: steps.gate.outputs.run == 'true' && inputs.abs_migration_validation
         shell: bash
         run: |
           set -euo pipefail
-          baseline_sha=f7cbe9d8e1dd2c068c6d8578a2778fd46d904de6
-          git fetch --no-tags --depth=1 origin "${baseline_sha}"
-          test "$(git diff --name-only "${baseline_sha}" HEAD)" = .github/workflows/qualcomm-internal-coverage.yml
-          evidence=build/qnnep-migration/abs/baseline
+          code_sha=ddd8fc64847af63f94f10332862c3a046169cfdb
+          git fetch --no-tags --depth=1 origin "${code_sha}"
+          test "$(git diff --name-only "${code_sha}" HEAD)" = .github/workflows/qualcomm-internal-coverage.yml
+          evidence=build/qnnep-migration/abs/final
           mkdir -p "${evidence}"
           git rev-parse HEAD > "${evidence}/source-sha.txt"
-          printf '%s\n' "${baseline_sha}" > "${evidence}/baseline-code-sha.txt"
+          printf '%s\n' "${code_sha}" > "${evidence}/validation-code-sha.txt"
           # Keep all runner cache/environment defaults. Refuse a cold tools setup.
           tools_dir="${ORT_BUILD_TOOLS_PATH:-$PWD/build/tools}"
           printf 'Standard tools directory: %s\n' "${tools_dir}"
@@ -156,7 +156,7 @@ jobs:
             diff_coverage_linux_x86_64
 
       - name: Run Coverage (non-PR, Linux x86_64, always RelWithDebInfo)
-        if: steps.gate.outputs.run == 'true' && github.event_name != 'pull_request' && !inputs.abs_migration_baseline
+        if: steps.gate.outputs.run == 'true' && github.event_name != 'pull_request' && !inputs.abs_migration_validation
         run: |
           # The build and snapshot-golden preflight already completed above. A non-PR
           # run has no exact PR base SHA, so generate a full report without rebuilding
@@ -164,46 +164,94 @@ jobs:
           python3 qcom/build_and_test.py \
             coverage_report_linux_x86_64
 
-      - name: Collect isolated Abs legacy results with the repository collector
-        if: steps.gate.outputs.run == 'true' && inputs.abs_migration_baseline
+      - name: Collect Abs parity with the repository collector
+        if: steps.gate.outputs.run == 'true' && inputs.abs_migration_validation
         shell: bash
         run: |
           set -euo pipefail
-          evidence="$PWD/build/qnnep-migration/abs/baseline"
+          evidence="$PWD/build/qnnep-migration/abs/final"
           build="$PWD/build/linux-x86_64"
           binary="${build}/RelWithDebInfo/onnxruntime_provider_test"
           test -x "${binary}"
           test -n "$(find "${build}" -name '*.gcno' -print -quit)"
+          grep -Fx 'ENABLE_COVERAGE:BOOL=ON' "${build}/RelWithDebInfo/CMakeCache.txt" > "${evidence}/instrumentation.txt"
+          grep -Fx 'onnxruntime_QNN_ENABLE_INTERNAL_TEST_SYMBOLS:BOOL=ON' "${build}/RelWithDebInfo/CMakeCache.txt" >> "${evidence}/instrumentation.txt"
           find "${build}" -name '*.gcno' | wc -l > "${evidence}/gcno-count.txt"
           sha256sum build/linux-x86_64/RelWithDebInfo/onnxruntime_provider_test > "${evidence}/binary-sha256.txt"
           git ls-files onnxruntime/core/providers/qnn onnxruntime/test/providers/qnn | xargs -d '\n' sha256sum > "${evidence}/source-sha256.txt"
           (cd "$(dirname "${binary}")" && ./onnxruntime_provider_test --gtest_list_tests) > "${evidence}/registration.log" 2>&1
-          # Independent counter cleanup is required; preserve .gcno notes.
-          find "${build}" -type f -name '*.gcda' -delete
-          remaining=$(find "${build}" -name '*.gcda' -print -quit)
-          test -z "${remaining}"
-          GTEST_OUTPUT="json:${evidence}/legacy-abs.json" PATH="$PWD/venv/bin:${PATH}" \
-            bash qcom/scripts/linux/generate_coverage.sh \
-              --build-dir="${build}" --config=RelWithDebInfo \
-              --output-dir="${evidence}/legacy" \
-              --test-filter=QnnHTPBackendTests.UnaryOp_Abs:QnnHTPBackendTests.UnaryOp_Abs_U16
+          verify_result() {
+            python3 - "$1" "$2" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          cases = [case for suite in data['testsuites'] for case in suite['testsuite']]
+          assert len(cases) == int(sys.argv[2]), (len(cases), sys.argv[2])
+          assert all(case.get('status') == 'RUN' and case.get('result') == 'COMPLETED'
+                     and not case.get('failures') and not case.get('skipped') for case in cases), cases
+          print(f'{sys.argv[1]}: {len(cases)} PASS, 0 SKIP, 0 failure')
+          PY
+          }
+          legacy='QnnHTPBackendTests.UnaryOp_Abs:QnnHTPBackendTests.UnaryOp_Abs_U16'
+          accuracy='QnnAcc_Abs_AccuracyTest.MatchesCpuWithFullAssignment'
+          snapshot='QnnSnapshot_Abs_OpBuilderTest.EmitsConnectedQuantizedAbs'
+          parity="${accuracy}/Abs_U8:${accuracy}/Abs_U16:${snapshot}/Abs_U8:${snapshot}/Abs_U16"
+          focused="${accuracy}/*:${snapshot}/*"
+          regression='QnnSnapshot_CumSum_OpBuilderTest.Case/CumSum_U8_Int32_Axis0:QnnSnapshot_Clip_OpBuilder_QDQQuantTest.Case/Clip_U16_QuantizedMax'
+          framework='QnnUnit_ProviderFactoryTest.GetName_ReturnsInjectedName:QnnUnit_ProviderFactoryHtpTest.CreateEp_AutoepNpuQualcomm_ClonesAndAddsBackendPath:QnnUnit_BackendManagerHtpTest.SetupBackend_HTP_Succeeds:QnnUnit_BackendManagerTest.ReleaseDeviceAndContext_BeforeSetup_ResetsArchAndSocModel:QnnUnit_HtpPowerConfigManagerTest.SetState_BalancedRun_TimeoutRelaxesHtp:QnnUnit_BackendProfilingManagerTest.InitializeForCurrentConsumers_ProfilingOff_DoesNotCreateProfileHandle:QnnUnit_EpProfilerTest.StartAndEndProfiling_ActivatesAndReleasesOrtConsumer:QnnUnit_QdqNodeGroupSelectorTest.Unary_AcceptsUint8'
+          golden="${evidence}/local-goldens"
+          mkdir -p "${golden}"
+          export QNN_UT_SNAPSHOT_GOLDEN_DIR="${golden}"
+          (cd "$(dirname "${binary}")" && QNN_UT_SNAPSHOT_GOLDEN_UPDATE=1 "${binary}" \
+            --gtest_filter="${snapshot}/*:${regression}" --gtest_output="json:${evidence}/golden-update.json")
+          verify_result "${evidence}/golden-update.json" 5
+          (cd "$(dirname "${binary}")" && "${binary}" \
+            --gtest_filter="${regression}" --gtest_output="json:${evidence}/regression.json")
+          verify_result "${evidence}/regression.json" 2
+          collect_scope() {
+            label="$1"
+            expected="$2"
+            filter="$3"
+            printf '%s | expected=%s | %s\n' "${label}" "${expected}" "${filter}" >> "${evidence}/filters.txt"
+            # Independent cleanup, as in collect_linux_coverage.sh; preserve .gcno.
+            find "${build}" -type f -name '*.gcda' -delete
+            test -z "$(find "${build}" -name '*.gcda' -print -quit)"
+            GTEST_OUTPUT="json:${evidence}/${label}.json" QNN_DUMP_ONNX=1 QNN_DUMP_JSON=1 PATH="$PWD/venv/bin:${PATH}" \
+              bash qcom/scripts/linux/generate_coverage.sh \
+                --build-dir="${build}" --config=RelWithDebInfo \
+                --output-dir="${evidence}/${label}" --test-filter="${filter}"
+            verify_result "${evidence}/${label}.json" "${expected}"
+          }
+          collect_scope legacy 2 "${legacy}"
+          collect_scope parity 4 "${parity}"
+          collect_scope focused 6 "${focused}"
+          collect_scope framework 8 "${framework}"
+          mkdir -p "${evidence}/dumps"
+          (cd "$(dirname "${binary}")" && for directory in QnnHTPBackendTests_UnaryOp_Abs* QnnAcc_Abs_AccuracyTest_*; do
+            if [ -d "${directory}" ]; then cp -r -- "${directory}" "${evidence}/dumps/"; fi
+          done)
+          test -z "$(git status --porcelain --untracked-files=no)"
 
-      - name: Upload Abs baseline evidence
-        if: inputs.abs_migration_baseline && !cancelled()
+      - name: Upload Abs validation evidence
+        if: inputs.abs_migration_validation && !cancelled()
         uses: actions/upload-artifact@v7
         with:
-          name: abs-linux-baseline-${{ github.sha }}
+          name: abs-linux-validation-${{ github.sha }}
           retention-days: 7
           if-no-files-found: error
           path: |
-            build/qnnep-migration/abs/baseline/*.txt
-            build/qnnep-migration/abs/baseline/registration.log
-            build/qnnep-migration/abs/baseline/legacy-abs.json
-            build/qnnep-migration/abs/baseline/legacy/coverage_lcov_filtered.info
+            build/qnnep-migration/abs/final/*.txt
+            build/qnnep-migration/abs/final/registration.log
+            build/qnnep-migration/abs/final/*.json
+            build/qnnep-migration/abs/final/local-goldens/**/*.json
+            build/qnnep-migration/abs/final/dumps/**
+            build/qnnep-migration/abs/final/legacy/coverage_lcov_filtered.info
+            build/qnnep-migration/abs/final/parity/coverage_lcov_filtered.info
+            build/qnnep-migration/abs/final/focused/coverage_lcov_filtered.info
+            build/qnnep-migration/abs/final/framework/coverage_lcov_filtered.info
 
       - name: Upload Coverage Report
         uses: actions/upload-artifact@v7
-        if: steps.gate.outputs.run == 'true' && !cancelled() && !inputs.abs_migration_baseline
+        if: steps.gate.outputs.run == 'true' && !cancelled() && !inputs.abs_migration_validation
         with:
           name: "coverage-linux-x86_64-${{ github.sha }}"
           retention-days: 3
