@@ -3067,8 +3067,11 @@ Ort::Status QnnBackendManager::AddQnnContextHandle(Qnn_ContextHandle_t raw_conte
   return Ort::Status();
 }
 
-Ort::Status QnnBackendManager::AttachContextMemHandleCleanUp(QnnContextMemHandleManager& context_mem_handle_manager,
-                                                             void* memory_address) {
+namespace {
+// Adds the clean up hook that deregisters the registration for `memory_address` when its backing memory goes away.
+Ort::Status AttachContextMemHandleCleanUp(QnnContextMemHandleManager& context_mem_handle_manager,
+                                          void* memory_address,
+                                          QnnAllocatorType qnn_allocator_type) {
   // Clean up hook for the backing memory (import or shared-memory allocation): deregister this QNN mem handle when
   // the memory goes away. It refers to the registration, not to the backend manager or context record: those expire
   // as soon as their destruction starts, before the context has deregistered its handles, so a hook that depended on
@@ -3094,17 +3097,18 @@ Ort::Status QnnBackendManager::AttachContextMemHandleCleanUp(QnnContextMemHandle
         memory_address, QnnExternalResourceImporterImpl::ImportResourceCleanUpFn{std::move(unregister_mem_handle)},
         std::weak_ptr<void>{weak_registration});
   }
-  if (IsDx12SharedMemoryAllocator(qnn_allocator_type_)) {
+  if (IsDx12SharedMemoryAllocator(qnn_allocator_type)) {
     return Dx12SharedMemoryAllocator::AddAllocationCleanUp(
         memory_address, Dx12SharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)});
   }
 #endif  // _WIN32
-  if (IsHtpSharedMemoryAllocator(qnn_allocator_type_)) {
+  if (IsHtpSharedMemoryAllocator(qnn_allocator_type)) {
     return HtpSharedMemoryAllocator::AddAllocationCleanUp(
         memory_address, HtpSharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)});
   }
   return MAKE_EP_FAIL("Cannot add allocation clean up function for unsupported backend.");
 }
+}  // namespace
 
 Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t context_handle,
                                                              void* memory_address,
@@ -3151,7 +3155,7 @@ Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t
 
     try {
       ProvisionalRegistration provisional{*context_mem_handle_manager, memory_address, mem_handle};
-      RETURN_IF_ERROR(AttachContextMemHandleCleanUp(*context_mem_handle_manager, memory_address));
+      RETURN_IF_ERROR(AttachContextMemHandleCleanUp(*context_mem_handle_manager, memory_address, qnn_allocator_type_));
       provisional.committed = true;
     } catch (const std::exception& e) {
       // Already rolled back while the try block unwound.
