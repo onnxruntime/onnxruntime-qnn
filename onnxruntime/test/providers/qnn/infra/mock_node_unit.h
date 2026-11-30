@@ -213,6 +213,8 @@ inline MockNodeUnit MakeMockNodeUnit(
 // OrtNodeUnit(graph, node_group, ort_api) ctor reconstructs IODefs with the same
 // name / type / shape / quant_param the caller specified — so the op-builder
 // produces an identical QNN graph to a genuine QDQ partition.
+// use_contrib_qdq selects com.microsoft version 1 for Q/DQ, as required by
+// legacy UINT16 models; the default remains standard-domain version 13.
 inline MockNodeUnit MakeMockQDQNodeUnit(
     std::string op_type,
     std::vector<OrtNodeUnitIODef> inputs,
@@ -221,7 +223,8 @@ inline MockNodeUnit MakeMockQDQNodeUnit(
     std::string domain = "",
     int since_version = 1,
     size_t index = 0,
-    std::vector<FakeOpAttr> attrs = {}) {
+    std::vector<FakeOpAttr> attrs = {},
+    bool use_contrib_qdq = false) {
   auto impl = std::make_unique<detail::MockNodeUnitImpl>();
   InstallFakeGraphApiStubs(impl->ctor_api);
 
@@ -248,7 +251,8 @@ inline MockNodeUnit MakeMockQDQNodeUnit(
     FakeValueInfo* dq_in = detail::AddFakeVi(*impl, d.name, d.type, d.shape);
     FakeNode dq;
     dq.op_type = "DequantizeLinear";
-    dq.since_version = 13;
+    dq.domain = use_contrib_qdq ? "com.microsoft" : "";
+    dq.since_version = use_contrib_qdq ? 1 : 13;
     dq.inputs.push_back(dq_in);
     dq.inputs.push_back(detail::AsFakeVi(d.quant_param->scale));
     if (d.quant_param->zero_point != nullptr) {
@@ -279,7 +283,8 @@ inline MockNodeUnit MakeMockQDQNodeUnit(
     FakeValueInfo* q_out = detail::AddFakeVi(*impl, d.name, d.type, d.shape);
     FakeNode q;
     q.op_type = "QuantizeLinear";
-    q.since_version = 13;
+    q.domain = use_contrib_qdq ? "com.microsoft" : "";
+    q.since_version = use_contrib_qdq ? 1 : 13;
     q.inputs.push_back(pre_q);
     q.inputs.push_back(detail::AsFakeVi(d.quant_param->scale));
     if (d.quant_param->zero_point != nullptr) {
