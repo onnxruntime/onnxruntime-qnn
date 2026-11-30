@@ -196,6 +196,54 @@ std::optional<size_t> ValidatePatternConditions(
   return merge_perm_index.value();
 }
 
+// Check whether Reshape preserves the two output dimensions selected for merging.
+// Look for two adjacent input dimensions that satisfy both conditions:
+// 1. Their sizes match the selected output dimensions, in the same order.
+// 2. The product of all dimensions before the pair is the same in input and output.
+//    This product is the prefix element count; an empty prefix has product 1.
+// Examples (Reshape input -> output, followed by the Transpose permutation):
+// - [1,6,5,64] -> [1,6,5,4,16], perm=[0,3,1,2,4]: the selected pair [6,5] has
+//   prefix 1 on both sides, so it is preserved.
+// - [4,6,5,16] -> [1,4,6,5,16], perm=[0,2,3,1,4]: [6,5] shifts from axes 1,2
+//   to axes 2,3 but keeps prefix 4, so inserting the singleton still preserves the pair.
+// - [1,12,12,8] -> [3,4,3,4,8], perm=[0,2,1,3,4]: window partitioning creates
+//   the selected pair [4,8], which has no matching adjacent input pair, so it is not preserved.
+// - [4,5,36] -> [2,3,4,5,6], perm=[2,3,0,1,4]: [4,5] matches in size, but its
+//   input prefix is 1 and output prefix is 2*3=6, so it is not preserved.
+// A preserved pair always skips fusion; standalone validation decides rank-5 support.
+bool ReshapePreservesMergePair(const QnnModelWrapper& qnn_model_wrapper,
+                               const OrtNodeUnit& reshape,
+                               size_t merge_input_index) {
+  std::vector<uint32_t> input_dims;
+  std::vector<uint32_t> output_dims;
+  if (!qnn_model_wrapper.GetOnnxShape(reshape.Inputs()[0].shape, input_dims) ||
+      !qnn_model_wrapper.GetOnnxShape(reshape.Outputs()[0].shape, output_dims) ||
+      merge_input_index + 1 >= output_dims.size()) {
+    return false;
+  }
+
+  try {
+    SafeInt<uint64_t> output_prefix = 1;
+    for (size_t i = 0; i < merge_input_index; ++i) {
+      output_prefix *= output_dims[i];
+    }
+
+    SafeInt<uint64_t> input_prefix = 1;
+    for (size_t i = 0; i + 1 < input_dims.size(); ++i) {
+      if (input_prefix == output_prefix &&
+          input_dims[i] == output_dims[merge_input_index] &&
+          input_dims[i + 1] == output_dims[merge_input_index + 1]) {
+        return true;
+      }
+      input_prefix *= input_dims[i];
+    }
+  } catch (const std::runtime_error&) {
+    // qnn_safeint.h throws std::runtime_error("Integer overflow") for prefix-product overflow.
+    // An overflowing prefix cannot establish that the reshape preserves this pair.
+  }
+  return false;
+}
+
 /// @brief Create or validate the QNN nodes with rank-4 tensors
 Ort::Status CreateOrValidateOnQnn(
     QnnModelWrapper& qnn_model_wrapper,
@@ -419,6 +467,17 @@ std::unique_ptr<IQnnNodeGroup> Rank5ToRank4Fusion::TryFusion(
 
   auto merge_perm_index = ValidatePatternConditions(reshape1, transpose, reshape2, qnn_model_wrapper, logger);
   if (!merge_perm_index.has_value()) {
+    return nullptr;
+  }
+
+  // Keep axes that Reshape1 already preserves, leaving rank-5 support to standalone validation.
+  // Newly split axes (including the window-partition pattern) still get the rank-4 optimization.
+  OrtNodeAttrHelper transpose_helper(*transpose);
+  const auto perm = transpose_helper.Get(kAttrTransposePerm, std::vector<int64_t>{});
+  if (ReshapePreservesMergePair(qnn_model_wrapper, *reshape1,
+                                static_cast<size_t>(perm[merge_perm_index.value()]))) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                ("Rank5ToRank4Fusion skipped: Reshape preserves merge pair: " + transpose->Name()).c_str());
     return nullptr;
   }
 
