@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          code_sha=ddd8fc64847af63f94f10332862c3a046169cfdb
+          code_sha=1e2e7697d7cb114123288abf39f5776d159847d8
           git fetch --no-tags --depth=1 origin "${code_sha}"
           test "$(git diff --name-only "${code_sha}" HEAD)" = .github/workflows/qualcomm-internal-coverage.yml
           evidence=build/qnnep-migration/abs/final
@@ -192,8 +192,8 @@ jobs:
           PY
           }
           legacy='QnnHTPBackendTests.UnaryOp_Abs:QnnHTPBackendTests.UnaryOp_Abs_U16'
-          accuracy='QnnAcc_Abs_AccuracyTest.MatchesCpuWithFullAssignment'
-          snapshot='QnnSnapshot_Abs_OpBuilderTest.EmitsConnectedQuantizedAbs'
+          accuracy='QnnAcc_Abs_AccuracyTest.Case'
+          snapshot='QnnSnapshot_Abs_OpBuilderTest.Case'
           parity="${accuracy}/Abs_U8:${accuracy}/Abs_U16:${snapshot}/Abs_U8:${snapshot}/Abs_U16"
           focused="${accuracy}/*:${snapshot}/*"
           regression='QnnSnapshot_CumSum_OpBuilderTest.Case/CumSum_U8_Int32_Axis0:QnnSnapshot_Clip_OpBuilder_QDQQuantTest.Case/Clip_U16_QuantizedMax'
