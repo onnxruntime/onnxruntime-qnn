@@ -321,7 +321,18 @@ Ort::Status LayerNormalizationOpBuilder::ProcessInputs(QnnModelWrapper& qnn_mode
   // Input[2] (bias, optional)
   const bool has_bias_input = input_count > BIAS_IDX && inputs[BIAS_IDX].Exists();
   if (has_bias_input) {
-    RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, inputs[BIAS_IDX], logger, input_names));
+    // A float bias next to a quantized X and scale is quantized to int32 as x_scale * scale_scale, like Conv/Gemm.
+    bool was_handled = false;
+    if (!inputs[BIAS_IDX].quant_param.has_value()) {
+      RETURN_IF_ERROR(utils::ProcessBiasForQuantizedOp(
+          qnn_model_wrapper, logger, node_unit, inputs[BIAS_IDX],
+          qnn_model_wrapper.GetQnnTensorWrapper(input_names[X_IDX]).GetQnnQuantParams(),
+          qnn_model_wrapper.GetQnnTensorWrapper(input_names[SCALE_IDX]).GetQnnQuantParams(),
+          input_names, was_handled));
+    }
+    if (!was_handled) {
+      RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, inputs[BIAS_IDX], logger, input_names));
+    }
   }
 
   return Ort::Status();

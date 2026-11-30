@@ -1548,6 +1548,45 @@ TEST(QnnUnit_UtilsTest, TwoDimensionTranspose_Vector_ShapeSizeMismatchFails) {
 }
 
 // =============================================================================
+// QuantizeFloatBiasTensor — one bias scale for a per-tensor weight, one per channel otherwise
+// =============================================================================
+
+TEST(QnnUnit_UtilsTest, QuantizeFloatBiasTensorPerTensorWeightSingleScale) {
+  const std::vector<float> bias = {0.5f, -0.25f, 1.0f};
+  const std::vector<float> weights_scales = {0.5f};
+  std::vector<uint8_t> quantized;
+  std::vector<float> scales;
+  std::vector<int32_t> offsets;
+  ASSERT_TRUE(qnn::utils::QuantizeFloatBiasTensor(bias, weights_scales, /*activation_scale=*/0.25f,
+                                                  quantized, scales, offsets)
+                  .IsOK());
+
+  EXPECT_EQ(scales, std::vector<float>({0.125f}));
+  EXPECT_EQ(offsets, std::vector<int32_t>({0}));
+  std::vector<int32_t> values(bias.size());
+  ASSERT_EQ(quantized.size(), values.size() * sizeof(int32_t));
+  std::memcpy(values.data(), quantized.data(), quantized.size());
+  EXPECT_EQ(values, std::vector<int32_t>({4, -2, 8}));
+}
+
+TEST(QnnUnit_UtilsTest, QuantizeFloatBiasTensorPerChannelWeightScalePerChannel) {
+  const std::vector<float> bias = {0.5f, -0.25f};
+  const std::vector<float> weights_scales = {0.5f, 0.25f};
+  std::vector<uint8_t> quantized;
+  std::vector<float> scales;
+  std::vector<int32_t> offsets;
+  ASSERT_TRUE(qnn::utils::QuantizeFloatBiasTensor(bias, weights_scales, /*activation_scale=*/0.25f,
+                                                  quantized, scales, offsets)
+                  .IsOK());
+
+  EXPECT_EQ(scales, std::vector<float>({0.125f, 0.0625f}));
+  EXPECT_EQ(offsets, std::vector<int32_t>({0, 0}));
+  std::vector<int32_t> values(bias.size());
+  std::memcpy(values.data(), quantized.data(), quantized.size());
+  EXPECT_EQ(values, std::vector<int32_t>({4, -4}));
+}
+
+// =============================================================================
 // RequantizeBiasTensor — per-tensor and per-channel round-trip
 // =============================================================================
 
