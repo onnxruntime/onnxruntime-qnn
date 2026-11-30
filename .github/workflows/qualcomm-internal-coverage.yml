@@ -181,14 +181,20 @@ jobs:
           git ls-files onnxruntime/core/providers/qnn onnxruntime/test/providers/qnn | xargs -d '\n' sha256sum > "${evidence}/source-sha256.txt"
           (cd "$(dirname "${binary}")" && ./onnxruntime_provider_test --gtest_list_tests) > "${evidence}/registration.log" 2>&1
           verify_result() {
-            python3 - "$1" "$2" <<'PY'
+            python3 - "$1" "$2" "${3:-pass}" <<'PY'
           import json, sys
           data = json.load(open(sys.argv[1]))
           cases = [case for suite in data['testsuites'] for case in suite['testsuite']]
           assert len(cases) == int(sys.argv[2]), (len(cases), sys.argv[2])
-          assert all(case.get('status') == 'RUN' and case.get('result') == 'COMPLETED'
-                     and not case.get('failures') and not case.get('skipped') for case in cases), cases
-          print(f'{sys.argv[1]}: {len(cases)} PASS, 0 SKIP, 0 failure')
+          if sys.argv[3] == 'golden-update':
+              assert all(case.get('status') == 'RUN' and case.get('result') == 'SKIPPED'
+                         and not case.get('failures') and 'golden updated:' in str(case.get('skipped'))
+                         for case in cases), cases
+              print(f'{sys.argv[1]}: {len(cases)} expected golden-update SKIP, 0 failure; comparison still required')
+          else:
+              assert all(case.get('status') == 'RUN' and case.get('result') == 'COMPLETED'
+                         and not case.get('failures') and not case.get('skipped') for case in cases), cases
+              print(f'{sys.argv[1]}: {len(cases)} PASS, 0 SKIP, 0 failure')
           PY
           }
           legacy='QnnHTPBackendTests.UnaryOp_Abs:QnnHTPBackendTests.UnaryOp_Abs_U16'
@@ -203,7 +209,8 @@ jobs:
           export QNN_UT_SNAPSHOT_GOLDEN_DIR="${golden}"
           (cd "$(dirname "${binary}")" && QNN_UT_SNAPSHOT_GOLDEN_UPDATE=1 "${binary}" \
             --gtest_filter="${snapshot}/*:${regression}" --gtest_output="json:${evidence}/golden-update.json")
-          verify_result "${evidence}/golden-update.json" 5
+          verify_result "${evidence}/golden-update.json" 5 golden-update
+          test "$(find "${golden}" -name '*.json' | wc -l)" -eq 5
           (cd "$(dirname "${binary}")" && "${binary}" \
             --gtest_filter="${regression}" --gtest_output="json:${evidence}/regression.json")
           verify_result "${evidence}/regression.json" 2
