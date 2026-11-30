@@ -484,10 +484,7 @@ jobs:
             "${GITHUB_WORKSPACE}/build/onnxruntime-testdata.tar.bz2"
 
   test-windows-arm64-qdc:
-    # A WoS QDC test takes around 2 hours, tying up Linux CI resources.
-    # Disable WoS QDC testing for now until we find a solution or a better way to test it.
-    # TODO: Restore the job condition once that solution or testing approach is available.
-    if: ${{ false }}
+    if: ${{ inputs.target_os == 'windows' && inputs.target_arch == 'arm64' && inputs.run_tests && inputs.upload_test_archive && !inputs.build_test_same_runner && github.event.pull_request.head.repo.fork != true }}
     needs: [build]
     uses: ./.github/workflows/qualcomm-internal-qdc-test.yml
     secrets: inherit
@@ -501,20 +498,21 @@ jobs:
       testdata_archive_artifact_name: ${{ inputs.testdata_archive_artifact_name }}
 
   windows-arm64-validation:
-    # Preserve the existing Windows ARM64 test check name for self-hosted validation.
+    # Preserve the existing Windows ARM64 test check name, covering both devices.
     name: "test-windows-arm64-py${{ inputs.target_py_vsn != 'None' && inputs.target_py_vsn || 'none'}}"
     if: ${{ always() && inputs.target_os == 'windows' && inputs.target_arch == 'arm64' && inputs.run_tests && !inputs.build_test_same_runner && inputs.upload_test_archive && github.event.pull_request.head.repo.fork != true }}
-    needs: [build, test]
+    needs: [build, test, test-windows-arm64-qdc]
     runs-on: ["self-hosted", "X64", "Linux", "Build"]
     timeout-minutes: 5
     steps:
-      - name: Require build and self-hosted Windows ARM64 tests
+      - name: Require self-hosted and QDC Windows ARM64 tests
         env:
           BUILD_RESULT: ${{ needs.build.result }}
           SELF_HOSTED_RESULT: ${{ needs.test.result }}
+          QDC_RESULT: ${{ needs.test-windows-arm64-qdc.result }}
         run: |
-          if [ "$BUILD_RESULT" != "success" ] || [ "$SELF_HOSTED_RESULT" != "success" ]; then
-            echo "::error::Windows ARM64 validation failed: build=$BUILD_RESULT self-hosted=$SELF_HOSTED_RESULT"
+          if [ "$BUILD_RESULT" != "success" ] || [ "$SELF_HOSTED_RESULT" != "success" ] || [ "$QDC_RESULT" != "success" ]; then
+            echo "::error::Windows ARM64 validation failed: build=$BUILD_RESULT self-hosted=$SELF_HOSTED_RESULT QDC=$QDC_RESULT"
             exit 1
           fi
 
