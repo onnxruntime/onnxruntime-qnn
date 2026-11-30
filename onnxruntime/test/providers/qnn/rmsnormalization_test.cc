@@ -190,10 +190,9 @@ TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AU16_WU8) {
 }
 
 // A nonnegative INT16 gamma quantizes to a nonzero QNN offset, which HTP rejects. A static one is
-// re-encoded as UINT16 and still runs on QNN. verify_outputs=true checks the re-encode preserves
-// accuracy against CPU EP, not just that the model compiles and runs. The looser bound isn't about
-// this re-encode (it's exact, just an offset shift) -- RMSNorm's own quantized computation carries
-// ~1.5e-4 of noise against the CPU EP reference on some backends, independent of gamma handling.
+// re-encoded as UINT16 and still runs on QNN. The looser bound isn't about this re-encode (it's
+// exact, just an offset shift) -- RMSNorm's own quantized computation carries ~1.5e-4 of noise
+// against the CPU EP reference on some backends, independent of gamma handling.
 TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AU16_WS16Shifted) {
   RunRMSNormQDQTest<uint16_t, int16_t>(TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
                                        TestInputDef<float>({3}, true, GetFloatDataInRange(0.0f, 1.0f, 3)),
@@ -211,13 +210,8 @@ TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AU16_WS16Shifted) {
 // ExpectedEPNodeAssignment::Some alone would also pass for a fully-QNN graph, so this dumps the
 // compiled graph and asserts RmsNorm never lands on QNN. RMSNorm falls back to CPU along with every
 // other node except the two leading Quantize ops (input, dynamic gamma), which end up as their own
-// standalone QNN partition. Correct fallback placement alone doesn't prove correct results -- the
-// mixed CPU/QNN execution could still produce wrong numbers -- so this also checks output accuracy
-// against the CPU EP reference.
+// standalone QNN partition. 
 TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_DynamicScale_AU16_WS16Shifted) {
-  // RunRMSNormQDQTest's GTEST_SKIP() for HTP arch <= V68 only returns out of that helper, not out of
-  // this test body -- without this guard, the AssertOpInQnnGraph calls below still run on such
-  // runners and fail because no QNN graph was ever dumped (the run itself was skipped).
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const std::filesystem::path json_qnn_graph_dir = "RMSNorm1D_LastAxis_DynamicScale_AU16_WS16Shifted";
   std::filesystem::remove_all(json_qnn_graph_dir);
@@ -244,9 +238,7 @@ TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_DynamicScale_AU16_WS16Shifted) {
 // and still runs on QNN, at the cost of up to one quant step of gamma precision. The float range here
 // starts at 0.0f, so the computed zero_point lands at the INT16 minimum (-32768), which is also where
 // the doubled-scale re-encode saturates by exactly one quant level (see rmsnormalization_op_builder.cc).
-// verify_outputs=true checks that the one-quant-step saturation this comment describes still stays
-// within tolerance of CPU EP, rather than only checking the model compiles and runs on QNN. The
-// symmetric re-encode is lossy by design, so this uses a looser bound than the default 1e-5.
+// The symmetric re-encode is lossy by design, so this uses a looser bound than the default 1e-5.
 TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AS16_WS16Shifted) {
   RunRMSNormQDQTest<int16_t, int16_t>(TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
                                       TestInputDef<float>({3}, true, GetFloatDataInRange(0.0f, 1.0f, 3)),
@@ -264,11 +256,7 @@ TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AS16_WS16Shifted) {
 // Same graph-level assertion as the AU16 case: ExpectedEPNodeAssignment::Some alone would also pass
 // for a fully-QNN graph. RMSNorm falls back to CPU along with every other node except the two
 // leading Quantize ops (input, dynamic gamma), which end up as their own standalone QNN partition.
-// Also checks output accuracy against the CPU EP reference, same reasoning as the AU16 case above.
 TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_DynamicScale_AS16_WS16Shifted) {
-  // Same reason as the AU16 case above: the post-run AssertOpInQnnGraph calls need their own skip,
-  // since RunRMSNormQDQTest's internal GTEST_SKIP() for HTP arch <= V68 doesn't propagate out of
-  // this test body on its own.
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const std::filesystem::path json_qnn_graph_dir = "RMSNorm1D_LastAxis_DynamicScale_AS16_WS16Shifted";
   std::filesystem::remove_all(json_qnn_graph_dir);
@@ -326,9 +314,6 @@ TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AS16_PositiveOffset) {
 // Asserts the re-encoded tensor's actual scale/offset rather than only checking output tolerance,
 // since a wrong-but-close re-encode could still pass ElementwiseAbsoluteVerifier by coincidence.
 TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AS16_SmallPositiveOffset) {
-  // RunRMSNormQDQTest's GTEST_SKIP() for HTP arch <= V68 only returns out of that helper, not out of
-  // this test body -- without this guard, the AssertTensorQuantParamsInQnnGraph call below still runs
-  // on such runners and fails because no QNN graph was ever dumped (the run itself was skipped).
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const std::filesystem::path json_qnn_graph_dir = "RMSNorm1D_LastAxis_StaticScale_AS16_SmallPositiveOffset";
   std::filesystem::remove_all(json_qnn_graph_dir);
@@ -373,9 +358,6 @@ TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AS16_MixedSignGamma) {
 // happens to land within tolerance", so this also asserts the tensor QNN actually receives keeps
 // its original scale/offset -- i.e. the re-encode truly did not fire.
 TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AS16_OffsetZero) {
-  // Same reason as SmallPositiveOffset above: the post-run AssertTensorQuantParamsInQnnGraph call
-  // needs its own skip, since RunRMSNormQDQTest's internal GTEST_SKIP() for HTP arch <= V68 doesn't
-  // propagate out of this test body on its own.
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const std::filesystem::path json_qnn_graph_dir = "RMSNorm1D_LastAxis_StaticScale_AS16_OffsetZero";
   std::filesystem::remove_all(json_qnn_graph_dir);
