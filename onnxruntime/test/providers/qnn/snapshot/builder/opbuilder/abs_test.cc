@@ -114,7 +114,7 @@ void RunAbsSnapshot(const AbsSpec& spec) {
 
 class QnnSnapshot_Abs_OpBuilderTest : public ::testing::TestWithParam<AbsSpec> {};
 
-TEST_P(QnnSnapshot_Abs_OpBuilderTest, EmitsConnectedQuantizedAbs) {
+TEST_P(QnnSnapshot_Abs_OpBuilderTest, Case) {
   if (GetParam().data_type == AbsDataType::UInt16) {
     RunAbsSnapshot<uint16_t>(GetParam());
   } else {
