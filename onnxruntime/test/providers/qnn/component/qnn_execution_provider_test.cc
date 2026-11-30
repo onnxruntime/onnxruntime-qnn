@@ -22,7 +22,8 @@
 //
 // All tests run without loading any real QNN backend shared library and without
 // constructing a real ORT session. QnnBackendManager::Create stores config only —
-// the backend .so is loaded lazily in SetupBackend, which is never called here.
+// the backend .so is loaded lazily in SetupBackend. Source-path validation tests
+// use an unavailable backend to distinguish validation errors from backend setup.
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
@@ -42,7 +43,12 @@
 #include "core/providers/qnn/qnn_provider_factory.h"
 #include "core/providers/qnn/shared_context.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+
+#if defined(_WIN32) && ORT_API_HAS_EPCONTEXT_ENCRYPTION
+#include "core/providers/qnn/builder/ep_context_io_dispatch.h"
+#include "core/providers/qnn/builder/qnn_context_decrypt_source.h"
 #include "test/providers/qnn/infra/qnn_fake_ort_graph.h"
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -1607,98 +1613,115 @@ TEST_F(QnnUnit_ExecutionProviderTest,
   ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "Skip compatibility validation due to deserialization failure:");
 }
 
-TEST_F(QnnUnit_ExecutionProviderTest, Ctor_DecryptSourceMappingInvalid_LogsVerboseAndDefaultsOff) {
-  for (const char* value : {"invalid", "2", "true"}) {
-    SCOPED_TRACE(value);
-    EpStubContext ctx;
-    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
-    ctx.session_config[EPKey("context_binary_decrypt_source_mapping")] = value;
-    auto factory = MakeFactory(ctx);
-    ASSERT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
-    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
-                 "Invalid value for " + EPKey("context_binary_decrypt_source_mapping"));
-    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
-                 "User specified " + EPKey("context_binary_decrypt_source_mapping") + ": 0");
-  }
-}
+#if defined(_WIN32) && ORT_API_HAS_EPCONTEXT_ENCRYPTION
 
-#if defined(QNN_FILE_MAPPED_WEIGHTS_AVAILABLE) && ORT_API_HAS_EPCONTEXT_ENCRYPTION
+static void CheckSourceSharingPathValidation(const char* mode) {
+#ifndef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+  ORT_UNUSED_PARAMETER(mode);
+  GTEST_SKIP() << "Source sharing validation requires file-mapping support.";
+#else
+  std::array<size_t, 2> reader_calls{};
+  QnnEpDecryptSourceBinding* binding = nullptr;
+  OrtReadNamedBufferFunc bridge = nullptr;
+  ASSERT_EQ(QnnEpCreateDecryptSourceBinding(
+                [](void* state, const char*, OrtAllocator*, void**, size_t*) -> OrtStatus* {
+                  ++(*static_cast<std::array<size_t, 2>*>(state))[0];
+                  return Ort::GetApi().CreateStatus(ORT_FAIL, "Unexpected legacy read.");
+                },
+                [](void* state, const char*, const void*, size_t, OrtAllocator*, void**, size_t*) -> OrtStatus* {
+                  ++(*static_cast<std::array<size_t, 2>*>(state))[1];
+                  return Ort::GetApi().CreateStatus(ORT_FAIL, "Unexpected source read.");
+                },
+                &reader_calls, &binding, &bridge),
+            nullptr);
+  const std::unique_ptr<QnnEpDecryptSourceBinding, decltype(&QnnEpReleaseDecryptSourceBinding)> binding_owner(
+      binding, QnnEpReleaseDecryptSourceBinding);
+  Ort::SessionOptions options;
+  auto setter = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(&Ort::GetApi());
+  ASSERT_NE(setter, nullptr);
+  Ort::ThrowOnError(setter(options, bridge, binding));
 
-TEST_F(QnnUnit_ExecutionProviderTest, GetCapability_SourceMappingMissingBinding_RejectsBeforeBackendSetup) {
-  for (const char* mode : {"0", "1", "2"}) {
-    SCOPED_TRACE(mode);
-    ResetSharedBackendManagerForTest();
-    EpStubContext ctx;
-    ctx.session_config[EPKey("backend_path")] = "/nonexistent/libQnnFake.so";
-    ctx.session_config[EPKey("context_binary_decrypt_source_mapping")] = "1";
-    ctx.session_config[EPKey("htp_share_resource_optimization")] = mode;
-    InstallFakeGraphApiStubs(ctx.stub_ort_api);
-    auto factory = MakeFactory(ctx);
-    auto ep = MakeEp(*factory, ctx);
-    FakeOpAttr source = FakeOpAttr::MakeString(qnn::SOURCE, "QNN");
-    FakeNode node{"context", "EPContext", "com.microsoft", 1, {}, {}};
-    node.attrs[qnn::SOURCE] = &source;
-    FakeGraph graph{{node}, {}, {}, {}};
-    UseGlobalEpStubs use(ctx);
-    auto* ep_ptr = static_cast<OrtEp*>(ep.get());
-    Ort::Status status(ep_ptr->GetCapability(ep_ptr, graph.AsGraph(), nullptr));
-    EXPECT_EQ(status.GetErrorCode(), ORT_INVALID_ARGUMENT);
-    EXPECT_EQ(status.GetErrorMessage(),
-              "Decrypt source mapping requires the private source-aware read callback.");
-  }
-}
-
-TEST_F(QnnUnit_ExecutionProviderTest, GetCapability_SourceMappingRegularModel_WarnsAndContinuesToBackend) {
   EpStubContext ctx;
-  ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
   ctx.session_config[EPKey("backend_path")] = "/nonexistent/libQnnFake.so";
-  ctx.session_config[EPKey("context_binary_decrypt_source_mapping")] = "1";
+  ctx.session_config[EPKey("htp_share_resource_optimization")] = mode;
+  ctx.session_config["ep.context_embed_mode"] = "0";
   InstallFakeGraphApiStubs(ctx.stub_ort_api);
+  ctx.stub_ort_api.GetExperimentalFunction = Ort::GetApi().GetExperimentalFunction;
+  ctx.stub_ort_api.Graph_GetModelPath = [](const OrtGraph*, const ORTCHAR_T** path) noexcept -> OrtStatus* {
+    *path = ORT_TSTR("model.onnx");
+    return nullptr;
+  };
   auto factory = MakeFactory(ctx);
-  auto ep = MakeEp(*factory, ctx);
-  FakeNode node{"identity", "Identity", "", 13, {}, {}};
-  FakeGraph graph{{node}, {}, {}, {}};
+  factory->runtime_capabilities = OrtApiRuntimeCapabilities{ORT_API_VERSION};
   UseGlobalEpStubs use(ctx);
+  qnn::EpContextIoDispatch dispatch(*options, factory->runtime_capabilities);
+  ASSERT_TRUE(dispatch.HasSourceReadCallback());
+  auto ep = std::make_unique<QnnEp>(*factory, "QNNExecutionProvider", *options,
+                                    reinterpret_cast<OrtLogger*>(kFakeToken));
   auto* ep_ptr = static_cast<OrtEp*>(ep.get());
-  Ort::Status status(ep_ptr->GetCapability(ep_ptr, graph.AsGraph(), nullptr));
-  EXPECT_EQ(status.GetErrorCode(), ORT_EP_FAIL);
-  EXPECT_NE(status.GetErrorMessage().find("QNN SetupBackend failed"), std::string::npos);
-  ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "continuing regular model loading.");
-}
 
-TEST_F(QnnUnit_ExecutionProviderTest, GetCapability_SourceMappingDlc_WarnsAndKeepsGenieBehavior) {
-  std::array<OrtErrorCode, 2> codes{};
-  std::array<std::string, 2> messages;
-  for (size_t index = 0; index < 2; ++index) {
-    EpStubContext ctx;
-    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
-    ctx.session_config[EPKey("context_binary_decrypt_source_mapping")] = index ? "1" : "0";
-    InstallFakeGraphApiStubs(ctx.stub_ort_api);
-    ctx.stub_ep_api.EpGraphSupportInfo_AddNodesToFuse =
-        [](OrtEpGraphSupportInfo*, const OrtNode* const*, size_t,
-           const OrtNodeFusionOptions*) noexcept -> OrtStatus* { return nullptr; };
-    auto factory = MakeFactory(ctx);
-    auto ep = MakeEp(*factory, ctx);
-    FakeOpAttr source = FakeOpAttr::MakeString(qnn::SOURCE, "QNN");
-    FakeOpAttr type = FakeOpAttr::MakeString(qnn::EP_CONTEXT_TYPE, qnn::EP_CONTEXT_TYPE_DLC);
-    FakeNode node{"dlc", "EPContext", "com.microsoft", 1, {}, {}};
-    node.attrs[qnn::SOURCE] = &source;
-    node.attrs[qnn::EP_CONTEXT_TYPE] = &type;
+  FakeOpAttr source = FakeOpAttr::MakeString(qnn::SOURCE, "QNN");
+  FakeOpAttr main = FakeOpAttr::MakeInt64(qnn::MAIN_CONTEXT, 1);
+  FakeOpAttr embed = FakeOpAttr::MakeInt64(qnn::EMBED_MODE, 0);
+  FakeOpAttr binary = FakeOpAttr::MakeString(qnn::EP_CACHE_CONTEXT, "");
+  FakeOpAttr valid_binary = FakeOpAttr::MakeString(qnn::EP_CACHE_CONTEXT, "valid.bin");
+  FakeNode node{"context", "EPContext", "com.microsoft", 1, {}, {}};
+  node.attrs[qnn::SOURCE] = &source;
+  node.attrs[qnn::MAIN_CONTEXT] = &main;
+  node.attrs[qnn::EMBED_MODE] = &embed;
+  node.attrs[qnn::EP_CACHE_CONTEXT] = &binary;
+  FakeNode valid_node = node;
+  valid_node.name = "valid_context";
+  valid_node.attrs[qnn::EP_CACHE_CONTEXT] = &valid_binary;
+
+  struct InvalidPath {
+    const char* path;
+    OrtErrorCode code;
+    const char* reason;
+  };
+  const InvalidPath invalid_paths[] = {
+      {"", ORT_EP_FAIL, "should not be empty"},
+      {"../outside.bin", ORT_INVALID_GRAPH, "not allowed to point outside the directory"},
+      {"nested/../../outside.bin", ORT_INVALID_GRAPH, "not allowed to point outside the directory"},
+      {"..\\outside.bin", ORT_INVALID_GRAPH, "not allowed to point outside the directory"},
+      {"C:/outside.bin", ORT_EP_FAIL, "it is an absolute path"},
+      {"\\\\server\\share\\outside.bin", ORT_EP_FAIL, "it is an absolute path"},
+  };
+  for (bool list : {false, true}) {
+    SCOPED_TRACE(list ? "mixed list" : "single binary");
     FakeGraph graph{{node}, {}, {}, {}};
-    UseGlobalEpStubs use(ctx);
-    auto* ep_ptr = static_cast<OrtEp*>(ep.get());
-    Ort::Status status(ep_ptr->GetCapability(ep_ptr, graph.AsGraph(), nullptr));
-    codes[index] = status.GetErrorCode();
-    messages[index] = status.GetErrorMessage();
-    if (index) {
-      ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "continuing Genie/DLC model loading.");
+    if (list) graph.nodes.push_back(valid_node);
+    for (const auto& invalid : invalid_paths) {
+      SCOPED_TRACE(invalid.path);
+      binary.string_value = invalid.path;
+      Ort::Status status(ep_ptr->GetCapability(ep_ptr, graph.AsGraph(), nullptr));
+      EXPECT_EQ(status.GetErrorCode(), invalid.code);
+      EXPECT_NE(status.GetErrorMessage().find(invalid.reason), std::string::npos);
+      EXPECT_EQ(reader_calls[0], 0u);
+      EXPECT_EQ(reader_calls[1], 0u);
+    }
+    // Valid paths must pass validation and reach backend setup, which is deliberately unavailable.
+    for (const auto* valid : {"valid.bin", "nested/../valid.bin", u8"nested/\u4f86\u6e90_\u00e9.bin"}) {
+      SCOPED_TRACE(valid);
+      binary.string_value = valid;
+      Ort::Status status(ep_ptr->GetCapability(ep_ptr, graph.AsGraph(), nullptr));
+      EXPECT_EQ(status.GetErrorCode(), ORT_EP_FAIL);
+      EXPECT_NE(status.GetErrorMessage().find("QNN SetupBackend failed"), std::string::npos);
     }
   }
-  EXPECT_EQ(codes[1], codes[0]);
-  EXPECT_EQ(messages[1], messages[0]);
+  ResetSharedBackendManagerForTest();
+#endif
 }
 
-#endif  // QNN_FILE_MAPPED_WEIGHTS_AVAILABLE && ORT_API_HAS_EPCONTEXT_ENCRYPTION
+TEST_F(QnnUnit_ExecutionProviderTest, GetCapability_SourceSharingMode1ValidatesPathsBeforeBackendSetup) {
+  CheckSourceSharingPathValidation("1");
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, GetCapability_SourceSharingMode2ValidatesPathsBeforeBackendSetup) {
+  CheckSourceSharingPathValidation("2");
+}
+
+#endif  // _WIN32 && ORT_API_HAS_EPCONTEXT_ENCRYPTION
 
 // ===========================================================================
 // Group 11: SetDynamicOptionsImpl

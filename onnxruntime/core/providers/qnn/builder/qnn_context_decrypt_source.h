@@ -11,9 +11,10 @@
 #define QNN_EP_DECRYPT_SOURCE_EXPORT
 #endif
 
-// Private Windows binding. Not an ORT public API; requires explicit application opt-in.
-// Register the provider before calling these helpers. Retain the provider module,
-// binding and application state until all referencing options and sessions are released.
+// Private Windows binding, not an ORT public API. The app supplies both decoders.
+// Register the provider before calling these helpers. ORT does not own callback state.
+// A binding may be shared by sessions; retain it, the app state and the provider module
+// until all referencing options and sessions are released. Release it before unloading the provider.
 struct QnnEpDecryptSourceBinding;
 
 using QnnEpDecryptFromSourceFunc =
@@ -23,17 +24,16 @@ using QnnEpDecryptFromSourceFunc =
                               size_t* plaintext_bytes);
 
 // Register the returned bridge and binding with the existing ORT named-buffer read callback.
-// The source is the encrypted external context file mapped read-only by the provider.
-// A source callback borrows those bytes; a legacy read callback receives only the name.
-// Both callbacks return independent plaintext allocated with the ORT allocator,
-// which EpContextBuffer owns after a successful dispatch Read().
-// The returned bridge delegates to legacy_read with the original app_state when
-// the source policy is OFF. ON requires this exact bridge and maps the validated
-// external path before invoking decrypt_from_source. Ciphertext and plaintext
-// sizes may differ. The decrypt function must finish all source reads before
-// returning, including its workers. Source is borrowed read-only memory. Successful
-// output must be an independent allocation from allocator, never source or a subrange.
-// The application cleans up its own failed output.
+// That API supplies only a name; this binding also lets the EP pass mapped source bytes.
+// With mapping support and a validated external path, the EP automatically maps the
+// encrypted file read-only and calls decrypt_from_source. Otherwise it calls legacy_read.
+// Any source mapping, decoder or output-validation failure releases the source view
+// before one legacy_read call with the original name and app_state.
+// Successful output is an independent allocation from allocator, never source or a subrange;
+// EpContextBuffer owns it after Read(). Ciphertext and plaintext sizes may differ.
+// The decoder must finish all source reads, including workers, before returning or throwing.
+// The app cleans up its output on error or exception; the EP must not free a stale pointer.
+// On success with invalid output (null or zero size), the EP frees any returned allocation.
 extern "C" QNN_EP_DECRYPT_SOURCE_EXPORT OrtStatus* ORT_API_CALL QnnEpCreateDecryptSourceBinding(
     OrtReadNamedBufferFunc legacy_read, QnnEpDecryptFromSourceFunc decrypt_from_source,
     void* app_state, QnnEpDecryptSourceBinding** binding,

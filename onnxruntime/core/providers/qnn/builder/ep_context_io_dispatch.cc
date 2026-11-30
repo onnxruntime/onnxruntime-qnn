@@ -30,6 +30,9 @@ OrtStatus* SourceBindingError(const char* message, OrtErrorCode code = ORT_FAIL)
 OrtStatus* ORT_API_CALL ReadDecryptSourceBridge(void* state, const char* name,
                                                 OrtAllocator* allocator, void** output,
                                                 size_t* output_bytes) {
+  if (!state) {
+    return SourceBindingError("Decrypt source binding is null.", ORT_INVALID_ARGUMENT);
+  }
   try {
     const auto& binding = *static_cast<const QnnEpDecryptSourceBinding*>(state);
     return binding.legacy_read(binding.app_state, name, allocator, output, output_bytes);
@@ -134,9 +137,8 @@ EpContextIoDispatch::EpContextIoDispatch() noexcept : config_{nullptr} {}
 
 EpContextIoDispatch::EpContextIoDispatch(const OrtSessionOptions& session_options,
                                          const OrtApiRuntimeCapabilities& runtime_capabilities,
-                                         bool map_decrypt_source,
                                          const Ort::Logger* logger) noexcept
-    : config_{nullptr}, map_decrypt_source_(map_decrypt_source) {
+    : config_{nullptr}, logger_(logger) {
   // The named capability is negotiated with the actual runtime, not inferred from the
   // compile-time ORT_API_VERSION. Skip APIs absent from an older runtime's OrtApi struct.
   if (!runtime_capabilities.SupportsEpContextEncryption()) {
@@ -187,7 +189,7 @@ bool EpContextIoDispatch::HasWriteCallback() const noexcept {
 }
 
 bool EpContextIoDispatch::HasSourceReadCallback() const noexcept {
-#if defined(_WIN32) && QNN_ARCH_ARM64
+#if defined(QNN_FILE_MAPPED_WEIGHTS_AVAILABLE)
   return read_fn_ == ReadDecryptSourceBridge && read_state_ != nullptr;
 #else
   return false;
@@ -197,6 +199,11 @@ bool EpContextIoDispatch::HasSourceReadCallback() const noexcept {
 Ort::Status EpContextIoDispatch::Read(const std::string& file_name, EpContextBuffer& out,
                                       [[maybe_unused]] const std::string& validated_external_path) const {
   RETURN_IF_NOT(HasReadCallback(), "EPContext read callback is unavailable.");
+#if defined(_WIN32)
+  if (read_fn_ == ReadDecryptSourceBridge && read_state_ == nullptr) {
+    return Ort::Status("Decrypt source binding is null.", ORT_INVALID_ARGUMENT);
+  }
+#endif
 
   const auto& ort_api = Ort::GetApi();
   OrtAllocator* allocator = nullptr;
@@ -204,32 +211,51 @@ Ort::Status EpContextIoDispatch::Read(const std::string& file_name, EpContextBuf
 
   void* data = nullptr;
   size_t data_size = 0;
-  OrtStatus* s = nullptr;
 #if defined(QNN_FILE_MAPPED_WEIGHTS_AVAILABLE)
-  SourceView source;
-#endif
-  if (map_decrypt_source_) {
-    RETURN_IF_NOT(HasSourceReadCallback(), "Source mapping requires the private source-aware decrypt binding.");
-#if defined(QNN_FILE_MAPPED_WEIGHTS_AVAILABLE)
-    const auto& binding = *static_cast<const QnnEpDecryptSourceBinding*>(read_state_);
+  if (HasSourceReadCallback() && !validated_external_path.empty()) {
+    SourceView source;
     size_t source_bytes = 0;
-    RETURN_IF_ERROR(MapSource(validated_external_path, source, source_bytes));
+    Ort::Status source_status;
     try {
-      s = binding.decrypt_from_source(binding.app_state, file_name.c_str(), source.get(), source_bytes,
-                                      allocator, &data, &data_size);
+      source_status = MapSource(validated_external_path, source, source_bytes);
+      if (source_status.IsOK()) {
+        const auto& binding = *static_cast<const QnnEpDecryptSourceBinding*>(read_state_);
+        source_status = Ort::Status(binding.decrypt_from_source(
+            binding.app_state, file_name.c_str(), source.get(), source_bytes, allocator, &data, &data_size));
+      }
     } catch (const std::exception& e) {
-      return Ort::Status(e.what(), ORT_FAIL);
+      source_status = Ort::Status(e.what(), ORT_FAIL);
     } catch (...) {
-      return Ort::Status("Source decrypt callback threw an exception.", ORT_FAIL);
+      source_status = Ort::Status("Source decrypt callback threw an exception.", ORT_FAIL);
     }
-#else
-    return Ort::Status("Decrypt source mapping requires Windows ARM64/HTP mapping support.", ORT_NOT_IMPLEMENTED);
-#endif
-  } else {
-    s = read_fn_(read_state_, file_name.c_str(), allocator, &data, &data_size);
+
+    if (source_status.IsOK() && (data == nullptr || data_size == 0)) {
+      if (data != nullptr) {
+        allocator->Free(allocator, data);
+      }
+      source_status = Ort::Status(
+          ("Source decrypt callback returned invalid buffer for " + file_name).c_str(), ORT_FAIL);
+    }
+    if (source_status.IsOK()) {
+      source.reset();
+      out.Adopt(data, data_size, allocator);
+      return Ort::Status();
+    }
+
+    // On error or exception, the app has already cleaned up its failed output.
+    // It may leave a stale pointer, so reset without freeing it again.
+    data = nullptr;
+    data_size = 0;
+    source.reset();
+    ORT_CXX_LOG_PTR(logger_, ORT_LOGGING_LEVEL_WARNING,
+                    ("Decrypt source read failed for " + file_name + ": " + source_status.GetErrorMessage() +
+                     "; falling back to the legacy read callback once.")
+                        .c_str());
   }
-  if (s != nullptr) {
-    return Ort::Status(s);
+#endif
+
+  if (auto* status = read_fn_(read_state_, file_name.c_str(), allocator, &data, &data_size)) {
+    return Ort::Status(status);
   }
   if (data == nullptr || data_size == 0) {
     if (data != nullptr) {
@@ -266,7 +292,6 @@ EpContextIoDispatch::EpContextIoDispatch() noexcept {}
 
 EpContextIoDispatch::EpContextIoDispatch(const OrtSessionOptions& /*session_options*/,
                                          const OrtApiRuntimeCapabilities& /*runtime_capabilities*/,
-                                         bool /*map_decrypt_source*/,
                                          const Ort::Logger* /*logger*/) noexcept {}
 
 bool EpContextIoDispatch::HasReadCallback() const noexcept { return false; }

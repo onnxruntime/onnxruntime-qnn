@@ -4,12 +4,13 @@
 // run_app — "Run" stage of the compiled-model-encryption example.
 //
 // Loads a compiled EPContext model (from prepare_app) and registers a read
-// callback (ORT 1.28 EPContext API) that decrypts the cipher file and hands
-// the plaintext back to the QNN EP, which runs inference. ARM64 only.
+// callback (ORT 1.28 EPContext API) that returns plaintext for QNN inference.
+// When the provider offers source binding, it automatically maps the external
+// context file for the decoder, with one legacy ReadCb fallback. ARM64 only.
 //
-// This is an EXAMPLE: ReadCb below just XORs the bytes, to keep the callback
-// mechanism obvious. Replace ReadCb with your own decryption (matching
-// whatever WriteCb in prepare_app.cc used) to use this for real.
+// This is an EXAMPLE: both decoders just XOR the bytes. Replace them with your
+// own decryption matching WriteCb in prepare_app.cc. The source file must be at
+// the external path referenced by the wrapper; ReadCb uses the CLI cipher path.
 //
 // Usage:
 //   run_app <ctx_model.onnx> <cipher.bin> [xor_key_hex] [input.raw answer_run.raw]
@@ -37,20 +38,58 @@
 
 #if ORT_API_VERSION >= 28
 
+#if defined(_WIN32)
+#include <windows.h>
+#include "core/providers/qnn/builder/qnn_context_decrypt_source.h"
+#endif
+
 namespace {
+
+// Declare before options, sessions and binding so every exit unloads the provider last.
+struct ProviderRegistration {
+  explicit ProviderRegistration(Ort::Env& environment) : env(environment) {
+#if defined(_WIN32)
+    env.RegisterExecutionProviderLibrary(encapp::QnnEpName(), ORT_TSTR("onnxruntime_providers_qnn.dll"));
+#else
+    env.RegisterExecutionProviderLibrary(encapp::QnnEpName(), ORT_TSTR("libonnxruntime_providers_qnn.so"));
+#endif
+  }
+
+  ~ProviderRegistration() {
+    const auto& api = Ort::GetApi();
+    if (auto* status = api.UnregisterExecutionProviderLibrary(env, encapp::QnnEpName())) {
+      std::fprintf(stderr, "[error] unregister QNN EP: %s\n", api.GetErrorMessage(status));
+      api.ReleaseStatus(status);
+    }
+  }
+
+  Ort::Env& env;
+};
+
+#if defined(_WIN32)
+struct SourceBinding {
+  ~SourceBinding() {
+    if (binding) release(binding);
+  }
+
+  QnnEpDecryptSourceBinding* binding = nullptr;
+  decltype(&QnnEpReleaseDecryptSourceBinding) release = nullptr;
+};
+#endif
 
 struct ReadState {
   uint8_t key = encapp::kDefaultKey;
   std::string cipher_path;
   int call_count = 0;
+  int source_calls = 0;
   size_t bytes_returned = 0;
 };
 
 // OrtReadNamedBufferFunc: (state, file_name, allocator, out_buf, out_size).
 // Example cipher: read the ciphertext, XOR-decrypt into an allocator-owned
 // buffer, and return it. Replace this body with your own decryption.
-OrtStatus* ReadCb(void* state, const char* file_name, OrtAllocator* allocator,
-                  void** buffer, size_t* data_size) noexcept {
+OrtStatus* ORT_API_CALL ReadCb(void* state, const char* file_name, OrtAllocator* allocator,
+                               void** buffer, size_t* data_size) noexcept {
   auto* s = static_cast<ReadState*>(state);
   s->call_count++;
   const OrtApi& c_api = Ort::GetApi();
@@ -77,6 +116,30 @@ OrtStatus* ReadCb(void* state, const char* file_name, OrtAllocator* allocator,
                file_name ? file_name : "<null>", sz);
   return nullptr;
 }
+
+#if defined(_WIN32)
+// Borrow source bytes only during this call and return an independent ORT allocation.
+OrtStatus* ORT_API_CALL DecryptFromSource(void* state, const char* name, const void* source, size_t source_bytes,
+                                          OrtAllocator* allocator, void** buffer, size_t* data_size) noexcept {
+  auto& s = *static_cast<ReadState*>(state);
+  ++s.call_count;
+  ++s.source_calls;
+  *buffer = nullptr;
+  *data_size = 0;
+  if (!source || source_bytes == 0) {
+    return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "run_app: empty decrypt source");
+  }
+  auto* plaintext = static_cast<uint8_t*>(allocator->Alloc(allocator, source_bytes));
+  if (!plaintext) return Ort::GetApi().CreateStatus(ORT_FAIL, "run_app: allocator failed");
+  const auto* ciphertext = static_cast<const uint8_t*>(source);
+  for (size_t i = 0; i < source_bytes; ++i) plaintext[i] = ciphertext[i] ^ s.key;
+  *buffer = plaintext;
+  *data_size = source_bytes;
+  s.bytes_returned = source_bytes;
+  std::fprintf(stderr, "[run] source decoder fired for \"%s\": decrypted %zu bytes\n", name, source_bytes);
+  return nullptr;
+}
+#endif
 
 uint8_t ParseKey(const char* arg) {
   if (arg == nullptr) return encapp::kDefaultKey;
@@ -139,18 +202,22 @@ int main(int argc, char** argv) {
   try {
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "run_app");
 
-    // Everything touching the QNN EP plugin library (SessionOptions, Session,
-    // and every Ort::Value from it) must be destroyed before
-    // env.UnregisterExecutionProviderLibrary() unloads it below — hence this
-    // nested scope, which closes before that call.
+    ProviderRegistration provider(env);
+    // Reverse destruction order: sessions/values, options, binding, app state, provider.
     int rs_call_count = 0;
     size_t rs_bytes_returned = 0;
     size_t num_outputs_returned = 0;
     {
+      ReadState rs;
+      rs.key = key;
+      rs.cipher_path = cipher_path;
+#if defined(_WIN32)
+      SourceBinding source_binding;
+#endif
       Ort::SessionOptions session_options;
       std::unordered_map<std::string, std::string> ep_options;
       ep_options["backend_type"] = "htp";
-      const bool has_htp = encapp::RegisterAndAppendQnnEp(env, session_options, ep_options);
+      const bool has_htp = encapp::AppendQnnEp(env, session_options, ep_options);
 
       // Fail fast if there's no real HTP device — run_app only works on ARM64.
       if (!has_htp) {
@@ -158,13 +225,8 @@ int main(int argc, char** argv) {
                      "[error] no HTP (NPU) device available — run_app requires real QNN HTP "
                      "hardware and only runs on ARM64. This host reports a compile-only CPU "
                      "device (expected on x86_64); use prepare_app there instead.\n");
-        env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
         return 1;
       }
-
-      ReadState rs;
-      rs.key = key;
-      rs.cipher_path = cipher_path;
 
       auto* set_fn =
           Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(&c_api);
@@ -172,13 +234,34 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "[error] SetEpContextDataReadFunc_SinceV28 not available — "
                      "ORT runtime is older than 1.28.\n");
-        env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
         return 1;
       }
-      if (auto* st = set_fn(session_options, ReadCb, &rs)) {
+      OrtReadNamedBufferFunc read_fn = ReadCb;
+      void* read_state = &rs;
+#if defined(_WIN32)
+      // Borrow the module already registered above; keep registration alive through binding release.
+      const HMODULE module = GetModuleHandleW(L"onnxruntime_providers_qnn.dll");
+      if (module) {
+        const auto create = reinterpret_cast<decltype(&QnnEpCreateDecryptSourceBinding)>(
+            GetProcAddress(module, "QnnEpCreateDecryptSourceBinding"));
+        source_binding.release = reinterpret_cast<decltype(&QnnEpReleaseDecryptSourceBinding)>(
+            GetProcAddress(module, "QnnEpReleaseDecryptSourceBinding"));
+        if (create && source_binding.release) {
+          OrtReadNamedBufferFunc bridge = nullptr;
+          if (auto* status = create(ReadCb, DecryptFromSource, &rs, &source_binding.binding, &bridge)) {
+            std::fprintf(stderr, "[run] source binding unavailable: %s; using legacy read\n",
+                         c_api.GetErrorMessage(status));
+            c_api.ReleaseStatus(status);
+          } else {
+            read_fn = bridge;
+            read_state = source_binding.binding;
+          }
+        }
+      }
+#endif
+      if (auto* st = set_fn(session_options, read_fn, read_state)) {
         c_api.ReleaseStatus(st);
         std::fprintf(stderr, "[error] SetEpContextDataReadFunc returned non-OK\n");
-        env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
         return 1;
       }
 
@@ -193,9 +276,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "[error] read callback never fired — the model may not have an "
                      "external _qnn.bin, or file mapping bypassed the callback.\n");
-        env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
         return 1;
       }
+
+      std::fprintf(stderr, "[run] decrypt calls: source=%d legacy=%d\n",
+                   rs.source_calls, rs.call_count - rs.source_calls);
 
       // With input.raw/answer_run.raw: run on that input and dump the output
       // for a separate tool to compare. Without: run on zeroed inputs (only
@@ -203,11 +288,9 @@ int main(int argc, char** argv) {
       if (input_raw != nullptr) {
         std::vector<float> actual;
         if (!encapp::RunWithFloatInput(session, input_raw, actual)) {
-          env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
           return 1;
         }
         if (!encapp::WriteFloatRaw(answer_raw, actual)) {
-          env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
           return 1;
         }
 
@@ -283,11 +366,9 @@ int main(int argc, char** argv) {
                      "[run] NOTE: ran with zeroed inputs — no answer file written. Pass "
                      "input.raw + answer_run.raw to dump output for comparison.\n");
       }
-      // session, outputs, input_values, session_options are destroyed here,
-      // while the QNN EP library is still loaded.
+      // Sessions/values and options are destroyed before binding and app state here.
     }
 
-    env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
     return 0;
   } catch (const Ort::Exception& e) {
     std::fprintf(stderr, "[error] Ort exception: %s\n", e.what());

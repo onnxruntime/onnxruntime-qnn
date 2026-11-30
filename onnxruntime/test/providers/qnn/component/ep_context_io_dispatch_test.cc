@@ -32,7 +32,7 @@
 #include "test/providers/qnn/infra/qnn_fake_ort_graph.h"
 #include "test/providers/qnn/infra/qnn_test_logger.h"
 
-#if defined(QNN_FILE_MAPPED_WEIGHTS_AVAILABLE) && ORT_API_HAS_EPCONTEXT_ENCRYPTION
+#if defined(_WIN32) && ORT_API_HAS_EPCONTEXT_ENCRYPTION
 
 #include <windows.h>
 #include <stdexcept>
@@ -133,7 +133,7 @@ TEST(QnnUnit_EpContextIoDispatchTest, EpContextEncryptionSupported_AttemptsExper
   Ort::GetApi().ReleaseSessionOptions(session_options);
 }
 
-#if defined(QNN_FILE_MAPPED_WEIGHTS_AVAILABLE) && ORT_API_HAS_EPCONTEXT_ENCRYPTION
+#if defined(_WIN32) && ORT_API_HAS_EPCONTEXT_ENCRYPTION
 
 namespace {
 struct SourceState {
@@ -145,7 +145,10 @@ struct SourceState {
   bool empty_output = false;
   bool null_output = false;
   bool fail = false;
+  bool legacy_fail = false;
   bool throw_exception = false;
+  bool throw_unknown_exception = false;
+  std::filesystem::path exclusive_path;
   std::string name;
 
   static OrtStatus* ORT_API_CALL Legacy(void* state, const char* name, OrtAllocator* allocator,
@@ -153,6 +156,20 @@ struct SourceState {
     auto& self = *static_cast<SourceState*>(state);
     ++self.legacy_calls;
     self.name = name;
+    EXPECT_EQ(*data, nullptr);
+    EXPECT_EQ(*bytes, 0u);
+    if (self.source) {
+      MEMORY_BASIC_INFORMATION info{};
+      EXPECT_NE(VirtualQuery(self.source, &info, sizeof(info)), 0u);
+      EXPECT_EQ(info.State, static_cast<DWORD>(MEM_FREE));
+    }
+    if (!self.exclusive_path.empty()) {
+      HANDLE exclusive = CreateFileW(self.exclusive_path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+      EXPECT_NE(exclusive, INVALID_HANDLE_VALUE);
+      if (exclusive != INVALID_HANDLE_VALUE) EXPECT_TRUE(CloseHandle(exclusive));
+    }
+    if (self.legacy_fail) return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "Test legacy failure.");
     *data = allocator->Alloc(allocator, 4);
     *bytes = 4;
     if (!*data) return Ort::GetApi().CreateStatus(ORT_FAIL, "Test allocation failed.");
@@ -174,7 +191,6 @@ struct SourceState {
         source_bytes != 6 || std::memcmp(source, "XXdata", 6) != 0) {
       return Ort::GetApi().CreateStatus(ORT_FAIL, "Expected exact mapped source bytes.");
     }
-    if (self.throw_exception) throw std::runtime_error("Test decoder exception.");
     *bytes = source_bytes - 2;
     *data = self.null_output ? nullptr : allocator->Alloc(allocator, *bytes);
     if (self.null_output) return nullptr;
@@ -182,8 +198,10 @@ struct SourceState {
     std::memcpy(*data, static_cast<const char*>(source) + 2, *bytes);
     self.output = *data;
     if (self.empty_output) *bytes = 0;
-    if (self.fail) {
+    if (self.fail || self.throw_exception || self.throw_unknown_exception) {
       allocator->Free(allocator, *data);
+      if (self.throw_exception) throw std::runtime_error("Test decoder exception.");
+      if (self.throw_unknown_exception) throw 1;
       return Ort::GetApi().CreateStatus(ORT_FAIL, "Test decrypt failure after output cleanup.");
     }
     return nullptr;
@@ -227,10 +245,10 @@ class QnnDecryptSourceTest : public ::testing::Test {
   Ort::Logger logger_ = MakeNullLogger();
 };
 
-TEST_F(QnnDecryptSourceTest, OffDelegatesLegacyWithOriginalStateWithoutOpeningSource) {
+TEST_F(QnnDecryptSourceTest, MissingExternalPathDelegatesLegacyWithOriginalState) {
   qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
   qnn::EpContextBuffer out;
-  ASSERT_TRUE(dispatch.Read("logical-name", out, "nonexistent-source").IsOK());
+  ASSERT_TRUE(dispatch.Read("logical-name", out).IsOK());
   EXPECT_EQ(state_.legacy_calls, 1u);
   EXPECT_EQ(state_.source_calls, 0u);
   EXPECT_EQ(state_.name, "logical-name");
@@ -238,8 +256,23 @@ TEST_F(QnnDecryptSourceTest, OffDelegatesLegacyWithOriginalStateWithoutOpeningSo
   EXPECT_EQ(out.data(), state_.output);
 }
 
-TEST_F(QnnDecryptSourceTest, OnAdoptsDifferentSizedOutputIndependentOfSource) {
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true, &logger_);
+#if !defined(QNN_FILE_MAPPED_WEIGHTS_AVAILABLE)
+
+TEST_F(QnnDecryptSourceTest, MappingUnavailableDelegatesLegacyWithOriginalState) {
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
+  qnn::EpContextBuffer out;
+  EXPECT_FALSE(dispatch.HasSourceReadCallback());
+  ASSERT_TRUE(dispatch.Read("logical-name", out, path_.u8string()).IsOK());
+  EXPECT_EQ(state_.legacy_calls, 1u);
+  EXPECT_EQ(state_.source_calls, 0u);
+  EXPECT_EQ(state_.name, "logical-name");
+  EXPECT_EQ(std::string(out.data(), out.size()), "data");
+}
+
+#else
+
+TEST_F(QnnDecryptSourceTest, AutomaticallyAdoptsDifferentSizedOutputIndependentOfSource) {
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, &logger_);
   qnn::EpContextBuffer out;
   ASSERT_TRUE(dispatch.Read("logical-name", out, path_.u8string()).IsOK());
   EXPECT_EQ(state_.legacy_calls, 0u);
@@ -257,7 +290,7 @@ TEST_F(QnnDecryptSourceTest, Utf8SourcePathPreservesCallbackNameAndUnmapsAfterRe
   const auto unicode_path = std::filesystem::path(path_.wstring() + L"_\u6E2C\u8A66_\u00E9.bin");
   ASSERT_TRUE(MoveFileW(path_.c_str(), unicode_path.c_str()));
   path_ = unicode_path;
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true, &logger_);
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, &logger_);
   qnn::EpContextBuffer out;
   const auto name = path_.filename().u8string();
   ASSERT_TRUE(dispatch.Read(name, out, path_.u8string()).IsOK());
@@ -269,75 +302,82 @@ TEST_F(QnnDecryptSourceTest, Utf8SourcePathPreservesCallbackNameAndUnmapsAfterRe
   ExpectSourceReleased();
 }
 
-TEST_F(QnnDecryptSourceTest, FailedDecryptReleasesViewWithoutRetryOrReplacingPreviousOutput) {
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true, &logger_);
+TEST_F(QnnDecryptSourceTest, FailedDecryptUnmapsBeforeOneLegacyFallbackAndReplacesPreviousOutput) {
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, &logger_);
   qnn::EpContextBuffer out;
   qnn::EpContextIoDispatch legacy(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
   ASSERT_TRUE(legacy.Read("previous", out).IsOK());
   auto* previous = out.data();
   state_.fail = true;
-  EXPECT_FALSE(dispatch.Read("logical-name", out, path_.u8string()).IsOK());
+  ASSERT_TRUE(dispatch.Read("logical-name", out, path_.u8string()).IsOK());
   EXPECT_EQ(state_.source_calls, 1u);
-  EXPECT_EQ(state_.legacy_calls, 1u);
-  EXPECT_EQ(out.data(), previous);
+  EXPECT_EQ(state_.legacy_calls, 2u);
+  EXPECT_NE(out.data(), previous);
+  EXPECT_EQ(std::string(out.data(), out.size()), "data");
   ExpectSourceReleased();
+  state_.fail = false;
+  ASSERT_TRUE(dispatch.Read("next", out, path_.u8string()).IsOK());
+  EXPECT_EQ(state_.source_calls, 2u);
+  EXPECT_EQ(state_.legacy_calls, 2u);
 }
 
-TEST_F(QnnDecryptSourceTest, MappingFailureDoesNotInvokeEitherCallback) {
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true, &logger_);
+TEST_F(QnnDecryptSourceTest, MappingFailureInvokesLegacyOnce) {
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, &logger_);
   qnn::EpContextBuffer out;
-  EXPECT_FALSE(dispatch.Read("logical-name", out, path_.u8string() + ".absent").IsOK());
+  ASSERT_TRUE(dispatch.Read("logical-name", out, path_.u8string() + ".absent").IsOK());
   EXPECT_EQ(state_.source_calls, 0u);
-  EXPECT_EQ(state_.legacy_calls, 0u);
-  EXPECT_EQ(out.size(), 0u);
+  EXPECT_EQ(state_.legacy_calls, 1u);
+  EXPECT_EQ(state_.name, "logical-name");
+  EXPECT_EQ(std::string(out.data(), out.size()), "data");
 }
 
-TEST_F(QnnDecryptSourceTest, UnrelatedCallbackIsRejectedWithoutInterpretingItsApplicationState) {
+TEST_F(QnnDecryptSourceTest, UnrelatedCallbackUsesLegacyWithoutInterpretingItsApplicationState) {
   auto setter = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(&Ort::GetApi());
   Ort::ThrowOnError(setter(options_, SourceState::Legacy, &state_));
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true, &logger_);
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, &logger_);
   qnn::EpContextBuffer out;
   EXPECT_FALSE(dispatch.HasSourceReadCallback());
-  EXPECT_FALSE(dispatch.Read("logical-name", out, path_.u8string()).IsOK());
-  EXPECT_EQ(state_.legacy_calls, 0u);
+  ASSERT_TRUE(dispatch.Read("logical-name", out, path_.u8string()).IsOK());
+  EXPECT_EQ(state_.legacy_calls, 1u);
   EXPECT_EQ(state_.source_calls, 0u);
+  EXPECT_EQ(state_.name, "logical-name");
 }
 
-TEST_F(QnnDecryptSourceTest, MappingFailurePreservesPreviousOutput) {
+TEST_F(QnnDecryptSourceTest, MappingAndLegacyFailurePreservePreviousOutput) {
   qnn::EpContextBuffer out;
   qnn::EpContextIoDispatch legacy(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
   ASSERT_TRUE(legacy.Read("previous", out).IsOK());
   auto* previous = out.data();
-  qnn::EpContextIoDispatch mapped(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true, &logger_);
-  EXPECT_FALSE(mapped.Read("logical-name", out, path_.u8string() + ".absent").IsOK());
+  qnn::EpContextIoDispatch mapped(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, &logger_);
+  state_.legacy_fail = true;
+  EXPECT_EQ(mapped.Read("logical-name", out, path_.u8string() + ".absent").GetErrorMessage(),
+            "Test legacy failure.");
   EXPECT_EQ(out.data(), previous);
   EXPECT_EQ(out.size(), 4u);
   EXPECT_EQ(std::memcmp(out.data(), "data", 4), 0);
-  EXPECT_EQ(state_.legacy_calls, 1u);
+  EXPECT_EQ(state_.legacy_calls, 2u);
   EXPECT_EQ(state_.source_calls, 0u);
 }
 
-TEST_F(QnnDecryptSourceTest, InvalidSuccessfulSourceOutputUnmapsAndPreservesPreviousOutput) {
+TEST_F(QnnDecryptSourceTest, InvalidSuccessfulSourceOutputUnmapsBeforeLegacyFallback) {
   qnn::EpContextBuffer out;
   qnn::EpContextIoDispatch legacy(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
   ASSERT_TRUE(legacy.Read("previous", out).IsOK());
-  auto* previous = out.data();
-  qnn::EpContextIoDispatch mapped(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true, &logger_);
+  qnn::EpContextIoDispatch mapped(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, &logger_);
   state_.empty_output = true;
-  EXPECT_FALSE(mapped.Read("empty", out, path_.u8string()).IsOK());
+  ASSERT_TRUE(mapped.Read("empty", out, path_.u8string()).IsOK());
   ExpectSourceReleased();
   state_.empty_output = false;
   state_.null_output = true;
-  EXPECT_FALSE(mapped.Read("null", out, path_.u8string()).IsOK());
+  ASSERT_TRUE(mapped.Read("null", out, path_.u8string()).IsOK());
   ExpectSourceReleased();
-  EXPECT_EQ(out.data(), previous);
   EXPECT_EQ(out.size(), 4u);
   EXPECT_EQ(std::memcmp(out.data(), "data", 4), 0);
-  EXPECT_EQ(state_.legacy_calls, 1u);
+  EXPECT_EQ(state_.legacy_calls, 3u);
   EXPECT_EQ(state_.source_calls, 2u);
 }
 
-TEST_F(QnnDecryptSourceTest, SsrSourceOnPreservesResolvedUtf8PathAndOriginalOutput) {
+TEST_F(QnnDecryptSourceTest, SsrSourcePreservesResolvedUtf8PathAndOriginalOutput) {
   const auto unicode_path = std::filesystem::path(path_.wstring() + L"_\u6E2C\u8A66_\u00E9.bin");
   ASSERT_TRUE(MoveFileW(path_.c_str(), unicode_path.c_str()));
   path_ = unicode_path;
@@ -361,7 +401,7 @@ TEST_F(QnnDecryptSourceTest, SsrSourceOnPreservesResolvedUtf8PathAndOriginalOutp
     *context = current_state;
     return QNN_SUCCESS;
   };
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true, &logger_);
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, &logger_);
   Qnn_ContextHandle_t context = nullptr;
   ASSERT_TRUE(backend.GetMutable()->ReloadContextForSSR(path_.u8string(), 0, context, dispatch).IsOK());
   EXPECT_EQ(state_.name, path_.filename().u8string());
@@ -371,7 +411,7 @@ TEST_F(QnnDecryptSourceTest, SsrSourceOnPreservesResolvedUtf8PathAndOriginalOutp
   current_state = nullptr;
 }
 
-TEST_F(QnnDecryptSourceTest, SsrDecodeFailureUnmapsWithoutRetryingLegacyOrCallingQnn) {
+TEST_F(QnnDecryptSourceTest, SsrBothReadFailuresUnmapAndSkipQnn) {
   StubApiEnv env;
   StubBackendManager backend(env.api_ptrs, env.logger);
   backend.QnnInterface().contextCreateFromBinary = [](Qnn_BackendHandle_t, Qnn_DeviceHandle_t,
@@ -381,18 +421,19 @@ TEST_F(QnnDecryptSourceTest, SsrDecodeFailureUnmapsWithoutRetryingLegacyOrCallin
     ADD_FAILURE() << "QNN must not receive a failed decode";
     return QNN_SUCCESS;
   };
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true, &logger_);
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, &logger_);
   state_.fail = true;
+  state_.legacy_fail = true;
   Qnn_ContextHandle_t context = nullptr;
   auto status = backend.GetMutable()->ReloadContextForSSR(path_.u8string(), 0, context, dispatch);
-  EXPECT_EQ(status.GetErrorMessage(), "Test decrypt failure after output cleanup.");
+  EXPECT_EQ(status.GetErrorMessage(), "Test legacy failure.");
   EXPECT_EQ(state_.source_calls, 1u);
-  EXPECT_EQ(state_.legacy_calls, 0u);
+  EXPECT_EQ(state_.legacy_calls, 1u);
   ExpectSourceReleased();
 }
 
 TEST_F(QnnDecryptSourceTest, SourceMappingDoesNotRequireALogger) {
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true);
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
   qnn::EpContextBuffer out;
   ASSERT_TRUE(dispatch.Read("logical-name", out, path_.u8string()).IsOK());
   EXPECT_EQ(state_.source_calls, 1u);
@@ -400,66 +441,69 @@ TEST_F(QnnDecryptSourceTest, SourceMappingDoesNotRequireALogger) {
   ExpectSourceReleased();
 }
 
-TEST_F(QnnDecryptSourceTest, EmptySourceFailsBeforeCallbacksAndClosesItsHandle) {
+TEST_F(QnnDecryptSourceTest, EmptySourceClosesItsHandleBeforeLegacyFallback) {
   {
     std::ofstream empty(path_, std::ios::binary | std::ios::trunc);
   }
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true);
+  state_.exclusive_path = path_;
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
   qnn::EpContextBuffer out;
-  EXPECT_FALSE(dispatch.Read("logical-name", out, path_.u8string()).IsOK());
+  ASSERT_TRUE(dispatch.Read("logical-name", out, path_.u8string()).IsOK());
   EXPECT_EQ(state_.source_calls, 0u);
-  EXPECT_EQ(state_.legacy_calls, 0u);
-  HANDLE exclusive = CreateFileW(path_.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL, nullptr);
-  ASSERT_NE(exclusive, INVALID_HANDLE_VALUE);
-  EXPECT_TRUE(CloseHandle(exclusive));
+  EXPECT_EQ(state_.legacy_calls, 1u);
+  EXPECT_EQ(std::string(out.data(), out.size()), "data");
 }
 
-TEST_F(QnnDecryptSourceTest, InvalidPathsFailBeforeCallbacksAndPreserveOutput) {
+TEST_F(QnnDecryptSourceTest, UnmappablePathsUseLegacyWithoutDisablingSubsequentSource) {
   qnn::EpContextBuffer out;
-  qnn::EpContextIoDispatch legacy(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
-  ASSERT_TRUE(legacy.Read("previous", out).IsOK());
-  const auto* previous = out.data();
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true);
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
   for (const auto& path : {std::string{}, std::string("invalid\0path", 12),
                            std::string("\xc3\x28", 2), path_.u8string() + ".missing"}) {
-    EXPECT_FALSE(dispatch.Read("logical-name", out, path).IsOK());
-    EXPECT_EQ(out.data(), previous);
+    ASSERT_TRUE(dispatch.Read("logical-name", out, path).IsOK());
     EXPECT_EQ(std::string(out.data(), out.size()), "data");
   }
   EXPECT_EQ(state_.source_calls, 0u);
-  EXPECT_EQ(state_.legacy_calls, 1u);
+  EXPECT_EQ(state_.legacy_calls, 4u);
+  ASSERT_TRUE(dispatch.Read("next", out, path_.u8string()).IsOK());
+  EXPECT_EQ(state_.source_calls, 1u);
+  EXPECT_EQ(state_.legacy_calls, 4u);
 }
 
-TEST_F(QnnDecryptSourceTest, DecoderExceptionUnmapsWithoutReplacingOutput) {
+TEST_F(QnnDecryptSourceTest, DecoderExceptionsUnmapBeforeLegacyFallback) {
   qnn::EpContextBuffer out;
-  qnn::EpContextIoDispatch legacy(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
-  ASSERT_TRUE(legacy.Read("previous", out).IsOK());
-  const auto* previous = out.data();
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true);
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
   state_.throw_exception = true;
-  EXPECT_EQ(dispatch.Read("logical-name", out, path_.u8string()).GetErrorMessage(),
-            "Test decoder exception.");
-  EXPECT_EQ(out.data(), previous);
-  EXPECT_EQ(state_.source_calls, 1u);
-  EXPECT_EQ(state_.legacy_calls, 1u);
+  ASSERT_TRUE(dispatch.Read("standard", out, path_.u8string()).IsOK());
+  ExpectSourceReleased();
+  state_.throw_exception = false;
+  state_.throw_unknown_exception = true;
+  ASSERT_TRUE(dispatch.Read("unknown", out, path_.u8string()).IsOK());
+  EXPECT_EQ(state_.source_calls, 2u);
+  EXPECT_EQ(state_.legacy_calls, 2u);
+  EXPECT_EQ(state_.name, "unknown");
+  EXPECT_EQ(std::string(out.data(), out.size()), "data");
   ExpectSourceReleased();
 }
+
+#endif  // QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
 
 TEST_F(QnnDecryptSourceTest, NullBindingIsRejectedBeforeOpeningSource) {
   auto setter = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(&Ort::GetApi());
   Ort::ThrowOnError(setter(options_, bridge_, nullptr));
-  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true);
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
   qnn::EpContextBuffer out;
   EXPECT_FALSE(dispatch.HasSourceReadCallback());
-  EXPECT_FALSE(dispatch.Read("logical-name", out, path_.u8string()).IsOK());
+  EXPECT_EQ(dispatch.Read("logical-name", out, path_.u8string()).GetErrorCode(), ORT_INVALID_ARGUMENT);
+  EXPECT_EQ(dispatch.Read("logical-name", out).GetErrorCode(), ORT_INVALID_ARGUMENT);
+  Ort::Status bridge_status(bridge_(nullptr, "logical-name", nullptr, nullptr, nullptr));
+  EXPECT_EQ(bridge_status.GetErrorCode(), ORT_INVALID_ARGUMENT);
   EXPECT_EQ(state_.source_calls, 0u);
   EXPECT_EQ(state_.legacy_calls, 0u);
 }
 
 }  // namespace
 
-#endif  // QNN_FILE_MAPPED_WEIGHTS_AVAILABLE && ORT_API_HAS_EPCONTEXT_ENCRYPTION
+#endif  // _WIN32 && ORT_API_HAS_EPCONTEXT_ENCRYPTION
 
 #if ORT_API_HAS_EPCONTEXT_ENCRYPTION
 
@@ -537,11 +581,27 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
       *allocator = &test.allocator_;
       return nullptr;
     };
+    api_.Logger_GetLoggingSeverityLevel = [](const OrtLogger*, OrtLoggingLevel* severity) noexcept -> OrtStatus* {
+      *severity = ORT_LOGGING_LEVEL_WARNING;
+      return nullptr;
+    };
+    api_.Logger_LogMessage = [](const OrtLogger*, OrtLoggingLevel severity, const char* message,
+                                const ORTCHAR_T*, int, const char*) noexcept -> OrtStatus* {
+      if (severity == ORT_LOGGING_LEVEL_WARNING) {
+        current_->warnings_.push_back(message);
+        current_->events_.push_back("warning");
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+        current_->ExpectSourceReleased();
+#endif
+      }
+      return nullptr;
+    };
     InstallFakeGraphApiStubs(api_);
     auto setter = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(&api_);
     ASSERT_NE(setter, nullptr) << "Callback tests require the v28 runtime API";
     Ort::ThrowOnError(setter(options_, Read, this));
     api_override_ = std::make_unique<OrtGlobalApiOverride>(&api_);
+    logger_ = Ort::Logger(reinterpret_cast<const OrtLogger*>(this));
     dispatch_ = std::make_unique<qnn::EpContextIoDispatch>(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
     ASSERT_TRUE(dispatch_->HasReadCallback());
     backend_ = std::make_unique<StubBackendManager>(api_ptrs_, logger_);
@@ -581,6 +641,9 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
                                               const QnnContext_Config_t**, Qnn_SignalHandle_t) -> Qnn_ErrorHandle_t {
       auto& test = *current_;
       ++test.list_calls_;
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+      test.ExpectSourceReleased();
+#endif
       EXPECT_EQ(test.live_.size(), test.outputs_.size());
       size_t count = 0;
       for (; params[count]; ++count) {
@@ -675,6 +738,11 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
                                       void** data, size_t* size) {
     auto& test = *static_cast<QnnUnit_CallbackBufferTest*>(opaque);
     EXPECT_EQ(allocator, &test.allocator_);
+    EXPECT_EQ(*data, nullptr);
+    EXPECT_EQ(*size, 0u);
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+    test.ExpectSourceReleased();
+#endif
     ++test.read_calls_;
     test.read_names_.push_back(name);
     if (test.read_calls_ == test.fail_read_) return test.api_.CreateStatus(ORT_FAIL, "read failure");
@@ -697,6 +765,14 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
   }
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+  void ExpectSourceReleased() {
+    if (source_) {
+      MEMORY_BASIC_INFORMATION info{};
+      EXPECT_NE(VirtualQuery(source_, &info, sizeof(info)), 0u);
+      EXPECT_EQ(info.State, static_cast<DWORD>(MEM_FREE));
+    }
+  }
+
   void EnableSourceReads() {
     Ort::ThrowOnError(QnnEpCreateDecryptSourceBinding(
         Read,
@@ -704,6 +780,8 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
            OrtAllocator* allocator, void** data, size_t* size) -> OrtStatus* {
           auto& test = *static_cast<QnnUnit_CallbackBufferTest*>(opaque);
           ++test.source_reads_;
+          test.source_ = source;
+          test.read_names_.push_back(name);
           MEMORY_BASIC_INFORMATION info{};
           EXPECT_NE(VirtualQuery(source, &info, sizeof(info)), 0u);
           EXPECT_EQ(info.Type, static_cast<DWORD>(MEM_MAPPED));
@@ -712,17 +790,29 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
           if (source_bytes != sizeof(ciphertext) || std::memcmp(source, ciphertext, sizeof(ciphertext)) != 0) {
             return test.api_.CreateStatus(ORT_FAIL, "Unexpected ciphertext.");
           }
-          auto* status = Read(opaque, name, allocator, data, size);
-          if (!status && *data && *size) {
+          *size = 32;
+          *data = test.source_null_output_ ? nullptr : allocator->Alloc(allocator, *size);
+          if (*data) {
+            std::memset(*data, 0, *size);
             std::memcpy(*data, static_cast<const char*>(source) + 2, source_bytes - 2);
           }
-          return status;
+          if (test.source_failure_ || test.source_exception_) {
+            if (*data) allocator->Free(allocator, *data);
+            if (test.source_exception_) throw std::runtime_error("source decoder exception");
+            return test.api_.CreateStatus(ORT_FAIL, "source decoder failure");
+          }
+          if (test.source_empty_output_) *size = 0;
+          if (*data && *size) {
+            test.outputs_.push_back(*data);
+            test.events_.push_back("source");
+          }
+          return nullptr;
         },
         this, &source_binding_, &source_bridge_));
     auto setter = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(&api_);
     Ort::ThrowOnError(setter(options_, source_bridge_, source_binding_));
     dispatch_ = std::make_unique<qnn::EpContextIoDispatch>(
-        *options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, true);
+        *options_, OrtApiRuntimeCapabilities{ORT_API_VERSION}, &logger_);
   }
 
   std::string WriteSourceBinary(const char* name) {
@@ -798,6 +888,9 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
 #endif
 
   void CheckBinary(const void* data, uint64_t size) {
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+    ExpectSourceReleased();
+#endif
     if (native_reads_) {
       CheckNativeBinary(data, size);
       return;
@@ -937,11 +1030,14 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
   std::vector<std::filesystem::path> native_files_;
   std::unordered_set<void*> live_;
   std::vector<void*> outputs_;
-  std::vector<std::string> read_names_, events_;
+  std::vector<std::string> read_names_, events_, warnings_;
   size_t read_calls_ = 0, frees_ = 0, ordinary_calls_ = 0, list_calls_ = 0, fail_read_ = 0;
   size_t mapped_calls_ = 0, mapped_list_calls_ = 0;
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
   size_t source_reads_ = 0;
+  const void* source_ = nullptr;
+  bool source_failure_ = false, source_exception_ = false;
+  bool source_empty_output_ = false, source_null_output_ = false;
   QnnEpDecryptSourceBinding* source_binding_ = nullptr;
   OrtReadNamedBufferFunc source_bridge_ = nullptr;
 #endif
@@ -959,6 +1055,22 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
   QnnSystemContext_BinaryInfo_t binary_info_{};
 };
 thread_local QnnUnit_CallbackBufferTest* QnnUnit_CallbackBufferTest::current_ = nullptr;
+
+TEST_F(QnnUnit_CallbackBufferTest, OrdinaryReadAllowsNullApplicationState) {
+  auto setter = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(&api_);
+  Ort::ThrowOnError(setter(
+      options_,
+      [](void* opaque, const char* name, OrtAllocator* allocator, void** data, size_t* size) -> OrtStatus* {
+        EXPECT_EQ(opaque, nullptr);
+        return Read(current_, name, allocator, data, size);
+      },
+      nullptr));
+  qnn::EpContextIoDispatch dispatch(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});
+  qnn::EpContextBuffer output;
+  ASSERT_TRUE(dispatch.Read("opaque.bin", output, "unused-source.bin").IsOK());
+  EXPECT_EQ(read_calls_, 1u);
+  EXPECT_EQ(read_names_.front(), "opaque.bin");
+}
 
 TEST_F(QnnUnit_CallbackBufferTest, AdoptReplacementAndMoveFreeEachAllocationOnce) {
   static_assert(!std::is_copy_constructible_v<qnn::EpContextBuffer>);
@@ -1086,6 +1198,156 @@ TEST_F(QnnUnit_CallbackBufferTest, ListKeepsAllOriginalPointersThroughEveryNotif
 }
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+
+TEST_F(QnnUnit_CallbackBufferTest, SourceFailureFallbackReplacesPreviousOutputWithSingleCleanup) {
+  qnn::EpContextBuffer output;
+  ASSERT_TRUE(dispatch_->Read("previous.bin", output).IsOK());
+  const auto* previous = output.data();
+  EnableSourceReads();
+  source_failure_ = true;
+  const auto path = WriteSourceBinary("fallback");
+  ASSERT_TRUE(dispatch_->Read("logical.bin", output, path).IsOK());
+  EXPECT_NE(output.data(), previous);
+  EXPECT_EQ(output.data(), outputs_.back());
+  EXPECT_EQ(source_reads_, 1u);
+  EXPECT_EQ(read_calls_, 2u);
+  EXPECT_EQ(read_names_, (std::vector<std::string>{"previous.bin", "logical.bin", "logical.bin"}));
+  EXPECT_EQ(frees_, 2u);  // Failed source output and replaced previous output.
+  EXPECT_EQ(live_.size(), 1u);
+  ASSERT_EQ(warnings_.size(), 1u);
+  EXPECT_NE(warnings_.front().find("source decoder failure"), std::string::npos);
+  EXPECT_EQ(events_, (std::vector<std::string>{"read", "free", "warning", "read", "free"}));
+  source_failure_ = false;
+  ASSERT_TRUE(dispatch_->Read("next.bin", output, path).IsOK());
+  EXPECT_EQ(source_reads_, 2u);
+  EXPECT_EQ(read_calls_, 2u);
+  EXPECT_EQ(frees_, 3u);
+}
+
+TEST_F(QnnUnit_CallbackBufferTest, SourceExceptionFallbackDoesNotFreeStaleOutputAgain) {
+  EnableSourceReads();
+  source_exception_ = true;
+  qnn::EpContextBuffer output;
+  ASSERT_TRUE(dispatch_->Read("logical.bin", output, WriteSourceBinary("exception")).IsOK());
+  EXPECT_EQ(source_reads_, 1u);
+  EXPECT_EQ(read_calls_, 1u);
+  EXPECT_EQ(frees_, 1u);
+  EXPECT_EQ(live_.size(), 1u);
+  ASSERT_EQ(warnings_.size(), 1u);
+  EXPECT_NE(warnings_.front().find("source decoder exception"), std::string::npos);
+  EXPECT_EQ(events_, (std::vector<std::string>{"free", "warning", "read"}));
+}
+
+TEST_F(QnnUnit_CallbackBufferTest, InvalidSourceOutputIsCleanedBeforeLegacyFallback) {
+  EnableSourceReads();
+  const auto path = WriteSourceBinary("invalid");
+  qnn::EpContextBuffer output;
+  source_empty_output_ = true;
+  ASSERT_TRUE(dispatch_->Read("empty.bin", output, path).IsOK());
+  EXPECT_EQ(frees_, 1u);
+  source_empty_output_ = false;
+  source_null_output_ = true;
+  ASSERT_TRUE(dispatch_->Read("null.bin", output, path).IsOK());
+  EXPECT_EQ(source_reads_, 2u);
+  EXPECT_EQ(read_calls_, 2u);
+  EXPECT_EQ(frees_, 2u);
+  EXPECT_EQ(live_.size(), 1u);
+  EXPECT_EQ(events_, (std::vector<std::string>{"free", "warning", "read", "warning", "read", "free"}));
+}
+
+TEST_F(QnnUnit_CallbackBufferTest, BothReadersFailPreservesPreviousOutputAndReturnsLegacyStatus) {
+  qnn::EpContextBuffer output;
+  ASSERT_TRUE(dispatch_->Read("previous.bin", output).IsOK());
+  const auto* previous = output.data();
+  EnableSourceReads();
+  source_failure_ = true;
+  callback_failure_ = true;
+  auto status = dispatch_->Read("logical.bin", output, WriteSourceBinary("both_fail"));
+  EXPECT_EQ(status.GetErrorCode(), ORT_INVALID_ARGUMENT);
+  EXPECT_EQ(status.GetErrorMessage(), "decoder failure");
+  EXPECT_EQ(output.data(), previous);
+  EXPECT_STREQ(output.data(), "callback_graph");
+  EXPECT_EQ(source_reads_, 1u);
+  EXPECT_EQ(read_calls_, 2u);
+  EXPECT_EQ(frees_, 2u);
+  EXPECT_EQ(live_.size(), 1u);
+  ASSERT_EQ(warnings_.size(), 1u);
+  EXPECT_NE(warnings_.front().find("source decoder failure"), std::string::npos);
+}
+
+TEST_F(QnnUnit_CallbackBufferTest, InvalidLegacyFallbackOutputPreservesPreviousOutput) {
+  qnn::EpContextBuffer output;
+  ASSERT_TRUE(dispatch_->Read("previous.bin", output).IsOK());
+  const auto* previous = output.data();
+  EnableSourceReads();
+  source_failure_ = true;
+  const auto path = WriteSourceBinary("invalid_legacy");
+  empty_output_ = true;
+  EXPECT_FALSE(dispatch_->Read("empty.bin", output, path).IsOK());
+  EXPECT_EQ(frees_, 2u);
+  empty_output_ = false;
+  null_output_ = true;
+  EXPECT_FALSE(dispatch_->Read("null.bin", output, path).IsOK());
+  EXPECT_EQ(output.data(), previous);
+  EXPECT_EQ(source_reads_, 2u);
+  EXPECT_EQ(read_calls_, 3u);
+  EXPECT_EQ(frees_, 3u);
+  EXPECT_EQ(live_.size(), 1u);
+}
+
+TEST_F(QnnUnit_CallbackBufferTest, SourceSdkFailureDoesNotRetryEitherReader) {
+  EnableSourceReads();
+  sdk_result_ = QNN_CONTEXT_ERROR_INVALID_ARGUMENT;
+  EXPECT_FALSE(SourceInitialLoad().IsOK());
+  EXPECT_EQ(source_reads_, 1u);
+  EXPECT_EQ(read_calls_, 0u);
+  EXPECT_EQ(ordinary_calls_, 1u);
+  EXPECT_EQ(frees_, 1u);
+}
+
+TEST_F(QnnUnit_CallbackBufferTest, SourceListSdkFailureDoesNotRetryEitherReader) {
+  EnableSourceReads();
+  sdk_result_ = QNN_CONTEXT_ERROR_INVALID_ARGUMENT;
+  EXPECT_FALSE(SourceListLoad(1).IsOK());
+  EXPECT_EQ(source_reads_, 3u);
+  EXPECT_EQ(read_calls_, 0u);
+  EXPECT_EQ(list_calls_, 1u);
+  EXPECT_EQ(frees_, 3u);
+}
+
+TEST_F(QnnUnit_CallbackBufferTest, InvalidExternalPathWithBindingFailsBeforeEitherReader) {
+  EnableSourceReads();
+  for (const auto* name : {"../outside.bin", "C:/outside.bin"}) {
+    FakeOpAttr embed = FakeOpAttr::MakeInt64(qnn::EMBED_MODE, 0);
+    FakeOpAttr binary = FakeOpAttr::MakeString(qnn::EP_CACHE_CONTEXT, name);
+    FakeNode node{"callback_node", "EPContext", "", 1, {}, {}};
+    node.attrs[qnn::EMBED_MODE] = &embed;
+    node.attrs[qnn::EP_CACHE_CONTEXT] = &binary;
+    auto status = qnn::GetEpContextFromMainNode(node.AsNode(), api_, ORT_TSTR("model.onnx"),
+                                                backend_->GetMutable(), models_, 0, *dispatch_, &logger_);
+    EXPECT_FALSE(status.IsOK());
+  }
+  EXPECT_EQ(source_reads_, 0u);
+  EXPECT_EQ(read_calls_, 0u);
+  EXPECT_EQ(ordinary_calls_, 0u);
+}
+
+TEST_F(QnnUnit_CallbackBufferTest, EmbeddedContextWithBindingKeepsExistingLoader) {
+  UseNativeReads();
+  EnableSourceReads();
+  FakeOpAttr embed = FakeOpAttr::MakeInt64(qnn::EMBED_MODE, 1);
+  const std::string context_binary("native_graph", sizeof("native_graph"));
+  FakeOpAttr binary = FakeOpAttr::MakeString(qnn::EP_CACHE_CONTEXT, context_binary);
+  FakeNode node{"native_node", "EPContext", "", 1, {}, {}};
+  node.attrs[qnn::EMBED_MODE] = &embed;
+  node.attrs[qnn::EP_CACHE_CONTEXT] = &binary;
+  ASSERT_TRUE(qnn::GetEpContextFromMainNode(node.AsNode(), api_, ORT_TSTR("model.onnx"),
+                                            backend_->GetMutable(), models_, 0, *dispatch_, &logger_)
+                  .IsOK());
+  EXPECT_EQ(source_reads_, 0u);
+  EXPECT_EQ(read_calls_, 0u);
+  EXPECT_EQ(ordinary_calls_, 1u);
+}
 
 TEST_F(QnnUnit_CallbackBufferTest, SourceInitialLoadKeepsPlaintextThroughMetadataAndContextCreation) {
   EnableSourceReads();
