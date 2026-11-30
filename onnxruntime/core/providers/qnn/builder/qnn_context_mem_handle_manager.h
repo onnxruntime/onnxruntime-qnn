@@ -27,12 +27,16 @@ namespace onnxruntime::qnn {
 // context record can still be locked.
 class QnnMemHandleRegistration {
  public:
-  QnnMemHandleRegistration(const QNN_INTERFACE_VER_TYPE& qnn_interface, Qnn_MemHandle_t mem_handle,
-                           size_t registered_tensor_data_size);
+  QnnMemHandleRegistration(const QNN_INTERFACE_VER_TYPE& qnn_interface, size_t registered_tensor_data_size);
 
   ~QnnMemHandleRegistration();
 
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnMemHandleRegistration);
+
+  // Calls QnnMem_register for `mem_descriptor` in `context`. On success this object owns the new handle, so it is
+  // deregistered on every later exit; create the object first so the handle never exists without an owner.
+  // Call at most once.
+  Qnn_ErrorHandle_t Register(Qnn_ContextHandle_t context, const Qnn_MemDescriptor_t& mem_descriptor);
 
   // Calls QnnMem_deRegister if the handle is still registered. Safe to call more than once and from any thread.
   void Deregister() noexcept;
@@ -50,7 +54,7 @@ class QnnMemHandleRegistration {
   const QNN_INTERFACE_VER_TYPE qnn_interface_;
   const size_t registered_tensor_data_size_;
   mutable std::mutex mutex_;
-  Qnn_MemHandle_t mem_handle_;  // nullptr once deregistered
+  Qnn_MemHandle_t mem_handle_ = nullptr;  // nullptr until registered and once deregistered
 };
 
 // This class manages QNN mem handles (Qnn_MemHandle_t) associated with a QNN context (Qnn_ContextHandle_t).

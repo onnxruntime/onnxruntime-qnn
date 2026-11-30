@@ -16,11 +16,20 @@
 namespace onnxruntime::qnn {
 
 QnnMemHandleRegistration::QnnMemHandleRegistration(const QNN_INTERFACE_VER_TYPE& qnn_interface,
-                                                   Qnn_MemHandle_t mem_handle,
                                                    size_t registered_tensor_data_size)
     : qnn_interface_{qnn_interface},
-      registered_tensor_data_size_{registered_tensor_data_size},
-      mem_handle_{mem_handle} {
+      registered_tensor_data_size_{registered_tensor_data_size} {
+}
+
+Qnn_ErrorHandle_t QnnMemHandleRegistration::Register(Qnn_ContextHandle_t context,
+                                                     const Qnn_MemDescriptor_t& mem_descriptor) {
+  std::scoped_lock lock{mutex_};
+  Qnn_MemHandle_t mem_handle{};
+  const auto register_result = qnn_interface_.memRegister(context, &mem_descriptor, 1, &mem_handle);
+  if (register_result == QNN_SUCCESS) {
+    mem_handle_ = mem_handle;
+  }
+  return register_result;
 }
 
 void QnnMemHandleRegistration::Deregister() noexcept {
@@ -46,8 +55,8 @@ void QnnMemHandleRegistration::Deregister() noexcept {
 }
 
 QnnMemHandleRegistration::~QnnMemHandleRegistration() {
-  // Normally already deregistered by the record or the clean up hook; this only matters if adopting the handle into
-  // a record failed.
+  // Normally already deregistered by the record or the clean up hook; this only matters if recording the
+  // registration failed.
   Deregister();
 }
 
@@ -213,8 +222,9 @@ Ort::Status QnnContextMemHandleManager::GetOrRegister(void* memory_address,
     oss2 << "Registering QNN mem handle. context: " << context_;
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, oss2.str().c_str());
 
-    Qnn_MemHandle_t raw_mem_handle{};
-    const auto register_result = qnn_interface_.memRegister(context_, &mem_descriptor, 1, &raw_mem_handle);
+    // Created before registering, so the handle has an owner that deregisters it from the moment it exists.
+    auto registration = std::make_shared<QnnMemHandleRegistration>(qnn_interface_, qnn_tensor_data_size);
+    const auto register_result = registration->Register(context_, mem_descriptor);
 #ifdef _WIN32
     if (IsGpuBackend(qnn_backend_type_) &&
         IsDx12SharedMemoryAllocator(qnn_allocator_type_) &&
@@ -233,14 +243,7 @@ Ort::Status QnnContextMemHandleManager::GetOrRegister(void* memory_address,
                    utils::GetVerboseQnnErrorMessage(qnn_interface_, register_result))
                       .c_str());
 
-    // Adopt the handle at once, so any later failure (including an allocation failure) deregisters it.
-    std::shared_ptr<QnnMemHandleRegistration> registration;
-    try {
-      registration = std::make_shared<QnnMemHandleRegistration>(qnn_interface_, raw_mem_handle, qnn_tensor_data_size);
-    } catch (...) {
-      QnnMemHandleRegistration{qnn_interface_, raw_mem_handle, qnn_tensor_data_size}.Deregister();
-      return MAKE_EP_FAIL("Failed to allocate a QNN mem handle registration.");
-    }
+    const Qnn_MemHandle_t raw_mem_handle = registration->Handle();
 
     try {
       std::ostringstream oss3;
