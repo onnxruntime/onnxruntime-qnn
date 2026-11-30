@@ -40,7 +40,7 @@ void RunAbsAccuracy(const AbsSpec& spec) {
 class QnnAcc_Abs_AccuracyTest : public QnnHTPBackendTests,
                                 public ::testing::WithParamInterface<AbsSpec> {};
 
-TEST_P(QnnAcc_Abs_AccuracyTest, MatchesCpuWithFullAssignment) {
+TEST_P(QnnAcc_Abs_AccuracyTest, Case) {
   if (GetParam().data_type == AbsDataType::UInt16) {
     RunAbsAccuracy<uint16_t>(GetParam());
   } else {
