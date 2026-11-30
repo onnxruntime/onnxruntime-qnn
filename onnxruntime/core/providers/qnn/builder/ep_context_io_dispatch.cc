@@ -8,6 +8,7 @@
 #define QNN_EP_DECRYPT_SOURCE_IMPLEMENTATION
 #include "core/providers/qnn/builder/qnn_context_decrypt_source.h"
 #undef QNN_EP_DECRYPT_SOURCE_IMPLEMENTATION
+#include <new>
 #if defined(QNN_FILE_MAPPED_WEIGHTS_AVAILABLE)
 #include <filesystem>
 #include <memory>
@@ -51,51 +52,83 @@ struct UnmapSourceView {
 
 using SourceView = std::unique_ptr<const char, UnmapSourceView>;
 
-Ort::Status MapSource(const std::string& validated_utf8_path, SourceView& view, size_t& source_bytes) {
-  RETURN_IF(validated_utf8_path.empty() || validated_utf8_path.find('\0') != std::string::npos,
+Ort::Status MapSource(const std::string& validated_path, SourceView& view, size_t& source_bytes) {
+  RETURN_IF(validated_path.empty() || validated_path.find('\0') != std::string::npos,
             "Decrypt source path is empty or contains a null character.");
-  try {
-    const auto path = std::filesystem::u8path(validated_utf8_path);
-    wil::unique_hfile file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
-    if (!file) {
-      const auto error = GetLastError();
-      return Ort::Status(("Failed to open decrypt source: " + validated_utf8_path +
-                          ", Windows error: " + std::to_string(error))
-                             .c_str(),
-                         ORT_FAIL);
-    }
-    LARGE_INTEGER file_size{};
-    if (!GetFileSizeEx(file.get(), &file_size)) {
-      const auto error = GetLastError();
-      return Ort::Status(("Failed to get decrypt source size: " + validated_utf8_path +
-                          ", Windows error: " + std::to_string(error))
-                             .c_str(),
-                         ORT_FAIL);
-    }
-    RETURN_IF(file_size.QuadPart <= 0, "Decrypt source file is empty.");
+  const auto path = std::filesystem::path(validated_path);
+  wil::unique_hfile file{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+  if (!file) {
+    const auto error = GetLastError();
+    return Ort::Status(("Failed to open decrypt source: " + validated_path +
+                        ", Windows error: " + std::to_string(error))
+                           .c_str(),
+                       ORT_FAIL);
+  }
+  LARGE_INTEGER file_size{};
+  if (!GetFileSizeEx(file.get(), &file_size)) {
+    const auto error = GetLastError();
+    return Ort::Status(("Failed to get decrypt source size: " + validated_path +
+                        ", Windows error: " + std::to_string(error))
+                           .c_str(),
+                       ORT_FAIL);
+  }
+  RETURN_IF(file_size.QuadPart <= 0, "Decrypt source file is empty.");
 
-    wil::unique_handle mapping{CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr)};
-    if (!mapping) {
-      const auto error = GetLastError();
-      return Ort::Status(("Failed to map decrypt source: " + validated_utf8_path +
-                          ", Windows error: " + std::to_string(error))
-                             .c_str(),
-                         ORT_FAIL);
+  wil::unique_handle mapping{CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr)};
+  if (!mapping) {
+    const auto error = GetLastError();
+    return Ort::Status(("Failed to map decrypt source: " + validated_path +
+                        ", Windows error: " + std::to_string(error))
+                           .c_str(),
+                       ORT_FAIL);
+  }
+  SourceView mapped{static_cast<const char*>(MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0))};
+  if (!mapped) {
+    const auto error = GetLastError();
+    return Ort::Status(("Failed to view decrypt source: " + validated_path +
+                        ", Windows error: " + std::to_string(error))
+                           .c_str(),
+                       ORT_FAIL);
+  }
+  view = std::move(mapped);
+  source_bytes = static_cast<size_t>(file_size.QuadPart);
+  return Ort::Status();
+}
+
+// Keep the mapped view local so every failure releases it before legacy fallback.
+Ort::Status ReadSource(const QnnEpDecryptSourceBinding& binding, const std::string& file_name,
+                       const std::string& validated_path, OrtAllocator* allocator,
+                       onnxruntime::qnn::EpContextBuffer& out) {
+  try {
+    SourceView source;
+    size_t source_bytes = 0;
+    auto status = MapSource(validated_path, source, source_bytes);
+    if (!status.IsOK()) {
+      return status;
     }
-    SourceView mapped{static_cast<const char*>(MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0))};
-    if (!mapped) {
-      const auto error = GetLastError();
-      return Ort::Status(("Failed to view decrypt source: " + validated_utf8_path +
-                          ", Windows error: " + std::to_string(error))
-                             .c_str(),
-                         ORT_FAIL);
+
+    void* data = nullptr;
+    size_t data_size = 0;
+    // On error or exception, the app cleans failed output and may leave a stale pointer.
+    if (auto* error = binding.decrypt_from_source(
+            binding.app_state, file_name.c_str(), source.get(), source_bytes, allocator, &data, &data_size)) {
+      return Ort::Status(error);
     }
-    view = std::move(mapped);
-    source_bytes = static_cast<size_t>(file_size.QuadPart);
+    if (data == nullptr || data_size == 0) {
+      if (data != nullptr) {
+        allocator->Free(allocator, data);
+      }
+      return Ort::Status(
+          ("Source decrypt callback returned invalid buffer for " + file_name).c_str(), ORT_FAIL);
+    }
+    source.reset();
+    out.Adopt(data, data_size, allocator);
     return Ort::Status();
   } catch (const std::exception& e) {
     return Ort::Status(e.what(), ORT_FAIL);
+  } catch (...) {
+    return Ort::Status("Source decrypt callback threw an exception.", ORT_FAIL);
   }
 }
 #endif
@@ -113,13 +146,12 @@ extern "C" OrtStatus* ORT_API_CALL QnnEpCreateDecryptSourceBinding(
   if (!legacy_read || !decrypt_from_source) {
     return SourceBindingError("Both legacy and source decrypt callbacks are required.", ORT_INVALID_ARGUMENT);
   }
-  try {
-    *binding = new QnnEpDecryptSourceBinding{legacy_read, decrypt_from_source, app_state};
-    *read_bridge = ReadDecryptSourceBridge;
-    return nullptr;
-  } catch (const std::exception& e) {
-    return SourceBindingError(e.what());
+  *binding = new (std::nothrow) QnnEpDecryptSourceBinding{legacy_read, decrypt_from_source, app_state};
+  if (!*binding) {
+    return SourceBindingError("Failed to allocate decrypt source binding.");
   }
+  *read_bridge = ReadDecryptSourceBridge;
+  return nullptr;
 }
 
 extern "C" void ORT_API_CALL QnnEpReleaseDecryptSourceBinding(
@@ -158,23 +190,30 @@ EpContextIoDispatch::EpContextIoDispatch(const OrtSessionOptions& session_option
                         .c_str());
     return;
   }
-  try {
-    config_.GetReadFunc(read_fn_, read_state_);
-  } catch (const Ort::Exception& e) {
+  const auto& ort_api = Ort::GetApi();
+  const auto get_read =
+      Ort::Experimental::Get_OrtEpApi_EpContextConfig_GetEpContextDataReadFunc_SinceV28_Fn(&ort_api);
+  Ort::Status read_status = get_read
+                                ? Ort::Status(get_read(config_.get(), &read_fn_, &read_state_))
+                                : Ort::Status("EPContext read callback API is unavailable.", ORT_NOT_IMPLEMENTED);
+  if (!read_status.IsOK()) {
     read_fn_ = nullptr;
     read_state_ = nullptr;
     ORT_CXX_LOG_PTR(logger, ORT_LOGGING_LEVEL_WARNING,
-                    ("Failed to resolve EPContext read callback (" + std::string(e.what()) +
+                    ("Failed to resolve EPContext read callback (" + read_status.GetErrorMessage() +
                      "); falling back to plaintext disk read for this session.")
                         .c_str());
   }
-  try {
-    config_.GetWriteFunc(write_fn_, write_state_);
-  } catch (const Ort::Exception& e) {
+  const auto get_write =
+      Ort::Experimental::Get_OrtEpApi_EpContextConfig_GetEpContextDataWriteFunc_SinceV28_Fn(&ort_api);
+  Ort::Status write_status = get_write
+                                 ? Ort::Status(get_write(config_.get(), &write_fn_, &write_state_))
+                                 : Ort::Status("EPContext write callback API is unavailable.", ORT_NOT_IMPLEMENTED);
+  if (!write_status.IsOK()) {
     write_fn_ = nullptr;
     write_state_ = nullptr;
     ORT_CXX_LOG_PTR(logger, ORT_LOGGING_LEVEL_WARNING,
-                    ("Failed to resolve EPContext write callback (" + std::string(e.what()) +
+                    ("Failed to resolve EPContext write callback (" + write_status.GetErrorMessage() +
                      "); falling back to plaintext disk write for this session.")
                         .c_str());
   }
@@ -209,44 +248,13 @@ Ort::Status EpContextIoDispatch::Read(const std::string& file_name, EpContextBuf
   OrtAllocator* allocator = nullptr;
   ORT_CXX_RETURN_ON_API_FAIL(ort_api.GetAllocatorWithDefaultOptions(&allocator));
 
-  void* data = nullptr;
-  size_t data_size = 0;
 #if defined(QNN_FILE_MAPPED_WEIGHTS_AVAILABLE)
   if (HasSourceReadCallback() && !validated_external_path.empty()) {
-    SourceView source;
-    size_t source_bytes = 0;
-    Ort::Status source_status;
-    try {
-      source_status = MapSource(validated_external_path, source, source_bytes);
-      if (source_status.IsOK()) {
-        const auto& binding = *static_cast<const QnnEpDecryptSourceBinding*>(read_state_);
-        source_status = Ort::Status(binding.decrypt_from_source(
-            binding.app_state, file_name.c_str(), source.get(), source_bytes, allocator, &data, &data_size));
-      }
-    } catch (const std::exception& e) {
-      source_status = Ort::Status(e.what(), ORT_FAIL);
-    } catch (...) {
-      source_status = Ort::Status("Source decrypt callback threw an exception.", ORT_FAIL);
-    }
-
-    if (source_status.IsOK() && (data == nullptr || data_size == 0)) {
-      if (data != nullptr) {
-        allocator->Free(allocator, data);
-      }
-      source_status = Ort::Status(
-          ("Source decrypt callback returned invalid buffer for " + file_name).c_str(), ORT_FAIL);
-    }
+    const auto& binding = *static_cast<const QnnEpDecryptSourceBinding*>(read_state_);
+    auto source_status = ReadSource(binding, file_name, validated_external_path, allocator, out);
     if (source_status.IsOK()) {
-      source.reset();
-      out.Adopt(data, data_size, allocator);
       return Ort::Status();
     }
-
-    // On error or exception, the app has already cleaned up its failed output.
-    // It may leave a stale pointer, so reset without freeing it again.
-    data = nullptr;
-    data_size = 0;
-    source.reset();
     ORT_CXX_LOG_PTR(logger_, ORT_LOGGING_LEVEL_WARNING,
                     ("Decrypt source read failed for " + file_name + ": " + source_status.GetErrorMessage() +
                      "; falling back to the legacy read callback once.")
@@ -254,6 +262,8 @@ Ort::Status EpContextIoDispatch::Read(const std::string& file_name, EpContextBuf
   }
 #endif
 
+  void* data = nullptr;
+  size_t data_size = 0;
   if (auto* status = read_fn_(read_state_, file_name.c_str(), allocator, &data, &data_size)) {
     return Ort::Status(status);
   }

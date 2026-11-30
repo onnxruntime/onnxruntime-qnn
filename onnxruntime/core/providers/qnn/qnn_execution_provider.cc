@@ -1743,8 +1743,9 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 
   // Owns the EPContext callbacks resolved from session_options; no-op stub if the runtime
   // does not support EPContext encryption (see EpContextIoDispatch for the capability check).
-  io_dispatch_ = std::make_unique<qnn::EpContextIoDispatch>(
-      session_options_, runtime_capabilities, &logger_);
+  io_dispatch_ = std::make_unique<qnn::EpContextIoDispatch>(session_options_,
+                                                            runtime_capabilities,
+                                                            &logger_);
 
   // A callback session may initialize a manager later reused by native sessions.
   // Preserve the setup option; the manager decides mapping per load.
@@ -2310,11 +2311,7 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
 
     std::basic_string<ORTCHAR_T> model_path = GetModelPathString(graph, ep->ort_api);
     std::basic_string<ORTCHAR_T> context_model_path;
-    if (ep->io_dispatch_->HasSourceReadCallback() && !ep->context_cache_path_cfg_.empty()) {
-      context_model_path = FILEPATH_TO_STRING(std::filesystem::u8path(ep->context_cache_path_cfg_));
-    } else {
-      GetContextOnnxModelFilePath(ep->context_cache_path_cfg_, model_path, context_model_path);
-    }
+    GetContextOnnxModelFilePath(ep->context_cache_path_cfg_, model_path, context_model_path);
 
     std::filesystem::path parent_path = std::filesystem::path(context_model_path).parent_path();
 
@@ -2331,7 +2328,7 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
             if (context_binary_name.empty()) {
               return ep->ort_api.CreateStatus(ORT_EP_FAIL, "The file path in ep_cache_context should not be empty.");
             }
-            const auto relative_path = std::filesystem::u8path(context_binary_name);
+            const auto relative_path = std::filesystem::path(context_binary_name);
             if (relative_path.is_absolute()) {
               return ep->ort_api.CreateStatus(
                   ORT_EP_FAIL,
@@ -2341,7 +2338,7 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
                       .c_str());
             }
 #ifdef _WIN32
-            context_binary_name = relative_path.lexically_normal().make_preferred().u8string();
+            context_binary_name = relative_path.lexically_normal().make_preferred().string();
 #endif
             if (context_binary_name.find("..") != std::string::npos) {
               return ep->ort_api.CreateStatus(
@@ -2349,8 +2346,7 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
                   "The file path in ep_cache_context field has '..'. It's not allowed to point outside the directory.");
             }
           }
-          std::string context_bin_filepath(
-              ep->io_dispatch_->HasSourceReadCallback() ? parent_path.u8string() : parent_path.string());
+          std::string context_bin_filepath(parent_path.string());
           if (context_bin_filepath.empty()) {
             context_bin_filepath.append(".");
           }
@@ -2966,12 +2962,7 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
   // Figure out the EP context model path from session option
   std::basic_string<ORTCHAR_T> model_path = GetModelPathString(graphs[0], ort_api);
   std::basic_string<ORTCHAR_T> context_model_path;
-  // Source reads interpret the configured path as UTF-8, including models loaded from an array.
-  if (io_dispatch_->HasSourceReadCallback() && !context_cache_path_cfg_.empty()) {
-    context_model_path = FILEPATH_TO_STRING(std::filesystem::u8path(context_cache_path_cfg_));
-  } else {
-    GetContextOnnxModelFilePath(context_cache_path_cfg_, model_path, context_model_path);
-  }
+  GetContextOnnxModelFilePath(context_cache_path_cfg_, model_path, context_model_path);
 
   // AOT Phase 2 sidecar discovery for profiling enrichment. Loaded here
   // (before any context binary is restored) so the lookup is on the backend

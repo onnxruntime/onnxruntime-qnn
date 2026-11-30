@@ -79,7 +79,7 @@ class EpContextIoDispatch {
   // Automatically maps a source-aware binding's validated external path when supported.
   // Source failure releases the view before one legacy read. Only valid success replaces out.
   // On callback error or exception, the callback cleans up its own failed output.
-  // validated_external_path is the resolved UTF-8 path used for source mapping.
+  // validated_external_path uses the existing context loader's path representation.
   Ort::Status Read(const std::string& file_name, EpContextBuffer& out,
                    const std::string& validated_external_path = "") const;
 

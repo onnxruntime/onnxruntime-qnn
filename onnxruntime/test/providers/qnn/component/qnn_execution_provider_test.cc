@@ -1701,7 +1701,7 @@ static void CheckSourceSharingPathValidation(const char* mode) {
       EXPECT_EQ(reader_calls[1], 0u);
     }
     // Valid paths must pass validation and reach backend setup, which is deliberately unavailable.
-    for (const auto* valid : {"valid.bin", "nested/../valid.bin", u8"nested/\u4f86\u6e90_\u00e9.bin"}) {
+    for (const auto* valid : {"valid.bin", "nested/../valid.bin"}) {
       SCOPED_TRACE(valid);
       binary.string_value = valid;
       Ort::Status status(ep_ptr->GetCapability(ep_ptr, graph.AsGraph(), nullptr));
