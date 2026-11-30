@@ -10,23 +10,24 @@ jobs:
     timeout-minutes: 240
     env:
       ABS_CHECKOUT: abs-baseline-${{ github.run_id }}
-      UV_CACHE_DIR: ${{ runner.temp }}/qnn-abs-uv-${{ github.run_id }}
-      ORT_BUILD_PACKAGE_CACHE_PATH: ${{ runner.temp }}/qnn-abs-packages-${{ github.run_id }}
-      ORT_BUILD_TOOLS_PATH: ${{ github.workspace }}/abs-baseline-${{ github.run_id }}/build/tools
       UV_HTTP_TIMEOUT: '120'
     steps:
       - uses: actions/checkout@v6
         with:
           path: ${{ env.ABS_CHECKOUT }}
-          fetch-depth: 2
+          fetch-depth: 10
           submodules: recursive
       - name: Verify baseline source and prepare collector
         shell: bash
         run: |
           set -euo pipefail
           cd "${GITHUB_WORKSPACE}/${ABS_CHECKOUT}"
-          test "$(git rev-parse HEAD^)" = f7cbe9d8e1dd2c068c6d8578a2778fd46d904de6
-          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/qualcomm-internal-coverage.yml
+          baseline_sha=f7cbe9d8e1dd2c068c6d8578a2778fd46d904de6
+          test "$(git merge-base HEAD "${baseline_sha}")" = "${baseline_sha}"
+          test "$(git diff --name-only "${baseline_sha}" HEAD)" = .github/workflows/qualcomm-internal-coverage.yml
+          printf 'UV_CACHE_DIR=%s\n' "${RUNNER_TEMP}/qnn-abs-uv-${GITHUB_RUN_ID}" >> "${GITHUB_ENV}"
+          printf 'ORT_BUILD_PACKAGE_CACHE_PATH=%s\n' "${RUNNER_TEMP}/qnn-abs-packages-${GITHUB_RUN_ID}" >> "${GITHUB_ENV}"
+          printf 'ORT_BUILD_TOOLS_PATH=%s\n' "$PWD/build/tools" >> "${GITHUB_ENV}"
           mkdir -p build/qnnep-migration/abs/baseline/legacy
           cat > build/qnnep-migration/abs/baseline/collect_linux_coverage.sh <<'QNN_BASELINE_HELPER'
           #!/usr/bin/env bash
@@ -172,6 +173,7 @@ jobs:
            "source_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
            "source_tree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip(),
            "source_parent": subprocess.check_output(["git", "rev-parse", "HEAD^"], text=True).strip(),
+           "source_branch_point": "f7cbe9d8e1dd2c068c6d8578a2778fd46d904de6",
            "source_worktree": subprocess.check_output(["git", "status", "--porcelain"], text=True),
            "source_hashes": source_hashes,
            "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
