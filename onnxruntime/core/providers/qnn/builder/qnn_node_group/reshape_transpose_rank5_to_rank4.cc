@@ -79,13 +79,13 @@ std::optional<std::array<const OrtNodeUnit*, 3>> MatchRank5ToRank4Pattern(
 
   const OrtNodeUnit* transpose = GetChildNodeUnitAllowQdq(
       qnn_model_wrapper, *reshape1, kOpTypeTranspose, node_to_node_unit, node_unit_to_qnn_node_group);
-  if (transpose == nullptr || !HaveMatchingBoundaryEncoding(qnn_model_wrapper, *reshape1, *transpose)) {
+  if (transpose == nullptr) {
     return std::nullopt;
   }
 
   const OrtNodeUnit* reshape2 = GetChildNodeUnitAllowQdq(
       qnn_model_wrapper, *transpose, kOpTypeReshape, node_to_node_unit, node_unit_to_qnn_node_group);
-  if (reshape2 == nullptr || !HaveMatchingBoundaryEncoding(qnn_model_wrapper, *transpose, *reshape2)) {
+  if (reshape2 == nullptr) {
     return std::nullopt;
   }
 
@@ -450,6 +450,11 @@ std::unique_ptr<IQnnNodeGroup> Rank5ToRank4Fusion::TryFusion(
   const OrtNodeUnit* reshape1 = pattern->at(0);
   const OrtNodeUnit* transpose = pattern->at(1);
   const OrtNodeUnit* reshape2 = pattern->at(2);
+
+  if (!HaveMatchingBoundaryEncoding(qnn_model_wrapper, *reshape1, *transpose) ||
+      !HaveMatchingBoundaryEncoding(qnn_model_wrapper, *transpose, *reshape2)) {
+    return nullptr;
+  }
 
   auto merge_perm_index = ValidatePatternConditions(reshape1, transpose, reshape2, qnn_model_wrapper, logger);
   if (!merge_perm_index.has_value()) {
