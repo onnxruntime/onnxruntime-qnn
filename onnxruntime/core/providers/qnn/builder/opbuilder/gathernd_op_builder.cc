@@ -231,11 +231,6 @@ Ort::Status GatherNDOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_
   const int64_t batch_dims = node_helper.Get("batch_dims", static_cast<int64_t>(0));
   RETURN_IF(batch_dims < 0, "QNN EP: GatherND batch_dims must be non-negative.");
 
-  std::vector<std::string> param_tensor_names;
-  RETURN_IF_ERROR(AddQnnScalar<uint32_t>(qnn_model_wrapper, node_unit.Index(), node_unit.Name(),
-                                         static_cast<uint32_t>(batch_dims),
-                                         QNN_OP_GATHER_ND_PARAM_BATCH_DIMS, param_tensor_names));
-
   // Get tensor wrappers for shape calculation
   const auto& data_tensor_wrapper = qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]);
   const auto& indices_tensor_wrapper = qnn_model_wrapper.GetQnnTensorWrapper(input_names[1]);
@@ -264,6 +259,45 @@ Ort::Status GatherNDOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_
   // Trailing (un-indexed) data dims.
   for (size_t i = first_trailing_data_dim; i < data_dims.size(); ++i) {
     qnn_output_shape.push_back(data_dims[i]);
+  }
+
+  // QNN Gather copies quantized bytes; per-channel rank changes can require requantization.
+  // QAIRT 2.51 can also fail to finalize FP32 Gather graphs that work with GatherNd.
+  const bool use_gather = batch_dims == 0 && index_tuple_size == 1 &&
+                          data_tensor_wrapper.GetQnnQuantParams().IsPerTensor(/*include_bw*/ true);
+  std::vector<std::string> param_tensor_names;
+  if (use_gather) {
+    RETURN_IF_ERROR(AddQnnScalar<int32_t>(qnn_model_wrapper, node_unit.Index(), node_unit.Name(),
+                                          0, QNN_OP_GATHER_PARAM_AXIS, param_tensor_names));
+    std::vector<uint32_t> gather_indices_shape(indices_dims.begin(), indices_dims.end() - 1);
+    if (gather_indices_shape.empty()) {
+      // QNN Gather requires non-scalar indices; reuse [1] and restore the output rank.
+      qnn_output_shape.insert(qnn_output_shape.begin(), 1);
+    } else {
+      const std::string gather_indices_name = utils::UniqueNameGenerator().New(input_names[1], "_gather");
+      if (indices_tensor_wrapper.GetTensorType() == QNN_TENSOR_TYPE_STATIC) {
+        // Preserve shared initializers by deriving a tensor for this use.
+        const auto& buffer = GetQnnTensorClientBuf(indices_tensor_wrapper.GetQnnTensor());
+        const auto* bytes = static_cast<const uint8_t*>(buffer.data);
+        QnnTensorWrapper gather_indices(gather_indices_name, QNN_TENSOR_TYPE_STATIC,
+                                        indices_tensor_wrapper.GetTensorDataType(),
+                                        indices_tensor_wrapper.GetQnnQuantParams().Copy(),
+                                        std::move(gather_indices_shape),
+                                        std::vector<uint8_t>(bytes, bytes + buffer.dataSize));
+        RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(gather_indices)),
+                      "Failed to add Gather indices tensor.");
+      } else {
+        RETURN_IF_ERROR(qnn_model_wrapper.AddReshapeNode(
+            input_names[1], gather_indices_name, indices_dims, gather_indices_shape,
+            indices_tensor_wrapper.GetTensorDataType(), indices_tensor_wrapper.GetQnnQuantParams(),
+            do_op_validation, false /*is_for_input*/));
+      }
+      input_names[1] = gather_indices_name;
+    }
+  } else {
+    RETURN_IF_ERROR(AddQnnScalar<uint32_t>(qnn_model_wrapper, node_unit.Index(), node_unit.Name(),
+                                           static_cast<uint32_t>(batch_dims),
+                                           QNN_OP_GATHER_ND_PARAM_BATCH_DIMS, param_tensor_names));
   }
 
   std::vector<uint32_t> target_output_shape;
@@ -339,7 +373,7 @@ Ort::Status GatherNDOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_
 
   RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(utils::UniqueNameGenerator().New(node_unit),
                                                 QNN_OP_PACKAGE_NAME_QTI_AISW,
-                                                QNN_OP_GATHER_ND,
+                                                use_gather ? QNN_OP_GATHER : QNN_OP_GATHER_ND,
                                                 std::move(input_names),
                                                 {gather_output_name},
                                                 std::move(param_tensor_names),

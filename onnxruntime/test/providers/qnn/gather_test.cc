@@ -503,6 +503,118 @@ static void RunQDQGatherNDOpTest(const TestInputDef<float>& input_def,
                                   expected_ep_assignment);
 }
 
+template <typename QuantType>
+static void RunSingleAxisGatherNdLoweringTest() {
+  struct TestCase {
+    std::vector<int64_t> indices_shape;
+    bool is_initializer;
+    std::vector<int64_t> indices;
+    size_t reshape_count;
+  };
+  const std::vector<TestCase> test_cases{
+      {{3, 1}, true, {2, -2, 2}, 0},
+      {{3, 1}, false, {2, 1, 2}, 1},
+      {{2, 2, 1}, true, {2, 1, 0, 2}, 0},
+      {{2, 2, 1}, false, {2, 1, 0, 2}, 1},
+      {{1}, true, {-1}, 1},
+      {{1}, false, {2}, 1},
+  };
+  for (size_t i = 0; i < test_cases.size(); ++i) {
+    SCOPED_TRACE(i);
+    const TestCase& test_case = test_cases[i];
+    const auto graph_dir = std::filesystem::temp_directory_path() /
+                           ("GatherNdSingleAxis_" + std::to_string(sizeof(QuantType)) + "_" + std::to_string(i));
+    std::filesystem::remove_all(graph_dir);
+    ASSERT_TRUE(std::filesystem::create_directories(graph_dir));
+    auto cleanup = gsl::finally([&graph_dir]() { std::filesystem::remove_all(graph_dir); });
+
+    const TestInputDef<float> data({3, 2, 2}, false,
+                                   {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f,
+                                    6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f});
+    const TestInputDef<int64_t> indices(test_case.indices_shape, test_case.is_initializer, test_case.indices);
+    ProviderOptions options;
+    options["backend_type"] = "htp";
+    options["offload_graph_io_quantization"] = "0";
+    options["dump_json_qnn_graph"] = "1";
+    options["json_qnn_graph_dir"] = graph_dir.string();
+    TestQDQModelAccuracy<QuantType>(
+        BuildOpTestCase<float, int64_t>("gathernd", "GatherND", {data}, {indices}, {}),
+        BuildQDQGatherNdTestCase<QuantType, int64_t>(data, indices, {}),
+        options, sizeof(QuantType) == 1 ? 13 : 21, ExpectedEPNodeAssignment::All);
+    if (::testing::Test::IsSkipped()) {
+      return;
+    }
+    AssertOpInQnnGraph(graph_dir, "Gather", 1);
+    AssertOpInQnnGraph(graph_dir, "GatherNd", 0);
+    AssertOpInQnnGraph(graph_dir, "Reshape", test_case.reshape_count);
+    AssertOpInQnnGraph(graph_dir, "Quantize", 1);
+    AssertOpInQnnGraph(graph_dir, "Dequantize", 1);
+    const auto data_type = sizeof(QuantType) == 1 ? QNN_DATATYPE_UFIXED_POINT_8 : QNN_DATATYPE_UFIXED_POINT_16;
+    AssertOpInputInQnnGraph(graph_dir, "Gather", 0, data_type);
+    AssertOpInputInQnnGraph(graph_dir, "Gather", 1, QNN_DATATYPE_INT_32);
+    AssertOpOutputInQnnGraph(graph_dir, "Gather", data_type);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, GatherNDSingleAxisU8LowersToGather) {
+  RunSingleAxisGatherNdLoweringTest<uint8_t>();
+}
+
+TEST_F(QnnHTPBackendTests, GatherNDSingleAxisU16LowersToGather) {
+  RunSingleAxisGatherNdLoweringTest<uint16_t>();
+}
+
+TEST_F(QnnHTPBackendTests, GatherNDSingleAxisBoolData) {
+  RunOpTest<bool, int64_t>(
+      "GatherND", TestInputDef<bool>({3, 2}, false, {false, true, true, false, false, true}),
+      TestInputDef<int64_t>({3, 1}, true, {2, -2, 2}), {}, 13, ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, GatherNDSingleAxisInt64Data) {
+  RunOpTest<int64_t, int64_t>(
+      "GatherND", TestInputDef<int64_t>({3, 2}, false, {0, 1, 2, 3, 4, 5}),
+      TestInputDef<int64_t>({2, 1}, false, {2, 0}), {}, 13, ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, GatherNDSingleAxisScalarOutputFallsBack) {
+  RunQDQGatherNDOpTest<uint8_t, int64_t>(
+      TestInputDef<float>({3}, false, {1.0f, 2.0f, 3.0f}),
+      TestInputDef<int64_t>({1}, true, {-1}), {}, 13, ExpectedEPNodeAssignment::None);
+}
+
+TEST_F(QnnHTPBackendTests, GatherNDSingleAxisSharedNegativeIndices) {
+  const auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("data_a", {2, 2}, {0.0f, 1.0f, 2.0f, 3.0f});
+    builder.MakeInput<float>("data_b", {3, 2}, {4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f});
+    builder.MakeInitializer<int64_t>("indices", {2, 1}, {-1, 0});
+    builder.AddNode("gathernd_a", "GatherND", {"data_a", "indices"}, {"output_a"});
+    builder.AddNode("gathernd_b", "GatherND", {"data_b", "indices"}, {"output_b"});
+    builder.MakeOutput("output_a");
+    builder.MakeOutput("output_b");
+  };
+  RunQnnModelTest(build_model, {{"backend_type", "htp"}}, 13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.0f)});
+}
+
+TEST_F(QnnHTPBackendTests, GatherNDSingleAxisQuantizedDataSharedIndices) {
+  for (const bool use_negative_indices : {false, true}) {
+    SCOPED_TRACE(use_negative_indices);
+    const auto build_model = [use_negative_indices](ModelTestBuilder& builder) {
+      builder.MakeInput<float>("data_a", {2, 2}, {0.0f, 1.0f, 2.0f, 3.0f});
+      builder.MakeInput<float>("data_b", {3, 2}, {4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f});
+      builder.MakeInitializer<int64_t>("indices", {2, 1}, {use_negative_indices ? -1 : 1, 0});
+      const auto a = AddQDQNodePair<uint8_t>(builder, "qdq_a", "data_a", 0.125f, 0);
+      const auto b = AddQDQNodePair<uint8_t>(builder, "qdq_b", "data_b", 0.125f, 0);
+      builder.AddNode("gathernd_a", "GatherND", {a, "indices"}, {"output_a"});
+      builder.AddNode("gathernd_b", "GatherND", {b, "indices"}, {"output_b"});
+      AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "qdq_out_a", "output_a", 0.125f, 0);
+      AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "qdq_out_b", "output_b", 0.125f, 0);
+    };
+    RunQnnModelTest(build_model, {{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}}, 13,
+                    EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.0f)});
+  }
+}
+
 // Non-QDQ model, GatherND with static input and dynamic int64 indices
 TEST_F(QnnHTPBackendTests, GatherNDOp_IndicesDynamicInt64) {
   RunOpTest<float, int64_t>(
