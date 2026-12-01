@@ -30,6 +30,10 @@ extern "C" const OrtLogger* ORT_API_CALL QnnUnit_SetDefaultLoggerForTesting(
   return previous;
 }
 
+extern "C" const OrtLogger* ORT_API_CALL QnnUnit_GetDefaultLoggerForTesting() noexcept {
+  return onnxruntime::OrtLoggingManager::GetDefaultLoggerPtr();
+}
+
 extern "C" bool ORT_API_CALL QnnUnit_SetSharedBackendManagerAllocatorForTesting(
     uint32_t allocator_type) noexcept {
   auto manager = onnxruntime::SharedContext::GetInstance().GetSharedQnnBackendManager();

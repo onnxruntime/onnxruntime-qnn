@@ -16,6 +16,7 @@
 #include "onnxruntime_session_options_config_keys.h"
 
 #include "test/providers/qnn/qnn_test_utils.h"
+#include "test/providers/qnn/infra/specs/builder/opbuilder/add_models.h"
 #include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
@@ -353,8 +354,14 @@ static void RunQDQOpTest(const std::string& op_type,
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, input_defs, {}, attrs, op_domain),
-                       BuildQDQOpTestCase<InputQType>(op_type + "_node", op_type, input_defs, {}, attrs, op_domain, use_contrib_qdq),
+  auto float_model = BuildOpTestCase<float>(op_type + "_node", op_type, input_defs, {}, attrs, op_domain);
+  auto qdq_model = BuildQDQOpTestCase<InputQType>(op_type + "_node", op_type, input_defs, {}, attrs, op_domain, use_contrib_qdq);
+  if (op_type == "Add") {
+    float_model = WithAddSetupEvidence(std::move(float_model), opset_version);
+    qdq_model = WithAddQDQSetupEvidence<InputQType>(std::move(qdq_model), opset_version);
+  }
+  TestQDQModelAccuracy(float_model,
+                       qdq_model,
                        provider_options,
                        opset_version,
                        expected_ep_assignment,
@@ -1318,31 +1325,7 @@ TEST_F(QnnHTPBackendTests, BinaryOp_Add4D_U16) {
 // Test double Add.
 TEST_F(QnnHTPBackendTests, BinaryOp_Add4D_FP64) {
   // Wrap FP64 in between since QNN cannot handle model IO in FP64 currently.
-  GetTestModelFn builder = [](ModelTestBuilder& builder) {
-    MakeTestInput<float>(builder, "input", TestInputDef<float>({1, 2, 2, 3}, false, -1.0, 1.0));
-
-    builder.AddNode("cast1",
-                    "Cast",
-                    {"input"},
-                    {"cast1_output"},
-                    kOnnxDomain,
-                    {builder.MakeScalarAttribute(
-                        "to",
-                        static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType::TensorProto_DataType_DOUBLE))});
-
-    MakeTestInput<double>(builder, "add_const", TestInputDef<double>({3}, true, {1.0, 0.5, -0.3}));
-    builder.AddNode("add", "Add", {"cast1_output", "add_const"}, {"add_output"}, kOnnxDomain);
-
-    builder.AddNode("cast2",
-                    "Cast",
-                    {"add_output"},
-                    {"output"},
-                    kOnnxDomain,
-                    {builder.MakeScalarAttribute(
-                        "to",
-                        static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType::TensorProto_DataType_FLOAT))});
-    builder.MakeOutput("output");
-  };
+  GetTestModelFn builder = WithAddSetupEvidence(BuildAddFP64Model(), 17);
 
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
@@ -2258,47 +2241,6 @@ TEST_F(QnnHTPBackendTests, LpNormalization_u16_rank4) {
                          kOnnxDomain,
                          true);
 }
-
-static GetTestQDQModelFn<uint16_t> BuildQDQConvertAddTestCase(const TestInputDef<float>& input0_def,
-                                                              const TestInputDef<float>& input1_def) {
-  return [input0_def, input1_def](ModelTestBuilder& builder, std::vector<QuantParams<uint16_t>>& output_qparams) {
-    constexpr bool use_contrib_qdq = true;
-
-    MakeTestInput<float>(builder, "input0", input0_def);
-    MakeTestInput<float>(builder, "input1", input1_def);
-
-    // Input0 -> Quantize(u8) -> Dequantize(u8 to float) -> input0_after_qdq
-    const QuantParams<uint8_t> input0_u8_qparams = GetTestInputQuantParams<uint8_t>(input0_def);
-    const std::string input0_after_qdq =
-        AddQDQNodePair<uint8_t>(builder, "input0_u8", "input0",
-                                input0_u8_qparams.scale, input0_u8_qparams.zero_point, use_contrib_qdq);
-
-    // input0_after_qdq -> Quantize(u16) -> Dequantize(u16 to float) -> input0_after_convert
-    const QuantParams<uint16_t> input0_u16_qparams = GetTestInputQuantParams<uint16_t>(input0_def);
-    const std::string input0_after_convert =
-        AddQDQNodePair<uint16_t>(builder, "input0_u16", input0_after_qdq,
-                                 input0_u16_qparams.scale, input0_u16_qparams.zero_point, use_contrib_qdq);
-
-    // Input1 -> Quantize(u16) -> Dequantize(u16 to float) -> input1_after_qdq
-    const QuantParams<uint16_t> input1_qparams = GetTestInputQuantParams<uint16_t>(input1_def);
-    const std::string input1_after_qdq =
-        AddQDQNodePair<uint16_t>(builder, "input1_u16", "input1",
-                                 input1_qparams.scale, input1_qparams.zero_point, use_contrib_qdq);
-
-    // Add op -> op_output
-    builder.AddNode("Add",
-                    "Add",
-                    {input0_after_convert, input1_after_qdq},
-                    {"add_out"});
-
-    // op_output -> Q -> DQ -> output
-    output_qparams[0] = output_qparams[0];  // no-op, but explicit about use.
-    AddQDQNodePairWithOutputAsGraphOutput<uint16_t>(builder, "qdq_out", "add_out",
-                                                    output_qparams[0].scale, output_qparams[0].zero_point,
-                                                    use_contrib_qdq);
-  };
-}
-
 // Test quantization type conversion (mixed precision) with Add.
 // First input is converted from uint8_t to uint16_t.
 TEST_F(QnnHTPBackendTests, Add_U8_U16_Convert) {
@@ -2311,8 +2253,8 @@ TEST_F(QnnHTPBackendTests, Add_U8_U16_Convert) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-  TestQDQModelAccuracy(BuildOpTestCase<float>("Add_node", "Add", {input0_def, input1_def}, {}, {}, kOnnxDomain),
-                       BuildQDQConvertAddTestCase(input0_def, input1_def),
+  TestQDQModelAccuracy(WithAddSetupEvidence(BuildOpTestCase<float>("Add_node", "Add", {input0_def, input1_def}, {}, {}, kOnnxDomain), 18),
+                       WithAddQDQSetupEvidence<uint16_t>(BuildQDQConvertAddTestCase(input0_def, input1_def), 18),
                        provider_options,
                        18,
                        ExpectedEPNodeAssignment::All);
@@ -2329,30 +2271,6 @@ static GetTestQDQModelFn<OutputQType> BuildQDQUnaryMixedDtypeTestCase(const std:
         AddQDQNodePair<InputQType>(builder, "qdq_in", "input", input_qparams.scale, input_qparams.zero_point);
 
     builder.AddNode(op_type, op_type, {input_after_qdq}, {"Y"}, kOnnxDomain);
-
-    AddQDQNodePairWithOutputAsGraphOutput<OutputQType>(builder, "qdq_out", "Y",
-                                                       output_qparams[0].scale, output_qparams[0].zero_point);
-  };
-}
-
-// Builds a binary op model where the two inputs and/or output can use different QDQ types.
-template <typename Input0QType, typename Input1QType, typename OutputQType>
-static GetTestQDQModelFn<OutputQType> BuildQDQBinaryMixedDtypeTestCase(const std::string& op_type,
-                                                                       const TestInputDef<float>& input0_def,
-                                                                       const TestInputDef<float>& input1_def) {
-  return [op_type, input0_def, input1_def](ModelTestBuilder& builder,
-                                           std::vector<QuantParams<OutputQType>>& output_qparams) {
-    MakeTestInput<float>(builder, "input0", input0_def);
-    const QuantParams<Input0QType> input0_qparams = GetTestInputQuantParams<Input0QType>(input0_def);
-    const std::string input0_after_qdq =
-        AddQDQNodePair<Input0QType>(builder, "qdq_in0", "input0", input0_qparams.scale, input0_qparams.zero_point);
-
-    MakeTestInput<float>(builder, "input1", input1_def);
-    const QuantParams<Input1QType> input1_qparams = GetTestInputQuantParams<Input1QType>(input1_def);
-    const std::string input1_after_qdq =
-        AddQDQNodePair<Input1QType>(builder, "qdq_in1", "input1", input1_qparams.scale, input1_qparams.zero_point);
-
-    builder.AddNode(op_type, op_type, {input0_after_qdq, input1_after_qdq}, {"Y"}, kOnnxDomain);
 
     AddQDQNodePairWithOutputAsGraphOutput<OutputQType>(builder, "qdq_out", "Y",
                                                        output_qparams[0].scale, output_qparams[0].zero_point);
@@ -2415,8 +2333,8 @@ TEST_F(QnnHTPBackendTests, Add_U8_S8_SameWidthSignednessMixed) {
   TestInputDef<float> input1_def({1, 2, 2, 2}, false, GetFloatDataInRange(-20.0f, 20.0f, 8));
 
   TestQDQModelAccuracy(
-      BuildOpTestCase<float>("Add_node", "Add", {input0_def, input1_def}, {}, {}, kOnnxDomain),
-      BuildQDQBinaryMixedDtypeTestCase<uint8_t, int8_t, uint8_t>("Add", input0_def, input1_def),
+      WithAddSetupEvidence(BuildOpTestCase<float>("Add_node", "Add", {input0_def, input1_def}, {}, {}, kOnnxDomain), 21),
+      WithAddQDQSetupEvidence<uint8_t>(BuildQDQBinaryMixedDtypeTestCase<uint8_t, int8_t, uint8_t>("Add", input0_def, input1_def), 21),
       provider_options, 21, ExpectedEPNodeAssignment::Some);
 }
 

@@ -7,8 +7,9 @@
 // These tests need no QNN device. The manager is driven entirely through its
 // existing public API (Init / CreateTimerThread / SetState / ReleaseTimerThread)
 // and a stub QNN interface whose deviceGetInfrastructure returns an in-process
-// perf-infrastructure table. The timer is a plain host thread (Timer::Initialize
-// just spawns std::thread).
+// perf-infrastructure table. Registering the EP supplies the process-lifetime
+// ORT environment logger; no QNN backend or session is created. The timer is a
+// plain host thread (Timer::Initialize just spawns std::thread).
 //
 // Regression coverage for the leak fixed in qnn_model.cc: SetState(RUN_START)
 // increments inflight_run_count_ before dispatching to the perf setter, so if a
@@ -38,6 +39,11 @@
 #include "core/providers/qnn/ort_api.h"
 
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#include "test/util/include/test/test_environment.h"
+
+#ifdef _WIN32
+extern "C" const OrtLogger* ORT_API_CALL QnnUnit_GetDefaultLoggerForTesting() noexcept;
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -135,10 +141,52 @@ int FireTimeoutRelaxCalls(HtpPowerConfigManager& manager, const Ort::Logger& log
   return StubHtpPerfInterface::set_power_config_calls - before;
 }
 
-// Common fixture wiring: stub interface + active timer.
+// Registering the provider uses ORT's real environment logger, which outlives
+// every fixture and the module's cached Ort::Logger. A temporary/fake logger
+// would leave that cache pointing at expired storage after the fixture exits.
+struct PowerTestEpRegistration {
+  static constexpr const char* kName = "QnnPowerConfigManagerLogger";
+
+  PowerTestEpRegistration() {
+#ifdef _WIN32
+    GetOrtEnv()->RegisterExecutionProviderLibrary(kName, ORT_TSTR("onnxruntime_providers_qnn.dll"));
+#else
+    GetOrtEnv()->RegisterExecutionProviderLibrary(kName, ORT_TSTR("libonnxruntime_providers_qnn.so"));
+#endif
+  }
+
+  ~PowerTestEpRegistration() {
+    OrtStatus* status = Ort::GetApi().UnregisterExecutionProviderLibrary(*GetOrtEnv(), kName);
+    EXPECT_EQ(status, nullptr) << "Power test EP registration must be released";
+    if (status != nullptr) {
+      Ort::GetApi().ReleaseStatus(status);
+    }
+  }
+
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(PowerTestEpRegistration);
+};
+
+const OrtLogger* PowerTestDefaultLogger() {
+#ifdef _WIN32
+  const OrtLogger* logger = QnnUnit_GetDefaultLoggerForTesting();
+#else
+  const OrtLogger* logger = OrtLoggingManager::GetDefaultLoggerPtr();
+#endif
+  if (logger == nullptr) {
+    throw std::logic_error("Power test EP registration did not supply the ORT environment logger");
+  }
+  return logger;
+}
+
+// Restore both module copies after releasing the timer and EP registration.
+// Registration initializes the provider copy on Windows; the active scope also
+// supplies the executable copy used by its inline default-logger calls.
 struct ManagerFixture {
+  ScopedDefaultLoggerOverride restore_logger_state{nullptr};
+  PowerTestEpRegistration ep_registration;
+  ScopedDefaultLoggerOverride active_logger{PowerTestDefaultLogger()};
+  Ort::Logger logger{PowerTestDefaultLogger()};
   HtpPowerConfigManager manager;
-  Ort::Logger logger = MakeNullLogger();
   QNN_INTERFACE_VER_TYPE qnn_interface = StubHtpPerfInterface::MakeInterface();
 
   ManagerFixture() {
