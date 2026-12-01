@@ -10,6 +10,7 @@
 
 #include "HTP/QnnHtpGraph.h"
 #include "QnnOpDef.h"
+#include "nlohmann/json.hpp"
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_configs_helper.h"

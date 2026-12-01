@@ -1166,7 +1166,7 @@ Netron is the open-source neural-net viewer that already understands the
 JSON shape produced by QNN's existing `dump_json_qnn_graph`
 (the post-compile QNN graph). The schema is not formally specified,
 but it is stable and observable in this repository at
-`onnxruntime/core/providers/qnn/builder/qnn_utils.cc` (`QnnJSONGraph`). The
+`onnxruntime/core/providers/qnn/builder/qnn_json_graph.cc` (`QnnJSONGraph`). The
 EP-input dump deliberately reuses that schema rather than emitting a real
 `.onnx`.
 

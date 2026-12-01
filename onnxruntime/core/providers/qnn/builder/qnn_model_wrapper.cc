@@ -16,6 +16,7 @@
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
 #include "core/providers/qnn/builder/qnn_backend_manager.h"
 #include "core/providers/qnn/builder/qnn_graph_emitter.h"
+#include "core/providers/qnn/builder/qnn_json_graph.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "core/providers/qnn/ort_api.h"
@@ -39,6 +40,7 @@ QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
       graph_inputs_(graph_inputs),
       graph_outputs_(graph_outputs),
       model_settings_(model_settings),
+      json_qnn_graph_(std::make_unique<utils::QnnJSONGraph>()),
       api_ptrs_(api_ptrs),
       tensor_name_overrides_(tensor_name_overrides),
       op_trace_collector_(op_trace_collector),
@@ -47,6 +49,12 @@ QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
   // They are populated together by QnnBackendManager::LoadQnnSerializerBackend() (QnnIr flow).
   assert((qnn_backend_manager_.GetQnnValidatorBackendHandle() == nullptr) ==
          (qnn_backend_manager_.GetQnnValidatorInterface().backendValidateOpConfig == nullptr));
+}
+
+QnnModelWrapper::~QnnModelWrapper() = default;
+
+const nlohmann::json& QnnModelWrapper::GetQnnJSONGraph() {
+  return json_qnn_graph_->Finalize();
 }
 
 QnnHtpDevice_Arch_t QnnModelWrapper::GetHtpArch() const {
@@ -795,7 +803,7 @@ bool QnnModelWrapper::ComposeQnnGraph(bool build_json_qnn_graph) {
     }
 
     if (build_json_qnn_graph) {
-      json_qnn_graph_.AddOp(op_config_wrapper);
+      json_qnn_graph_->AddOp(op_config_wrapper);
     }
   }
 
