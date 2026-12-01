@@ -1247,6 +1247,12 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                     false,
                                                     logger_);
 
+  model_settings_.enable_padded_dynamic_outputs = ParseBoolOption(ort_api,
+                                                                  session_options_,
+                                                                  FormatEPConfigKey("enable_padded_dynamic_outputs"),
+                                                                  false,
+                                                                  logger_);
+
   // op_affinity: path to a JSON config gating which backend claims specific op types
   std::string op_affinity_path;
   GetSessionConfigEntryOrDefault(ort_api, session_options_,
@@ -2673,6 +2679,7 @@ uint64_t QnnEp::ShapeSettingsFingerprint() const {
   fp = (fp << 1) | (is_post_layout_transform_ ? 1u : 0u);
   fp = (fp << 1) | (model_settings_.offload_graph_io_quantization ? 1u : 0u);
   fp = (fp << 1) | (model_settings_.htp_bf16_enable ? 1u : 0u);
+  fp = (fp << 1) | (model_settings_.enable_padded_dynamic_outputs ? 1u : 0u);
   return fp;
 }
 

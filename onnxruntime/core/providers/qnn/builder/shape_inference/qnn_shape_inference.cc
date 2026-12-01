@@ -601,6 +601,36 @@ bool ReshapeRule(RuleContext& ctx, std::vector<std::optional<TensorFact>>& outpu
   return true;
 }
 
+// NonZero: INT64 [rank, C]. C is a run-dependent count bounded by the input's element capacity P;
+// it is exact only when the input contents are immutable and fully known.
+bool NonZeroRule(RuleContext& ctx, std::vector<std::optional<TensorFact>>& outputs) {
+  const TensorFact* in = ctx.Input(0);
+  if (in == nullptr || !in->rank_known || outputs.empty() || ctx.Node().outputs.empty()) {
+    return true;
+  }
+  TensorFact out;
+  out.dtype = kDtypeInt64;
+  out.rank_known = true;
+  out.dims = {Dim::Exact(static_cast<int64_t>(in->dims.size()))};
+  const bool folded = in->values && in->values_immutable &&
+                      std::all_of(in->values->begin(), in->values->end(), [](const Dim& v) { return v.IsExact(); });
+  if (folded) {
+    out.dims.push_back(Dim::Exact(std::count_if(in->values->begin(), in->values->end(),
+                                                [](const Dim& v) { return v.value != 0; })));
+  } else {
+    const std::optional<int64_t> capacity = in->CapacityElementCount();
+    if (!capacity) {
+      ctx.Diagnose(InferenceSeverity::kUnresolved, "NonZero capacity is not proven");
+    }
+    // Keyed by the output name, which is unique within the graph (node names may be empty).
+    out.dims.push_back(Dim::Count("nonzero:" + ctx.Node().outputs[0], capacity));
+    out.padding = Padding::Fill(-1);  // QNN NonZero writes -1 to every unused index slot.
+  }
+  out.provenance = Provenance::kRule;
+  outputs[0] = std::move(out);
+  return true;
+}
+
 }  // namespace
 
 void RuleRegistry::Register(const std::string& domain, const std::string& op_type, int since_min, int since_max,
@@ -632,6 +662,7 @@ RuleRegistry RuleRegistry::CreateDefault() {
   registry.Register("", "Shape", 1, kMaxOpset, ShapeRule);
   // Reshape-1 takes `shape` as an attribute; only the input form is handled.
   registry.Register("", "Reshape", 5, kMaxOpset, ReshapeRule);
+  registry.Register("", "NonZero", 9, kMaxOpset, NonZeroRule);
   return registry;
 }
 

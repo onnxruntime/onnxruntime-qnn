@@ -3,6 +3,7 @@
 
 #if !defined(ORT_MINIMAL_BUILD)
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,7 +49,8 @@ static void RunNonZeroTest(const GetTestModelFn& build_test_case,
                            int opset_version,
                            ExpectedEPNodeAssignment expected_ep_assignment =
                                ExpectedEPNodeAssignment::All,
-                           ProviderOptions provider_options = HtpProviderOptions()) {
+                           ProviderOptions provider_options = HtpProviderOptions(),
+                           std::optional<int64_t> expected_capacity = std::nullopt) {
   const std::unordered_map<std::string, int> domain_to_version = {{"", opset_version}, {kMSDomain, 1}};
   ModelTestBuilder helper;
   build_test_case(helper);
@@ -93,6 +95,16 @@ static void RunNonZeroTest(const GetTestModelFn& build_test_case,
     for (int64_t c = 0; c < exp_cols; ++c) {
       EXPECT_EQ(exp_data[r * exp_cols + c], act_data[r * act_cols + c])
           << "Mismatch at [" << r << ", " << c << "]";
+    }
+  }
+
+  // A capacity-backed output keeps its compiled capacity, and every unused slot is -1.
+  if (expected_capacity) {
+    ASSERT_EQ(act_cols, *expected_capacity);
+    for (int64_t r = 0; r < rows; ++r) {
+      for (int64_t c = exp_cols; c < act_cols; ++c) {
+        EXPECT_EQ(act_data[r * act_cols + c], -1) << "Tail at [" << r << ", " << c << "]";
+      }
     }
   }
 }
@@ -259,17 +271,46 @@ TEST_F(QnnHTPBackendTests, NonZero_Gather_1D_Int32) {
   }
 }
 
-// Negative test: NonZero with dynamic output shape should not be assigned to QNN EP.
-TEST_F(QnnHTPBackendTests, NonZero_DynamicOutputShape_Negative) {
+static GetTestModelFn BuildDynamicNonZeroGraphOutput() {
+  return [](ModelTestBuilder& builder) {
+    TestInputDef<float> input_def({2, 3}, false, {1.0f, 0.0f, 3.0f, 0.0f, 5.0f, 0.0f});
+    MakeTestInput<float>(builder, "X", input_def);
+    builder.AddNode("nonzero_node", "NonZero", {"X"}, {"Y"}, kOnnxDomain);
+    builder.MakeOutput<int64_t>("Y", std::vector<int64_t>{2, -1});
+  };
+}
+
+static ProviderOptions PaddedDynamicOutputOptions() {
+  ProviderOptions provider_options = HtpProviderOptions();
+  provider_options["enable_padded_dynamic_outputs"] = "1";
+  return provider_options;
+}
+
+// By default a dynamic NonZero output keeps its actual-sized CPU semantics.
+TEST_F(QnnHTPBackendTests, NonZero_DynamicOutputShape_DefaultNotAssigned) {
+  RunNonZeroTest(BuildDynamicNonZeroGraphOutput(), 13, ExpectedEPNodeAssignment::None);
+}
+
+// Opt-in: the dynamic [rank, -1] graph output is lowered with the inferred capacity P = 6 and
+// published padded as [2, 6]; the valid prefix matches CPU.
+TEST_F(QnnHTPBackendTests, NonZero_DynamicOutputShape_InferredCapacity) {
+  RunNonZeroTest(BuildDynamicNonZeroGraphOutput(), 13, ExpectedEPNodeAssignment::All, PaddedDynamicOutputOptions(),
+                 /*expected_capacity=*/6);
+}
+
+// Even with the opt-in, consumers would read the padding as actual-sized data, so NonZero is not
+// admitted.
+TEST_F(QnnHTPBackendTests, NonZero_DynamicOutputShape_WithConsumer_Negative) {
   auto build_model = [](ModelTestBuilder& builder) {
     TestInputDef<float> input_def({2, 3}, false, {1.0f, 0.0f, 3.0f, 0.0f, 5.0f, 0.0f});
     MakeTestInput<float>(builder, "X", input_def);
     builder.AddNode("nonzero_node", "NonZero", {"X"}, {"Y"}, kOnnxDomain);
-    // Dynamic output shape: [rank, -1]
-    builder.MakeOutput<int64_t>("Y", std::vector<int64_t>{2, -1});
+    builder.AddNode("transpose_node", "Transpose", {"Y"}, {"I"}, kOnnxDomain,
+                    {test::MakeAttribute("perm", std::vector<int64_t>{1, 0})});
+    builder.MakeOutput<int64_t>("I", std::vector<int64_t>{-1, 2});
   };
 
-  RunNonZeroTest(build_model, 11, ExpectedEPNodeAssignment::None);
+  RunNonZeroTest(build_model, 13, ExpectedEPNodeAssignment::None, PaddedDynamicOutputOptions());
 }
 
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
