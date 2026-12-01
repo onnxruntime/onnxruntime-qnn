@@ -815,6 +815,95 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_WithScalarParam_Succeeds) {
   EXPECT_TRUE(wrapper->ComposeQnnGraph());
 }
 
+// String scalar diagnostics must preserve the owned parameter value through
+// both validation and composition, even when verbose logging is disabled.
+namespace {
+
+std::string captured_string_value;
+size_t captured_string_calls = 0;
+
+void CaptureStringParameter(const Qnn_OpConfig_t& config) {
+  ++captured_string_calls;
+  ASSERT_EQ(config.version, QNN_OPCONFIG_VERSION_1);
+  ASSERT_EQ(config.v1.numOfParams, 1u);
+  ASSERT_NE(config.v1.params, nullptr);
+  const Qnn_Param_t& param = config.v1.params[0];
+  ASSERT_EQ(param.paramType, QNN_PARAMTYPE_SCALAR);
+  ASSERT_EQ(param.scalarParam.dataType, QNN_DATATYPE_STRING);
+  ASSERT_NE(param.scalarParam.stringValue, nullptr);
+  captured_string_value = param.scalarParam.stringValue;
+}
+
+Qnn_ErrorHandle_t ValidateStringParameter(Qnn_BackendHandle_t, Qnn_OpConfig_t config) {
+  CaptureStringParameter(config);
+  return QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t AddStringParameterNode(Qnn_GraphHandle_t, Qnn_OpConfig_t config) {
+  CaptureStringParameter(config);
+  return QNN_SUCCESS;
+}
+
+class QnnUnit_ModelWrapperStringDiagnosticsTest : public testing::TestWithParam<std::string> {
+ public:
+  QnnUnit_ModelWrapperStringDiagnosticsTest() = default;
+  ORT_DISALLOW_COPY_AND_ASSIGNMENT(QnnUnit_ModelWrapperStringDiagnosticsTest);
+
+ protected:
+  void SetUp() override {
+    captured_string_value.clear();
+    captured_string_calls = 0;
+    ctx_.qnn_interface.backendValidateOpConfig = ValidateStringParameter;
+    ctx_.qnn_interface.graphAddNode = AddStringParameterNode;
+  }
+
+  std::string AddStringParameter(qnn::QnnModelWrapper& wrapper) {
+    // UDO attributes are temporary strings. Destroy the source before either
+    // diagnostic path runs, exercising QnnParamWrapper's existing ownership.
+    std::string param_key;
+    {
+      const std::string attribute = GetParam();
+      Qnn_Scalar_t scalar = QNN_SCALAR_INIT;
+      scalar.dataType = QNN_DATATYPE_STRING;
+      scalar.stringValue = attribute.c_str();
+      qnn::QnnParamWrapper param(0, "string_node", "mode", scalar);
+      param_key = param.GetParamTensorName();
+      EXPECT_TRUE(wrapper.AddParamWrapper(std::move(param)));
+    }
+    return param_key;
+  }
+
+  QnnModelWrapperTestContext ctx_;
+};
+
+TEST_P(QnnUnit_ModelWrapperStringDiagnosticsTest, CreateQnnNode_ValidationReachesBackendWithOwnedString) {
+  auto wrapper = ctx_.CreateWrapper(qnn::ModelSettings{});
+  const std::string param_key = AddStringParameter(*wrapper);
+
+  // No tensors are needed to exercise the scalar diagnostic before validation.
+  ASSERT_TRUE(wrapper->CreateQnnNode("string_node", "test.package", "StringOp",
+                                     {}, {}, {param_key}, /*do_op_validation=*/true));
+  EXPECT_EQ(captured_string_calls, 1u);
+  EXPECT_EQ(captured_string_value, GetParam());
+}
+
+TEST_P(QnnUnit_ModelWrapperStringDiagnosticsTest, ComposeQnnGraph_ReachesBackendWithOwnedString) {
+  auto wrapper = ctx_.CreateWrapper(qnn::ModelSettings{});
+  const std::string param_key = AddStringParameter(*wrapper);
+
+  ASSERT_TRUE(wrapper->CreateQnnNode("string_node", "test.package", "StringOp",
+                                     {}, {}, {param_key}, /*do_op_validation=*/false));
+  ASSERT_TRUE(wrapper->ComposeQnnGraph());
+  EXPECT_EQ(captured_string_calls, 1u);
+  EXPECT_EQ(captured_string_value, GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    QnnUnit_StringAttributes, QnnUnit_ModelWrapperStringDiagnosticsTest,
+    testing::Values(std::string{}, std::string{"mode"}, std::string(256, 's')));
+
+}  // namespace
+
 // With htp_bf16_enable=true, ComposeQnnGraph invokes ProcessBF16Conversions which
 // inserts FP32→BF16 cast ops for graph inputs and BF16→FP32 cast ops for graph outputs.
 // All inputs are graph inputs so IsConstantInput is short-circuited (safe with null OrtApi).
