@@ -16,7 +16,7 @@ QCOM_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(QCOM_ROOT))
 
 from build_and_test import TaskLibrary  # noqa: E402
-from ep_build.plan import Plan  # noqa: E402
+from ep_build.plan import TASK_DEPENDENCIES, Plan  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent.parent / "build.sh"
 MODE_FLAGS = {
@@ -44,6 +44,12 @@ def build_repo(tmp_path: Path) -> Path:
     all_scripts.mkdir()
     (all_scripts / "python_test_files.txt").touch()
     (all_scripts / "fetch_cmake_deps.py").touch()
+    (all_scripts / "prepare_custom_op.py").write_text(
+        "import sys\nfrom pathlib import Path\nPath('custom-op-prepare.txt').write_text(' '.join(sys.argv[1:]))\n"
+    )
+    (all_scripts / "prepare_custom_op_linux_aarch64.py").write_text(
+        "import sys\nfrom pathlib import Path\nPath('custom-op-arm-prepare.txt').write_text(' '.join(sys.argv[1:]))\n"
+    )
     (all_scripts / "archive_tests.py").write_text(
         """import argparse
 import json
@@ -362,3 +368,27 @@ def test_ubuntu_custom_op_opt_in_reconfigures(build_repo: Path) -> None:
     assert all(call["update"] for call in calls)
     definitions = json.loads((root / "RelWithDebInfo/built-mode.json").read_text())
     assert definitions["onnxruntime_QNN_BUILD_UDO_OP_PACKAGES:BOOL"] == "ON"
+
+
+@pytest.mark.parametrize("optout", [False, True])
+def test_linux_arm_archive_stages_without_host_generation(build_repo, optout):
+    result = run_build(build_repo, "normal", target_arch="aarch64", udo_packages="OFF" if optout else "ON")
+    assert result.returncode == 0, result.stderr
+    result = run_build(
+        build_repo, "normal", target_arch="aarch64", task_mode="archive", udo_packages="OFF" if optout else "ON"
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (build_repo / "custom-op-prepare.txt").exists()
+    assert (build_repo / "custom-op-arm-prepare.txt").exists() != optout
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "archive_ort_linux_aarch64_manylinux_2_34",
+        "archive_ort_linux_aarch64_manylinux_2_34_internal_symbols",
+        "archive_ort_linux_aarch64_oe_gcc11_2",
+    ],
+)
+def test_arm64_archives_depend_on_native_context_producer(name):
+    assert "archive_ort_linux_x86_64" in TASK_DEPENDENCIES[name]
