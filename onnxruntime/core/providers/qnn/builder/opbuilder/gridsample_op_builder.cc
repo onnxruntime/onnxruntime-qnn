@@ -244,7 +244,7 @@ Ort::Status GridSampleOpBuilder::ExplicitOpCheck(QnnModelWrapper& qnn_model_wrap
                               utils::IsQuant16bit(input_info.qnn_data_type);
   size_t max_rank = is_fixed_point ? 5 : 4;
 
-  // Reject unsupported 16-bit CPU configurations before ONNX layout 
+  // Reject unsupported 16-bit CPU configurations before ONNX layout
   // conversion to preserve ORT CPU fallback.
   if (qnn_model_wrapper.GetQnnBackendType() == QnnBackendType::CPU) {
     RETURN_IF(utils::IsQuant16bit(input_info.qnn_data_type),
