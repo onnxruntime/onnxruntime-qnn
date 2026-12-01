@@ -206,6 +206,18 @@ def generate_wrapper_onnx_file(
     qnn_inputs = sorted(qnn_input_tensor_dic.values(), key=lambda tensor: tensor.id if tensor.id is not None else 0)
     qnn_outputs = sorted(qnn_output_tensor_dic.values(), key=lambda tensor: tensor.id if tensor.id is not None else 0)
 
+    # Native I/O names belong to the context binary and cannot be renamed.
+    used_names = {tensor.name for tensor in qnn_inputs + qnn_outputs}
+
+    def unique_name(base_name):
+        name = base_name
+        suffix = 1
+        while name in used_names:
+            name = f"{base_name}_{suffix}"
+            suffix += 1
+        used_names.add(name)
+        return name
+
     if not quantized_IO:
         for tensor in qnn_inputs + qnn_outputs:
             if tensor.is_quantized:
@@ -214,13 +226,13 @@ def generate_wrapper_onnx_file(
     model_inputs = []
     for qnn_input in qnn_inputs:
         if qnn_input.is_quantized and not quantized_IO:
-            q_scale_input_name = qnn_input.name + "_scale"
-            q_offset_input_name = qnn_input.name + "_zp"
+            q_scale_input_name = unique_name(qnn_input.name + "_scale")
+            q_offset_input_name = unique_name(qnn_input.name + "_zp")
             q_scale = helper.make_tensor(q_scale_input_name, TensorProto.FLOAT, [], [qnn_input.scale])
             ini_list.append(q_scale)
             q_offset = helper.make_tensor(q_offset_input_name, qnn_input.onnx_data_type, [], [qnn_input.offset])
             ini_list.append(q_offset)
-            input_name = qnn_input.name + "_dq"
+            input_name = unique_name(qnn_input.name + "_dq")
 
             q_node = helper.make_node(
                 "QuantizeLinear",
@@ -259,13 +271,13 @@ def generate_wrapper_onnx_file(
     model_outputs = []
     for qnn_output in qnn_outputs:
         if qnn_output.is_quantized and not quantized_IO:
-            dq_scale_input_name = qnn_output.name + "_scale"
-            dq_offset_input_name = qnn_output.name + "_zp"
+            dq_scale_input_name = unique_name(qnn_output.name + "_scale")
+            dq_offset_input_name = unique_name(qnn_output.name + "_zp")
             dq_scale = helper.make_tensor(dq_scale_input_name, TensorProto.FLOAT, [], [qnn_output.scale])
             ini_list.append(dq_scale)
             dq_offset = helper.make_tensor(dq_offset_input_name, qnn_output.onnx_data_type, [], [qnn_output.offset])
             ini_list.append(dq_offset)
-            output_name = qnn_output.name + "_dq"
+            output_name = unique_name(qnn_output.name + "_dq")
 
             dq_node = helper.make_node(
                 "DequantizeLinear",

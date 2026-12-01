@@ -4,6 +4,7 @@
 # --------------------------------------------------------------------------
 
 import importlib.util
+import itertools
 import json
 import os
 import subprocess
@@ -194,6 +195,72 @@ class TestGenQnnCtxOnnxModel(unittest.TestCase):
                 dq_model = onnx.helper.make_model(dq_graph, opset_imports=[onnx.helper.make_opsetid("", 21)])
                 actual = ReferenceEvaluator(dq_model).run(None, {dq_node.input[0]: actual})[0]
                 np.testing.assert_array_equal(actual, [[2.5, 4.5]])
+
+    def _check_float_io_name_collisions(self, directory, metadata):
+        result = self._run_cli(directory, metadata)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        model = onnx.load(directory / "graph_qnn_ctx_fp32_io.onnx")
+        onnx.checker.check_model(model)
+        context = self._ep_context(model)
+        graph = metadata["info"]["graphs"][0]["info"]
+        self.assertEqual(list(context.input), [tensor["info"]["name"] for tensor in graph["graphInputs"]])
+        self.assertEqual(list(context.output), [tensor["info"]["name"] for tensor in graph["graphOutputs"]])
+        original_names = set(context.input) | set(context.output)
+        generated_names = [tensor.name for tensor in model.graph.initializer]
+        generated_names.extend(node.input[0] for node in model.graph.node if node.op_type == "QuantizeLinear")
+        generated_names.extend(node.output[0] for node in model.graph.node if node.op_type == "DequantizeLinear")
+        self.assertEqual(len(generated_names), len(set(generated_names)))
+        self.assertTrue(original_names.isdisjoint(generated_names))
+
+        # Replace the opaque context with identity paths to execute the complete
+        # Q/DQ boundary, including feeds whose names resemble quantization constants.
+        nodes = []
+        for node in model.graph.node:
+            if node.op_type == "EPContext":
+                nodes.extend(
+                    onnx.helper.make_node("Identity", [input_name], [output_name])
+                    for input_name, output_name in zip(node.input, node.output, strict=False)
+                )
+            else:
+                nodes.append(node)
+        boundary_graph = onnx.helper.make_graph(
+            nodes,
+            "collision-boundary",
+            list(model.graph.input),
+            list(model.graph.output),
+            list(model.graph.initializer),
+        )
+        boundary_model = onnx.helper.make_model(
+            boundary_graph, opset_imports=list(model.opset_import), ir_version=model.ir_version
+        )
+        expected = np.array([[1.0, 2.0]], np.float32)
+        feeds = {value.name: expected for value in model.graph.input}
+        for actual in ReferenceEvaluator(boundary_model).run(None, feeds):
+            np.testing.assert_array_equal(actual, expected)
+
+    def test_float_io_generated_names_do_not_alias_original_io(self):
+        for quantized_side, collision_side, suffix in itertools.product(
+            ("graphInputs", "graphOutputs"), ("graphInputs", "graphOutputs"), ("_dq", "_scale", "_zp")
+        ):
+            with (
+                self.subTest(quantized_side=quantized_side, collision_side=collision_side, suffix=suffix),
+                tempfile.TemporaryDirectory() as temporary_directory,
+            ):
+                metadata = self._context_metadata("QNN_DATATYPE_UFIXED_POINT_8")
+                graph = metadata["info"]["graphs"][0]["info"]
+                graph[quantized_side][0]["info"]["name"] = "x"
+                graph[collision_side][1]["info"]["name"] = "x" + suffix
+                self._check_float_io_name_collisions(Path(temporary_directory), metadata)
+
+    def test_float_io_generated_names_skip_occupied_suffixes(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            metadata = self._context_metadata("QNN_DATATYPE_UFIXED_POINT_8")
+            graph = metadata["info"]["graphs"][0]["info"]
+            graph["graphInputs"][0]["info"]["name"] = "x"
+            for suffix, index in itertools.product(("_dq", "_scale", "_zp"), range(3)):
+                name = "x" + suffix + (f"_{index}" if index else "")
+                graph["graphInputs"].append(self._context_tensor(name))
+            self._check_float_io_name_collisions(Path(temporary_directory), metadata)
 
     def test_native_quantized_io_does_not_insert_qdq(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
