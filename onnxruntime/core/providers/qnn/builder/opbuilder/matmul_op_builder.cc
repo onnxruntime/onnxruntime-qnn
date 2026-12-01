@@ -94,6 +94,14 @@ Ort::Status CheckInputs(const QnnModelWrapper& qnn_model_wrapper, const OrtNodeU
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input_def_0, input_info_0));
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input_def_1, input_info_1));
 
+  // V68 HTP does not support 16-bit x 16-bit fixed-point MatMul (a16w16 requires HTP arch >= V73). Reject here so
+  // the EP doesn't claim the node in GetCapability and only fail later in QNN graph validation / context binary
+  // generation. An unset arch (NONE, e.g. AI Hub conversion) is not V68, so it's left to backend validation.
+  RETURN_IF_NOT(qnn_model_wrapper.GetHtpArch() != QNN_HTP_DEVICE_ARCH_V68 ||
+                    !(utils::IsQuant16bit(input_info_0.qnn_data_type) &&
+                      utils::IsQuant16bit(input_info_1.qnn_data_type)),
+                "QNN EP: MatMul with two 16-bit quantized inputs (a16w16) is not supported on V68 HTP.");
+
   // LPBQ weights require Conv2D lowering (1x1 filters) on NPU backends.
   // QNN Conv2D supports LPBQ (blockwise expansion) on the filter channel axis (axis 3 in HWCN format).
   // This check must come before the FullyConnected logic so that LPBQ weights are never routed to FC.
