@@ -88,8 +88,12 @@ def capture(repo, config, output):
     binary = repo / "build/linux-x86_64/RelWithDebInfo/onnxruntime_provider_test"
     if proof["binary_sha256"] != digest(binary):
         raise RuntimeError("Binary changed after successful build proof")
+    venv = repo / "build/linux-x86_64/venv-3.10"
+    if not (venv / "bin/python").is_file() or not (venv / "bin/lcov_cobertura").is_file():
+        raise RuntimeError("Canonical coverage task venv/tools missing; do not start target tests")
     env = os.environ.copy()
-    env["PATH"] = str(repo / "venv/bin") + os.pathsep + env["PATH"]
+    env["VIRTUAL_ENV"] = str(venv)
+    env["PATH"] = str(venv / "bin") + os.pathsep + env["PATH"]
     env["LD_LIBRARY_PATH"] = str(binary.parent) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
     env["QNN_UT_SNAPSHOT_GOLDEN_DIR"] = str(output / "local-goldens")
     env["QNN_UT_SNAPSHOT_GOLDEN_UPDATE"] = "1"
