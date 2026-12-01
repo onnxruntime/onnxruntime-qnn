@@ -244,9 +244,8 @@ Ort::Status GridSampleOpBuilder::ExplicitOpCheck(QnnModelWrapper& qnn_model_wrap
                               utils::IsQuant16bit(input_info.qnn_data_type);
   size_t max_rank = is_fixed_point ? 5 : 4;
 
-  // The QNN CPU backend rejects 16-bit fixed-point GridSample and its Transposes (backendValidateOpConfig error
-  // 3110). Validation is skipped for the ONNX domain, so reject here; otherwise pass 2 fails the session.
-  // u8 passes on CPU (QnnCPUBackendTests.GridSample_U8_Linear_Border).
+  // Reject unsupported 16-bit CPU configurations before ONNX layout 
+  // conversion to preserve ORT CPU fallback.
   if (qnn_model_wrapper.GetQnnBackendType() == QnnBackendType::CPU) {
     RETURN_IF(utils::IsQuant16bit(input_info.qnn_data_type),
               "QNN EP does not support 16-bit quantized GridSample on CPU backend.");
@@ -285,11 +284,8 @@ Ort::Status GridSampleOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qn
 
   if (do_op_validation) {
     RETURN_IF_ERROR(ExplicitOpCheck(qnn_model_wrapper, node_unit, domain));
-    // NOTE: because QNN validation is skipped below for the ONNX domain, ExplicitOpCheck must be exhaustive. A
-    // backend rejection in the second validation pass fails the session instead of falling back to ORT CPU
-    // (see graph_partitioner.cc:488-497).
-    // The skip applies only to the ONNX domain (layout converted by ORT afterwards). com.microsoft and
-    // ai.onnx.contrib nodes are lowered with builder-inserted transposes, so they run the QNN validation.
+    // Explicit checks must reject unsupported ONNX configurations before layout conversion to preserve ORT CPU fallback.
+    // Contrib domains run QNN validation here with the transposes inserted by this builder.
     if (node_unit.Domain() == kOnnxDomain) {
       return Ort::Status();
     }
