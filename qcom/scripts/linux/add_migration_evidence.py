@@ -33,6 +33,27 @@ def run(argv, root, env, log):
             "log_sha256": digest(log)}
 
 
+def coverage_environment(repo):
+    # GenerateCoverageTask uses TaskLibrary's DEFAULT_VENV_PATH. The nested
+    # build's build/linux-x86_64/venv-3.10 contains compiler dependencies only.
+    venv = repo / "venv"
+    env = os.environ.copy()
+    env["VIRTUAL_ENV"] = str(venv)
+    env["PATH"] = str(venv / "bin") + os.pathsep + env["PATH"]
+    probes = {}
+    for name, arguments in (("python", ["--version"]), ("lcov_cobertura", ["--help"])):
+        executable = venv / "bin" / name
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise RuntimeError("Canonical report tool missing: " + str(executable))
+        probe = subprocess.run([str(executable), *arguments], cwd=repo, env=env,
+                               capture_output=True, text=True, timeout=30)
+        if probe.returncode:
+            raise RuntimeError("Canonical report tool probe failed: " + str(executable))
+        probes[name] = {"path": str(executable), "exit": probe.returncode,
+                        "output": (probe.stdout + probe.stderr).strip()}
+    return env, probes
+
+
 def identity(repo, config, output):
     for path, tree in config["source_trees"].items():
         if git(repo, "rev-parse", "HEAD:" + path) != tree:
@@ -53,6 +74,7 @@ def identity(repo, config, output):
     if resolved.returncode:
         raise RuntimeError("Unable to establish QAIRT/ORT build identity")
     value["resolved_versions"] = resolved.stdout.strip()
+    _, value["coverage_tools"] = coverage_environment(repo)
     save(output / "build-proof.json", value)
     return value
 
@@ -88,12 +110,9 @@ def capture(repo, config, output):
     binary = repo / "build/linux-x86_64/RelWithDebInfo/onnxruntime_provider_test"
     if proof["binary_sha256"] != digest(binary):
         raise RuntimeError("Binary changed after successful build proof")
-    venv = repo / "build/linux-x86_64/venv-3.10"
-    if not (venv / "bin/python").is_file() or not (venv / "bin/lcov_cobertura").is_file():
-        raise RuntimeError("Canonical coverage task venv/tools missing; do not start target tests")
-    env = os.environ.copy()
-    env["VIRTUAL_ENV"] = str(venv)
-    env["PATH"] = str(venv / "bin") + os.pathsep + env["PATH"]
+    env, probes = coverage_environment(repo)
+    if probes != proof["coverage_tools"]:
+        raise RuntimeError("Coverage tools changed after build preflight")
     env["LD_LIBRARY_PATH"] = str(binary.parent) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
     env["QNN_UT_SNAPSHOT_GOLDEN_DIR"] = str(output / "local-goldens")
     env["QNN_UT_SNAPSHOT_GOLDEN_UPDATE"] = "1"
