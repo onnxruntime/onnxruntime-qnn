@@ -1810,38 +1810,15 @@ To enable new operator support in EP, areas to visit:
 
 A **User-Defined Operation (UDO)** allows developers to extend the Qualcomm® Neural Network (QNN) runtimes with custom operators. UDO enables execution of operations that are not natively supported in the default QNN op set, while maintaining compatibility with model conversion, compilation, and runtime execution.
 
-For an end-to-end MyAdd UDO reference, including HTP simulator and on-device
-commands, see the [QNN UDO sample](../../qcom/samples/qnn_udo_myadd/README.md).
+For an end-to-end MyAdd UDO reference, including HTP simulator and on-device commands, see the [QNN UDO sample](../../qcom/samples/qnn_udo_myadd/README.md).
 
 ### Overview
 
-ORT QNN EP Custom Op examples and tests target the HTP backend. The `:CPU`
-op-package target denotes the host registration library of an HTP package; it
-does not select the QNN CPU backend. A manual ORT CPU EP kernel can still be
-registered for accuracy comparisons. QNN CPU op packages remain supported at
-runtime; the supplied Custom Op examples and tests cover HTP.
+ORT QNN EP Custom Op examples and tests target the HTP backend. The `:CPU` op-package target denotes the host registration library of an HTP package; it does not select the QNN CPU backend. A manual ORT CPU EP kernel can still be registered for accuracy comparisons. QNN CPU op packages remain supported at runtime; the supplied Custom Op examples and tests cover HTP.
 
 #### Limitations
 
-Op-package generation and the Hexagon toolchain require a Linux x86_64 build
-host and a Python 3.10 or 3.12 generator interpreter. The generator interpreter
-is selected independently of the wheel's target Python version.
-Linux x86_64 simulator tests and Android aarch64 JIT/context execution on HTP V81
-with QAIRT 2.52 were manually validated. Android Custom Op tests are not yet run in CI.
-Windows HTP Custom Op support is not claimed by these examples or tests: Windows
-package builds and HTP Custom Op execution remain unvalidated. Windows ARM64 AOT
-execution, including signed DSP skel EPContext loading, is deferred.
-Linux ARM64 device execution also remains unvalidated.
-The `onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` CMake option defaults to ON for
-Linux x86_64 and OFF for Android. With the wrapper, set
-`ORT_QNN_BUILD_UDO_OP_PACKAGES=ON` to enable Android packages or `OFF` to skip
-package generation and its tool downloads. An enabled Android fixture checks the
-built DSP architecture against the device before JIT tests. The graph-preparation
-fixture supports Linux x86_64 and Android aarch64;
-other targets skip those tests. Parsing tests reside in
-`component/qnn_custom_op_test.cc`. Cross-platform Hybrid AOT fixtures are deferred
-until context production and CI consumption are implemented together. Test fixture
-settings are in the sample README.
+Op-package generation and the Hexagon toolchain require a Linux x86_64 build host and a Python 3.10 or 3.12 generator interpreter. The generator interpreter is selected independently of the wheel's target Python version. Linux x86_64 simulator tests and Android aarch64 JIT/context execution on HTP V81 with QAIRT 2.52 were manually validated. Android Custom Op tests are not yet run in CI. Windows HTP Custom Op support is not claimed by these examples or tests: Windows package builds and HTP Custom Op execution remain unvalidated. Windows ARM64 AOT execution, including signed DSP skel EPContext loading, is deferred. Linux ARM64 device execution also remains unvalidated. The `onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` CMake option defaults to ON for Linux x86_64 and OFF for Android. With the wrapper, set `ORT_QNN_BUILD_UDO_OP_PACKAGES=ON` to enable Android packages or `OFF` to skip package generation and its tool downloads. An enabled Android fixture checks the built DSP architecture against the device before JIT tests. The graph-preparation fixture supports Linux x86_64 and Android aarch64; other targets skip those tests. Parsing tests reside in `component/qnn_custom_op_test.cc`. Cross-platform Hybrid AOT fixtures are deferred until context production and CI consumption are implemented together. Test fixture settings are in the sample README.
 
 ### UDO Workflow
 

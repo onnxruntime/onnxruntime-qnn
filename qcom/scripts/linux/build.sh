@@ -139,17 +139,17 @@ internal_symbols_cmake_value=OFF
 if [ -n "${enable_coverage}" ] || [ -n "${enable_qnn_internal_test_symbols}" ]; then
   internal_symbols_cmake_value=ON
 fi
-udo_packages=OFF
+build_udo_packages=OFF
 if [[ "${target_platform}" == "linux" &&
       ( "${target_arch}" == "x86_64" || "${target_arch}" == "x86_64_ubuntu_22_04" ) ]]; then
-  udo_packages=ON
+  build_udo_packages=ON
 fi
-udo_packages="${ORT_QNN_BUILD_UDO_OP_PACKAGES:-${udo_packages}}"
-if [[ "${udo_packages}" != "ON" && "${udo_packages}" != "OFF" ]]; then
+build_udo_packages="${ORT_QNN_BUILD_UDO_OP_PACKAGES:-${build_udo_packages}}"
+if [[ "${build_udo_packages}" != "ON" && "${build_udo_packages}" != "OFF" ]]; then
   die "ORT_QNN_BUILD_UDO_OP_PACKAGES must be ON or OFF"
 fi
 udo_generator_python="$(command -v python)"
-qnn_build_mode="coverage=${coverage_cmake_value};internal_symbols=${internal_symbols_cmake_value};udo=${udo_packages}"
+qnn_build_mode="coverage=${coverage_cmake_value};internal_symbols=${internal_symbols_cmake_value};udo=${build_udo_packages}"
 
 build_root="${REPO_ROOT}/build"
 build_dir_name="${target_platform}-${target_arch}"
@@ -171,7 +171,7 @@ cmake_bindir="$(get_cmake_bindir)"
 # Download package-only toolchains only for an enabled fixture build.
 export ORT_BUILD_TOOLS_PATH="$(get_tools_dir)"
 PATH="${cmake_bindir}:$(get_ninja_bindir):${PATH}"
-if [[ "${udo_packages}" == "ON" ]]; then
+if [[ "${build_udo_packages}" == "ON" ]]; then
   llvm_contentdir="$(get_llvm_contentdir)"
   get_hexagon_sdk_contentdir > /dev/null
   PATH="${llvm_contentdir}/bin:${PATH}"
@@ -190,7 +190,7 @@ common_args=(--cmake_generator "${cmake_generator}" \
              --build_dir "${build_dir}" \
 )
 
-common_args+=(--cmake_extra_defines "onnxruntime_QNN_BUILD_UDO_OP_PACKAGES:BOOL=${udo_packages}"
+common_args+=(--cmake_extra_defines "onnxruntime_QNN_BUILD_UDO_OP_PACKAGES:BOOL=${build_udo_packages}"
               "onnxruntime_QNN_UDO_GENERATOR_PYTHON:FILEPATH=${udo_generator_python}")
 
 if [ -n "${qnn_arch_abi}" ]; then
