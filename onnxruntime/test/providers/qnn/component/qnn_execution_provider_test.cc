@@ -2091,6 +2091,7 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, FullRoundTrip_AllValues) {
   EXPECT_EQ(lstm->monolithicLstm, true);
 }
 
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
 namespace {
 
 struct SharedLoadManagerTag {
@@ -2171,7 +2172,7 @@ class SharedContextLoadTest : public QnnUnit_ExecutionProviderTest {
     ctx_.session_config["ep.context_enable"] = "0";
     ctx_.session_config["ep.context_embed_mode"] = "0";
     ctx_.session_config["ep.context_file_path"] = (directory_ / "model_ctx.onnx").string();
-    ctx_.session_config[EPKey("enable_file_mapped_weights")] = "0";
+    ctx_.session_config[EPKey("disable_file_mapped_weights")] = "1";
     ctx_.session_config[EPKey("htp_share_resource_optimization")] = "0";
     factory_ = MakeFactory(ctx_);
     input_tensor_ = qnn_input_.GetQnnTensor();
@@ -2392,6 +2393,7 @@ TEST_F(SharedContextLoadTest, FactoryReleasesUnusedModels) {
 }
 
 }  // namespace
+#endif  // QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 }  // namespace test
 }  // namespace onnxruntime
