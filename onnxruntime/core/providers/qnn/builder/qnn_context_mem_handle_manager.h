@@ -19,12 +19,12 @@ namespace onnxruntime::qnn {
 
 // One QNN mem handle registration (QnnMem_register result) in one QNN context.
 //
-// It is shared by the context's QnnContextMemHandleManager and by the clean up hook attached to the backing memory
-// (an import or a shared-memory allocation), and is deregistered exactly once by whichever reaches Deregister()
-// first. Deregister() is serialized, and the context deregisters its registrations before the QNN context is freed,
-// so a hook that runs while the context is being destroyed either deregisters first or finds the work done. This
-// keeps "QNN deregistration before the memory is unmapped or freed" independent of whether the backend manager or the
-// context record can still be locked.
+// It is owned by the context's QnnContextMemHandleManager and referenced weakly by the backing memory (an import
+// records it; a shared-memory allocation holds a clean up hook), and is deregistered exactly once by whichever reaches
+// Deregister() first. Deregister() is serialized, and the context deregisters its registrations before the QNN context
+// is freed, so memory released while the context is being destroyed either deregisters first or finds the work done.
+// This keeps "QNN deregistration before the memory is unmapped or freed" independent of whether the backend manager
+// or the context record can still be locked.
 class QnnMemHandleRegistration {
  public:
   QnnMemHandleRegistration(const QNN_INTERFACE_VER_TYPE& qnn_interface, size_t registered_tensor_data_size);
@@ -49,7 +49,7 @@ class QnnMemHandleRegistration {
   size_t RegisteredTensorDataSize() const { return registered_tensor_data_size_; }
 
  private:
-  // Copied so a hook never reads the backend manager's interface table. The function pointers are only called while
+  // Copied so releasing the memory never reads the backend manager's interface table. The function pointers are only called while
   // the handle is registered, which implies the QNN context, and so the backend library, is still alive.
   const QNN_INTERFACE_VER_TYPE qnn_interface_;
   const size_t registered_tensor_data_size_;
@@ -80,7 +80,7 @@ class QnnContextMemHandleManager {
                             const Ort::Logger& logger);
 
   // Returns the registration for `shared_memory_address`, or nullptr if there is none. Records whose registration was
-  // deregistered by the memory's clean up hook are retired on the next registration in this context.
+  // deregistered when the memory was released are retired on the next registration in this context.
   std::shared_ptr<QnnMemHandleRegistration> GetRegistration(const void* shared_memory_address);
 
   Ort::Status Unregister(void* shared_memory_address);
@@ -121,9 +121,6 @@ class QnnContextMemHandleManager {
 
     std::shared_ptr<QnnMemHandleRegistration> registration;
   };
-
-  // Drops records whose registration has already been deregistered. Requires mem_handles_mutex_.
-  void RetireDeregisteredLocked();
 
   // shared memory address -> associated mem handle record
   InlinedHashMap<const void*, MemHandleRecord> mem_handles_;

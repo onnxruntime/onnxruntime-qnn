@@ -30,6 +30,10 @@
 
 #include "gtest/gtest.h"
 
+#if defined(_WIN32)
+#include <windows.h>  // GetModuleHandleW / GetProcAddress for QnnMockSSR.dll
+#endif
+
 #define ORT_MODEL_FOLDER ORT_TSTR("testdata/")
 
 extern std::unique_ptr<Ort::Env> ort_env;
@@ -1778,14 +1782,15 @@ struct ImportedHostMemoryRunOptions {
   }
 };
 
-// Compiles mul_1.onnx into an embedded EPContext model at `ctx_path` with `options`. Uses its own EP registration,
-// released before returning.
-void CompileMul1EpContextModel(const ProviderOptions& options, const std::filesystem::path& ctx_path) {
+// Compiles mul_1.onnx into an EPContext model at `ctx_path` with `options`; with `embed_mode` false the QNN context
+// binary is written next to it. Uses its own EP registration, released before returning.
+void CompileMul1EpContextModel(const ProviderOptions& options, const std::filesystem::path& ctx_path,
+                               bool embed_mode = true) {
   std::filesystem::remove(ctx_path);
   Ort::SessionOptions gen_so;
   gen_so.AddConfigEntry(kOrtSessionOptionEpContextEnable, "1");
   gen_so.AddConfigEntry(kOrtSessionOptionEpContextFilePath, ctx_path.string().c_str());
-  gen_so.AddConfigEntry(kOrtSessionOptionEpContextEmbedMode, "1");
+  gen_so.AddConfigEntry(kOrtSessionOptionEpContextEmbedMode, embed_mode ? "1" : "0");
   RegisteredEpDeviceUniquePtr gen_ep_device;
   RegisterQnnHtpSharedMemoryEp(gen_ep_device, gen_so, options);
   {
@@ -1897,6 +1902,116 @@ void RunMulWithImportedHostMemory(const ImportedHostMemoryRunOptions& opts) {
   import.reset();
 }
 
+// SSR recovery with imported host memory, simulated by QnnMockSSR.dll: it forwards to QnnHtp.dll but fails the first
+// graphExecute with QNN_COMMON_ERROR_SYSTEM_COMMUNICATION. QNN EP then frees the QNN context (deregistering the
+// imports' QNN mem handles first), reloads it from the context binary on disk and binds again, which registers the
+// imports in the new context from the FastRPC mapping made at import time. The mock does not restart the DSP, so this
+// covers QNN EP's handling, not whether a FastRPC mapping survives a real SSR.
+void RunMulWithImportedHostMemoryThroughMockSsr(bool release_handles_before_session) {
+  const std::filesystem::path ctx_dir = "./testdata/host_import_mock_ssr";
+  std::filesystem::remove_all(ctx_dir);
+  std::filesystem::create_directories(ctx_dir);
+  auto remove_ctx = gsl::finally([&]() { std::filesystem::remove_all(ctx_dir); });
+  const std::filesystem::path ctx_path = ctx_dir / "mul_1_ctx.onnx";
+
+  // Recovery reloads from a context binary on disk, so compile with embed_mode=0, using the real HTP backend.
+  CompileMul1EpContextModel(MakeHtpOptions(/*enable_shared_memory*/ false), ctx_path, /*embed_mode*/ false);
+  if (::testing::Test::HasFatalFailure()) {
+    return;
+  }
+
+  ProviderOptions options = MakeHtpOptions(/*enable_shared_memory*/ false);
+  options["backend_path"] = "QnnMockSSR.dll";
+  LogCapture capture;
+  Ort::SessionOptions so;
+  AttachLogCapture(so, capture);
+  RegisteredEpDeviceUniquePtr registered_ep_device;
+  RegisterQnnHtpSharedMemoryEp(registered_ep_device, so, options);
+  ASSERT_NE(registered_ep_device, nullptr);
+
+  auto import = std::make_unique<HostImport>(registered_ep_device.get());
+  ASSERT_TRUE(import->CanImport());
+  const std::array<int64_t, 2> shape = {3, 2};
+  Ort::Value bound_x{nullptr};
+  Ort::Value bound_y{nullptr};
+  float* x = import->ImportFloatTensor(shape, bound_x);
+  ASSERT_NE(x, nullptr) << import->LastError();
+  float* y = import->ImportFloatTensor(shape, bound_y);
+  ASSERT_NE(y, nullptr) << import->LastError();
+
+  auto session = std::make_unique<Ort::Session>(*ort_env, ctx_path.c_str(), so);
+
+  // Arm the mock in its default mode: one recoverable SSR on the next graphExecute, then forward to HTP. Its other
+  // modes are process-wide, so reset them in case an earlier test left one set.
+  const HMODULE mock = GetModuleHandleW(L"QnnMockSSR.dll");
+  ASSERT_NE(mock, nullptr) << "QnnMockSSR.dll is not loaded in this process.";
+  const auto set_always_crash = reinterpret_cast<void (*)(bool)>(GetProcAddress(mock, "SetMockSSRAlwaysCrash"));
+  const auto set_fatal_error = reinterpret_cast<void (*)(bool)>(GetProcAddress(mock, "SetMockSSRFatalError"));
+  const auto set_retry_error = reinterpret_cast<void (*)(uint32_t)>(GetProcAddress(mock, "SetMockSSRRetryError"));
+  const auto set_injection_point =
+      reinterpret_cast<void (*)(uint32_t)>(GetProcAddress(mock, "SetMockSSRInjectionPoint"));
+  ASSERT_TRUE(set_always_crash != nullptr && set_fatal_error != nullptr && set_retry_error != nullptr &&
+              set_injection_point != nullptr)
+      << "QnnMockSSR.dll does not export the expected controls; rebuild it from the current source.";
+  set_always_crash(false);
+  set_fatal_error(false);
+  set_retry_error(/*forward to HTP*/ 0);
+  set_injection_point(/*kGraphExecute*/ 0);  // also re-arms the one-shot SSR
+
+  Ort::IoBinding binding{*session};
+  binding.BindInput("X", bound_x);
+  binding.BindOutput("Y", bound_y);
+
+  // Run 0 hits SSR and is retried in the recovered context; runs 1 and 2 reuse that context's registrations.
+  constexpr int kNumRuns = 3;
+  for (int run = 0; run < kNumRuns; ++run) {
+    for (int i = 0; i < 6; ++i) {
+      x[i] = static_cast<float>(i + 1 + run);
+      y[i] = -777.0f;
+    }
+    ASSERT_NO_THROW(session->Run(Ort::RunOptions{}, binding)) << "run " << run;
+    for (int i = 0; i < 6; ++i) {
+      EXPECT_NEAR(y[i], x[i] * Mul1Weight(i), 0.5f) << " run " << run << " index " << i;
+    }
+  }
+
+  auto scoped_dump = gsl::finally([&]() {
+    if (::testing::Test::HasFailure()) {
+      std::lock_guard<std::mutex> g{capture.mtx};
+      for (const auto& m : capture.messages) {
+        if (m.find("SSR") != std::string::npos || m.find("mem handle") != std::string::npos ||
+            m.find("Qnn_Tensor_t") != std::string::npos) {
+          std::cerr << "  " << m << "\n";
+        }
+      }
+    }
+  });
+
+  EXPECT_EQ(capture.CountContaining("SSR recovery succeeded"), 1u);
+  // X and Y are bound by mem handle on every attempt: twice in run 0 (before and after recovery), once per later run.
+  EXPECT_EQ(capture.CountContaining(kLogSubstrMemHandle), static_cast<size_t>(2 * (kNumRuns + 1)));
+  EXPECT_EQ(capture.CountContaining(kLogSubstrClientBuf), 0u);
+  EXPECT_EQ(capture.CountContaining(kLogSubstrFallbackWarning), 0u);
+  // At most one registration per import in each of the two contexts. (Registration logs go to the backend manager's
+  // logger, which may not be the session logger, so this is an upper bound.)
+  EXPECT_LE(capture.CountContaining(kLogSubstrImportedRegistration), 4u);
+
+  // Releasing either first deregisters the recovered context's handles exactly once; the hooks attached for the freed
+  // context are already inert.
+  binding.ClearBoundInputs();
+  binding.ClearBoundOutputs();
+  bound_x = Ort::Value{nullptr};
+  bound_y = Ort::Value{nullptr};
+  if (release_handles_before_session) {
+    import->ReleaseHandles();
+    session.reset();
+  } else {
+    session.reset();
+    import->ReleaseHandles();
+  }
+  import.reset();
+}
+
 }  // namespace
 
 TEST_F(QnnHTPBackendTests, host_allocation_import_retains_registration_across_runs) {
@@ -1934,6 +2049,16 @@ TEST_F(QnnHTPBackendTests, host_allocation_import_from_ep_context) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   RunMulWithImportedHostMemory(ImportedHostMemoryRunOptions{}.SharedMemoryAllocator(false).FromEpContext(true));
   RunMulWithImportedHostMemory(ImportedHostMemoryRunOptions{}.SharedMemoryAllocator(true).FromEpContext(true));
+}
+
+TEST_F(QnnHTPBackendTests, host_allocation_import_survives_mock_ssr_release_before_session) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  RunMulWithImportedHostMemoryThroughMockSsr(/*release_handles_before_session*/ true);
+}
+
+TEST_F(QnnHTPBackendTests, host_allocation_import_survives_mock_ssr_release_after_session) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  RunMulWithImportedHostMemoryThroughMockSsr(/*release_handles_before_session*/ false);
 }
 
 // A CPU consumer reads a QNN output written into imported memory directly, and writes its own output into imported

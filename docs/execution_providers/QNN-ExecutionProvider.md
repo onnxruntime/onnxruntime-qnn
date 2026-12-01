@@ -677,7 +677,8 @@ _aligned_free(buffer);
 - Lifetime:
   - The buffer must stay valid until its import handle is released.
   - Do not release the handle while a `Run()` that uses it is in progress.
-  - Release every import handle before unregistering the QNN EP library (`UnregisterExecutionProviderLibrary`), because the handle's release code lives in that library. When the library's last EP factory is released, QNN EP logs an error and releases any imports still outstanding, so their FastRPC mappings do not leak. Those handles must not be used or released afterwards.
+  - Register the QNN EP library once per process, under a single registration name.
+  - Release every import handle before unregistering the QNN EP library (`UnregisterExecutionProviderLibrary`), because the handle's release code lives in that library. When the QNN EP factory is released, QNN EP logs an error and releases any imports still outstanding, so their FastRPC mappings do not leak. Those handles must not be used or released afterwards.
 - Binding the same address again:
   - In each QNN context, the first tensor bound at an address fixes its registration (QNN memory handles are registered with that tensor's shape and data type). A later tensor at the same address reuses it if it is no larger, whatever its shape, data type or graph port. A larger tensor is rejected; bind it at a different address, or release and re-import the buffer.
   - On HTP, a reused registration works for graph inputs and outputs of another shape or data type, or a smaller size.

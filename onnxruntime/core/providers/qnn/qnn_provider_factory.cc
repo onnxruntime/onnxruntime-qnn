@@ -1078,7 +1078,8 @@ OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
 
   delete static_cast<onnxruntime::QnnEpFactory*>(factory);
 #ifdef _WIN32
-  // Undo host imports the app did not release before the EP library is unloaded.
+  // Undo host imports the app did not release before the EP library is unloaded. QNN EP is registered once per
+  // process and each registration creates one factory, so releasing it means the library is being unregistered.
   try {
     onnxruntime::QnnExternalResourceImporterImpl::ReleaseOutstandingHostImports();
   } catch (...) {

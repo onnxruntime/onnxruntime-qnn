@@ -55,8 +55,8 @@ void QnnMemHandleRegistration::Deregister() noexcept {
 }
 
 QnnMemHandleRegistration::~QnnMemHandleRegistration() {
-  // Normally already deregistered by the record or the clean up hook; this only matters if recording the
-  // registration failed.
+  // Normally already deregistered by the record or by releasing the memory; this only matters if GetOrRegister threw
+  // after registering, before the record was added.
   Deregister();
 }
 
@@ -99,15 +99,11 @@ Ort::Status QnnContextMemHandleManager::GetOrRegister(void* memory_address,
   {
     std::scoped_lock g{mem_handles_mutex_};
 
-    // find existing mem handle
-    if (auto mem_handles_it = mem_handles_.find(memory_address);
-        mem_handles_it != mem_handles_.end() && !mem_handles_it->second.registration->IsRegistered()) {
-      // The backing memory's clean up hook already deregistered it (e.g. the import was released). Register again
-      // below for whatever memory is now at this address.
-      mem_handles_.erase(mem_handles_it);
-    }
+    // Reuse an existing registration. One already deregistered by releasing its backing memory (e.g. the import was
+    // released) is a miss: register again below for whatever memory is now at this address; the old record is retired
+    // before the new one is recorded.
     if (const auto mem_handles_it = mem_handles_.find(memory_address);
-        mem_handles_it != mem_handles_.end()) {
+        mem_handles_it != mem_handles_.end() && mem_handles_it->second.registration->IsRegistered()) {
       const auto& registration = *mem_handles_it->second.registration;
 
       // Re-bind policy: the first tensor bound at an address fixes its registration in this context. A later tensor
@@ -245,34 +241,26 @@ Ort::Status QnnContextMemHandleManager::GetOrRegister(void* memory_address,
 
     const Qnn_MemHandle_t raw_mem_handle = registration->Handle();
 
-    try {
-      std::ostringstream oss3;
-      oss3 << "Registered QNN mem handle. mem_handle: " << raw_mem_handle;
-      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, oss3.str().c_str());
+    std::ostringstream oss3;
+    oss3 << "Registered QNN mem handle. mem_handle: " << raw_mem_handle;
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, oss3.str().c_str());
 
-      // Retire records whose memory has gone away before adding one, so a long-lived context that binds many
-      // distinct, short-lived buffers keeps no more records than it has live registrations plus those retired since
-      // its last registration.
-      RetireDeregisteredLocked();
-      mem_handles_.emplace(memory_address, MemHandleRecord{registration});
-    } catch (...) {
-      // `registration` deregisters the handle when it goes out of scope.
-      return MAKE_EP_FAIL("Failed to record a QNN mem handle registration.");
+    // Retire records whose memory has gone away before adding one, including one at this address (emplace does not
+    // replace it), so a long-lived context that binds many distinct, short-lived buffers keeps no more records than
+    // it has live registrations plus those retired since its last registration. If anything throws before the record
+    // is added, `registration` deregisters the handle as it goes out of scope.
+    for (auto it = mem_handles_.begin(); it != mem_handles_.end();) {
+      if (!it->second.registration->IsRegistered()) {
+        mem_handles_.erase(it++);
+      } else {
+        ++it;
+      }
     }
+    mem_handles_.emplace(memory_address, MemHandleRecord{registration});
 
     qnn_mem_handle = raw_mem_handle;
     did_register = true;
     return Ort::Status();
-  }
-}
-
-void QnnContextMemHandleManager::RetireDeregisteredLocked() {
-  for (auto it = mem_handles_.begin(); it != mem_handles_.end();) {
-    if (!it->second.registration->IsRegistered()) {
-      mem_handles_.erase(it++);
-    } else {
-      ++it;
-    }
   }
 }
 

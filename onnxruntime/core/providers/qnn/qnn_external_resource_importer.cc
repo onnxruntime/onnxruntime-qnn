@@ -4,6 +4,7 @@
 #ifdef _WIN32
 
 #include "core/providers/qnn/qnn_external_resource_importer.h"
+#include "core/providers/qnn/builder/qnn_context_mem_handle_manager.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/qnn_allocator.h"
 #include "core/providers/qnn/qnn_data_transfer.h"
@@ -49,7 +50,7 @@ void ORT_API_CALL QnnExternalMemoryHandle::ReleaseCallback(
   if (handle == nullptr) return;
   QnnExternalMemoryHandle* derived = static_cast<QnnExternalMemoryHandle*>(handle);
 
-  // Unpublish the handle first so no new lookups or clean up hooks can reach it.
+  // Unpublish the handle first so no new lookups or registrations can reach it.
   {
     std::unique_lock write_lock{QnnExternalResourceImporterImpl::mutex_mem_handle_registry_};
     if (derived->IsHostAllocation()) {
@@ -59,23 +60,16 @@ void ORT_API_CALL QnnExternalMemoryHandle::ReleaseCallback(
     }
   }
 
-  // Run cleanup callbacks (e.g., QNN mem handle deregistration) before the backing memory is unmapped.
-  InlinedVector<QnnExternalMemoryHandle::CleanUpRecord, 1> cleanup_callbacks;
+  // Deregister the QNN mem handles before the backing memory is unmapped. If a context is deregistering one at the
+  // same time, Deregister() returns once that has finished; one already dropped by its context has expired.
+  InlinedVector<std::weak_ptr<qnn::QnnMemHandleRegistration>, 1> registrations;
   {
-    std::scoped_lock lock{derived->cleanup_mutex_};
-    cleanup_callbacks = std::move(derived->cleanup_callbacks_);
+    std::scoped_lock lock{derived->registrations_mutex_};
+    registrations = std::move(derived->registrations_);
   }
-  for (const auto& cleanup : cleanup_callbacks) {
-    if (cleanup.owner.expired()) {
-      continue;  // e.g. the QNN context already deregistered and dropped its mem handle registration
-    }
-    try {
-      cleanup.callback(derived);
-    } catch (const std::exception& e) {
-      ORT_CXX_LOG(OrtLoggingManager::GetDefaultLogger(), ORT_LOGGING_LEVEL_ERROR, e.what());
-    } catch (...) {
-      ORT_CXX_LOG(OrtLoggingManager::GetDefaultLogger(), ORT_LOGGING_LEVEL_ERROR,
-                  "Caught exception while running import memory clean up callback.");
+  for (const auto& weak_registration : registrations) {
+    if (const auto registration = weak_registration.lock()) {
+      registration->Deregister();
     }
   }
 
@@ -184,12 +178,11 @@ QnnExternalResourceImporterImpl::FindImportedHostMemory(const void* address) {
   return ImportedHostMemoryInfo{handle->HostBase(), handle->HostSize(), handle->host_fd_};
 }
 
-Ort::Status QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(void* handle_or_address,
-                                                                    ImportResourceCleanUpFn&& cleanup,
-                                                                    std::weak_ptr<void> owner) {
-  RETURN_IF(cleanup == nullptr, "cleanup should not be empty.");
+Ort::Status QnnExternalResourceImporterImpl::AddImportMemoryRegistration(
+    void* handle_or_address, std::weak_ptr<qnn::QnnMemHandleRegistration> registration) {
+  RETURN_IF(registration.expired(), "registration should be alive.");
 
-  // Hold the registry lock so the handle cannot be released while the hook is added.
+  // Hold the registry lock so the handle cannot be released while the registration is added.
   std::shared_lock read_lock{mutex_mem_handle_registry_};
   QnnExternalMemoryHandle* handle = nullptr;
   if (const auto d3d12_it = mem_handle_registry_.find(static_cast<QnnExternalMemoryHandle*>(handle_or_address));
@@ -200,12 +193,13 @@ Ort::Status QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(void* handle
   }
   RETURN_IF(handle == nullptr, "Import memory handle not found");
 
-  std::scoped_lock lock{handle->cleanup_mutex_};
-  // A long-lived import may be used by many sessions; drop hooks whose owner has gone away.
-  auto& hooks = handle->cleanup_callbacks_;
-  hooks.erase(std::remove_if(hooks.begin(), hooks.end(), [](const auto& hook) { return hook.owner.expired(); }),
-              hooks.end());
-  hooks.push_back({std::move(cleanup), std::move(owner)});
+  std::scoped_lock lock{handle->registrations_mutex_};
+  // A long-lived import may be used by many sessions; drop registrations their contexts have already dropped.
+  auto& registrations = handle->registrations_;
+  registrations.erase(std::remove_if(registrations.begin(), registrations.end(),
+                                     [](const auto& weak_registration) { return weak_registration.expired(); }),
+                      registrations.end());
+  registrations.push_back(std::move(registration));
   return Ort::Status();
 }
 
