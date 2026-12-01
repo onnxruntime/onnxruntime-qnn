@@ -396,19 +396,18 @@ static void RunOpTest(const std::string& op_type,
                       ExpectedEPNodeAssignment expected_ep_assignment,
                       const std::string& op_domain = kOnnxDomain,
                       float fp32_abs_err = 1e-5f,
-                      bool enable_htp_fp16_precision = false,
+                      bool require_htp_fp16_support = false,
                       [[maybe_unused]] std::optional<std::string> soc_model = std::nullopt) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
 
-  if (enable_htp_fp16_precision) {
+  if (require_htp_fp16_support) {
 #if defined(_WIN32)
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
 #if defined(__linux__) && !defined(__aarch64__)
     provider_options["soc_model"] = soc_model.has_value() ? *soc_model : std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-    provider_options["enable_htp_fp16_precision"] = "1";
   }
 
   // Runs model with a Q/DQ binary op and compares the outputs of the CPU and QNN EPs.
@@ -429,18 +428,17 @@ static void RunOpTest(const std::string& op_type,
                       ExpectedEPNodeAssignment expected_ep_assignment,
                       const std::string& op_domain = kOnnxDomain,
                       float fp32_abs_err = 1e-5f,
-                      bool enable_htp_fp16_precision = false) {
+                      bool require_htp_fp16_support = false) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
 
-  if (enable_htp_fp16_precision) {
+  if (require_htp_fp16_support) {
 #if defined(_WIN32)
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
 #if defined(__linux__) && !defined(__aarch64__)
     provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-    provider_options["enable_htp_fp16_precision"] = "1";
   }
 
   // Runs model with a Q/DQ binary op and compares the outputs of the CPU and QNN EPs.
@@ -1352,7 +1350,6 @@ TEST_F(QnnHTPBackendTests, BinaryOp_Add4D_FP64) {
 #if defined(__linux__) && !defined(__aarch64__)
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-  provider_options["enable_htp_fp16_precision"] = "1";
 
   RunQnnModelTest(builder,
                   provider_options,
@@ -2497,7 +2494,7 @@ TEST_F(QnnHTPBackendTests, UnaryOp_HardSigmoid_FP32_as_FP16) {
                    ExpectedEPNodeAssignment::All,
                    kOnnxDomain,
                    0.004f,  // Tolerance. Comparing fp16 (QNN) with fp32 (CPU EP), so expect to need larger tolerance.
-                   true);   // enable_htp_fp16_precision
+                   true);   // require_htp_fp16_support
 
   // Rank 4, non-default alpha and beta
   RunOpTest<float>("HardSigmoid",
@@ -2508,7 +2505,7 @@ TEST_F(QnnHTPBackendTests, UnaryOp_HardSigmoid_FP32_as_FP16) {
                    ExpectedEPNodeAssignment::All,
                    kOnnxDomain,
                    0.004f,  // Tolerance. Comparing fp16 (QNN) with fp32 (CPU EP), so expect to need larger tolerance.
-                   true);   // enable_htp_fp16_precision
+                   true);   // require_htp_fp16_support
 }
 
 // Check that QNN EP can support float16 HardSigmoid on HTP

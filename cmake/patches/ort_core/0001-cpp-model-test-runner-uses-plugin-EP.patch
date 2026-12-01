@@ -299,7 +299,7 @@ new file mode 100644
 index 0000000..aa8102c
 --- /dev/null
 +++ b/onnxruntime/test/onnx/plugin_ep/command_args_parser.cc
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,368 @@
 +// Copyright (c) Microsoft Corporation. All rights reserved.
 +// Copyright (c) 2023 NVIDIA Corporation.
 +// SPDX-FileCopyrightText: Copyright 2024 Arm Limited and/or its affiliates <open-source-office@arm.com>
@@ -371,8 +371,6 @@ index 0000000..aa8102c
 +          "  [QNN only] [htp_arch]: The minimum HTP architecture. The driver will use ops compatible with this architecture. \n"
 +          "  Options are '0', '68', '69', '73', '75'. Defaults to '0' (none). \n"
 +          "  [QNN only] [device_id]: The ID of the device to use when setting 'htp_arch'. Defaults to '0' (for single device). \n"
-+          "  [QNN only] [enable_htp_fp16_precision]: Enable the HTP_FP16 precision so that the float32 model will be inferenced with fp16 precision. \n"
-+          "  Otherwise, it will be fp32 precision. Works for float32 model for HTP backend. Defaults to '1' (with FP16 precision.). \n"
 +          "  [QNN only] [offload_graph_io_quantization]: Offload graph input quantization and graph output dequantization to another EP (typically CPU EP). \n"
 +          "  Defaults to '0' (QNN EP handles the graph I/O quantization and dequantization). \n"
 +          "  [Example] [For QNN EP] -e qnn -i \"profiling_level|detailed backend_type|cpu\" \n"
@@ -1122,7 +1120,7 @@ index 0000000..4727e56
 +            std::string str = str_stream.str();
 +            ORT_THROW("Wrong value for htp_arch. select from: " + str);
 +          }
-+        } else if (key == "enable_htp_fp16_precision" || key == "offload_graph_io_quantization") {
++        } else if (key == "offload_graph_io_quantization") {
 +          std::unordered_set<std::string> supported_options = {"0", "1"};
 +          if (supported_options.find(value) == supported_options.end()) {
 +            std::ostringstream str_stream;
@@ -1136,7 +1134,7 @@ index 0000000..4727e56
 +              "Wrong key type entered. Choose from options: ['backend_type', 'backend_path', "
 +              "'profiling_level', 'profiling_file_path', 'rpc_control_latency', 'vtcm_mb', 'htp_performance_mode', "
 +              "'qnn_saver_path', 'htp_graph_finalization_optimization_mode', 'op_packages', 'qnn_context_priority', "
-+              "'soc_model', 'htp_arch', 'device_id', 'enable_htp_fp16_precision', 'offload_graph_io_quantization']");
++              "'soc_model', 'htp_arch', 'device_id', 'offload_graph_io_quantization']");
 +        }
 +
 +        qnn_options[key] = value;
@@ -2205,7 +2203,7 @@ index cad70ae..13fabd1 100644
 -                         "json_qnn_graph_dir", "disable_file_mapped_weights", "htp_bf16_enable", "enable_vtcm_backup_buffer_sharing", "extended_udma"});
 +                              "rpc_control_latency", "vtcm_mb", "soc_model", "device_id", "htp_performance_mode", "op_packages",
 +                             "qnn_saver_path", "htp_graph_finalization_optimization_mode", "qnn_context_priority",
-+                             "htp_arch", "enable_htp_fp16_precision", "offload_graph_io_quantization",
++                             "htp_arch", "offload_graph_io_quantization",
 +                             "enable_htp_spill_fill_buffer", "enable_htp_shared_memory_allocator", "dump_json_qnn_graph",
 +                             "json_qnn_graph_dir", "disable_file_mapped_weights", "htp_bf16_enable", "enable_vtcm_backup_buffer_sharing", "extended_udma", "htp_share_resource_optimization"});
  

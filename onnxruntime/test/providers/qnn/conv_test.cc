@@ -1301,7 +1301,6 @@ TEST_F(QnnHTPBackendTests, Conv_Fp16ClampOverflow_Smoke) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-  provider_options["enable_htp_fp16_precision"] = "1";
   provider_options["enable_htp_fp16_clamp_overflow"] = "1";
 #if defined(__linux__) && !defined(__aarch64__)
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
@@ -1896,7 +1895,6 @@ static void RunConvPerChannelWeightOnlyTest(const char* test_name, bool has_bias
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-  provider_options["enable_htp_fp16_precision"] = "1";
   provider_options["dump_json_qnn_graph"] = "1";
   provider_options["json_qnn_graph_dir"] = json_dir.string();
 #if defined(__linux__) && !defined(__aarch64__)

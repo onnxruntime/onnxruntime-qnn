@@ -53,12 +53,11 @@ TestInputDef<float> MakeHardSigmoidAccuracyInputDef() {
 }
 
 ProviderOptions GetHtpProviderOptions(const std::filesystem::path& json_qnn_graph_dir,
-                                      bool enable_htp_fp16_precision = true) {
+                                      bool require_htp_fp16_support = true) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-  if (enable_htp_fp16_precision) {
-    provider_options["enable_htp_fp16_precision"] = "1";
+  if (require_htp_fp16_support) {
   }
 #if defined(__linux__) && !defined(__aarch64__)
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
@@ -101,7 +100,7 @@ void RunAndAssertFused(const TestInputDef<float>& input_def, bool hardsigmoid_fi
 }  // namespace
 
 // Test FP32 fusion of HardSigmoid into HardSwish on the HTP backend with
-// enable_htp_fp16_precision enabled.
+// require_htp_fp16_support enabled.
 TEST_F(QnnHTPBackendTests, HardSigmoidFusedIntoHardSwish_FP32_as_FP16) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   auto input_def = MakeHardSigmoidAccuracyInputDef();
@@ -118,7 +117,7 @@ TEST_F(QnnHTPBackendTests, HardSigmoidFusedIntoHardSwish_FP16) {
   auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
 
   ProviderOptions provider_options =
-      GetHtpProviderOptions(json_qnn_graph_dir, /*enable_htp_fp16_precision=*/false);
+      GetHtpProviderOptions(json_qnn_graph_dir, /*require_htp_fp16_support=*/false);
   // TestFp16ModelAccuracy uses relative error, which is undefined at an exact-zero reference.
   // Keep this FP16-specific input away from zero; the FP32-as-FP16 test above uses an absolute
   // verifier and still covers exact-zero inputs.

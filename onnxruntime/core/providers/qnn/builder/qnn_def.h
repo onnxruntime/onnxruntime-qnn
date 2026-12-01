@@ -203,7 +203,6 @@ enum class HtpGraphFinalizationOptimizationMode : uint8_t {
 typedef struct HtpGraphConfigs {
   int32_t vtcm_size_in_mb = 0;
   HtpGraphFinalizationOptimizationMode htp_graph_finalization_opt_mode = HtpGraphFinalizationOptimizationMode::kDefault;
-  bool enable_htp_fp16_precision = false;
   bool enable_htp_monolithic_lstm = false;
   bool enable_htp_fp16_clamp_overflow = false;  // Intentionally undocumented; for internal/diagnostic use only.
   bool enable_htp_matmul_lut = ORT_QNN_HTP_MATMUL_LUT_SUPPORTED;

@@ -3652,7 +3652,7 @@ TEST_F(QnnHTPBackendTests, QnnContextGenHtpBackendNoGpuConfig) {
 #endif
 }
 
-// Builds a simple fp16 Conv graph (float I/O; enable_htp_fp16_precision runs it in fp16 on HTP).
+// Builds a simple fp16 Conv graph (float I/O; HTP uses FP16 math internally).
 // Verifies that enable_htp_fp16_clamp_overflow is applied on the EPContext (context-binary) path.
 // The option is a runtime graph config applied via graphSetConfig after the graph is restored
 // from the binary (QnnModel::ApplyRuntimeGraphConfigs). Input and weight values of 300.0f ensure
@@ -3674,7 +3674,6 @@ TEST_F(QnnHTPBackendTests, EPContext_Fp16ClampOverflow_RoundTrip) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-  provider_options["enable_htp_fp16_precision"] = "1";
   provider_options["enable_htp_fp16_clamp_overflow"] = "1";
 #if defined(__linux__) && !defined(__aarch64__)
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);

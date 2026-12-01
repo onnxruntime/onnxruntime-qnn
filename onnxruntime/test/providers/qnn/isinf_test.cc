@@ -21,13 +21,12 @@ static void RunIsInfTest(const std::vector<TestInputDef<DataType>>& input_defs,
                          float fp32_abs_err = 1e-5,
                          const std::string& backend_name = "cpu",
                          int opset = 20,
-                         bool enable_htp_fp16_precision = false) {
+                         bool require_htp_fp16_support = false) {
   ProviderOptions provider_options;
 
   provider_options["backend_type"] = backend_name;
   provider_options["offload_graph_io_quantization"] = "0";
-  if (enable_htp_fp16_precision) {
-    provider_options["enable_htp_fp16_precision"] = "1";
+  if (require_htp_fp16_support) {
 #if defined(__linux__) && !defined(__aarch64__)
     provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif

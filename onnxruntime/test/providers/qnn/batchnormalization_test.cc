@@ -486,8 +486,7 @@ TEST_F(QnnHTPBackendTests, BatchNorm_FP16) {
                        ExpectedEPNodeAssignment::All);
 }
 
-// Test FP32 BatchNormalization on the HTP backend with the enable_htp_fp16_precision option enabled
-// to run it with fp16 precision.
+// Test FP32 BatchNormalization using the HTP backend's default FP16 math.
 TEST_F(QnnHTPBackendTests, BatchNorm_FP32_as_FP16) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
@@ -499,7 +498,6 @@ TEST_F(QnnHTPBackendTests, BatchNorm_FP32_as_FP16) {
 #if defined(__linux__) && !defined(__aarch64__)
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-  provider_options["enable_htp_fp16_precision"] = "1";
 
   constexpr int64_t num_channels = 2;
   std::vector<float> input_data = {-8.0f, -6.0f, -4.0f, -2.0f, 0.0f, 1.1f, 3.3f, 8.0f,

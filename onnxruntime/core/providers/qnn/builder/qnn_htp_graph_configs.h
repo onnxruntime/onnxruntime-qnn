@@ -52,16 +52,6 @@ inline void PopulateHtpGraphConfigs(
     graph_num_cores_config->customConfig = htp_num_cores_config;
   }
 
-  if (configs.enable_htp_fp16_precision) {
-    gsl::not_null<QnnHtpGraph_CustomConfig_t*> htp_graph_precision_config = configs_builder.PushCustomConfig();
-    htp_graph_precision_config->option = QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION;
-    htp_graph_precision_config->precision = QNN_PRECISION_FLOAT16;
-
-    gsl::not_null<QnnGraph_Config_t*> graph_precision_config = configs_builder.PushConfig();
-    graph_precision_config->option = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
-    graph_precision_config->customConfig = htp_graph_precision_config;
-  }
-
   if (configs.enable_htp_monolithic_lstm) {
     gsl::not_null<QnnHtpGraph_CustomConfig_t*> htp_graph_monolithic_lstm_config = configs_builder.PushCustomConfig();
     htp_graph_monolithic_lstm_config->option = QNN_HTP_GRAPH_CONFIG_OPTION_MONOLITHIC_LSTM;
