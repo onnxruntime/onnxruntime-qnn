@@ -17,6 +17,7 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_node_group/utils.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
+#include "core/providers/qnn/builder/qnn_quant_params_wrapper.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
 #include "core/providers/qnn/common/inlined_containers.h"
 #include "core/providers/qnn/common/qnn_safeint.h"
@@ -34,6 +35,38 @@ constexpr const char* kAttrTransposePerm = "perm";
 using MapNodeToNodeUnit = std::unordered_map<const OrtNode*, const OrtNodeUnit*>;
 using MapNodeUnitToGroup = std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>;
 
+// Rank reduction reuses the parent's encoded output as the child's input. A
+// direct Q -> DQ boundary is only removable if both nodes interpret it alike.
+bool HaveMatchingBoundaryEncoding(const QnnModelWrapper& qnn_model_wrapper,
+                                  const OrtNodeUnit& parent,
+                                  const OrtNodeUnit& child) {
+  if (parent.Outputs().empty() || child.Inputs().empty()) {
+    return false;
+  }
+  const auto& output = parent.Outputs()[0];
+  const auto& input = child.Inputs()[0];
+  if (output.type != input.type || output.quant_param.has_value() != input.quant_param.has_value()) {
+    return false;
+  }
+  if (!output.quant_param.has_value()) {
+    return true;
+  }
+  QnnQuantParamsWrapper output_encoding;
+  QnnQuantParamsWrapper input_encoding;
+  if (!output_encoding.Init(qnn_model_wrapper, output).IsOK() ||
+      !input_encoding.Init(qnn_model_wrapper, input).IsOK()) {
+    return false;
+  }
+  float scale_diff = 0.0f;
+  int32_t offset_diff = 0;
+  if (!CompareQnnQuantParams(output_encoding.Get(), input_encoding.Get(), scale_diff, offset_diff).IsOK()) {
+    return false;
+  }
+  // Require exact equality: a small absolute scale delta can still represent a
+  // large relative rescale, which the rewritten edge would discard.
+  return scale_diff == 0.0f && offset_diff == 0;
+}
+
 std::optional<std::array<const OrtNodeUnit*, 3>> MatchRank5ToRank4Pattern(
     const QnnModelWrapper& qnn_model_wrapper,
     const OrtNodeUnit* reshape1,
@@ -46,13 +79,13 @@ std::optional<std::array<const OrtNodeUnit*, 3>> MatchRank5ToRank4Pattern(
 
   const OrtNodeUnit* transpose = GetChildNodeUnitAllowQdq(
       qnn_model_wrapper, *reshape1, kOpTypeTranspose, node_to_node_unit, node_unit_to_qnn_node_group);
-  if (transpose == nullptr) {
+  if (transpose == nullptr || !HaveMatchingBoundaryEncoding(qnn_model_wrapper, *reshape1, *transpose)) {
     return std::nullopt;
   }
 
   const OrtNodeUnit* reshape2 = GetChildNodeUnitAllowQdq(
       qnn_model_wrapper, *transpose, kOpTypeReshape, node_to_node_unit, node_unit_to_qnn_node_group);
-  if (reshape2 == nullptr) {
+  if (reshape2 == nullptr || !HaveMatchingBoundaryEncoding(qnn_model_wrapper, *transpose, *reshape2)) {
     return std::nullopt;
   }
 
