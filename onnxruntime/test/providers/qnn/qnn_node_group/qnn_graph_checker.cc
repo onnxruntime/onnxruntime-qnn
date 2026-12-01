@@ -6,7 +6,10 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <set>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "QnnTypes.h"
 #include "nlohmann/json.hpp"
@@ -176,6 +179,39 @@ void AssertQnnGraphInputCount(const std::filesystem::path& dump_dir, size_t expe
   EXPECT_EQ(input_count, expected_count) << "Unexpected QNN graph input count in " << json_path;
 }
 
+void AssertQnnGraphInputNames(const std::filesystem::path& dump_dir,
+                              const std::vector<std::string>& expected_names) {
+  if (::testing::Test::IsSkipped()) {
+    GTEST_SKIP() << "Skipped: no QNN graph dump was produced (test was already skipped).";
+  }
+  std::filesystem::path json_path;
+  ASSERT_TRUE(FindQnnJsonGraph(dump_dir, json_path))
+      << "No QNN JSON graph file found in " << dump_dir;
+
+  nlohmann::json root;
+  ASSERT_TRUE(ParseQnnJsonGraph(json_path, root))
+      << "Failed to parse QNN JSON graph: " << json_path;
+  ASSERT_TRUE(root.is_object() && root.contains("graph") && root["graph"].is_object() &&
+              root["graph"].contains("tensors") && root["graph"]["tensors"].is_object())
+      << "JSON missing 'graph.tensors' object in: " << json_path;
+
+  constexpr uint32_t kAppWrite = static_cast<uint32_t>(QNN_TENSOR_TYPE_APP_WRITE);
+  std::set<std::string> actual_names;
+  try {
+    for (const auto& [tensor_name, tensor] : root["graph"]["tensors"].items()) {
+      if (tensor.is_object() && tensor.contains("type") && tensor["type"].is_number_unsigned() &&
+          tensor["type"].get<uint32_t>() == kAppWrite) {
+        actual_names.insert(tensor_name);
+      }
+    }
+  } catch (const std::exception& ex) {
+    FAIL() << "Failed to iterate QNN graph tensors in " << json_path << ": " << ex.what();
+  }
+
+  const std::set<std::string> expected(expected_names.begin(), expected_names.end());
+  EXPECT_EQ(actual_names, expected) << "Unexpected QNN graph inputs in " << json_path;
+}
+
 void AssertConvertOutputDataType(const std::filesystem::path& dump_dir,
                                  uint32_t expected_data_type) {
   std::filesystem::path json_path;
@@ -258,6 +294,49 @@ void AssertOpOutputInQnnGraph(const std::filesystem::path& dump_dir,
     }
   } catch (const std::exception& ex) {
     FAIL() << "Failed to check " << op << " output: " << ex.what();
+  }
+}
+
+void AssertOpInputInQnnGraph(const std::filesystem::path& dump_dir,
+                             const std::string& op,
+                             size_t input_index,
+                             uint32_t expected_data_type,
+                             std::optional<std::pair<float, int32_t>> expected_scale_offset) {
+  if (::testing::Test::IsSkipped()) {
+    GTEST_SKIP() << "Skipped: no QNN graph dump was produced (test was already skipped).";
+  }
+  std::filesystem::path json_path;
+  ASSERT_TRUE(FindQnnJsonGraph(dump_dir, json_path)) << "No QNN JSON graph file found in " << dump_dir;
+  nlohmann::json root;
+  ASSERT_TRUE(ParseQnnJsonGraph(json_path, root)) << "Failed to parse QNN JSON graph: " << json_path;
+  SCOPED_TRACE(json_path.string());
+  try {
+    const auto& graph = root.at("graph");
+    const auto& nodes = graph.at("nodes");
+    const auto& tensors = graph.at("tensors");
+    ASSERT_TRUE(nodes.is_object() && tensors.is_object());
+    const nlohmann::json* matched_node = nullptr;
+    for (const auto& node : nodes) {
+      if (node.at("type") == op) {
+        ASSERT_EQ(matched_node, nullptr) << "Expected a single " << op << " node";
+        matched_node = &node;
+      }
+    }
+    ASSERT_NE(matched_node, nullptr) << "No " << op << " node found";
+    const auto& inputs = matched_node->at("input_names");
+    ASSERT_TRUE(inputs.is_array() && input_index < inputs.size() && inputs[input_index].is_string());
+    const auto& tensor = tensors.at(inputs[input_index].get<std::string>());
+    EXPECT_EQ(tensor.at("data_type").get<uint32_t>(), expected_data_type);
+    if (expected_scale_offset.has_value()) {
+      const auto& quant_params = tensor.at("quant_params");
+      EXPECT_EQ(quant_params.at("definition").get<uint32_t>(), QNN_DEFINITION_DEFINED);
+      EXPECT_EQ(quant_params.at("encoding").get<uint32_t>(), QNN_QUANTIZATION_ENCODING_SCALE_OFFSET);
+      const auto& scale_offset = quant_params.at("scale_offset");
+      EXPECT_FLOAT_EQ(scale_offset.at("scale").get<float>(), expected_scale_offset->first);
+      EXPECT_EQ(scale_offset.at("offset").get<int32_t>(), expected_scale_offset->second);
+    }
+  } catch (const std::exception& ex) {
+    FAIL() << "Failed to check " << op << " input " << input_index << ": " << ex.what();
   }
 }
 

@@ -911,7 +911,8 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     ParseQnnContextPriority(context_priority_str, context_priority, logger_);
   }
 
-  // HTP share resource optimization
+  // HTP shared resource optimization levels: 0 disables sharing, 1 shares
+  // sequential graphs without VA optimization, and 2 also optimizes VA usage.
   std::string htp_share_resource_optimization_str;
   GetSessionConfigEntryOrDefault(ort_api,
                                  session_options_,
@@ -923,19 +924,22 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   GetSessionConfigEntryOrDefault(ort_api,
                                  session_options_,
                                  FormatEPConfigKey("enable_vtcm_backup_buffer_sharing"),
-                                 "0",
+                                 "",
                                  enable_vtcm_backup_buffer_sharing_str);
 
-  if (htp_share_resource_optimization_str == "1") {
-    // htp_share_resource_optimization=1 overrides enable_vtcm_backup_buffer_sharing regardless of its value
-    htp_share_resource_optimization_ = 1;
+  if (!enable_vtcm_backup_buffer_sharing_str.empty() && !htp_share_resource_optimization_str.empty()) {
+    LOG_AND_THROW_ERROR(logger_,
+                        "Only one of 'enable_vtcm_backup_buffer_sharing' and 'htp_share_resource_optimization' should be set. "
+                        "Please choose one option.");
   } else if (!htp_share_resource_optimization_str.empty()) {
-    ORT_CXX_LOG(logger_,
-                ORT_LOGGING_LEVEL_ERROR,
-                ("Invalid value entered for htp_share_resource_optimization: " + htp_share_resource_optimization_str + ", only 1 is allowed.").c_str());
-  } else if (enable_vtcm_backup_buffer_sharing_str == "1") {
-    // htp_share_resource_optimization not set, fall back to enable_vtcm_backup_buffer_sharing
-    htp_share_resource_optimization_ = 1;
+    if (htp_share_resource_optimization_str != "0" &&
+        htp_share_resource_optimization_str != "1" &&
+        htp_share_resource_optimization_str != "2") {
+      LOG_AND_THROW_ERROR(logger_, "Invalid htp_share_resource_optimization: only 0, 1 or 2 are allowed.");
+    }
+    htp_share_resource_optimization_ = static_cast<uint8_t>(std::stoi(htp_share_resource_optimization_str));
+  } else if (!enable_vtcm_backup_buffer_sharing_str.empty()) {
+    htp_share_resource_optimization_ = static_cast<uint8_t>(enable_vtcm_backup_buffer_sharing_str == "1");
   }
 
   ORT_CXX_LOG(logger_,
@@ -943,7 +947,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
               ("htp_share_resource_optimization: " + std::to_string(htp_share_resource_optimization_)).c_str());
 
 #if QNN_API_VERSION_MAJOR < 2 || ((QNN_API_VERSION_MAJOR) == 2 && (QNN_API_VERSION_MINOR < 26))
-  if (htp_share_resource_optimization_ == 1) {
+  if (htp_share_resource_optimization_) {
     ORT_CXX_LOG(logger_,
                 ORT_LOGGING_LEVEL_WARNING,
                 "User specified htp_share_resource_optimization but QNN API version is older than 2.26.");
@@ -1214,7 +1218,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                 "Inference will not work as expected!");
   }
 
-  if (qnn_context_embed_mode_ && htp_share_resource_optimization_ == 1) {
+  if (qnn_context_embed_mode_ && htp_share_resource_optimization_) {
     ORT_CXX_LOG(logger_,
                 ORT_LOGGING_LEVEL_ERROR,
                 "[EP context generation:] HTP share resource optimization enabled conflict with EP context embed mode. "
@@ -1469,6 +1473,19 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE,
               (std::string(kHtpReusedIoLimitMb) + ": " + std::to_string(reused_io_limit_mb)).c_str());
 
+  bool htp_context_init_acceleration = ParseBoolOption(
+      ort_api, session_options_,
+      FormatEPConfigKey("htp_context_init_acceleration"),
+      false, logger_);
+#ifndef QNN_HTP_CONTEXT_INIT_ACCELERATION_AVAILABLE
+  if (htp_context_init_acceleration) {
+    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_WARNING,
+                "htp_context_init_acceleration is not supported with QAIRT SDK < 2.47. "
+                "Ignoring the option.");
+    htp_context_init_acceleration = false;
+  }
+#endif
+
   // HTP Graph Splitting (Graph Program Executor). Requires QAIRT SDK 2.49+ at runtime.
   // Supported in both JIT and AOT workflows.
   enable_htp_graph_splitting_ = ParseBoolOption(ort_api,
@@ -1553,7 +1570,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   // so that all graphs from later sessions will be compiled into the same QNN context. Keep the result from a single lookup:
   // another session may clear the singleton, but this session must retain the manager it adopted.
   const bool use_shared_backend_mgr =
-      ((context_cache_enabled_ && share_ep_contexts_) || htp_share_resource_optimization_ == 1);
+      ((context_cache_enabled_ && share_ep_contexts_) || htp_share_resource_optimization_);
   const auto shared_qnn_backend_manager = SharedContext::GetInstance().GetSharedQnnBackendManager();
   const bool reusing_shared_backend_manager = use_shared_backend_mgr && shared_qnn_backend_manager != nullptr;
   if (reusing_shared_backend_manager) {
@@ -1575,7 +1592,8 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                      enable_framework_op_trace_,
                                      skip_backend_op_validation,
                                      reused_io_limit_mb,
-                                     enable_htp_cross_device_prepare},
+                                     enable_htp_cross_device_prepare,
+                                     htp_context_init_acceleration},
         static_cast<const ApiPtrs&>(*this), logger_);
   }
 
@@ -1657,7 +1675,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     qnn_backend_manager_->SetQnnAllocatorType(qnn_allocator_type_);
 
     // Publish only after fixing the allocator mode so later sessions can reuse it.
-    if (htp_share_resource_optimization_ == 1) {
+    if (htp_share_resource_optimization_) {
       SharedContext::GetInstance().SetSharedQnnBackendManager(qnn_backend_manager_);
     }
   }
@@ -1729,10 +1747,9 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                             runtime_capabilities,
                                                             &logger_);
 
-  // File mapping and encryption are mutually exclusive: an App-provided read callback replaces
-  // the on-disk read, so file mapping must be off when a read callback is registered.
+  // A callback session may initialize a manager later reused by native sessions.
+  // Preserve the setup option; the manager decides mapping per load.
   if (enable_file_mapped_weights_ && io_dispatch_->HasReadCallback()) {
-    enable_file_mapped_weights_ = false;
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_WARNING,
                 "EPContext read callback registered; disabling file mapping for this session.");
   }
@@ -2288,7 +2305,7 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
   }
 
   std::unordered_map<std::string, std::unique_ptr<std::vector<std::string>>> context_bin_map;
-  if (ep->htp_share_resource_optimization_ == 1) {
+  if (ep->htp_share_resource_optimization_) {
     std::unordered_set<const OrtNode*> ep_ctx_nodes;
     GetMainEPCtxNodes(graph, ep->ort_api, ep_ctx_nodes, ep->logger_);
 
@@ -2413,10 +2430,35 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
     Ort::ConstGraph ort_graph{graph};
 
     std::vector<std::string> input_order;
+    std::vector<qnn::UnconsumedGraphInput> unconsumed_inputs;
     for (const auto& input : ort_graph.GetInputs()) {
       // Skip initializers - only track true model inputs
       if (!input.IsConstantInitializer()) {
         input_order.push_back(input.GetName());
+
+        if (input.GetConsumers().empty() && !input.IsGraphOutput()) {
+          auto type_info = input.TypeInfo();
+          bool representable = false;
+          std::vector<int64_t> shape;
+          ONNXTensorElementDataType elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+          if (type_info.GetONNXType() == ONNX_TYPE_TENSOR) {
+            auto shape_info = type_info.GetTensorTypeAndShapeInfo();
+            elem_type = shape_info.GetElementType();
+            shape = shape_info.GetShape();
+            Qnn_DataType_t qnn_data_type = QNN_DATATYPE_UNDEFINED;
+            representable = std::all_of(shape.begin(), shape.end(), [](int64_t d) { return d >= 0; }) &&
+                            qnn::utils::OnnxDataTypeToQnnDataType(elem_type, qnn_data_type, /*is_quantized=*/false,
+                                                                  ep->qnn_backend_manager_->GetQnnBackendType());
+          }
+          if (representable) {
+            unconsumed_inputs.push_back({input.GetName(), elem_type, std::move(shape)});
+          } else {
+            ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_WARNING,
+                        ("Unconsumed graph input '" + input.GetName() +
+                         "' has a dynamic shape or unsupported type and is omitted from the serialized signature.")
+                            .c_str());
+          }
+        }
       }
     }
 
@@ -2425,8 +2467,9 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
       output_order.push_back(output.GetName());
     }
 
-    if (!ep->onnx_graph_io_names_.has_value()) {
-      ep->onnx_graph_io_names_.emplace(std::move(input_order), std::move(output_order));
+    if (!ep->onnx_graph_io_.has_value()) {
+      ep->onnx_graph_io_.emplace(qnn::OnnxGraphIo{std::move(input_order), std::move(output_order),
+                                                  std::move(unconsumed_inputs)});
     }
   }
 
@@ -2618,12 +2661,12 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
     }
 
     // Get original input/output order captured in GetCapability
-    if (!onnx_graph_io_names_.has_value()) {
+    if (!onnx_graph_io_.has_value()) {
       return ort_api.CreateStatus(ORT_EP_FAIL,
                                   "ONNX I/O names not found. GetCapability must be called before Compile.");
     }
-    const auto& onnx_input_names = onnx_graph_io_names_->first;
-    const auto& onnx_output_names = onnx_graph_io_names_->second;
+    const auto& onnx_input_names = onnx_graph_io_->inputs;
+    const auto& onnx_output_names = onnx_graph_io_->outputs;
 
     // Build context for graph composition
     qnn::QnnModelContext context{
@@ -2636,6 +2679,11 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
         /*graph_configs=*/all_graph_configs_ptr,
         /*tensor_name_overrides=*/&tensor_name_overrides_,
         /*json_qnn_graph_path=*/std::string{}};
+
+    // They belong to no partition, so only a single-partition serialized graph can carry them.
+    if (qnn_serializer_config != nullptr && count == 1) {
+      context.unconsumed_inputs = &onnx_graph_io_->unconsumed_inputs;
+    }
 
     // subgraph_traces are SoC-agnostic, so the FCB multi-SoC loop collects them
     // only on its first iteration (collect_subgraph_traces=false thereafter).
@@ -3258,7 +3306,7 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
 
   RETURN_IF_NOT_NULL(compile_status);
 
-  // NOTE: onnx_graph_io_names_ cleanup is deferred to after the prepare_and_load reload block
+  // NOTE: onnx_graph_io_ cleanup is deferred to after the prepare_and_load reload block
   // (which needs the names for I/O mapping). tensor_name_overrides_ must NOT be cleared here;
   // it is read by CreateEPContextNodes below to serialize io_name_overrides into the EPContext model.
 
@@ -3294,8 +3342,8 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
   }
 
   // Clean up transient GetCapability→Compile state.
-  // onnx_graph_io_names_ is deferred to here because ReloadCompiledContext needs it.
-  ep->onnx_graph_io_names_.reset();
+  // onnx_graph_io_ is deferred to here because ReloadCompiledContext needs it.
+  ep->onnx_graph_io_.reset();
 
   if (ep->prepare_only_) {
     ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_INFO,
@@ -3402,8 +3450,8 @@ OrtStatus* QnnEp::ReloadCompiledContext(const OrtGraph** graphs,
     auto qnn_model = std::move(model_it->second);
     loaded_models.erase(model_it);
 
-    const auto& onnx_input_names = onnx_graph_io_names_->first;
-    const auto& onnx_output_names = onnx_graph_io_names_->second;
+    const auto& onnx_input_names = onnx_graph_io_->inputs;
+    const auto& onnx_output_names = onnx_graph_io_->outputs;
 
     RETURN_IF_NOT_OK(qnn_model->SetGraphInputOutputInfo(
         qnn::QnnModelContext{*graphs[graph_idx], *fused_nodes[graph_idx], logger_,
@@ -3791,27 +3839,27 @@ OrtStatus* QnnEp::ValidateCompiledModelCompatibilityInfo(const OrtHardwareDevice
   //
   bool is_backend_setup = qnn_backend_manager_->IsBackendSetup();
   // HTP resource sharing creates contexts during SetupBackend and requires
-  // graph-derived context_bin_map data, so only the default (-1) configuration
+  // graph-derived context_bin_map data, so only the default (0) configuration
   // can reuse the compatibility backend.
-  bool compatibility_backend_isreusable = htp_share_resource_optimization_ == -1;
+  bool compatibility_backend_is_reusable = !htp_share_resource_optimization_;
   if (!is_backend_setup) {
     std::unordered_map<std::string, std::unique_ptr<std::vector<std::string>>> dummy_map;
     Ort::Status setup_status = Ort::Status();
-    if (compatibility_backend_isreusable) {
+    if (compatibility_backend_is_reusable) {
       setup_status = qnn_backend_manager_->SetupBackend(/*load_from_cached_context*/ true,
                                                         /*need_load_system_lib*/ true,
                                                         /*share_ep_contexts*/ false,
-                                                        /*htp_share_resource_optimization*/ -1,
+                                                        /*htp_share_resource_optimization*/ 0,
                                                         enable_file_mapped_weights_,
                                                         rpcmem_library_,
                                                         dummy_map);
     }
-    if (!compatibility_backend_isreusable || !setup_status.IsOK()) {
+    if (!compatibility_backend_is_reusable || !setup_status.IsOK()) {
       // Preserve compatibility validation when the reusable setup is not
       // supported. SetupBackend cleaned up its failed attempt, so retry with
       // the original isolated probe configuration.
-      compatibility_backend_isreusable = false;
-      setup_status = qnn_backend_manager_->SetupBackend(true, true, false, -1, false, nullptr, dummy_map);
+      compatibility_backend_is_reusable = false;
+      setup_status = qnn_backend_manager_->SetupBackend(true, true, false, 0, false, nullptr, dummy_map);
     }
     if (!setup_status.IsOK()) {
       ORT_CXX_LOG(logger_,
@@ -3822,7 +3870,7 @@ OrtStatus* QnnEp::ValidateCompiledModelCompatibilityInfo(const OrtHardwareDevice
       *model_compatibility = OrtCompiledModelCompatibility_EP_NOT_APPLICABLE;
       return nullptr;
     }
-    if (compatibility_backend_isreusable) {
+    if (compatibility_backend_is_reusable) {
       backend_setup_from_compatibility_check_ = true;
     }
   }
@@ -3835,7 +3883,7 @@ OrtStatus* QnnEp::ValidateCompiledModelCompatibilityInfo(const OrtHardwareDevice
     *model_compatibility = OrtCompiledModelCompatibility_EP_NOT_APPLICABLE;
   }
 
-  if (!is_backend_setup && !compatibility_backend_isreusable) {
+  if (!is_backend_setup && !compatibility_backend_is_reusable) {
     // The isolated compatibility setup is only used for validation.
     qnn_backend_manager_->ReleaseResources();
   }
@@ -3847,7 +3895,13 @@ OrtStatus* QnnEp::GetHardwareDeviceIncompatibilityDetails(const OrtHardwareDevic
                                                           OrtDeviceEpIncompatibilityDetails* details) noexcept {
   // This function is always called by temporary QnnEp, so no need to check if backend is already setup.
   std::unordered_map<std::string, std::unique_ptr<std::vector<std::string>>> dummy_map;
-  Ort::Status status = qnn_backend_manager_->SetupBackend(false, false, false, false, false, nullptr, dummy_map);
+  Ort::Status status = qnn_backend_manager_->SetupBackend(/*load_from_cached_context=*/false,
+                                                          /*need_load_system_lib=*/false,
+                                                          /*share_ep_contexts=*/false,
+                                                          /*htp_share_resource_optimization=*/0,
+                                                          /*enable_file_mapped_weights=*/false,
+                                                          /*rpcmem_library=*/nullptr,
+                                                          dummy_map);
 
   if (!status.IsOK()) {
     const std::string error_message = status.GetErrorMessage();
