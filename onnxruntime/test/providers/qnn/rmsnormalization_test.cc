@@ -210,7 +210,7 @@ TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AU16_WS16Shifted) {
 // ExpectedEPNodeAssignment::Some alone would also pass for a fully-QNN graph, so this dumps the
 // compiled graph and asserts RmsNorm never lands on QNN. RMSNorm falls back to CPU along with every
 // other node except the two leading Quantize ops (input, dynamic gamma), which end up as their own
-// standalone QNN partition. 
+// standalone QNN partition.
 TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_DynamicScale_AU16_WS16Shifted) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const std::filesystem::path json_qnn_graph_dir = "RMSNorm1D_LastAxis_DynamicScale_AU16_WS16Shifted";
@@ -352,9 +352,9 @@ TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AS16_MixedSignGamma) {
 
 // Regression guard: an (almost) symmetric gamma range solves zero_point = qmin - rmin/scale = 0, so
 // the builder's offset-is-already-zero check should take the pass-through path and leave gamma
-// untouched -- the re-encode above must not fire (or touch anything) when there's nothing to fix.
-// The looser output bound is unrelated to the pass-through itself; see AU16_WS16Shifted above for
-// why. Output tolerance alone can't tell "gamma untouched" from "gamma re-encoded to something that
+// untouched -- the re-encode above must not fire when there's nothing to fix.
+// The looser output bound is unrelated to the pass-through itself;
+//  Output tolerance alone can't tell "gamma untouched" from "gamma re-encoded to something that
 // happens to land within tolerance", so this also asserts the tensor QNN actually receives keeps
 // its original scale/offset -- i.e. the re-encode truly did not fire.
 TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AS16_OffsetZero) {
