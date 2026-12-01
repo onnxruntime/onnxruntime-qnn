@@ -5,6 +5,8 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,7 +55,14 @@ inline void AssertAndTensor(const qnn::QnnTensorWrapper& tensor,
                             const std::vector<int64_t>& shape) {
   EXPECT_EQ(tensor.GetTensorType(), type);
   EXPECT_EQ(tensor.GetTensorDataType(), QNN_DATATYPE_BOOL_8);
-  EXPECT_EQ(tensor.GetTensorDims(), std::vector<uint32_t>(shape.begin(), shape.end()));
+  std::vector<uint32_t> expected_dims;
+  expected_dims.reserve(shape.size());
+  for (int64_t dimension : shape) {
+    ASSERT_GE(dimension, 0);
+    ASSERT_LE(dimension, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
+    expected_dims.push_back(static_cast<uint32_t>(dimension));
+  }
+  EXPECT_EQ(tensor.GetTensorDims(), expected_dims);
   EXPECT_FALSE(tensor.GetQnnQuantParams().IsQuantized());
 }
 

@@ -28,7 +28,8 @@ TEST_P(QnnAcc_And_AccuracyTest, Case) {
   // ElementwiseAbsoluteVerifier's float tolerance does not apply to bool.
   EPVerificationParams verification{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-5f)};
   // Also prove nonempty assignment to And itself; All alone can be vacuous.
-  verification.graph_verifier = CreateEPNodeAssignmentVerifier("QNNExecutionProvider", {"And_node"});
+  const auto graph_verifier = CreateEPNodeAssignmentVerifier("QNNExecutionProvider", {"And_node"});
+  verification.graph_verifier = &graph_verifier;
   RunQnnModelTest(build, {{"backend_type", "htp"}}, spec.opset, verification);
 }
 
