@@ -1,0 +1,49 @@
+{
+  "submitted_head": "116e0f55162d417ccec9f88611e200cba4ebf369",
+  "source_trees": {
+    "onnxruntime/test": "b2ed6f7db29655db12aad16c644e53c5b4804eab",
+    "onnxruntime/core": "fef523ed576ccb4ac6bc313481560d8ee59443e4",
+    "cmake/deps.txt": "8f83fc0af141388f094ad9e260e6087fa2121569",
+    "qcom/packages.yml": "8e55f19e679dff63d0dac37ac664cbeb32394850"
+  },
+  "groups": {
+    "legacy": [
+      "QnnHTPBackendTests.BinaryOp_Add4D",
+      "QnnHTPBackendTests.BinaryOp_Add4D_U16",
+      "QnnHTPBackendTests.BinaryOp_Add4D_FP64",
+      "QnnHTPBackendTests.Add_U8_U16_Convert",
+      "QnnHTPBackendTests.Add_U8_S8_SameWidthSignednessMixed"
+    ],
+    "focused_parity": [
+      "QnnAcc_Add_AccuracyTest.Case/Add_U8_4D",
+      "QnnAcc_Add_AccuracyTest.Case/Add_U16_4D",
+      "QnnAcc_Add_AccuracyTest.Case/Add_U8_U16_ExplicitConvert",
+      "QnnAcc_Add_AccuracyTest.Case/Add_U8_S8_SameWidth",
+      "QnnAcc_Add_AccuracyTest.Case/Add_FP64_StaticBroadcast",
+      "QnnSnapshot_Add_OpBuilderTest.Case/Add_U8_4D",
+      "QnnSnapshot_Add_OpBuilderTest.Case/Add_U16_4D",
+      "QnnSnapshot_Add_SessionTest.Case/Add_U8_U16_ExplicitConvert",
+      "QnnSnapshot_Add_SessionTest.Case/Add_FP64_StaticBroadcast"
+    ],
+    "framework": [
+      "QnnUnit_QdqNodeGroupSelectorTest.Binary_AcceptsSameWidthSignednessMismatch",
+      "QnnUnit_BackendManagerTest.SetupBackend_InvalidPath_ReturnsError",
+      "QnnUnit_BackendManagerTest.SetupDeviceAndContext_WithoutPartialSetup_ReturnsErrorAndLeavesArchNone",
+      "QnnUnit_BackendManagerTest.ReleaseDeviceAndContext_BeforeSetup_ResetsArchAndSocModel",
+      "QnnUnit_ProviderFactoryTest.GetName_ReturnsInjectedName",
+      "QnnUnit_ModelWrapperTest.ComposeQnnGraph_GraphAddNodeFails_ReturnsFalse",
+      "QnnUnit_HtpPowerConfigManagerTest.SetState_ConcurrentRuns_RelaxGatedUntilLastDone",
+      "QnnUnit_HtpPowerConfigManagerTest.SetState_BalancedRun_TimeoutRelaxesHtp",
+      "QnnUnit_HtpPowerConfigManagerTest.SetState_LeakedRunStart_TimeoutSkipsRelaxUntilDrained",
+      "QnnUnit_HtpPowerConfigManagerTest.SetState_UnpairedRunDone_ClampsAndStillRelaxes"
+    ],
+    "enhancement": [
+      "QnnUnit_MixedPrecisionConvertTest.Add_U8_U16_To_U8_GraphOutput",
+      "QnnUnit_MixedPrecisionConvertTest.Add_U8_U16_To_U8_Internal",
+      "QnnUnit_MixedPrecisionConvertTest.Add_U16_U8_To_U8_ConvertsSecondInput",
+      "QnnUnit_MixedPrecisionConvertTest.Add_U8_S8_LeavesSignednessForBackendValidation",
+      "QnnAcc_Add_AccuracyTest.Case/Add_U8_StaticBroadcast",
+      "QnnSnapshot_Add_SessionTest.Case/Add_U8_StaticBroadcast"
+    ]
+  }
+}

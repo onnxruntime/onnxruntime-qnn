@@ -13,6 +13,10 @@ permissions:
 on:
   workflow_call:
     inputs: &common_inputs
+      add_migration_evidence:
+        description: 'Separate Add parity captures; validation branch only'
+        type: boolean
+        default: false
       target_py_vsn:
         description: "Python version for the coverage build wheel (does not affect C++ coverage results)"
         type: string
@@ -89,9 +93,13 @@ jobs:
       - name: Build coverage test binary (Linux x86_64, RelWithDebInfo)
         if: steps.gate.outputs.run == 'true'
         run: |
+          set -euo pipefail
           python3 qcom/build_and_test.py \
             --target-py-version ${{ inputs.target_py_vsn }} \
             coverage_build_linux_x86_64
+          if [ '${{ inputs.add_migration_evidence }}' = 'true' ]; then
+            python3 qcom/scripts/linux/add_migration_evidence.py record-build
+          fi
 
       - name: Set up JFrog CLI for snapshot goldens
         if: steps.gate.outputs.run == 'true' && env.BUILD_ARTIFACTORY_REPO != ''
@@ -132,6 +140,10 @@ jobs:
           python3 qcom/build_and_test.py \
             coverage_report_linux_x86_64
 
+      - name: Separate Add legacy, parity, framework and enhancement captures
+        if: steps.gate.outputs.run == 'true' && inputs.add_migration_evidence
+        run: python3 qcom/scripts/linux/add_migration_evidence.py capture
+
       - name: Upload Coverage Report
         uses: actions/upload-artifact@v7
         if: steps.gate.outputs.run == 'true' && !cancelled()
@@ -141,6 +153,7 @@ jobs:
           path: |
             ${{ env.COVERAGE_DIR }}/coverage_lcov_filtered.info
             ${{ env.COVERAGE_DIR }}/README.md
+            ${{ env.COVERAGE_DIR }}/add-migration
             ${{ env.COVERAGE_DIR }}/diff-coverage.html
             ${{ env.COVERAGE_DIR }}/diff-coverage.txt
 
