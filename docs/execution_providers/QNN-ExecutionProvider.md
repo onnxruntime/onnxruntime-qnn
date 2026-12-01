@@ -45,7 +45,6 @@ ONNX Runtime QNN EP has been built and tested with the following SDK version com
 | QNN EP Version | QAIRT SDK Version | ONNX Runtime Version |
 |----------------|-------------------|----------------------|
 | v2.9.0         | v2.53.0           | v1.30.0              |
-| v2.8.0         | v2.52.0           | v1.29.0              |
 
 > **Note**: ONNX Runtime QNN EP 2.9.0 was built and tested with ORT 1.30.0 but it is compatible with ORT >= 1.24.1
 
