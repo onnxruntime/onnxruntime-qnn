@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include "gtest/gtest.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
 namespace onnxruntime {

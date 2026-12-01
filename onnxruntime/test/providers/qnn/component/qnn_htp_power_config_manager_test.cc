@@ -30,6 +30,8 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <stdexcept>
+
 #include <QnnInterface.h>
 #include <HTP/QnnHtpDevice.h>
 #include <HTP/QnnHtpPerfInfrastructure.h>
@@ -37,7 +39,8 @@
 #include "core/providers/qnn/builder/qnn_htp_power_config_manager.h"
 #include "core/providers/qnn/ort_api.h"
 
-#include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#include "test/providers/qnn/infra/qnn_test_logger.h"
+#include "test/providers/qnn/integration/qnn_test_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -131,17 +134,26 @@ int FireTimeoutRelaxCalls(HtpPowerConfigManager& manager, const Ort::Logger& log
   // TIMEOUT is delivered with the sustained perf mode, mirroring TimerCallback.
   HtpPerfConfig_t timeout_config = MakeBurstConfig();
   timeout_config.perf_mode = HtpPerformanceMode::kHtpSustainedHighPerformance;
-  manager.SetState(GraphState::TIMEOUT, timeout_config, logger);
+  const auto status = manager.SetState(GraphState::TIMEOUT, timeout_config, logger);
+  EXPECT_TRUE(status.IsOK()) << status.GetErrorMessage();
   return StubHtpPerfInterface::set_power_config_calls - before;
 }
 
 // Common fixture wiring: stub interface + active timer.
 struct ManagerFixture {
+  // CreateTimerThread and TimerCallback use the provider module's default
+  // logger, independently of the logger passed to SetState. Public registration
+  // supplies the process-lifetime OrtEnv logger through the existing helper.
+  // Keep registration alive until the timer is joined; perf calls remain stubbed.
+  RegisteredQnnEp registered_qnn_ep{"qnn_power_config_manager_unit"};
   HtpPowerConfigManager manager;
   Ort::Logger logger = MakeNullLogger();
   QNN_INTERFACE_VER_TYPE qnn_interface = StubHtpPerfInterface::MakeInterface();
 
   ManagerFixture() {
+    if (!registered_qnn_ep.valid) {
+      throw std::runtime_error(registered_qnn_ep.error_message);
+    }
     manager.Init(qnn_interface);
     manager.CreateTimerThread(/*htp_power_config_client_id=*/1);
   }
@@ -158,8 +170,8 @@ TEST(QnnUnit_HtpPowerConfigManagerTest, SetState_BalancedRun_TimeoutRelaxesHtp) 
   ManagerFixture fx;
   HtpPerfConfig_t config = MakeBurstConfig();
 
-  fx.manager.SetState(GraphState::RUN_START, config, fx.logger);
-  fx.manager.SetState(GraphState::RUN_DONE, config, fx.logger);
+  ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_START, config, fx.logger).IsOK());
+  ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_DONE, config, fx.logger).IsOK());
 
   EXPECT_GT(FireTimeoutRelaxCalls(fx.manager, fx.logger), 0)
       << "With inflight_run_count_ back at 0 the TIMEOUT relax must fire.";
@@ -177,13 +189,13 @@ TEST(QnnUnit_HtpPowerConfigManagerTest, SetState_LeakedRunStart_TimeoutSkipsRela
   HtpPerfConfig_t config = MakeBurstConfig();
 
   // Leaked start, no paired done: count == 1.
-  fx.manager.SetState(GraphState::RUN_START, config, fx.logger);
+  ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_START, config, fx.logger).IsOK());
 
   EXPECT_EQ(FireTimeoutRelaxCalls(fx.manager, fx.logger), 0)
       << "A leaked inflight_run_count_ must gate the TIMEOUT relax (count != 0).";
 
   // Drain the leaked start; count returns to 0 and the relax path reopens.
-  fx.manager.SetState(GraphState::RUN_DONE, config, fx.logger);
+  ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_DONE, config, fx.logger).IsOK());
 
   EXPECT_GT(FireTimeoutRelaxCalls(fx.manager, fx.logger), 0)
       << "Once the leaked count drains to 0 the TIMEOUT relax must fire again.";
@@ -199,8 +211,8 @@ TEST(QnnUnit_HtpPowerConfigManagerTest, SetState_UnpairedRunDone_ClampsAndStillR
   ManagerFixture fx;
   HtpPerfConfig_t config = MakeBurstConfig();
 
-  fx.manager.SetState(GraphState::RUN_DONE, config, fx.logger);
-  fx.manager.SetState(GraphState::RUN_DONE, config, fx.logger);
+  ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_DONE, config, fx.logger).IsOK());
+  ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_DONE, config, fx.logger).IsOK());
 
   EXPECT_GT(FireTimeoutRelaxCalls(fx.manager, fx.logger), 0)
       << "Clamped-at-0 counter must let the TIMEOUT relax fire.";
@@ -217,16 +229,16 @@ TEST(QnnUnit_HtpPowerConfigManagerTest, SetState_ConcurrentRuns_RelaxGatedUntilL
   HtpPerfConfig_t config_b = MakeBurstConfig(/*client_id=*/2);
 
   // Two concurrent starts: count == 2.
-  fx.manager.SetState(GraphState::RUN_START, config_a, fx.logger);
-  fx.manager.SetState(GraphState::RUN_START, config_b, fx.logger);
+  ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_START, config_a, fx.logger).IsOK());
+  ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_START, config_b, fx.logger).IsOK());
 
   // First done drops count to 1; TIMEOUT must still skip the relax.
-  fx.manager.SetState(GraphState::RUN_DONE, config_a, fx.logger);
+  ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_DONE, config_a, fx.logger).IsOK());
   EXPECT_EQ(FireTimeoutRelaxCalls(fx.manager, fx.logger), 0)
       << "A still-in-flight concurrent run must keep the relax gated.";
 
   // Last done drops count to 0; TIMEOUT now relaxes.
-  fx.manager.SetState(GraphState::RUN_DONE, config_b, fx.logger);
+  ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_DONE, config_b, fx.logger).IsOK());
   EXPECT_GT(FireTimeoutRelaxCalls(fx.manager, fx.logger), 0)
       << "Once the last concurrent run finishes the TIMEOUT relax must fire.";
 }
