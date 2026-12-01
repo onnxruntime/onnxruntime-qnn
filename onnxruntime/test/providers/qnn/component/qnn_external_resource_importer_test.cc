@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -99,6 +100,40 @@ AlignedBuffer MakeAlignedBuffer(size_t size) {
   return AlignedBuffer{static_cast<std::byte*>(_aligned_malloc(size, kPage))};
 }
 
+// Fake QNN mem API for registrations that tests record on imports directly. Each memRegister returns a new handle;
+// memDeRegister records the handle and how many FastRPC unmaps had happened by then.
+struct FakeQnnMem {
+  struct Deregistration {
+    Qnn_MemHandle_t handle;
+    size_t fastrpc_unmaps;
+  };
+  static inline std::vector<Deregistration> deregistrations;
+  static inline uintptr_t last_handle = 0;
+
+  static QNN_INTERFACE_VER_TYPE Interface() {
+    QNN_INTERFACE_VER_TYPE interface = QNN_INTERFACE_VER_TYPE_INIT;
+    interface.memRegister = [](Qnn_ContextHandle_t, const Qnn_MemDescriptor_t*, uint32_t,
+                               Qnn_MemHandle_t* mem_handle) -> Qnn_ErrorHandle_t {
+      *mem_handle = reinterpret_cast<Qnn_MemHandle_t>(++last_handle);
+      return QNN_SUCCESS;
+    };
+    interface.memDeRegister = [](const Qnn_MemHandle_t* mem_handles, uint32_t) -> Qnn_ErrorHandle_t {
+      const size_t unmaps = FakeFastRpc::current != nullptr ? FakeFastRpc::current->Count(/*deregistration*/ true) : 0;
+      deregistrations.push_back({mem_handles[0], unmaps});
+      return QNN_SUCCESS;
+    };
+    return interface;
+  }
+
+  static size_t DeregistrationsOf(Qnn_MemHandle_t handle) {
+    size_t n = 0;
+    for (const auto& deregistration : deregistrations) {
+      n += deregistration.handle == handle ? 1 : 0;
+    }
+    return n;
+  }
+};
+
 class QnnUnit_HostAllocationImportTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -112,6 +147,15 @@ class QnnUnit_HostAllocationImportTest : public ::testing::Test {
     importer_.reset();
     EXPECT_TRUE(fastrpc_.registered.empty());
     FakeFastRpc::current = nullptr;
+    FakeQnnMem::deregistrations.clear();
+  }
+
+  // A registered QNN mem handle registration using FakeQnnMem, as a QNN context would own it.
+  static std::shared_ptr<qnn::QnnMemHandleRegistration> MakeRegistration() {
+    auto registration = std::make_shared<qnn::QnnMemHandleRegistration>(FakeQnnMem::Interface(), 0);
+    const Qnn_MemDescriptor_t descriptor = QNN_MEM_DESCRIPTOR_INIT;
+    EXPECT_EQ(registration->Register(nullptr, descriptor), QNN_SUCCESS);
+    return registration;
   }
 
   static OrtApi MakeApi() {
@@ -155,7 +199,6 @@ class QnnUnit_HostAllocationImportTest : public ::testing::Test {
   FakeFastRpc fastrpc_;
   std::shared_ptr<qnn::RpcMemLibrary> library_;
   std::unique_ptr<QnnExternalResourceImporterImpl> importer_;
-  std::shared_ptr<int> hook_owner_ = std::make_shared<int>(0);  // owner of hooks added directly by tests
 };
 
 TEST_F(QnnUnit_HostAllocationImportTest, ImportableHandleTypesFollowDeviceType) {
@@ -223,22 +266,18 @@ TEST_F(QnnUnit_HostAllocationImportTest, ImportRegistersOnceAndReleaseDeregister
   EXPECT_FALSE(QnnExternalResourceImporterImpl::FindImportMemory(base));
   EXPECT_FALSE(QnnExternalResourceImporterImpl::FindImportMemory(handle));
 
-  size_t cleanups = 0;
-  ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(
-                  buffer.get() + 64, [&](void*) {
-                    // QNN mem handles must be released while FastRPC still maps the buffer.
-                    EXPECT_EQ(fastrpc_.Count(/*deregistration*/ true), 0u);
-                    ++cleanups;
-                  },
-                  hook_owner_)
-                  .IsOK());
+  const auto registration = MakeRegistration();
+  ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryRegistration(buffer.get() + 64, registration).IsOK());
 
   Release(handle);
-  EXPECT_EQ(cleanups, 1u);
+  // The QNN mem handle is deregistered once, while FastRPC still maps the buffer.
+  ASSERT_EQ(FakeQnnMem::deregistrations.size(), 1u);
+  EXPECT_EQ(FakeQnnMem::deregistrations[0].fastrpc_unmaps, 0u);
+  EXPECT_FALSE(registration->IsRegistered());
   EXPECT_EQ(fastrpc_.Count(/*deregistration*/ false), 1u);
   EXPECT_EQ(fastrpc_.Count(/*deregistration*/ true), 1u);
   EXPECT_FALSE(QnnExternalResourceImporterImpl::FindImportedHostMemory(base).has_value());
-  EXPECT_FALSE(QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(base, [](void*) {}, hook_owner_).IsOK());
+  EXPECT_FALSE(QnnExternalResourceImporterImpl::AddImportMemoryRegistration(base, MakeRegistration()).IsOK());
 }
 
 TEST_F(QnnUnit_HostAllocationImportTest, RejectsInvalidDescriptors) {
@@ -382,35 +421,34 @@ TEST_F(QnnUnit_HostAllocationImportTest, ImportOffsetShiftsTensorDataButNotFastR
   Release(handle);
 }
 
-TEST_F(QnnUnit_HostAllocationImportTest, ExpiredOwnerHooksAreDropped) {
+TEST_F(QnnUnit_HostAllocationImportTest, ExpiredRegistrationsAreSkipped) {
   auto buffer = MakeAlignedBuffer(kPage);
   OrtExternalMemoryHandle* handle = Import(HostDesc(buffer.get(), kPage));
   ASSERT_NE(handle, nullptr);
 
-  size_t expired_calls = 0;
-  size_t live_calls = 0;
-  auto expired_owner = std::make_shared<int>(0);
-  auto live_owner = std::make_shared<int>(0);
-  ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(
-                  buffer.get(), [&](void*) { ++expired_calls; }, std::weak_ptr<void>{expired_owner})
-                  .IsOK());
-  expired_owner.reset();  // e.g. the session's QNN context was destroyed
-  ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(
-                  buffer.get(), [&](void*) { ++live_calls; }, std::weak_ptr<void>{live_owner})
-                  .IsOK());
+  // Dropped by its context (which deregisters it) before the next one is recorded, so it is pruned.
+  auto dropped = MakeRegistration();
+  const Qnn_MemHandle_t dropped_handle = dropped->Handle();
+  ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryRegistration(buffer.get(), dropped).IsOK());
+  dropped.reset();  // e.g. the session's QNN context was destroyed
+  const auto live = MakeRegistration();
+  const Qnn_MemHandle_t live_handle = live->Handle();
+  ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryRegistration(buffer.get(), live).IsOK());
 
-  // A hook whose owner expires after it was added is skipped at release.
-  size_t late_expired_calls = 0;
-  auto late_owner = std::make_shared<int>(0);
-  ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(
-                  buffer.get(), [&](void*) { ++late_expired_calls; }, std::weak_ptr<void>{late_owner})
-                  .IsOK());
-  late_owner.reset();
+  // Dropped after it was recorded, so it is skipped at release.
+  auto late = MakeRegistration();
+  const Qnn_MemHandle_t late_handle = late->Handle();
+  ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryRegistration(buffer.get(), late).IsOK());
+  late.reset();
+  EXPECT_EQ(FakeQnnMem::deregistrations.size(), 2u);
 
   Release(handle);
-  EXPECT_EQ(expired_calls, 0u);
-  EXPECT_EQ(late_expired_calls, 0u);
-  EXPECT_EQ(live_calls, 1u);
+  // Release deregistered only the live registration; the others were deregistered once, by their contexts.
+  EXPECT_EQ(FakeQnnMem::deregistrations.size(), 3u);
+  EXPECT_EQ(FakeQnnMem::DeregistrationsOf(dropped_handle), 1u);
+  EXPECT_EQ(FakeQnnMem::DeregistrationsOf(late_handle), 1u);
+  EXPECT_EQ(FakeQnnMem::DeregistrationsOf(live_handle), 1u);
+  EXPECT_FALSE(live->IsRegistered());
 }
 
 TEST_F(QnnUnit_HostAllocationImportTest, RejectsMemoryAlreadyMappedByFastRpc) {
@@ -429,18 +467,13 @@ TEST_F(QnnUnit_HostAllocationImportTest, ReleaseOutstandingHostImportsUndoesUnre
   auto buffer = MakeAlignedBuffer(2 * kPage);
   ASSERT_NE(Import(HostDesc(buffer.get(), kPage)), nullptr);
   ASSERT_NE(Import(HostDesc(buffer.get() + kPage, kPage)), nullptr);
-  size_t cleanups = 0;
-  ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(
-                  buffer.get(), [&](void*) {
-                    EXPECT_EQ(fastrpc_.Count(/*deregistration*/ true), 0u);
-                    ++cleanups;
-                  },
-                  hook_owner_)
-                  .IsOK());
+  const auto registration = MakeRegistration();
+  ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryRegistration(buffer.get(), registration).IsOK());
 
   // The handles are intentionally not released, as when the EP library is unregistered first.
   EXPECT_EQ(QnnExternalResourceImporterImpl::ReleaseOutstandingHostImports(), 2u);
-  EXPECT_EQ(cleanups, 1u);
+  ASSERT_EQ(FakeQnnMem::deregistrations.size(), 1u);
+  EXPECT_EQ(FakeQnnMem::deregistrations[0].fastrpc_unmaps, 0u);
   EXPECT_EQ(fastrpc_.Count(/*deregistration*/ true), 2u);
   EXPECT_FALSE(QnnExternalResourceImporterImpl::FindImportedHostMemory(buffer.get()).has_value());
   EXPECT_EQ(QnnExternalResourceImporterImpl::ReleaseOutstandingHostImports(), 0u);
@@ -494,9 +527,8 @@ TEST_F(QnnUnit_HostAllocationImportTest, ContextRegistrationUsesImportFdAndOffse
   bool did_register = false;
   ASSERT_TRUE(manager.GetOrRegister(address, tensor, first, did_register, logger).IsOK());
   EXPECT_TRUE(did_register);
-  ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(
-                  address, [&](void* /*handle*/) { EXPECT_TRUE(manager.Unregister(address).IsOK()); }, hook_owner_)
-                  .IsOK());
+  ASSERT_TRUE(
+      QnnExternalResourceImporterImpl::AddImportMemoryRegistration(address, manager.GetRegistration(address)).IsOK());
 
   // Later runs reuse the registration.
   for (int run = 0; run < 3; ++run) {
@@ -625,16 +657,9 @@ TEST_F(QnnUnit_HostAllocationImportTest, DeregisteredRecordsAreRetiredWithoutAdd
     bool did_register = false;
     ASSERT_TRUE(manager.GetOrRegister(address, tensor, mem_handle, did_register, logger).IsOK());
     ASSERT_TRUE(did_register);
-    // Same hook as QnnBackendManager attaches.
-    const std::weak_ptr<qnn::QnnMemHandleRegistration> weak_registration = manager.GetRegistration(address);
-    ASSERT_TRUE(QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(
-                    address, [weak_registration](void*) {
-                      if (auto registration = weak_registration.lock()) {
-                        registration->Deregister();
-                      }
-                    },
-                    std::weak_ptr<void>{weak_registration})
-                    .IsOK());
+    // As QnnBackendManager records it.
+    ASSERT_TRUE(
+        QnnExternalResourceImporterImpl::AddImportMemoryRegistration(address, manager.GetRegistration(address)).IsOK());
 
     // The previous buffer's record was retired by this registration, not by a rebind of its address.
     if (i > 0) {

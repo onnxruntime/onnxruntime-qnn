@@ -3068,35 +3068,36 @@ Ort::Status QnnBackendManager::AddQnnContextHandle(Qnn_ContextHandle_t raw_conte
 }
 
 namespace {
-// Adds the clean up hook that deregisters the registration for `memory_address` when its backing memory goes away.
+// Makes the backing memory of `memory_address` deregister its registration when the memory goes away: an import
+// records the registration, and a shared-memory allocation holds a clean up hook that deregisters it.
 Ort::Status AttachContextMemHandleCleanUp(QnnContextMemHandleManager& context_mem_handle_manager,
                                           void* memory_address,
                                           QnnAllocatorType qnn_allocator_type) {
-  // Clean up hook for the backing memory (import or shared-memory allocation): deregister this QNN mem handle when
-  // the memory goes away. It refers to the registration, not to the backend manager or context record: those expire
+  // The backing memory refers to the registration, not to the backend manager or context record: those expire
   // as soon as their destruction starts, before the context has deregistered its handles, so a hook that depended on
   // them could let the memory be unmapped while QNN still has it registered. The context owns the registration and
   // drops it only after deregistering it, so the weak reference expires only once deregistration is complete; until
-  // then this hook deregisters it (or waits for the context to finish doing so).
+  // then releasing the memory deregisters it (or waits for the context to finish doing so).
   const std::shared_ptr<QnnMemHandleRegistration> registration =
       context_mem_handle_manager.GetRegistration(memory_address);
   RETURN_IF(registration == nullptr, "QNN mem handle registration not found.");
   const std::weak_ptr<QnnMemHandleRegistration> weak_registration = registration;
+
+#ifdef _WIN32
+  if (QnnExternalResourceImporterImpl::FindImportMemory(memory_address) ||
+      QnnExternalResourceImporterImpl::FindImportedHostMemory(memory_address).has_value()) {
+    // Imports are long-lived and may be used by many sessions; the import prunes registrations once they have been
+    // deregistered and dropped.
+    return QnnExternalResourceImporterImpl::AddImportMemoryRegistration(memory_address, weak_registration);
+  }
+#endif  // _WIN32
+
   auto unregister_mem_handle = [weak_registration](void* /* allocation_base_address */) {
     if (auto live_registration = weak_registration.lock()) {
       live_registration->Deregister();
     }
   };
-
 #ifdef _WIN32
-  if (QnnExternalResourceImporterImpl::FindImportMemory(memory_address) ||
-      QnnExternalResourceImporterImpl::FindImportedHostMemory(memory_address).has_value()) {
-    // Imports are long-lived and may be used by many sessions; the hook is pruned once its registration has been
-    // deregistered and dropped.
-    return QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(
-        memory_address, QnnExternalResourceImporterImpl::ImportResourceCleanUpFn{std::move(unregister_mem_handle)},
-        std::weak_ptr<void>{weak_registration});
-  }
   if (IsDx12SharedMemoryAllocator(qnn_allocator_type)) {
     return Dx12SharedMemoryAllocator::AddAllocationCleanUp(
         memory_address, Dx12SharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)});
@@ -3137,31 +3138,20 @@ Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t
                                                             *logger_ptr_));
 
   if (did_register) {
-    // The registration is provisional until its clean up hook is attached: a cached handle without a hook would
-    // outlive the memory and be reused, with a stale mapping, by a later allocation or import at the same address.
-    // The guard discards it on every other exit, including exceptions, before any diagnostic is built.
-    struct ProvisionalRegistration {
-      QnnContextMemHandleManager& manager;
-      void* address;
-      Qnn_MemHandle_t& handle;
-      bool committed = false;
-      ~ProvisionalRegistration() {
-        if (!committed) {
-          manager.Discard(address);
-          handle = nullptr;
-        }
-      }
-    };
-
+    // Make the backing memory refer to the new registration. If that fails, drop the registration: a cached handle
+    // that nothing deregisters would outlive its memory and be reused, with a stale mapping, by a later allocation or
+    // import at the same address.
+    Ort::Status attach_status;
     try {
-      ProvisionalRegistration provisional{*context_mem_handle_manager, memory_address, mem_handle};
-      RETURN_IF_ERROR(AttachContextMemHandleCleanUp(*context_mem_handle_manager, memory_address, qnn_allocator_type_));
-      provisional.committed = true;
-    } catch (const std::exception& e) {
-      // Already rolled back while the try block unwound.
-      return MAKE_EP_FAIL((std::string("Failed to attach QNN mem handle clean up: ") + e.what()).c_str());
+      attach_status =
+          AttachContextMemHandleCleanUp(*context_mem_handle_manager, memory_address, qnn_allocator_type_);
     } catch (...) {
-      return MAKE_EP_FAIL("Failed to attach QNN mem handle clean up.");
+      attach_status = MAKE_EP_FAIL("Failed to attach QNN mem handle clean up.");
+    }
+    if (!attach_status.IsOK()) {
+      context_mem_handle_manager->Discard(memory_address);
+      mem_handle = nullptr;
+      return attach_status;
     }
   }
 

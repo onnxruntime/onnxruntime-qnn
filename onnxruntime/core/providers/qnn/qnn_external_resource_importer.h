@@ -23,7 +23,9 @@ using Microsoft::WRL::ComPtr;
 
 namespace onnxruntime {
 
-using ImportResourceCleanUpFn_t = std::function<void(void* handle)>;
+namespace qnn {
+class QnnMemHandleRegistration;
+}  // namespace qnn
 
 /**
  * @brief Derived handle for external memory imported into QNN.
@@ -46,15 +48,11 @@ struct QnnExternalMemoryHandle : OrtExternalMemoryHandle {
   void* HostBase() const { return descriptor.native_handle; }
   size_t HostSize() const { return descriptor.size_bytes; }
 
-  struct CleanUpRecord {
-    ImportResourceCleanUpFn_t callback;
-    // What the hook cleans up (e.g. a QNN mem handle registration). Once it has expired there is nothing left to do,
-    // so the hook is dropped without running.
-    std::weak_ptr<void> owner;
-  };
-
-  std::mutex cleanup_mutex_;  // synchronize access to cleanup_callbacks_
-  InlinedVector<CleanUpRecord, 1> cleanup_callbacks_;
+  // QNN mem handle registrations made for this import: one per QNN context and distinct graph I/O tensor address
+  // bound inside it. Releasing the handle deregisters them before the backing memory is unmapped. A registration its
+  // context has already deregistered and dropped has expired and is skipped.
+  std::mutex registrations_mutex_;  // synchronize access to registrations_
+  InlinedVector<std::weak_ptr<qnn::QnnMemHandleRegistration>, 1> registrations_;
 
   QnnExternalMemoryHandle();
 
@@ -89,8 +87,6 @@ struct QnnExternalSemaphoreHandle : OrtExternalSemaphoreHandle {
  * - ORT_EXTERNAL_SEMAPHORE_D3D12_FENCE
  */
 struct QnnExternalResourceImporterImpl : OrtExternalResourceImporterImpl {
-  using ImportResourceCleanUpFn = ImportResourceCleanUpFn_t;
-
   // `device_type` selects the importable handle types: D3D12 resources on GPU devices, host allocations on NPU devices.
   // `rpcmem_library` replaces the process-wide RPCMEM library, which is otherwise loaded on first import. Tests use
   // it to inject a fake FastRPC.
@@ -158,11 +154,11 @@ struct QnnExternalResourceImporterImpl : OrtExternalResourceImporterImpl {
   // Looks up the imported host allocation containing `address`.
   static std::optional<ImportedHostMemoryInfo> FindImportedHostMemory(const void* address);
 
-  // Adds a clean up callback that runs when the import handle is released, unless `owner` has expired by then.
-  // `handle_or_address` is a D3D12 import handle or an address within an imported host allocation. Hooks of expired
-  // owners are pruned on each call, so a long-lived import used by many sessions does not accumulate them.
-  static Ort::Status AddImportMemoryCleanUp(void* handle_or_address, ImportResourceCleanUpFn&& cleanup,
-                                            std::weak_ptr<void> owner);
+  // Records `registration` so that releasing the import handle deregisters it. `handle_or_address` is a D3D12 import
+  // handle or an address within an imported host allocation. Expired registrations are pruned on each call, so a
+  // long-lived import used by many sessions does not accumulate them.
+  static Ort::Status AddImportMemoryRegistration(void* handle_or_address,
+                                                 std::weak_ptr<qnn::QnnMemHandleRegistration> registration);
 
   // Releases host imports the app has not released, in the normal order (QNN mem handles, then FastRPC). Called when
   // the EP factory is released, before the EP library can be unloaded. Returns the number released.
