@@ -113,10 +113,10 @@ Ort::Status RandomUniformOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wra
 }
 
 Ort::Status RandomUniformOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_model_wrapper,
-                                                                 const OrtNodeUnit& node_unit,
-                                                                 std::vector<std::string>&& input_names,
-                                                                 const Ort::Logger& logger,
-                                                                 bool do_op_validation) const {
+                                                                const OrtNodeUnit& node_unit,
+                                                                std::vector<std::string>&& input_names,
+                                                                const Ort::Logger& logger,
+                                                                bool do_op_validation) const {
   ORT_UNUSED_PARAMETER(logger);
   OrtNodeAttrHelper node_helper(node_unit);
   std::vector<std::string> param_names;
