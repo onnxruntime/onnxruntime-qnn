@@ -371,8 +371,9 @@ static void GetConfigEntryOrDefaultOrThrow(const OrtApi& ort_api,
       GetSessionConfigEntryOrDefault(ort_api, session_options, config_key, default_value, config_value),
       ort_api.ReleaseStatus);
   if (status) {
-    throw std::runtime_error("Failed to read session configuration '" + config_key +
-                             "': " + ort_api.GetErrorMessage(status.get()));
+    throw Ort::Exception("Failed to read session configuration '" + config_key +
+                             "': " + ort_api.GetErrorMessage(status.get()),
+                         ort_api.GetErrorCode(status.get()));
   }
 }
 
