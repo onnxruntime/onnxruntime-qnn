@@ -214,7 +214,7 @@ When `htp_share_resource_optimization` is set to "1" or "2", initialization opti
 |'75'|HTP v75.|
 |'79'|HTP v79.|
 |'81'|HTP v81.|
-|'85'|HTP v85. Skel and Stub libraries are included in Linux release artifacts starting with onnxruntime-qnn v2.9.0; Windows packages omit v85 libraries.|
+|'85'|HTP v85. Linux only.|
 
 Refer to the [QAIRT SDK documentation](https://docs.qualcomm.com/doc/80-63442-10/topic/enum_QnnHtpDevice_8h_1a0ed976142af98a86143459dfd326f717.html) for the full list of valid values.
 
