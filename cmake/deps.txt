@@ -45,8 +45,11 @@ protoc_linux_x64;https://github.com/protocolbuffers/protobuf/releases/download/v
 protoc_linux_x86;https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protoc-21.12-linux-x86_32.zip;61fdbe7d6360e065ec6fea23bca2cca673115fb8
 protoc_linux_aarch64;https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protoc-21.12-linux-aarch_64.zip;df9d45470b0b8cf939dd2f0ec6b88e9cafc4d617
 protoc_mac_universal;https://github.com/protocolbuffers/protobuf/releases/download/v21.12/protoc-21.12-osx-universal_binary.zip;23710c3d1c2036d8d65a6a22234372fa2d7af9ef
-# ORT Core v1.30.0 uses protoc v33.6 for its own proto compilation. These entries ensure the
+# ORT Core v1.30.0 uses protobuf v33.6 for its own proto compilation. These entries ensure the
 # mirror cache is populated so builds on network-restricted machines don't reach GitHub CDN.
+# Note: ORT Core fetches protobuf from releases/download (not archive/refs/tags like the outer
+# cmake), so both the source tarball and all protoc platform binaries need separate entries.
+ort_core_protobuf;https://github.com/protocolbuffers/protobuf/releases/download/v33.6/protobuf-33.6.tar.gz;051fee744fcca04dab37eb009d49aa3e9546acda
 ort_core_protoc_win64;https://github.com/protocolbuffers/protobuf/releases/download/v33.6/protoc-33.6-win64.zip;9f43a76f18e37325079f772bd47673f9d2f06385
 ort_core_protoc_win32;https://github.com/protocolbuffers/protobuf/releases/download/v33.6/protoc-33.6-win32.zip;127b589423e076fe5f9724e61b2aa9e91eab3936
 ort_core_protoc_linux_x64;https://github.com/protocolbuffers/protobuf/releases/download/v33.6/protoc-33.6-linux-x86_64.zip;44c6aeb3f494e4f8e46d283b05e087c47cf6369d
