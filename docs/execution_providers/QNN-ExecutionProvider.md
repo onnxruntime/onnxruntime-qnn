@@ -1400,15 +1400,11 @@ If no callback is registered, the EP uses the legacy plaintext behavior.
   by the supplied `OrtAllocator`.
 
 The [compiled-model encryption sample](../../qcom/samples/ep_context_encryption/README.md) shows
-application source acquisition with `--source-mode read|map|map-overlap`. `read` keeps the existing
-read-and-decrypt path. On Windows, `map` reads ciphertext through a read-only mapped view and
-unmaps synchronously; `map-overlap` transfers that view to an application cleanup worker after
-all decryption and authentication work is complete. ORT receives complete plaintext through the
-same `SetEpContextDataReadFunc` callback contract. The application waits for source cleanup after
-session construction and before inference, and retains callback state until all referencing
-options/sessions are destroyed. Mapping acquisition failures and unsupported platforms report a
-read fallback; decoder failures return an error without retry. See the sample for build/run steps,
-ownership details and initialization timing that includes cleanup.
+`--source-mode read|map|map-overlap`: the existing read path, read-only application mapping with
+synchronous unmap, and mapping with background source cleanup. The callback finishes decryption
+and authentication before returning independent plaintext through `SetEpContextDataReadFunc`.
+The application waits for cleanup after session construction, retaining state until all referencing
+options/sessions are destroyed. The sample includes build/run steps and the ownership transfer.
 
 **What is (and isn't) covered:**
 

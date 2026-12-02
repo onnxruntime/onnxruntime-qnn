@@ -119,7 +119,8 @@ def do_run(args):
 
     args.answer_run = str(workdir / "answer_run.raw")
     run_cmd = [args.run_app, args.ctx_model, args.cipher_bin, args.xor_key, args.input_raw, args.answer_run]
-    run_cmd += ["--source-mode", args.source_mode]
+    if args.source_mode != "read":
+        run_cmd += ["--source-mode", args.source_mode]
     if not run_app(run_cmd, "run_app"):
         return 1
 

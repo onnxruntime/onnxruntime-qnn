@@ -1,208 +1,120 @@
-# Compiled-model encryption: application source mapping and cleanup overlap
+# Compiled-model encryption with application source mapping
 
-This sample compiles an external EPContext model in `prepare_app`, encrypts its
-context through the write callback, then decrypts and runs it in `run_app` through
-the standard `SetEpContextDataReadFunc` callback. The application owns ciphertext
-acquisition and cleanup. ORT receives a complete plaintext buffer by name.
+`prepare_app` compiles an external EPContext model and encrypts its context through
+the write callback. `run_app` acquires and decrypts that ciphertext through the
+standard `SetEpContextDataReadFunc` callback, then runs inference. ORT receives
+complete plaintext; the application owns source acquisition and cleanup.
 
-## Build and runtime requirements
+## Build and run
 
-Use C++17, ORT API v28+ headers (including the experimental C/C++ headers), a
-matching ORT runtime exposing the experimental read/write registration functions,
-and a compatible QNN EP plugin and QAIRT runtime. The apps check the runtime API
-and experimental getter at startup. A version label alone does not guarantee
-experimental API availability.
+Use C++17, ORT API v28+ headers including the experimental headers, a matching
+runtime exposing the experimental registration functions, and compatible QNN EP /
+QAIRT libraries. The apps check API availability at startup. This example targets
+Windows ARM64 / HTP and one external ciphertext (`embed_mode=0`). An x64 host can
+use `prepare_app` for compilation but cannot run HTP inference with `run_app`.
 
-The run example targets Windows ARM64 with real QNN HTP hardware and one external
-ciphertext (`ep.context_embed_mode=0`, set by `prepare_app`). An x64 host can compile
-with `prepare_app` but cannot execute HTP inference with `run_app`. On other
-platforms the read path remains available when the QNN runtime/device supports it;
-requests for mapping report a read fallback.
-
-From the repository root, use the existing build entry point:
+From the repository root, use the existing build entry point and targets:
 
 ```powershell
 python qcom/build_and_test.py --config Release build_ort_windows_arm64
-# Optional x64 preparation host:
-python qcom/build_and_test.py --config Release build_ort_windows_x86_64
-```
-
-The existing CMake targets are `prepare_app` and `run_app`; they are enabled in a
-Windows QNN shared EP build with unit tests enabled. If the build system has
-already been configured, build just those targets (adjust the directory for your
-configuration/generator):
-
-```powershell
+# For an already configured Windows QNN shared EP build with unit tests enabled:
 cmake --build build/windows-arm64/Release --config Release --target prepare_app run_app
 ```
 
-The executables and runtime DLLs are in the configured build output directory
-(`build/windows-arm64/Release` for Ninja; a Visual Studio generator adds another
-`Release` directory). Run from a directory containing the matching
-`onnxruntime.dll`, `onnxruntime_providers_shared.dll`,
-`onnxruntime_providers_qnn.dll`, QNN HTP/System libraries and the target HTP stub
-and skeleton. Follow your QAIRT deployment instructions for the device. Python
-commands below require NumPy (`python -m pip install numpy`).
+The Ninja output is `build/windows-arm64/Release`; Visual Studio adds another
+`Release` directory. Run from a directory containing the matching ORT / provider
+DLLs, QAIRT HTP/System libraries and target HTP stub/skeleton, following your QAIRT
+deployment instructions. Python comparison commands require NumPy.
 
-## Prepare, run and compare
-
-Choose a QNN HTP-supported, single-input float32 model (for example, a QDQ model)
-and a nonzero float32 `input.raw` with the model's input shape. The optional raw
-I/O helpers compare the first float32 output. Explicitly pass the key when using
-the input/output pair; both apps default to `5a` otherwise.
-
-On the ARM64 HTP device, prepare the wrapper, ciphertext and reference output:
+Choose a QNN-supported single-input float32 model and a nonzero `input.raw` with
+its input shape. The raw I/O helpers compare the first float32 output:
 
 ```powershell
 ./prepare_app.exe model.onnx ctx.onnx cipher.bin 5a input.raw answer_prepare.raw
-```
-
-On an x64 preparation host, append the target HTP architecture, such as `73` or
-`81`. `prepare_app` uses its CPU reference path for the answer when it cannot run
-on HTP. Copy the wrapper, ciphertext, identical input and reference answer to
-the run device.
-
-Run the same artifacts in all three modes:
-
-```powershell
-./run_app.exe ctx.onnx cipher.bin 5a input.raw answer_read.raw --source-mode read
+./run_app.exe ctx.onnx cipher.bin 5a input.raw answer_read.raw
 ./run_app.exe ctx.onnx cipher.bin 5a input.raw answer_map.raw --source-mode map
 ./run_app.exe ctx.onnx cipher.bin 5a input.raw answer_overlap.raw --source-mode map-overlap
-
 python encryption_test.py compare answer_prepare.raw answer_read.raw --tol 1e-3
 python encryption_test.py compare answer_prepare.raw answer_map.raw --tol 1e-3
 python encryption_test.py compare answer_prepare.raw answer_overlap.raw --tol 1e-3
 ```
 
-Omitting `--source-mode` preserves the `read` default and existing positional
-usage. Omitting the input/answer pair runs zeroed inputs as a loading smoke check;
-use nonzero inputs and the comparison above to validate inference.
+Place `--source-mode <value>` last. `read` is the default; omitting the input/answer
+pair performs a zero-input loading smoke check. For x64 preparation, build
+`build_ort_windows_x86_64`, append the target arch (`73` or `81`) to `prepare_app`,
+and copy the wrapper, cipher, identical input and reference answer to the device.
 
-`encryption_test.py run` and `roundtrip` also accept `--source-mode`. Each run
-writes `answer_run.raw` inside its work directory; use distinct directories to
-keep results for comparison:
+`encryption_test.py run` and `roundtrip` also accept `--source-mode`. They append
+the flag only for mapping modes, keeping default/explicit `read` compatible with
+older `run_app` binaries. Use separate `--workdir` directories to keep answers.
 
-```powershell
-python encryption_test.py roundtrip ./prepare_app.exe ./run_app.exe model.onnx input.raw --workdir overlap --source-mode map-overlap
-python encryption_test.py run ./run_app.exe ctx.onnx cipher.bin input.raw --workdir mapped --source-mode map
-python encryption_test.py compare answer_prepare.raw mapped/answer_run.raw --tol 1e-3
-```
+| Mode | Source and decoding | Cleanup |
+|---|---|---|
+| `read` (default) | Read directly into the ORT allocation; decrypt in place | File stream closes in callback |
+| `map` | Read-only ciphertext view; decode into a separate ORT allocation | Unmap before returning |
+| `map-overlap` | Same mapping and decoder | Move view to worker; wait after session construction |
 
-The callback uses the application's `cipher.bin` argument in every mode. The
-callback `name` identifies data and is printed for diagnosis; it is not assumed
-to be a full filesystem path. Read and map share a `std::filesystem::path`;
-Windows mapping uses `CreateFileW`/`CreateFileMappingW` with its native wide path.
-Narrow command-line arguments use the C++ runtime's native path interpretation.
+The app chooses the cipher path in every mode. Callback `name` is a data
+identifier, not necessarily a filesystem path. Read and map share a
+`std::filesystem::path`; Windows mapping uses wide-character OS APIs with its
+native path. The callback logs the selected source mode. Mapping acquisition
+failure or an unsupported platform reports a read fallback; worker launch failure
+reports synchronous cleanup. Decoder failures return an error without retry.
 
-| Mode | Source acquisition | Cleanup |
-| --- | --- | --- |
-| `read` (default) | Read directly into the ORT-allocated buffer, then decrypt in place | File stream closes in the callback |
-| `map` | Read-only ciphertext view; decode into a separate ORT allocation | Unmap before returning plaintext |
-| `map-overlap` | Same mapping and decoder as `map` | Move the view to an app worker; wait after session construction |
-
-The callback prints the actual mode. Mapping acquisition failures report the
-Windows error number and use the same file through the read path. Unsupported
-platforms also report a read fallback. If the cleanup worker cannot start, RAII
-unmaps synchronously and loading continues with the completed plaintext. A
-fallback does not promise that an unreadable or empty file will succeed.
-
-## Connect your decoder
+## Decode, hand off source, return plaintext
 
 Replace `Decode` in [run_app.cc](run_app.cc) and the matching `WriteCb` in
-[prepare_app.cc](prepare_app.cc). XOR is a demonstration cipher with a one-byte
-key and no authentication; it is not suitable for protecting a production model.
-Your reader and writer must agree on format, key management, nonce/tag handling
-and authentication. Keep all source readers and authentication checks inside the
-callback, and return an error if decoding or validation fails.
+[prepare_app.cc](prepare_app.cc). XOR is an unauthenticated demonstration cipher.
+Your cipher must agree on format/key/nonce/tag, finish all source reads and
+validation before cleanup, and fail if authentication fails. For different
+plaintext sizes or a cipher that cannot decode in place, adjust the output
+allocation and read path as well.
 
-For XOR, `source_size` and `output_size` are equal. For a real cipher, determine
-the plaintext length from its validated format, allocate that length through the
-callback's `OrtAllocator`, and return the actual plaintext length. Keep source
-and output pointers/lengths independent. If your cipher cannot decode in place,
-adapt the `read` acquisition path as well; its current allocation/read order is
-specific to XOR.
-
-The mapped view is read-only ciphertext. The output allocation has a separate
-owner and remains valid after unmap. On callback failure, its local RAII owner
-frees it through the supplied allocator. Success releases the pointer to the
-existing EP ownership contract; the app must not free that handed-off output.
-Only source acquisition falls back. Decoder/validation exceptions become
-`OrtStatus` errors at the `noexcept` callback boundary without a decoder retry.
-Windows unmap failures are logged from the nonthrowing view deleter.
-
-## Source cleanup and object lifetime
-
-```mermaid
-flowchart TD
-    A[Application creates session] --> B[ORT invokes standard ReadCb]
-    B --> C[Application maps ciphertext read-only]
-    C --> D[Allocate separate plaintext; finish decoding and validation]
-    D --> E[Move source view to cleanup worker]
-    E --> F[Return complete plaintext to ORT]
-    F --> G[ORT / QNN loads plaintext]
-    E --> H[Worker unmaps source]
-    G --> I[Application waits for cleanup]
-    H --> I
-    I --> J[Start inference]
-```
-
-`ReadState` retains one future outside the callback. A callback-local future from
-`std::async` can wait in its destructor and make cleanup synchronous again. The
-worker captures only the source owner, with no output, allocator, session or
-state reference. A small mutex serializes callbacks using the same state; each
-callback consumes the previous cleanup task before reusing the future.
-
-The essential caller order in `run_app` is:
+The essential `map-overlap` callback tail, after acquisition and allocation, is:
 
 ```cpp
-ReadState state;  // Declare before the options and session that reference it.
+Decode(source, source_size, static_cast<uint8_t*>(output.get()), s.key);
+// Decryption and validation are complete; source and output are independent.
+try {
+  s.cleanup = std::async(
+      std::launch::async,
+      [owner = std::move(mapped)]() mutable noexcept { owner.Reset(); });
+} catch (...) {
+  // Launch failure releases the source synchronously through RAII.
+}
+*data_size = output_size;
+*buffer = output.release();
+return nullptr;
+```
+
+The read-only source owner unmaps the view and logs OS cleanup errors. Output is
+allocated by the callback's `OrtAllocator`: local RAII frees it on failure, while
+success hands ownership to the existing EP contract. Worker capture contains only
+source, with no output, allocator, session or state reference.
+
+Keep the future in outer `ReadState`; a callback-local `std::async` future can wait
+at callback exit. The state mutex serializes callbacks, and repeated callbacks
+consume the previous task before reusing the future. The caller keeps state alive
+through all referencing options/sessions and waits before inference:
+
+```cpp
+ReadState state;  // Declare before the referencing options and session.
+state.cipher_path = cipher_path;
+state.source_mode = SourceMode::MapOverlap;
 Ort::SessionOptions options;
-// Configure state and register ReadCb through the existing experimental getter.
 Ort::ThrowOnError(set_read(options, ReadCb, &state));
-const auto begin = Clock::now();
 Ort::Session session(env, ctx_model_path, options);
 state.WaitForCleanup();
-const auto complete = Clock::now();  // Full initialization ends here.
 ```
 
-`ReadState` also waits during destruction, including session-construction failure
-and exception unwinding. It outlives all referencing options/sessions. The app's
-library guard unregisters QNN only after those objects, their values and state
-are destroyed, including early error exits. A load failure keeps its original
-error while local source/output owners and pending cleanup are released.
+State destruction also waits during load failure/unwinding. The provider guard
+unregisters only after sessions, values, options and state are destroyed. For
+multiple binaries, supply your own name-to-path mapping; initial cleanup wait
+does not end callback lifetime for later reload/SSR.
 
-This sample binds one state to one ciphertext for initial loading. For multiple
-binaries, implement a name-to-path table in your application. The first
-`WaitForCleanup()` completes that initialization's cleanup; it does not end the
-callback lifetime for later reload/SSR. Retain state while any referencing
-options or sessions may still invoke it.
-
-## Compare initialization performance
-
-`run_app` prints constructor (`session`) and full initialization (`total`) times
-in milliseconds. The latter starts immediately before session construction and
-ends after `WaitForCleanup()`, before inference. Compare `total` across modes;
-constructor time alone can exclude unfinished background cleanup.
-
-Use identical model/cipher/input, ORT/QNN/EP versions, provider settings and disk
-cache conditions. Repeat trials in interleaved mode order, state whether the file
-cache is warm or cold, and compare a large context with a smaller one. Confirm in
-a diagnostic trace that worker unmap actually overlaps ORT/QNN loading before
-attributing a timing change to overlap.
-
-`read` versus `map` measures changes to acquisition and decoding; `map` versus
-`map-overlap` isolates cleanup scheduling. The current `read` mode already reads
-directly into its output buffer, so mapping does not remove a pre-existing extra
-full-size ciphertext allocation. Mapped pages can still require disk page-in,
-and plaintext allocation/decryption remain. A simple timing model is:
-
-```text
-map:         T_map + T_decode + T_unmap + T_load
-map-overlap: T_map + T_decode + max(T_unmap, T_load) + scheduling/synchronization
-```
-
-Page-in, CPU scheduling and memory bandwidth affect actual results. Worker costs
-can outweigh saved cleanup time for a small context; this example promises no
-fixed speedup. The QNN EP's native context/weights file mapping is disabled when
-a read callback is registered. Application mapping of encrypted source, as shown
-here, still works through that callback.
+Measure full initialization from before session construction through cleanup
+wait; detailed timing belongs in validation/benchmark code. Native EP
+context/weights mapping is disabled by a read callback, while application mapping
+of ciphertext remains available. The existing read path already avoids a separate
+full-size ciphertext allocation, and mapping still incurs page-in, plaintext
+allocation and decoding. This example promises no fixed speedup.

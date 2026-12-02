@@ -27,7 +27,6 @@
 //
 // Exit 0 on success.
 
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -148,15 +147,7 @@ struct ReadState {
   // The caller holds mutex. Repeated callbacks consume the previous task before
   // reusing the single future; the worker never needs this mutex or state.
   void WaitForCleanupLocked() noexcept {
-    if (cleanup.valid()) {
-      try {
-        cleanup.get();
-      } catch (const std::exception& e) {
-        std::fprintf(stderr, "[run] source cleanup failed: %s\n", e.what());
-      } catch (...) {
-        std::fprintf(stderr, "[run] source cleanup failed: unknown exception\n");
-      }
-    }
+    if (cleanup.valid()) cleanup.get();
   }
 
   void WaitForCleanup() {
@@ -242,24 +233,24 @@ OrtStatus* ORT_API_CALL ReadCb(void* state, const char* file_name, OrtAllocator*
     }
     Decode(source, source_size, static_cast<uint8_t*>(output.get()), s.key);
 
+    s.bytes_returned = output_size;
+    std::fprintf(stderr, "[run] read callback fired for \"%s\": decrypted %zu bytes (source-mode=%s)\n",
+                 file_name ? file_name : "<null>", output_size, SourceModeName(actual_mode));
+
 #if defined(_WIN32)
     if (actual_mode == SourceMode::MapOverlap) {
       try {
-        s.cleanup = std::async(std::launch::async, [owner = std::move(mapped)]() mutable { owner.Reset(); });
+        s.cleanup = std::async(std::launch::async, [owner = std::move(mapped)]() mutable noexcept { owner.Reset(); });
       } catch (...) {
         // If launch fails, the moved capture (or local owner) unmaps via RAII.
         // The plaintext is already complete, so no decoder retry is needed.
         std::fprintf(stderr, "[run] cleanup worker unavailable; source cleanup completed synchronously\n");
-        actual_mode = SourceMode::Map;
       }
     } else {
       mapped.Reset();
     }
 #endif
 
-    s.bytes_returned = output_size;
-    std::fprintf(stderr, "[run] read callback fired for \"%s\": decrypted %zu bytes (source-mode=%s)\n",
-                 file_name ? file_name : "<null>", output_size, SourceModeName(actual_mode));
     *data_size = output_size;
     *buffer = output.release();
     return nullptr;
@@ -283,12 +274,10 @@ class QnnLibraryGuard {
   }
 
   ~QnnLibraryGuard() {
-    try {
-      env_.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
-    } catch (const std::exception& e) {
-      std::fprintf(stderr, "[run] provider unregister failed: %s\n", e.what());
-    } catch (...) {
-      std::fprintf(stderr, "[run] provider unregister failed: unknown exception\n");
+    const OrtApi& api = Ort::GetApi();
+    if (auto* status = api.UnregisterExecutionProviderLibrary(env_, encapp::QnnEpName())) {
+      std::fprintf(stderr, "[run] provider unregister failed: %s\n", api.GetErrorMessage(status));
+      api.ReleaseStatus(status);
     }
   }
 
@@ -330,31 +319,25 @@ size_t ElemSize(ONNXTensorElementDataType t) {
 
 int main(int argc, char** argv) {
   SourceMode source_mode = SourceMode::Read;
-  bool has_source_mode = false;
-  std::vector<char*> positional{argv[0]};
-  for (int i = 1; i < argc; ++i) {
-    if (std::strcmp(argv[i], "--source-mode") == 0) {
-      if (has_source_mode || ++i == argc) {
-        std::fprintf(stderr, "[error] --source-mode requires one value and may appear only once.\n");
-        return 2;
-      }
-      has_source_mode = true;
-      if (std::strcmp(argv[i], "read") == 0) {
-        source_mode = SourceMode::Read;
-      } else if (std::strcmp(argv[i], "map") == 0) {
-        source_mode = SourceMode::Map;
-      } else if (std::strcmp(argv[i], "map-overlap") == 0) {
-        source_mode = SourceMode::MapOverlap;
-      } else {
-        std::fprintf(stderr, "[error] source mode must be read, map, or map-overlap.\n");
-        return 2;
-      }
-    } else {
-      positional.push_back(argv[i]);
-    }
+  // The optional mode flag follows all positional arguments.
+  if (argc >= 2 && std::strcmp(argv[argc - 1], "--source-mode") == 0) {
+    std::fprintf(stderr, "[error] --source-mode requires a value.\n");
+    return 2;
   }
-  argc = static_cast<int>(positional.size());
-  argv = positional.data();
+  if (argc >= 3 && std::strcmp(argv[argc - 2], "--source-mode") == 0) {
+    const char* mode = argv[argc - 1];
+    if (std::strcmp(mode, "read") == 0) {
+      source_mode = SourceMode::Read;
+    } else if (std::strcmp(mode, "map") == 0) {
+      source_mode = SourceMode::Map;
+    } else if (std::strcmp(mode, "map-overlap") == 0) {
+      source_mode = SourceMode::MapOverlap;
+    } else {
+      std::fprintf(stderr, "[error] source mode must be read, map, or map-overlap.\n");
+      return 2;
+    }
+    argc -= 2;
+  }
   if (argc < 3) {
     std::fprintf(stderr,
                  "usage: %s <ctx_model.onnx> <cipher.bin> [xor_key_hex] [input.raw answer_run.raw] "
@@ -423,17 +406,8 @@ int main(int argc, char** argv) {
         Ort::ThrowOnError(st);
       }
 
-      using Clock = std::chrono::steady_clock;
-      std::fprintf(stderr, "[run] requested source mode: %s\n", SourceModeName(source_mode));
-      const auto init_begin = Clock::now();
       Ort::Session session(env, ctx_model.c_str(), session_options);
-      const auto session_complete = Clock::now();
       rs.WaitForCleanup();
-      const auto init_complete = Clock::now();
-      std::fprintf(stdout,
-                   "[run] initialization: session=%.3f ms, total=%.3f ms (includes source cleanup)\n",
-                   std::chrono::duration<double, std::milli>(session_complete - init_begin).count(),
-                   std::chrono::duration<double, std::milli>(init_complete - init_begin).count());
 
       if (rs.call_count == 0) {
         std::fprintf(stderr,
