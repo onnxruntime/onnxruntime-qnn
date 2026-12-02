@@ -1283,7 +1283,6 @@ TEST_F(QnnHTPBackendTests, ProfilingTest) {
 #if defined(__linux__) && !defined(__aarch64__)
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-  provider_options["enable_htp_fp16_precision"] = "1";
   provider_options["profiling_level"] = "detailed";
   provider_options["profiling_file_path"] = "detailed_profile.csv";
 
@@ -1315,7 +1314,6 @@ TEST_F(QnnHTPBackendTests, OptraceTest) {
 #if defined(__linux__) && !defined(__aarch64__)
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-  provider_options["enable_htp_fp16_precision"] = "1";
   provider_options["profiling_level"] = "optrace";
   provider_options["profiling_file_path"] = "optrace_profile.csv";
 
@@ -1353,7 +1351,6 @@ TEST_F(QnnHTPBackendTests, Float32ModelWithFP16PrecisionTest) {
 #if defined(__linux__) && !defined(__aarch64__)
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-  provider_options["enable_htp_fp16_precision"] = "1";
 
   auto input_defs = {TestInputDef<float>({1, 2, 2, 2}, false, -10.0f, 10.0f),
                      TestInputDef<float>({1, 2, 2, 2}, false, -10.0f, 10.0f)};
@@ -1424,7 +1421,6 @@ TEST_F(QnnHTPBackendTests, EPRejectsDynamicShapesF32) {
 #if defined(__linux__) && !defined(__aarch64__)
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-  provider_options["enable_htp_fp16_precision"] = "1";
 
   RunQnnModelTest(model_build_fn,
                   provider_options,

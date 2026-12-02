@@ -11,7 +11,7 @@
 //     enable_htp_monolithic_lstm, enable_htp_matmul_lut, json dump path warning, ep_input_graph dump,
 //     ir DLC dump warnings, rpc_control_latency.
 //   - Constructor early throws: prepare_only without context_cache, bf16 without soc_model,
-//     bf16 with soc_model<88, fp16 without soc_model (Linux x86_64), backend_type +
+//     bf16 with soc_model<88, backend_type +
 //     backend_path both set.
 //   - Static impl methods: GetName, GetPreferredDataLayout, ShouldConvertDataLayoutForOp.
 //   - GetCompiledModelCompatibilityInfoImpl default-info empty path.
@@ -26,6 +26,7 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <memory>
@@ -92,6 +93,7 @@ class EpStubContext : public OrtApiStubContext {
 
   // Records every ORT_CXX_LOG emitted through this stub's Logger_LogMessage.
   std::vector<LogRecord> log_records;
+  std::vector<std::string> queried_session_config_keys;
 
   // Severity that Logger_GetLoggingSeverityLevel reports — cached once by the
   // Ort::Logger(OrtLogger*) ctor. Defaults to FATAL so that ORT_CXX_LOG calls
@@ -136,6 +138,7 @@ class EpStubContext : public OrtApiStubContext {
     stub_ort_api.HasSessionConfigEntry =
         [](const OrtSessionOptions*, const char* key, int* out) noexcept -> OrtStatus* {
       auto* self = EpStubContext::current_;
+      if (self) self->queried_session_config_keys.emplace_back(key);
       *out = (self && self->session_config.count(key)) ? 1 : 0;
       return nullptr;
     };
@@ -1037,19 +1040,17 @@ TEST_F(QnnUnit_ExecutionProviderTest, RunOptions_RpcLatencyAcceptsUint32Maximum)
   EXPECT_EQ(configs.rpc_control_latency.value(), 4294967295u);
 }
 
-TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpFP16PrecisionInvalid_LogsVerbose) {
-  EpStubContext ctx;
-  ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
-  ctx.session_config[EPKey("enable_htp_fp16_precision")] = "invalid";
-  // Invalid value leaves enable_HTP_FP16_precision_ at its default true.
-  // On Linux x86_64, FP16+no-soc_model throws; provide a soc_model so the
-  // constructor can proceed past the FP16 validation. The invalid value is
-  // parsed by ParseBoolOption, which logs VERBOSE (not ERROR) in its else-branch.
-  ctx.session_config[EPKey("soc_model")] = "60";
-  auto factory = MakeFactory(ctx);
-  EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
-  ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
-               "Invalid value for ep.qnnexecutionprovider.enable_htp_fp16_precision");
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_RemovedFp16PrecisionOptionIsIgnored) {
+  const std::string key = EPKey("enable_htp_fp16_precision");
+  for (const char* value : {"0", "1", "invalid"}) {
+    SCOPED_TRACE(value);
+    EpStubContext ctx;
+    ctx.session_config[key] = value;
+    auto factory = MakeFactory(ctx);
+    ASSERT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+    EXPECT_EQ(std::find(ctx.queried_session_config_keys.begin(), ctx.queried_session_config_keys.end(), key),
+              ctx.queried_session_config_keys.end());
+  }
 }
 
 // Covers the ctor WARNING that fires when enable_htp_fp16_clamp_overflow=1 but
@@ -1595,16 +1596,6 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_Bf16EnabledWithValidSocModel_Succeeds
   EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
 }
 
-#if defined(__linux__) && !defined(__aarch64__)
-TEST_F(QnnUnit_ExecutionProviderTest, Ctor_FP16EnabledWithoutSocModel_ThrowsOnLinux) {
-  EpStubContext ctx;
-  ctx.session_config[EPKey("enable_htp_fp16_precision")] = "1";
-  // soc_model not set → QNN_SOC_MODEL_UNKNOWN → throws on Linux x86_64
-  auto factory = MakeFactory(ctx);
-  EXPECT_THROW({ auto ep = MakeEp(*factory, ctx); }, std::runtime_error);
-}
-#endif
-
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocWithoutContextCache_Throws) {
   EpStubContext ctx;
   // Comma-separated soc_model triggers multi-SoC path.
@@ -1957,7 +1948,6 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, NonHtpBackend_SkipsAll) {
   qnn::HtpGraphConfigs_t configs{};
   configs.htp_num_cores = 4;
   configs.vtcm_size_in_mb = 8;
-  configs.enable_htp_fp16_precision = true;
   qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
       QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
   qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::CPU, configs, builder);
@@ -1977,23 +1967,20 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, VtcmSize_Pushed) {
   EXPECT_EQ(found->vtcmSizeInMB, 8u);
 }
 
-TEST(QnnUnit_PopulateHtpGraphConfigsTest, Fp16Precision_Pushed) {
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, Fp16Precision_NotExplicitlyConfigured) {
   qnn::HtpGraphConfigs_t configs{};
-  configs.enable_htp_fp16_precision = true;
   qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
       QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
   qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, builder);
 
   auto* found = FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION);
-  ASSERT_NE(found, nullptr);
-  EXPECT_EQ(found->precision, QNN_PRECISION_FLOAT16);
+  EXPECT_EQ(found, nullptr);
 }
 
 TEST(QnnUnit_PopulateHtpGraphConfigsTest, MultipleConfigs_AllPushed) {
   qnn::HtpGraphConfigs_t configs{};
   configs.htp_num_cores = 3;
   configs.vtcm_size_in_mb = 4;
-  configs.enable_htp_fp16_precision = true;
   configs.enable_htp_monolithic_lstm = true;
   qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
       QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
@@ -2001,9 +1988,9 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, MultipleConfigs_AllPushed) {
 
   EXPECT_NE(FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_NUM_CORES), nullptr);
   EXPECT_NE(FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_VTCM_SIZE), nullptr);
-  EXPECT_NE(FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION), nullptr);
+  EXPECT_EQ(FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION), nullptr);
   EXPECT_NE(FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_MONOLITHIC_LSTM), nullptr);
-  EXPECT_GE(builder.GetSize(), 4u);
+  EXPECT_GE(builder.GetSize(), 3u);
 }
 
 // Mirrors aggregate init in ParsePerSocHtpConfigs - catches field reordering or omission.
@@ -2012,7 +1999,6 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, AggregateInit_PreservesAllFields) {
   qnn::HtpGraphConfigs_t source{};
   source.vtcm_size_in_mb = 4;
   source.htp_graph_finalization_opt_mode = qnn::HtpGraphFinalizationOptimizationMode::kMode1;
-  source.enable_htp_fp16_precision = true;
   source.enable_htp_monolithic_lstm = false;
   source.enable_htp_fp16_clamp_overflow = false;
   source.enable_htp_matmul_lut = false;
@@ -2021,7 +2007,6 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, AggregateInit_PreservesAllFields) {
   // Aggregate init - same order as struct definition.
   qnn::HtpGraphConfigs_t copy{source.vtcm_size_in_mb,
                               source.htp_graph_finalization_opt_mode,
-                              source.enable_htp_fp16_precision,
                               source.enable_htp_monolithic_lstm,
                               source.enable_htp_fp16_clamp_overflow,
                               source.enable_htp_matmul_lut,
@@ -2029,7 +2014,6 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, AggregateInit_PreservesAllFields) {
 
   EXPECT_EQ(copy.htp_num_cores, 3u);
   EXPECT_EQ(copy.vtcm_size_in_mb, 4);
-  EXPECT_EQ(copy.enable_htp_fp16_precision, true);
 
   // Verify copy + round-trip through PopulateHtpGraphConfigs.
   qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
@@ -2042,10 +2026,10 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, AggregateInit_PreservesAllFields) {
 
 // New field added to HtpGraphConfigs_t without updating aggregate init sites will break this.
 TEST(QnnUnit_PopulateHtpGraphConfigsTest, StructLayout_FieldCountGuard) {
-  // All 7 fields via aggregate init - compile error if field count changes.
+  // All 6 fields via aggregate init - compile error if field count changes.
   qnn::HtpGraphConfigs_t full_init{0,
                                    qnn::HtpGraphFinalizationOptimizationMode::kDefault,
-                                   false, false, false, false,
+                                   false, false, false,
                                    0u};
   (void)full_init;
   static_assert(sizeof(qnn::HtpGraphConfigs_t) <= 16,
@@ -2057,7 +2041,6 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, FullRoundTrip_AllValues) {
   qnn::HtpGraphConfigs_t configs{};
   configs.vtcm_size_in_mb = 16;
   configs.htp_graph_finalization_opt_mode = qnn::HtpGraphFinalizationOptimizationMode::kMode3;
-  configs.enable_htp_fp16_precision = true;
   configs.enable_htp_monolithic_lstm = true;
   configs.htp_num_cores = 4;
 
@@ -2079,8 +2062,7 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, FullRoundTrip_AllValues) {
             static_cast<float>(qnn::HtpGraphFinalizationOptimizationMode::kMode3));
 
   auto* precision = FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION);
-  ASSERT_NE(precision, nullptr);
-  EXPECT_EQ(precision->precision, QNN_PRECISION_FLOAT16);
+  EXPECT_EQ(precision, nullptr);
 
   auto* lstm = FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_MONOLITHIC_LSTM);
   ASSERT_NE(lstm, nullptr);

@@ -14,27 +14,26 @@ namespace onnxruntime {
 namespace test {
 
 // Runs an LpPool model on the given QNN backend with FP32 inputs.
-// HTP callers can enable_htp_fp16_precision=true to execute the
-// FP32 model at FP16 precision.
+// HTP FP32 models use the backend's default FP16 math; callers can require
+// floating-point hardware support with require_htp_fp16_support=true.
 static void RunLpPoolOpTest(const std::vector<TestInputDef<float>>& input_defs,
                             const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
                             ExpectedEPNodeAssignment expected_ep_assignment,
                             const std::string& backend_name = "cpu",
                             int opset = 22,
                             float fp32_abs_err = 1e-5f,
-                            bool enable_htp_fp16_precision = false) {
+                            bool require_htp_fp16_support = false) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = backend_name;
   provider_options["offload_graph_io_quantization"] = "0";
 
-  if (enable_htp_fp16_precision) {
+  if (require_htp_fp16_support) {
 #if defined(_WIN32)
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
 #if defined(__linux__) && !defined(__aarch64__)
     provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-    provider_options["enable_htp_fp16_precision"] = "1";
   }
 
   RunQnnModelTest(BuildOpTestCase<float>("LpPool_node", "LpPool", input_defs, {}, attrs),
@@ -260,13 +259,13 @@ TEST_F(QnnHTPBackendTests, LpPool_HTP_FP32_P1_Rank3) {
                   "htp", 22, 0.05f);
 }
 
-// FP32 model executed at FP16 precision on HTP (uses enable_htp_fp16_precision=true).
+// FP32 model executed at FP16 precision on HTP (uses require_htp_fp16_support=true).
 TEST_F(QnnHTPBackendTests, LpPool_HTP_FP32_AS_FP16_Basic) {
   RunLpPoolOpTest({TestInputDef<float>({1, 2, 6, 6}, false, GetFloatDataInRange(-10.0f, 10.0f, 72))},
                   {test::MakeAttribute("kernel_shape", std::vector<int64_t>{2, 2}),
                    test::MakeAttribute("strides", std::vector<int64_t>{2, 2})},
                   ExpectedEPNodeAssignment::All,
-                  "htp", 22, 0.02f, /*enable_htp_fp16_precision=*/true);
+                  "htp", 22, 0.02f, /*require_htp_fp16_support=*/true);
 }
 
 TEST_F(QnnHTPBackendTests, LpPool_HTP_FP32_AS_FP16_WithPads) {
@@ -274,7 +273,7 @@ TEST_F(QnnHTPBackendTests, LpPool_HTP_FP32_AS_FP16_WithPads) {
                   {test::MakeAttribute("kernel_shape", std::vector<int64_t>{2, 2}),
                    test::MakeAttribute("pads", std::vector<int64_t>{1, 1, 1, 1})},
                   ExpectedEPNodeAssignment::All,
-                  "htp", 22, 0.02f, /*enable_htp_fp16_precision=*/true);
+                  "htp", 22, 0.02f, /*require_htp_fp16_support=*/true);
 }
 
 TEST_F(QnnHTPBackendTests, LpPool_HTP_FP32_AS_FP16_Rank3) {
@@ -282,7 +281,7 @@ TEST_F(QnnHTPBackendTests, LpPool_HTP_FP32_AS_FP16_Rank3) {
                   {test::MakeAttribute("kernel_shape", std::vector<int64_t>{2}),
                    test::MakeAttribute("strides", std::vector<int64_t>{2})},
                   ExpectedEPNodeAssignment::All,
-                  "htp", 22, 0.02f, /*enable_htp_fp16_precision=*/true);
+                  "htp", 22, 0.02f, /*require_htp_fp16_support=*/true);
 }
 
 TEST_F(QnnHTPBackendTests, LpPool_HTP_FP32_AS_FP16_P1) {
@@ -290,7 +289,7 @@ TEST_F(QnnHTPBackendTests, LpPool_HTP_FP32_AS_FP16_P1) {
                   {test::MakeAttribute("kernel_shape", std::vector<int64_t>{2, 2}),
                    test::MakeAttribute("p", static_cast<int64_t>(1))},
                   ExpectedEPNodeAssignment::All,
-                  "htp", 22, 0.05f, /*enable_htp_fp16_precision=*/true);
+                  "htp", 22, 0.05f, /*require_htp_fp16_support=*/true);
 }
 
 // Native FP16 tests.

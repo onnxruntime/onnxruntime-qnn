@@ -542,7 +542,6 @@ void QnnEp::ParsePerSocHtpConfigs() {
   for (size_t idx = 0; idx < num_socs; ++idx) {
     qnn::HtpGraphConfigs_t config{vtcm_size_in_mb_per_soc[idx],
                                   htp_graph_configs_.htp_graph_finalization_opt_mode,
-                                  htp_graph_configs_.enable_htp_fp16_precision,
                                   htp_graph_configs_.enable_htp_monolithic_lstm,
                                   htp_graph_configs_.enable_htp_fp16_clamp_overflow,
                                   htp_graph_configs_.enable_htp_matmul_lut,
@@ -1002,13 +1001,6 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                               logger_);
   }
 
-  // HTP FP16 precision mode
-  htp_graph_configs_.enable_htp_fp16_precision = ParseBoolOption(ort_api,
-                                                                 session_options_,
-                                                                 FormatEPConfigKey("enable_htp_fp16_precision"),
-                                                                 false,
-                                                                 logger_);
-
   // HTP monolithic lstm. Default false: lower LSTM as ORT-side per-timestep unrolled cells
   // (expand at ORT). Set to true to run the monolithic LSTM kernel on HTP.
   static constexpr const char* kEnableHtpMonolithicLstm = "enable_htp_monolithic_lstm";
@@ -1292,17 +1284,6 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                 ORT_LOGGING_LEVEL_INFO,
                 ("BF16 mode enabled with compatible hardware: SoC " + std::to_string(soc_model)).c_str());
   }
-
-  // Enforce SoC model to be set on x86_64 Linux (simulator) when enable FP16.
-#if defined(__linux__) && !defined(__aarch64__)
-  if (htp_graph_configs_.enable_htp_fp16_precision && soc_model == QNN_SOC_MODEL_UNKNOWN && soc_model_per_soc_.empty()) {
-    const std::string message =
-        "FP16 precision mode is enabled but soc_model is not specified. "
-        "Both parameters must be set together for FP16 precision support.";
-    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, message.c_str());
-    throw std::runtime_error(message);
-  }
-#endif
 
   model_settings_.enable_block_quant_weight_optimization = ParseBoolOption(ort_api,
                                                                            session_options_,

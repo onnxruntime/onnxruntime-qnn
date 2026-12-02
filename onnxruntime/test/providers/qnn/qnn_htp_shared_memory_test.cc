@@ -744,7 +744,6 @@ TEST_F(QnnHTPBackendTests, untracked_host_accessible_memory_falls_back_to_client
 TEST_F(QnnHTPBackendTests, htp_shared_memory_partition_automatic_allocations_use_cpu) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   ProviderOptions options = MakeHtpOptions();
-  options["enable_htp_fp16_precision"] = "1";
 
   const std::vector<int64_t> shape = {1, 3, 3};
   std::vector<float> input_values = {1, 2, 3, 4, 5, 6, 7, 8, 9};

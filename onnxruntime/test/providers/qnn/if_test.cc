@@ -365,19 +365,18 @@ static void RunIfTest(const GetTestModelFn& model_fn,
                       const std::string& backend_name = "cpu",
                       int opset = 19,
                       float fp32_abs_err = 1e-5f,
-                      bool enable_htp_fp16_precision = false) {
+                      bool require_htp_fp16_support = false) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = backend_name;
   provider_options["offload_graph_io_quantization"] = "0";
 
-  if (enable_htp_fp16_precision) {
+  if (require_htp_fp16_support) {
 #if defined(_WIN32)
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
 #if defined(__linux__) && !defined(__aarch64__)
     provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-    provider_options["enable_htp_fp16_precision"] = "1";
   }
 
   RunQnnModelTest(model_fn,
@@ -460,7 +459,7 @@ TEST_F(QnnHTPBackendTests, If_FP32_as_FP16_BasicBranches) {
   RunIfTest(BuildIfTestCase({1, 2, 3}, {1, 2, 3}, TensorProto::FLOAT, TensorProto::FLOAT,
                             "if_out", "then_out", "else_out", {1, 2, 3}),
             ExpectedEPNodeAssignment::All,
-            "htp", 19, 0.008f, /*enable_htp_fp16_precision=*/true);
+            "htp", 19, 0.008f, /*require_htp_fp16_support=*/true);
 }
 
 TEST_F(QnnHTPBackendTests, If_FP32_as_FP16_ThenConstant_ElseDynamic) {
@@ -486,7 +485,7 @@ TEST_F(QnnHTPBackendTests, If_FP32_as_FP16_CrossPartitionImplicitInput) {
   RunIfTest(BuildIfCrossPartitionImplicitInputTestCase(
                 {1, 2, 3}, "if_out", "then_out", "else_out"),
             ExpectedEPNodeAssignment::None,
-            "htp", 19, 0.008f, /*enable_htp_fp16_precision=*/true);
+            "htp", 19, 0.008f, /*require_htp_fp16_support=*/true);
 }
 
 // HTP QDQ shape: each branch wraps Mul in DQ -> Mul -> Q, matching real quantized models.

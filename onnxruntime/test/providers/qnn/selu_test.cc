@@ -22,19 +22,18 @@ static void RunSeluTest(const std::vector<TestInputDef<float>>& input_defs,
                         const std::string& backend_name = "cpu",
                         int opset = 22,
                         float fp32_abs_err = 1e-5f,
-                        bool enable_htp_fp16_precision = false) {
+                        bool require_htp_fp16_support = false) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = backend_name;
   provider_options["offload_graph_io_quantization"] = "0";
 
-  if (enable_htp_fp16_precision) {
+  if (require_htp_fp16_support) {
 #if defined(_WIN32)
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
 #if defined(__linux__) && !defined(__aarch64__)
     provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-    provider_options["enable_htp_fp16_precision"] = "1";
   }
 
   RunQnnModelTest(BuildOpTestCase<float>("Selu_node", "Selu", input_defs, {}, attrs),

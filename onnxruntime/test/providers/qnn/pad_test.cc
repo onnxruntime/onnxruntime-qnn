@@ -125,20 +125,19 @@ static void RunPadOpTest(const TestInputDef<T>& data_def,
                          const std::string& backend_name = "cpu",
                          bool has_constant_value = true,
                          int opset = 18,
-                         bool enable_fp16_precision = false,
+                         bool require_fp16_support = false,
                          float f32_abs_err = 1e-5f) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = backend_name;
   provider_options["offload_graph_io_quantization"] = "0";
 
-  if (enable_fp16_precision) {
+  if (require_fp16_support) {
 #if defined(_WIN32)
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
 #if defined(__linux__) && !defined(__aarch64__)
     provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-    provider_options["enable_htp_fp16_precision"] = "1";
   }
 
   RunQnnModelTest(BuildPadTestCase<T>(data_def, pads_def, constant_value_def, attrs, has_constant_value, opset),
@@ -328,7 +327,7 @@ TEST_F(QnnCPUBackendTests, Pad6d) {
 // HTP tests:
 TEST_F(QnnHTPBackendTests, PadNoConstantValue_FP32_as_FP16) {
   bool has_constant_value_input = false;
-  bool enable_fp16_precision = true;
+  bool require_fp16_support = true;
   RunPadOpTest(TestInputDef<float>({3, 2}, false, {1.0f, 1.2f, 2.3f, 3.4f, 4.5f, 5.6f}),
                TestInputDef<int64_t>({4}, true, {0, 2, 0, 0}),
                TestInputDef<float>({1}, true, {0.0f}),
@@ -337,14 +336,14 @@ TEST_F(QnnHTPBackendTests, PadNoConstantValue_FP32_as_FP16) {
                "htp",
                has_constant_value_input,
                18,  // opset
-               enable_fp16_precision,
+               require_fp16_support,
                2e-3f);
 }
 
 // Test MLFlaot 16 Constant = 0
 TEST_F(QnnHTPBackendTests, PadConstantValue_FP16_0) {
   bool has_constant_value_input = true;
-  bool enable_fp16_precision = true;
+  bool require_fp16_support = true;
   // Onnx expects data and constant have same dtype.
   auto data_def = TestInputDef<float>({3, 2}, false, {1.0f, 1.2f, 2.3f, 3.4f, 4.5f, 5.6f});
   auto constant_def = TestInputDef<float>({1}, true, {0.0f});
@@ -358,7 +357,7 @@ TEST_F(QnnHTPBackendTests, PadConstantValue_FP16_0) {
                                "htp",
                                has_constant_value_input,
                                18,  // opset
-                               enable_fp16_precision,
+                               require_fp16_support,
                                2e-3f);
 }
 
@@ -372,7 +371,6 @@ TEST_F(QnnHTPBackendTests, PadHasConstantValueFloat16) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-  provider_options["enable_htp_fp16_precision"] = "1";
 #if defined(__linux__) && !defined(__aarch64__)
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
@@ -393,7 +391,7 @@ TEST_F(QnnHTPBackendTests, PadHasConstantValueFloat16) {
 // FP16 constant_value is now converted to FP32 inside ProcessConstantValue, so HTP can execute this.
 TEST_F(QnnHTPBackendTests, PadConstantValue_FP16_1) {
   bool has_constant_value_input = true;
-  bool enable_fp16_precision = true;
+  bool require_fp16_support = true;
   // Onnx expects data and constant have same dtype.
   auto data_def = TestInputDef<float>({3, 2}, false, {1.0f, 1.2f, 2.3f, 3.4f, 4.5f, 5.6f});
   auto constant_def = TestInputDef<float>({1}, true, {1.0f});
@@ -407,13 +405,13 @@ TEST_F(QnnHTPBackendTests, PadConstantValue_FP16_1) {
                                "htp",
                                has_constant_value_input,
                                18,  // opset
-                               enable_fp16_precision,
+                               require_fp16_support,
                                2e-3f);
 }
 
 TEST_F(QnnHTPBackendTests, PadReflectMode_FP32_as_FP16) {
   bool has_constant_value_input = true;
-  bool enable_fp16_precision = true;
+  bool require_fp16_support = true;
   RunPadOpTest(TestInputDef<float>({3, 2}, false, {1.0f, 1.2f, 2.3f, 3.4f, 4.5f, 5.6f}),
                TestInputDef<int64_t>({4}, true, {0, 1, 0, 0}),
                TestInputDef<float>({1}, true, {0.0f}),
@@ -422,7 +420,7 @@ TEST_F(QnnHTPBackendTests, PadReflectMode_FP32_as_FP16) {
                "htp",
                has_constant_value_input,
                18,  // opset
-               enable_fp16_precision,
+               require_fp16_support,
                2e-3f);
 }
 
@@ -432,7 +430,7 @@ TEST_F(QnnHTPBackendTests, PadReflectMode_FP32_as_FP16) {
 // The expected difference is approximately 0.00300217, so the tolerance is adjusted to 4e-3f.
 TEST_F(QnnHTPBackendTests, PadReflectMode_FP32_as_FP16_big_data) {
   bool has_constant_value_input = true;
-  bool enable_fp16_precision = true;
+  bool require_fp16_support = true;
   RunPadOpTest(TestInputDef<float>({1, 4, 512, 512}, false, GetFloatDataInRange(1.0f, 10.0f, 4 * 512 * 512)),
                TestInputDef<int64_t>({8}, true, {0, 0, 3, 3, 0, 0, 3, 3}),
                TestInputDef<float>({1}, true, {0.0f}),
@@ -441,13 +439,13 @@ TEST_F(QnnHTPBackendTests, PadReflectMode_FP32_as_FP16_big_data) {
                "htp",
                has_constant_value_input,
                18,  // opset
-               enable_fp16_precision,
+               require_fp16_support,
                4e-3f);
 }
 
 TEST_F(QnnHTPBackendTests, PadNoConstantNegValue_FP32_as_FP16) {
   bool has_constant_value_input = false;
-  bool enable_fp16_precision = true;
+  bool require_fp16_support = true;
   RunPadOpTest(TestInputDef<float>({3, 2}, false, {1.0f, 1.2f, 2.3f, 3.4f, 4.5f, 5.6f}),
                TestInputDef<int64_t>({4}, true, {0, -1, -1, 0}),
                TestInputDef<float>({1}, true, {0.0f}),
@@ -456,13 +454,13 @@ TEST_F(QnnHTPBackendTests, PadNoConstantNegValue_FP32_as_FP16) {
                "htp",
                has_constant_value_input,
                18,  // opset
-               enable_fp16_precision,
+               require_fp16_support,
                2e-3f);
 }
 
 TEST_F(QnnHTPBackendTests, PadNoConstantMixValue_FP32_as_FP16) {
   bool has_constant_value_input = false;
-  bool enable_fp16_precision = true;
+  bool require_fp16_support = true;
   RunPadOpTest(TestInputDef<float>({3, 2}, false, {1.0f, 1.2f, 2.3f, 3.4f, 4.5f, 5.6f}),
                TestInputDef<int64_t>({4}, true, {1, -1, -1, 1}),
                TestInputDef<float>({1}, true, {0.0f}),
@@ -471,13 +469,13 @@ TEST_F(QnnHTPBackendTests, PadNoConstantMixValue_FP32_as_FP16) {
                "htp",
                has_constant_value_input,
                18,  // opset
-               enable_fp16_precision,
+               require_fp16_support,
                2e-3f);
 }
 
 TEST_F(QnnHTPBackendTests, Pad_Noop_FP32_as_FP16) {
   bool has_constant_value_input = false;
-  bool enable_fp16_precision = true;
+  bool require_fp16_support = true;
   RunPadOpTest(TestInputDef<float>({3, 2}, false, {1.0f, 1.2f, 2.3f, 3.4f, 4.5f, 5.6f}),
                TestInputDef<int64_t>({4}, true, {0, 0, 0, 0}),
                TestInputDef<float>({1}, true, {0.0f}),
@@ -486,7 +484,7 @@ TEST_F(QnnHTPBackendTests, Pad_Noop_FP32_as_FP16) {
                "htp",
                has_constant_value_input,
                18,  // opset
-               enable_fp16_precision,
+               require_fp16_support,
                2e-3f);
 }
 

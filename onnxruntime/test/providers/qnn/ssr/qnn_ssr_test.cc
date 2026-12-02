@@ -965,7 +965,6 @@ TEST_F(QnnMockSSRBackendTests, SSRGraphExecuteEpContext_Fp16ClampOverflow_Reappl
     ProviderOptions htp_options;
     htp_options["backend_type"] = "htp";
     htp_options["offload_graph_io_quantization"] = "0";
-    htp_options["enable_htp_fp16_precision"] = "1";
     htp_options["enable_htp_fp16_clamp_overflow"] = "1";
     htp_options["num_graph_prepare_threads"] = "1";
 
@@ -991,7 +990,6 @@ TEST_F(QnnMockSSRBackendTests, SSRGraphExecuteEpContext_Fp16ClampOverflow_Reappl
   {
     // provider_options from fixture SetUp() uses QnnMockSSR.dll.
     ProviderOptions mock_options = provider_options;
-    mock_options["enable_htp_fp16_precision"] = "1";
     // enable_htp_fp16_clamp_overflow must be set so ApplyRuntimeGraphConfigs fires on
     // the binary-load path and is re-applied inside RecoverFromSSR after the mock SSR.
     mock_options["enable_htp_fp16_clamp_overflow"] = "1";

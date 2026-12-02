@@ -111,19 +111,16 @@ static GetTestModelFn BuildCastLikeTestCase(const std::vector<int64_t>& shape) {
   };
 }
 
-ProviderOptions GetProviderOption(const std::string& backend_name, bool enable_fp16_precision) {
+ProviderOptions GetProviderOption(const std::string& backend_name, bool require_fp16_support) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = backend_name;
   provider_options["offload_graph_io_quantization"] = "0";
 
   if (backend_name == "htp") {
-    if (enable_fp16_precision) {
+    if (require_fp16_support) {
 #if defined(__linux__) && !defined(__aarch64__)
       provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-      provider_options["enable_htp_fp16_precision"] = "1";
-    } else {
-      provider_options["enable_htp_fp16_precision"] = "0";
     }
   }
 
@@ -143,15 +140,15 @@ template <typename InputType>
 static void RunCastOpTest(const std::vector<int64_t>& shape, ONNX_NAMESPACE::TensorProto_DataType dst_type,
                           ExpectedEPNodeAssignment expected_ep_assignment,
                           const std::string& backend_name = "cpu",
-                          bool enable_fp16_precision = true) {
-  if (backend_name == "htp" && enable_fp16_precision) {
+                          bool require_fp16_support = true) {
+  if (backend_name == "htp" && require_fp16_support) {
 #if defined(_WIN32)
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
   }
 
   RunQnnModelTest(BuildCastTestCase<InputType>(shape, dst_type),
-                  GetProviderOption(backend_name, enable_fp16_precision),
+                  GetProviderOption(backend_name, require_fp16_support),
                   13,  // opset
                   EPVerificationParams{expected_ep_assignment});
 }
@@ -183,15 +180,15 @@ template <typename InputType, typename DstType>
 static void RunCastLikeOpTest(const std::vector<int64_t>& shape,
                               ExpectedEPNodeAssignment expected_ep_assignment,
                               const std::string& backend_name = "cpu",
-                              bool enable_fp16_precision = true) {
-  if (backend_name == "htp" && enable_fp16_precision) {
+                              bool require_fp16_support = true) {
+  if (backend_name == "htp" && require_fp16_support) {
 #if defined(_WIN32)
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
   }
 
   RunQnnModelTest(BuildCastLikeTestCase<InputType, DstType>(shape),
-                  GetProviderOption(backend_name, enable_fp16_precision),
+                  GetProviderOption(backend_name, require_fp16_support),
                   15,  // opset (CastLike introduced at opset 15)
                   EPVerificationParams{expected_ep_assignment});
 }
@@ -203,9 +200,9 @@ static void RunCastFP16HTPTest(const std::vector<int64_t>& shape,
 #if defined(_WIN32)
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
-  // enable_fp16_precision=true pins to SM8850 on the x86 sim so fp16 ops aren't rejected
-  // by the v68-default validator, and sets enable_htp_fp16_precision on all platforms.
-  ProviderOptions provider_options = GetProviderOption("htp", /* enable_fp16_precision */ true);
+  // require_fp16_support=true pins to SM8850 on the x86 sim so fp16 ops aren't rejected
+  // by the v68-default validator. HTP selects floating-point precision internally.
+  ProviderOptions provider_options = GetProviderOption("htp", /* require_fp16_support */ true);
 
   auto testcase = [shape, dst_type](ModelTestBuilder& builder) {
     auto input_def_fp = TestInputDef(shape, false, static_cast<float>(0), static_cast<float>(20));
@@ -349,7 +346,7 @@ TEST_F(QnnHTPBackendTests, TestCastFloat16ToBoolHTP_GenericFpValues) {
   };
 
   RunQnnModelTest(testcase,
-                  GetProviderOption("htp", /* enable_fp16_precision */ true),
+                  GetProviderOption("htp", /* require_fp16_support */ true),
                   13,
                   EPVerificationParams{ExpectedEPNodeAssignment::All});
 }

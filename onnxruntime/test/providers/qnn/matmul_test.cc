@@ -192,21 +192,18 @@ static void RunQDQPerChannelMatMulOpTest(
     const std::vector<int64_t>& shape_input, const std::vector<int64_t>& shape_weight, int64_t weight_quant_axis,
     QDQTolerance tolerance = QDQTolerance(),
     ExpectedEPNodeAssignment expected_ep_assignment = ExpectedEPNodeAssignment::All, int opset = 21,
-    bool use_contrib_qdq = false, bool enable_fp16_precision = true) {
+    bool use_contrib_qdq = false, bool require_fp16_support = true) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-  if (enable_fp16_precision) {
+  if (require_fp16_support) {
 #if defined(_WIN32)
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
 #if defined(__linux__) && !defined(__aarch64__)
     provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-    provider_options["enable_htp_fp16_precision"] = "1";
-  } else {
-    provider_options["enable_htp_fp16_precision"] = "0";
   }
 
   TestInputDef<float> input_def(
@@ -773,7 +770,7 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ) {
 
   // UINT16, per-channel signed 4-bit weight
   // RunQDQPerChannelMatMulOpTest(shape_input, shape_weight, weight_quant_axis, tolerance, expected_ep_assignment,
-  // opset, use_contrib_qdq, enable_fp16_precision)
+  // opset, use_contrib_qdq, require_fp16_support)
   RunQDQPerChannelMatMulOpTest<uint16_t, Int4x2, uint16_t>({2, 3}, {3, 2}, 1);
   RunQDQPerChannelMatMulOpTest<uint16_t, Int4x2, uint16_t>({2, 3, 3, 3}, {3, 2}, -1, QDQTolerance(),
                                                            ExpectedEPNodeAssignment::All, 18, true);
@@ -1108,7 +1105,6 @@ static void RunPerChannelWeightOnlyTest(const char* test_name) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-  provider_options["enable_htp_fp16_precision"] = "1";
   provider_options["dump_json_qnn_graph"] = "1";
   provider_options["json_qnn_graph_dir"] = graph_dir.string();
 #if defined(__linux__) && !defined(__aarch64__)
