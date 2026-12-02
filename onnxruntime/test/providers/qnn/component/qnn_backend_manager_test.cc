@@ -870,6 +870,7 @@ TEST_F(QnnUnit_BackendManagerHtpTest, SetupBackend_WithIrBackendDirectly_SetsSer
 // QnnSaver records all QNN API calls. With HTP as the validator backend,
 // SetupBackend exercises LoadQnnSerializerBackend (loads both .so libraries and
 // logs their versions).
+// TODO: Re-enable after resolving QnnSaver load failures observed with QAIRT 2.53.0 on Linux.
 TEST_F(QnnUnit_BackendManagerHtpTest, DISABLED_SetupBackend_HTP_WithQnnSaverSerializer_Succeeds) {
   StubApiEnv env;
   auto manager = MakeSerializerManager(

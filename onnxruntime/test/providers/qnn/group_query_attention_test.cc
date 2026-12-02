@@ -804,6 +804,7 @@ TEST_F(QnnHTPBackendTests, GroupQueryAttention_SlidingWindowCache_FP32) {
                              /*local_window_size*/ 128, /*sliding_window_cache*/ 1);
 }
 
+// TODO: Re-enable after resolving sliding-window cache mismatches observed with QAIRT 2.53.0.
 TEST_F(QnnHTPBackendTests, DISABLED_GroupQueryAttention_SlidingWindowCache_ConsecutiveDecode_FP32) {
   // Start before the cache fills, then cross eviction with both equal and smaller windows.
   for (const int32_t window_size : {128, 64}) {
@@ -814,6 +815,7 @@ TEST_F(QnnHTPBackendTests, DISABLED_GroupQueryAttention_SlidingWindowCache_Conse
   }
 }
 
+// TODO: Re-enable after resolving sliding-window cache mismatches observed with QAIRT 2.53.0.
 TEST_F(QnnHTPBackendTests, DISABLED_GroupQueryAttention_SlidingWindowCache_ConsecutiveDecode_FP16) {
   RunHTPPackedGQATest<Ort::Float16_t>(8, 4, 32, 1, 127, /*scale*/ 0.0f, /*do_rotary*/ 0,
                                       /*fp32_abs_err*/ 1e-2f, /*max_seq_len*/ 128,
