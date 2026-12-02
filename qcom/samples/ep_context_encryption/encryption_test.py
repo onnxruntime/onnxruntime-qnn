@@ -158,7 +158,13 @@ def main():
         "--source-mode",
         choices=("read", "map", "map-overlap"),
         default="read",
-        help="ciphertext source acquisition/cleanup mode passed to run_app (default read)",
+        help=(
+            "read (default): read the encrypted file into memory and decrypt it; "
+            "map: map the encrypted file read-only, decrypt into a separate plaintext buffer, "
+            "and unmap before the callback returns; "
+            "map-overlap: same as map, but unmap the encrypted file in a background worker "
+            "so unmapping can overlap QNN context loading"
+        ),
     )
     p_roundtrip.set_defaults(func=do_roundtrip)
 
@@ -182,7 +188,13 @@ def main():
         "--source-mode",
         choices=("read", "map", "map-overlap"),
         default="read",
-        help="ciphertext source acquisition/cleanup mode passed to run_app (default read)",
+        help=(
+            "read (default): read the encrypted file into memory and decrypt it; "
+            "map: map the encrypted file read-only, decrypt into a separate plaintext buffer, "
+            "and unmap before the callback returns; "
+            "map-overlap: same as map, but unmap the encrypted file in a background worker "
+            "so unmapping can overlap QNN context loading"
+        ),
     )
     p_run.set_defaults(func=do_run)
 

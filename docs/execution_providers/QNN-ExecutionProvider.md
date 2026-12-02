@@ -1394,13 +1394,14 @@ Ort::Session session(env, ctx_model_path, inference_session_options);
 
 If no callback is registered, the EP uses the legacy plaintext behavior.
 
-- Registering a read callback disables the EP's native context/weights file mapping for that
-  session, since that path loads on-disk plaintext directly. The application can still map its
-  encrypted source inside the standard read callback and decode it into a separate buffer allocated
-  by the supplied `OrtAllocator`.
+If a read callback is registered, the EP disables its native context/weights file mapping
+because that path reads plaintext files directly. The application can still map the encrypted
+source read-only inside the callback and decrypt it into a separate plaintext buffer allocated
+with the supplied `OrtAllocator`.
 
-See [run_app.cc](../../qcom/samples/ep_context_encryption/run_app.cc) for application source mapping
-and background unmap through the standard read callback. Usage and lifetime are documented inline.
+See [run_app.cc](../../qcom/samples/ep_context_encryption/run_app.cc) for an example of mapping
+the encrypted source and unmapping it in a background worker so unmapping can overlap QNN
+context loading. Usage and buffer lifetime are explained in the source comments.
 
 **What is (and isn't) covered:**
 
