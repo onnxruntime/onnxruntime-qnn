@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/reshape_transpose_fusion.h"
 
 #include <gsl/gsl>
@@ -181,12 +182,12 @@ std::unique_ptr<IQnnNodeGroup> ReshapeTransposeFusion::TryFusion(
     const MapNodeToNodeUnit& node_to_node_unit,
     const MapNodeUnitToGroup& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
-  if (reshape_node_unit.OpType() != "Reshape") {
+  if (reshape_node_unit.OpType() != kOpReshape) {
     return nullptr;
   }
 
   const OrtNodeUnit* transpose_node_unit = GetChildNodeUnitAllowQdq(
-      qnn_model_wrapper, reshape_node_unit, "Transpose",
+      qnn_model_wrapper, reshape_node_unit, kOpTranspose,
       node_to_node_unit, node_unit_to_qnn_node_group);
   if (transpose_node_unit == nullptr) {
     return nullptr;
