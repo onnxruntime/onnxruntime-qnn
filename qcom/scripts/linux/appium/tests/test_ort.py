@@ -81,7 +81,6 @@ class TestOrt(TestBase):
         test_cmd = [
             str(runner_exe),
             "-j", "1",
-            "-e", "qnn",
             "--plugin_ep_libs", "'qnn|libonnxruntime_providers_qnn.so'",
             "--plugin_eps", "qnn",
             "-i", f"'backend_type|{test_def.backend}'",
