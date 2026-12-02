@@ -337,15 +337,13 @@ TEST_F(QnnHTPBackendTests, GatherElems_RawUint16DataInput) {
       ExpectedEPNodeAssignment::All);
 }
 
-// Same as GatherElems_RawInt8DataInput_NegativeValues: HTP's GatherElements validator rejects
-// raw signed fixed-point (SFIXED_POINT_16) data too, even though Gather accepts it (see
-// GatherOp_RawInt16DataInput_NegativeValues in gather_test.cc). Expect CPU EP fallback.
+// Verify raw INT16 data with negative values runs on HTP via identity-quantized SFIXED_POINT_16.
 TEST_F(QnnHTPBackendTests, GatherElems_RawInt16DataInput_NegativeValues) {
   RunHTPGatherElemsOpTest<int16_t, int32_t>(
       TestInputDef<int16_t>({3, 3}, true, {-1000, 2000, -3000, 4000, -5000, 6000, -7000, 8000, -9000}),
       TestInputDef<int32_t>({2, 3}, false, {1, 2, 0, 2, 0, 0}),
       {test::MakeAttribute("axis", static_cast<int64_t>(1))},
-      ExpectedEPNodeAssignment::None);
+      ExpectedEPNodeAssignment::All);
 }
 
 // Two GatherElements nodes share the same raw (unquantized) UINT8 `data` initializer. Exercises
