@@ -95,6 +95,10 @@ Ort::Status GroupQueryAttentionOpBuilder::IsOpSupported(QnnModelWrapper& qnn_mod
   const bool has_head_sink = num_inputs > 11 && inputs[11].Exists();
   RETURN_IF(has_head_sink && !IsGpuBackend(backend_type),
             "head_sink is only supported by QNN GroupQueryAttention on GPU");
+#ifndef QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
+  RETURN_IF(has_head_sink,
+            "head_sink requires QNN EP built with QAIRT SDK >= 2.53 (QNN API >= 2.42)");
+#endif  // !QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 
   // Reject unsupported inputs when present, allowing empty trailing optional slots as the schema evolves.
   for (size_t i = 12; i < num_inputs; ++i) {

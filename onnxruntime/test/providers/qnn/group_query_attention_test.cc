@@ -1216,6 +1216,8 @@ TEST_F(QnnGPUBackendTests, GroupQueryAttention_Llama3_1_AR64_FP16) {
   RunGpuPackedGQATest<Ort::Float16_t>({32, 8, 64, 64, 1024, 0.125f});
 }
 
+// head_sink needs the extended GQA op (QNN API >= 2.42, QAIRT 2.53).
+#ifdef QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 TEST_F(QnnGPUBackendTests, GroupQueryAttention_GPT_OSS_AR1_HeadSink_FP16) {
   GpuPackedGqaCase test_case{64, 8, 64, 1, 4096, 0.125f};
   test_case.rotary_cache_length = 131072;
@@ -1229,6 +1231,7 @@ TEST_F(QnnGPUBackendTests, GroupQueryAttention_GPT_OSS_AR128_HeadSink_FP16) {
   test_case.use_head_sink = true;
   RunGpuPackedGQATest<Ort::Float16_t>(test_case);
 }
+#endif  // QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 
 #if defined(_WIN32)
 
