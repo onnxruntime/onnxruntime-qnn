@@ -1,31 +1,24 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 //
-// run_app — "Run" stage of the compiled-model-encryption example.
+// run_app: decrypt an external EPContext from prepare_app and run it on HTP.
+// Requires ORT API v28+ and compatible ORT/QNN libraries (Windows ARM64).
+// XOR is a demo; replace Decode and prepare_app's WriteCb with your cipher.
 //
-// Loads a compiled EPContext model (from prepare_app) and registers a read
-// callback (ORT 1.28 EPContext API) that decrypts the cipher file and hands
-// the plaintext back to the QNN EP, which runs inference. ARM64 only.
-//
-// This is an EXAMPLE: ReadCb below just XORs the bytes, to keep the callback
-// mechanism obvious. Replace ReadCb with your own decryption (matching
-// whatever WriteCb in prepare_app.cc used) to use this for real.
-//
-// Usage:
-//   run_app <ctx_model.onnx> <cipher.bin> [xor_key_hex] [input.raw answer_run.raw]
+// Usage (put --source-mode last):
+//   run_app <ctx_model.onnx> <cipher.bin> [xor_key_hex] [input.raw answer.raw]
 //           [--source-mode read|map|map-overlap]
+// read (default): read into the ORT buffer and decrypt in place.
+// map: decode a read-only source view into a separate buffer, then unmap.
+// map-overlap: unmap on an app worker while ORT/QNN loads the plaintext.
 //
-//   ctx_model.onnx     the EPContext wrapper model prepare_app wrote
-//   cipher.bin         the encrypted _qnn.bin prepare_app produced
-//   xor_key_hex        optional 1-byte key in hex (default 5a); must match prepare
-//   input.raw          optional float32 input (same one passed to prepare_app)
-//   answer_run.raw     where to write the decrypted-model output (float32)
-//   source-mode        read (default), synchronous map, or map with background unmap
+// Example:
+//   prepare_app model.onnx ctx.onnx cipher.bin 5a input.raw answer_prepare.raw
+//   run_app ctx.onnx cipher.bin 5a input.raw answer.raw --source-mode map-overlap
+//   python encryption_test.py compare answer_prepare.raw answer.raw
 //
-// This app only verifies the decrypt+load+run path; it does not check the
-// output against prepare_app's answer. Use encryption_test.py compare for that.
-//
-// Exit 0 on success.
+// Omit input/answer to run zeroed inputs. The default XOR key is 5a.
+// Build the existing prepare_app/run_app targets with C++17.
 
 #include <cstdint>
 #include <cstdio>
@@ -142,6 +135,7 @@ struct ReadState {
   int call_count = 0;
   size_t bytes_returned = 0;
   std::mutex mutex;
+  // Keep the task outside ReadCb; a local async future would wait at callback exit.
   std::future<void> cleanup;
 
   // The caller holds mutex. Repeated callbacks consume the previous task before
@@ -240,6 +234,8 @@ OrtStatus* ORT_API_CALL ReadCb(void* state, const char* file_name, OrtAllocator*
 #if defined(_WIN32)
     if (actual_mode == SourceMode::MapOverlap) {
       try {
+        // All source reads are finished; QNN only needs the independent output.
+        // Move the view to the worker so the callback can return before unmap ends.
         s.cleanup = std::async(std::launch::async, [owner = std::move(mapped)]() mutable noexcept { owner.Reset(); });
       } catch (...) {
         // If launch fails, the moved capture (or local owner) unmaps via RAII.
@@ -407,6 +403,7 @@ int main(int argc, char** argv) {
       }
 
       Ort::Session session(env, ctx_model.c_str(), session_options);
+      // Include cleanup in initialization timing; wait before starting inference.
       rs.WaitForCleanup();
 
       if (rs.call_count == 0) {

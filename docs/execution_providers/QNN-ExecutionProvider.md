@@ -1399,12 +1399,8 @@ If no callback is registered, the EP uses the legacy plaintext behavior.
   encrypted source inside the standard read callback and decode it into a separate buffer allocated
   by the supplied `OrtAllocator`.
 
-The [compiled-model encryption sample](../../qcom/samples/ep_context_encryption/README.md) shows
-`--source-mode read|map|map-overlap`: the existing read path, read-only application mapping with
-synchronous unmap, and mapping with background source cleanup. The callback finishes decryption
-and authentication before returning independent plaintext through `SetEpContextDataReadFunc`.
-The application waits for cleanup after session construction, retaining state until all referencing
-options/sessions are destroyed. The sample includes build/run steps and the ownership transfer.
+See [run_app.cc](../../qcom/samples/ep_context_encryption/run_app.cc) for application source mapping
+and background unmap through the standard read callback. Usage and lifetime are documented inline.
 
 **What is (and isn't) covered:**
 
