@@ -213,8 +213,10 @@ inline MockNodeUnit MakeMockNodeUnit(
 // OrtNodeUnit(graph, node_group, ort_api) ctor reconstructs IODefs with the same
 // name / type / shape / quant_param the caller specified — so the op-builder
 // produces an identical QNN graph to a genuine QDQ partition.
-// Q/DQ schema defaults to standard ONNX v13; use domain/version explicitly for
-// standard v10 or Microsoft v1 without changing the target operator's schema.
+enum class MockQDQSchema { OnnxV13,
+                           OnnxV10,
+                           MicrosoftV1 };
+
 inline MockNodeUnit MakeMockQDQNodeUnit(
     std::string op_type,
     std::vector<OrtNodeUnitIODef> inputs,
@@ -224,8 +226,10 @@ inline MockNodeUnit MakeMockQDQNodeUnit(
     int since_version = 1,
     size_t index = 0,
     std::vector<FakeOpAttr> attrs = {},
-    std::string qdq_domain = "",
-    int qdq_since_version = 13) {
+    MockQDQSchema qdq_schema = MockQDQSchema::OnnxV13) {
+  const std::string qdq_domain = qdq_schema == MockQDQSchema::MicrosoftV1 ? "com.microsoft" : "";
+  const int qdq_since_version = qdq_schema == MockQDQSchema::MicrosoftV1 ? 1 : qdq_schema == MockQDQSchema::OnnxV10 ? 10
+                                                                                                                    : 13;
   auto impl = std::make_unique<detail::MockNodeUnitImpl>();
   InstallFakeGraphApiStubs(impl->ctor_api);
 

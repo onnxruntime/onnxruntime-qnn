@@ -56,8 +56,11 @@ void RunAddSnapshot(const AddSpec& spec) {
   // Add opset 17 resolves to SinceVersion 14; the QDQ group targets float Add.
   const std::string qdq_domain = std::is_same_v<QType, uint16_t> ? kMSDomain : kOnnxDomain;
   const int qdq_version = std::is_same_v<QType, uint16_t> ? 1 : 13;
+  constexpr auto qdq_schema = std::is_same_v<QType, uint16_t>
+                                  ? MockQDQSchema::MicrosoftV1
+                                  : MockQDQSchema::OnnxV13;
   auto node_unit = MakeMockQDQNodeUnit("Add", {input0, input1}, {output}, "Add_node", {}, 14,
-                                       0, {}, qdq_domain, qdq_version);
+                                       0, {}, qdq_schema);
   EXPECT_EQ(node_unit.Get().Domain(), kOnnxDomain);
   EXPECT_EQ(node_unit.Get().SinceVersion(), 14);
   ASSERT_EQ(node_unit.Get().GetDQNodes().size(), 2u);
