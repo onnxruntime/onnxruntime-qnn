@@ -213,8 +213,8 @@ inline MockNodeUnit MakeMockNodeUnit(
 // OrtNodeUnit(graph, node_group, ort_api) ctor reconstructs IODefs with the same
 // name / type / shape / quant_param the caller specified — so the op-builder
 // produces an identical QNN graph to a genuine QDQ partition.
-// use_contrib_qdq selects com.microsoft version 1 for Q/DQ, as required by
-// legacy UINT16 models; the default remains standard-domain version 13.
+// Q/DQ domain and schema version are independent of the target operator.
+// Defaults remain standard-domain v13; callers may select v10 or Microsoft v1.
 inline MockNodeUnit MakeMockQDQNodeUnit(
     std::string op_type,
     std::vector<OrtNodeUnitIODef> inputs,
@@ -224,7 +224,8 @@ inline MockNodeUnit MakeMockQDQNodeUnit(
     int since_version = 1,
     size_t index = 0,
     std::vector<FakeOpAttr> attrs = {},
-    bool use_contrib_qdq = false) {
+    std::string qdq_domain = "",
+    int qdq_since_version = 13) {
   auto impl = std::make_unique<detail::MockNodeUnitImpl>();
   InstallFakeGraphApiStubs(impl->ctor_api);
 
@@ -251,8 +252,8 @@ inline MockNodeUnit MakeMockQDQNodeUnit(
     FakeValueInfo* dq_in = detail::AddFakeVi(*impl, d.name, d.type, d.shape);
     FakeNode dq;
     dq.op_type = "DequantizeLinear";
-    dq.domain = use_contrib_qdq ? "com.microsoft" : "";
-    dq.since_version = use_contrib_qdq ? 1 : 13;
+    dq.domain = qdq_domain;
+    dq.since_version = qdq_since_version;
     dq.inputs.push_back(dq_in);
     dq.inputs.push_back(detail::AsFakeVi(d.quant_param->scale));
     if (d.quant_param->zero_point != nullptr) {
@@ -283,8 +284,8 @@ inline MockNodeUnit MakeMockQDQNodeUnit(
     FakeValueInfo* q_out = detail::AddFakeVi(*impl, d.name, d.type, d.shape);
     FakeNode q;
     q.op_type = "QuantizeLinear";
-    q.domain = use_contrib_qdq ? "com.microsoft" : "";
-    q.since_version = use_contrib_qdq ? 1 : 13;
+    q.domain = qdq_domain;
+    q.since_version = qdq_since_version;
     q.inputs.push_back(pre_q);
     q.inputs.push_back(detail::AsFakeVi(d.quant_param->scale));
     if (d.quant_param->zero_point != nullptr) {

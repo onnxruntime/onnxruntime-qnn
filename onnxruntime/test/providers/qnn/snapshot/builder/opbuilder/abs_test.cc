@@ -84,9 +84,19 @@ void RunAbsSnapshot(const AbsSpec& spec) {
                                                              : ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
   auto input = MakeMockQDQIODef("input", dtype, spec.shape, input_scale, input_zp);
   auto output = MakeMockQDQIODef("output", dtype, spec.shape, output_scale, output_zp);
+  const std::string qdq_domain = std::is_same_v<QuantType, uint16_t> ? kMSDomain : kOnnxDomain;
+  constexpr int qdq_since_version = std::is_same_v<QuantType, uint16_t> ? 1 : 13;
   auto node_unit = MakeMockQDQNodeUnit("Abs", {input}, {output}, "Abs_node", kOnnxDomain,
                                        /*since_version=*/13, /*index=*/0, {},
-                                       /*use_contrib_qdq=*/std::is_same_v<QuantType, uint16_t>);
+                                       qdq_domain, qdq_since_version);
+  ASSERT_EQ(node_unit.Get().GetDQNodes().size(), 1u);
+  ASSERT_EQ(node_unit.Get().GetQNodes().size(), 1u);
+  const Ort::ConstNode dq_node(node_unit.Get().GetDQNodes()[0]);
+  const Ort::ConstNode q_node(node_unit.Get().GetQNodes()[0]);
+  EXPECT_EQ(dq_node.GetDomain(), qdq_domain);
+  EXPECT_EQ(dq_node.GetSinceVersion(), qdq_since_version);
+  EXPECT_EQ(q_node.GetDomain(), qdq_domain);
+  EXPECT_EQ(q_node.GetSinceVersion(), qdq_since_version);
   const auto status = builder->AddToModelBuilder(*wrapper, node_unit, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(/*build_json_qnn_graph=*/true));
