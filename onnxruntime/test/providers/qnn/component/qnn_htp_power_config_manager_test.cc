@@ -39,7 +39,7 @@
 #include "core/providers/qnn/ort_api.h"
 
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/util/include/test/test_environment.h"
+#include "test/providers/qnn/integration/qnn_test_utils.h"
 
 #ifdef _WIN32
 extern "C" const OrtLogger* ORT_API_CALL QnnUnit_GetDefaultLoggerForTesting() noexcept;
@@ -141,32 +141,10 @@ int FireTimeoutRelaxCalls(HtpPowerConfigManager& manager, const Ort::Logger& log
   return StubHtpPerfInterface::set_power_config_calls - before;
 }
 
-// Registering the provider uses ORT's real environment logger, which outlives
-// every fixture and the module's cached Ort::Logger. A temporary/fake logger
-// would leave that cache pointing at expired storage after the fixture exits.
-struct PowerTestEpRegistration {
-  static constexpr const char* kName = "QnnPowerConfigManagerLogger";
-
-  PowerTestEpRegistration() {
-#ifdef _WIN32
-    GetOrtEnv()->RegisterExecutionProviderLibrary(kName, ORT_TSTR("onnxruntime_providers_qnn.dll"));
-#else
-    GetOrtEnv()->RegisterExecutionProviderLibrary(kName, ORT_TSTR("libonnxruntime_providers_qnn.so"));
-#endif
+const OrtLogger* PowerTestDefaultLogger(const RegisteredQnnEp& ep) {
+  if (!ep.valid) {
+    throw std::runtime_error("Power test EP registration failed: " + ep.error_message);
   }
-
-  ~PowerTestEpRegistration() {
-    OrtStatus* status = Ort::GetApi().UnregisterExecutionProviderLibrary(*GetOrtEnv(), kName);
-    EXPECT_EQ(status, nullptr) << "Power test EP registration must be released";
-    if (status != nullptr) {
-      Ort::GetApi().ReleaseStatus(status);
-    }
-  }
-
-  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(PowerTestEpRegistration);
-};
-
-const OrtLogger* PowerTestDefaultLogger() {
 #ifdef _WIN32
   const OrtLogger* logger = QnnUnit_GetDefaultLoggerForTesting();
 #else
@@ -183,9 +161,9 @@ const OrtLogger* PowerTestDefaultLogger() {
 // supplies the executable copy used by its inline default-logger calls.
 struct ManagerFixture {
   ScopedDefaultLoggerOverride restore_logger_state{nullptr};
-  PowerTestEpRegistration ep_registration;
-  ScopedDefaultLoggerOverride active_logger{PowerTestDefaultLogger()};
-  Ort::Logger logger{PowerTestDefaultLogger()};
+  RegisteredQnnEp ep_registration{"qnn_power_config_manager_unit"};
+  ScopedDefaultLoggerOverride active_logger{PowerTestDefaultLogger(ep_registration)};
+  Ort::Logger logger{PowerTestDefaultLogger(ep_registration)};
   HtpPowerConfigManager manager;
   QNN_INTERFACE_VER_TYPE qnn_interface = StubHtpPerfInterface::MakeInterface();
 

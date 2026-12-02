@@ -6,19 +6,56 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <memory>
+#include <string>
+#include <utility>
 #include <type_traits>
 #include "nlohmann/json.hpp"
 
 #include "test/providers/qnn/infra/specs/builder/opbuilder/add_specs.h"
+#include "test/providers/qnn/qnn_test_utils.h"
 
 namespace onnxruntime {
 namespace test {
+
+inline std::vector<TestInputDef<float>> AddInputDefs(AddScenario scenario) {
+  if (scenario == AddScenario::U8) {
+    // Fresh ModelTestBuilders retain the legacy generator, seed and input draw order.
+    return {TestInputDef<float>({1, 2, 2, 2}, false, -10.0f, 10.0f),
+            TestInputDef<float>({1, 2, 2, 2}, false, -10.0f, 10.0f)};
+  }
+  if (scenario == AddScenario::StaticBroadcastU8) {
+    return {TestInputDef<float>({1, 2, 2, 2}, false, {-4.0f, -2.0f, 0.0f, 2.0f, 4.0f, 6.0f, 8.0f, 10.0f}),
+            TestInputDef<float>({2}, true, {1.0f, -1.0f})};
+  }
+  const auto input0 = GetFloatDataInRange(-10.0f, 10.0f, 8);
+  const auto input1 = scenario == AddScenario::U16 ? input0 : GetFloatDataInRange(-20.0f, 20.0f, 8);
+  return {TestInputDef<float>({1, 2, 2, 2}, false, input0),
+          TestInputDef<float>({1, 2, 2, 2}, false, input1)};
+}
+
+// Evidence is opt-in so normal tests avoid feed/model serialization.
+// Preserve actual built inputs rather than rebuilding and consuming more RNG draws.
+inline bool AddSetupEvidenceEnabled() {
+#ifdef _WIN32
+  char* value = nullptr;
+  size_t size = 0;
+  const auto result = _dupenv_s(&value, &size, "QNN_ADD_SETUP_EVIDENCE");
+  const bool enabled = result == 0 && value != nullptr && std::string(value) == "1";
+  std::free(value);
+  return enabled;
+#else
+  const char* value = std::getenv("QNN_ADD_SETUP_EVIDENCE");
+  return value != nullptr && std::string(value) == "1";
+#endif
+}
 
 // Retain actual generated feeds and initializer bytes in GTest results. A seed
 // alone is not a portable data identity across standard-library implementations.
 inline void RecordAddSetup(ModelTestBuilder& builder, int opset, const char* key,
                            nlohmann::json output_quantization = nullptr) {
+  if (!AddSetupEvidenceEnabled()) return;
   nlohmann::json setup;
   setup["opset"] = opset;
   for (const auto& [name, value] : builder.feeds_) {
@@ -41,6 +78,7 @@ inline void RecordAddSetup(ModelTestBuilder& builder, int opset, const char* key
 }
 
 inline GetTestModelFn WithAddSetupEvidence(GetTestModelFn build, int opset) {
+  if (!AddSetupEvidenceEnabled()) return build;
   return [build = std::move(build), opset](ModelTestBuilder& builder) {
     build(builder);
     RecordAddSetup(builder, opset, "add_f32_setup");
@@ -49,6 +87,7 @@ inline GetTestModelFn WithAddSetupEvidence(GetTestModelFn build, int opset) {
 
 template <typename QType>
 inline GetTestQDQModelFn<QType> WithAddQDQSetupEvidence(GetTestQDQModelFn<QType> build, int opset) {
+  if (!AddSetupEvidenceEnabled()) return build;
   return [build = std::move(build), opset](ModelTestBuilder& builder,
                                            std::vector<QuantParams<QType>>& qparams) {
     build(builder, qparams);

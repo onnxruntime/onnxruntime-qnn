@@ -6,7 +6,7 @@
 #include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/add_models.h"
+#include "test/providers/qnn/infra/add_graph_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
 
 namespace onnxruntime {
@@ -54,12 +54,41 @@ void RunAddSnapshot(const AddSpec& spec) {
   auto wrapper = MakeSnapshotWrapperHtpJson(ctx, htp, graph_inputs, {"output"});
   ASSERT_NE(wrapper, nullptr);
   // Add opset 17 resolves to SinceVersion 14; the QDQ group targets float Add.
-  auto node_unit = MakeMockQDQNodeUnit("Add", {input0, input1}, {output}, "Add_node", {}, 14);
+  const std::string qdq_domain = std::is_same_v<QType, uint16_t> ? kMSDomain : kOnnxDomain;
+  const int qdq_version = std::is_same_v<QType, uint16_t> ? 1 : 13;
+  auto node_unit = MakeMockQDQNodeUnit("Add", {input0, input1}, {output}, "Add_node", {}, 14,
+                                       0, {}, qdq_domain, qdq_version);
+  EXPECT_EQ(node_unit.Get().Domain(), kOnnxDomain);
+  EXPECT_EQ(node_unit.Get().SinceVersion(), 14);
+  ASSERT_EQ(node_unit.Get().GetDQNodes().size(), 2u);
+  ASSERT_EQ(node_unit.Get().GetQNodes().size(), 1u);
+  for (const auto* node : node_unit.Get().GetDQNodes()) {
+    const Ort::ConstNode dq(node);
+    EXPECT_EQ(dq.GetOperatorType(), "DequantizeLinear");
+    EXPECT_EQ(dq.GetDomain(), qdq_domain);
+    EXPECT_EQ(dq.GetSinceVersion(), qdq_version);
+  }
+  const Ort::ConstNode q(node_unit.Get().GetQNodes()[0]);
+  EXPECT_EQ(q.GetOperatorType(), "QuantizeLinear");
+  EXPECT_EQ(q.GetDomain(), qdq_domain);
+  EXPECT_EQ(q.GetSinceVersion(), qdq_version);
   const auto* builder = qnn::GetOpBuilder("Add");
   ASSERT_NE(builder, nullptr);
   const auto status = builder->AddToModelBuilder(*wrapper, node_unit, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  const auto& graph = wrapper->GetQnnJSONGraph();
+  ASSERT_EQ(graph.at("graph").at("nodes").size(), 1u);
+  ASSERT_EQ(graph.at("graph").at("tensors").size(), 3u);
+  ASSERT_NO_FATAL_FAILURE(AssertAddGraphNode(graph, "Add_node", "ElementWiseAdd", {"input0", "input1"}, {"output"}));
+  constexpr auto qnn_type = std::is_same_v<QType, uint8_t> ? QNN_DATATYPE_UFIXED_POINT_8 : QNN_DATATYPE_UFIXED_POINT_16;
+  ASSERT_NO_FATAL_FAILURE(AssertAddGraphTensor(graph, "input0", qnn_type, QNN_TENSOR_TYPE_APP_WRITE, inputs[0].GetShape()));
+  ASSERT_NO_FATAL_FAILURE(AssertAddGraphTensor(graph, "input1", qnn_type, QNN_TENSOR_TYPE_APP_WRITE, inputs[1].GetShape()));
+  ASSERT_NO_FATAL_FAILURE(AssertAddGraphTensor(graph, "output", qnn_type, QNN_TENSOR_TYPE_APP_READ, inputs[0].GetShape()));
+  ASSERT_NO_FATAL_FAILURE(AssertAddGraphQuantization(graph, "input0", GetTestInputQuantParams<QType>(inputs[0])));
+  ASSERT_NO_FATAL_FAILURE(AssertAddGraphQuantization(graph, "input1", GetTestInputQuantParams<QType>(inputs[1])));
+  ASSERT_NO_FATAL_FAILURE(AssertAddGraphQuantization(graph, "output", output_qparams));
+  if (::testing::Test::HasFailure()) return;
   AssertSnapshotJson(*wrapper, spec.name);
 }
 
@@ -76,7 +105,7 @@ TEST_P(QnnSnapshot_Add_OpBuilderTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_Add_OpBuilderTest, ::testing::Values(kAddSpecs[0], kAddSpecs[1]),
+    , QnnSnapshot_Add_OpBuilderTest, ::testing::Values(kAddU8, kAddU16),
     [](const ::testing::TestParamInfo<AddSpec>& i) { return std::string(i.param.name); });
 
 }  // namespace test

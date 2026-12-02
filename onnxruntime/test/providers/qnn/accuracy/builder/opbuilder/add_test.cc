@@ -4,7 +4,7 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
 #include "gtest/gtest.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/add_models.h"
+#include "test/providers/qnn/infra/add_test_utils.h"
 
 namespace onnxruntime {
 namespace test {
