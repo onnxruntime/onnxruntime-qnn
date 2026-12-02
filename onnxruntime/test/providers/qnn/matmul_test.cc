@@ -922,7 +922,7 @@ static void RunMixedPrecisionOutputTest(const char* test_name, bool weight_is_in
 
 // V68 HTP does not support a16 x a16 MatMul (requires HTP arch >= V73). Both inputs are dynamic uint16 here
 // (attention-style Q x K^T). The EP must reject the node up front rather than fail in QNN validation.
-// See matmul_op_builder.cc (CheckInputs). The same V68 limit likely applies to other ops; see PR description.
+// See matmul_op_builder.cc (CheckInputs).
 TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16xU16_RejectedOnV68) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
