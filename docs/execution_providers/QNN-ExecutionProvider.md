@@ -1394,9 +1394,21 @@ Ort::Session session(env, ctx_model_path, inference_session_options);
 
 If no callback is registered, the EP uses the legacy plaintext behavior.
 
-- File-mapped weights and this feature are mutually exclusive for a given session: registering a
-  read callback disables file mapping for that session, since file mapping requires reading the
-  on-disk bytes directly.
+- Registering a read callback disables the EP's native context/weights file mapping for that
+  session, since that path loads on-disk plaintext directly. The application can still map its
+  encrypted source inside the standard read callback and decode it into a separate buffer allocated
+  by the supplied `OrtAllocator`.
+
+The [compiled-model encryption sample](../../qcom/samples/ep_context_encryption/README.md) shows
+application source acquisition with `--source-mode read|map|map-overlap`. `read` keeps the existing
+read-and-decrypt path. On Windows, `map` reads ciphertext through a read-only mapped view and
+unmaps synchronously; `map-overlap` transfers that view to an application cleanup worker after
+all decryption and authentication work is complete. ORT receives complete plaintext through the
+same `SetEpContextDataReadFunc` callback contract. The application waits for source cleanup after
+session construction and before inference, and retains callback state until all referencing
+options/sessions are destroyed. Mapping acquisition failures and unsupported platforms report a
+read fallback; decoder failures return an error without retry. See the sample for build/run steps,
+ownership details and initialization timing that includes cleanup.
 
 **What is (and isn't) covered:**
 
