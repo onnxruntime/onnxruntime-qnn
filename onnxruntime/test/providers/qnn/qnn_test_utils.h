@@ -42,6 +42,14 @@ using Microsoft::WRL::ComPtr;
 namespace onnxruntime {
 namespace test {
 
+constexpr const char* kOnnxDomain = "";
+// ONNX domain used by the QNN block-op test models.
+constexpr const char* kQtiAiswDomain = "qti_aisw";
+constexpr const char* kQnnExecutionProvider = "QNNExecutionProvider";
+constexpr const char* kCpuExecutionProvider = "CPUExecutionProvider";
+
+#define QNN_TEST_UNUSED_PARAMETER(x) (void)(x)
+
 // Thread-safe capture of session diagnostics for assertions on EP-owned messages.
 struct QnnTestLogCapture {
   mutable std::mutex mutex;
@@ -101,14 +109,6 @@ class QnnScopedTempDir {
  private:
   std::filesystem::path path_;
 };
-
-constexpr const char* kOnnxDomain = "";
-// ONNX domain used by the QNN block-op test models.
-constexpr const char* kQtiAiswDomain = "qti_aisw";
-constexpr const char* kQnnExecutionProvider = "QNNExecutionProvider";
-constexpr const char* kCpuExecutionProvider = "CPUExecutionProvider";
-
-#define QNN_TEST_UNUSED_PARAMETER(x) (void)(x)
 
 inline gsl::span<const std::byte> AsByteSpan(const void* data, size_t size) {
   return gsl::span<const std::byte>(reinterpret_cast<const std::byte*>(data), size);
