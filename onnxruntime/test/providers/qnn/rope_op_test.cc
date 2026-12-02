@@ -10,6 +10,11 @@
 
 #include "gtest/gtest.h"
 
+// RotaryEmbedding on the QNN GPU backend is available from QAIRT 2.48.
+#if QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 37)
+#define QNN_GPU_ROTARY_EMBEDDING_AVAILABLE
+#endif
+
 namespace onnxruntime {
 namespace test {
 
@@ -375,7 +380,7 @@ TEST_F(QnnHTPBackendTests, RotaryEmbedding_DefaultRotaryDim) {
       kDefaultRopeOpToleranceFp16);
 }
 
-#if defined(_M_ARM64) || defined(_M_ARM64EC)
+#if (defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(QNN_GPU_ROTARY_EMBEDDING_AVAILABLE)
 
 //
 // GPU tests
@@ -483,7 +488,7 @@ TEST_F(QnnGPUBackendTests, RotaryEmbedding_FP16) {
   RunRopeGpuTest({1, 2, 4, 8}, 4, {0, 1, 2, 3}, 0, 2, 8, true);
 }
 
-#endif  // defined(_M_ARM64) || defined(_M_ARM64EC) - GPU tests
+#endif  // (defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(QNN_GPU_ROTARY_EMBEDDING_AVAILABLE) - GPU tests
 
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
