@@ -9,8 +9,14 @@
 //   run_app <ctx_model.onnx> <cipher.bin> [xor_key_hex] [input.raw answer.raw]
 //           [--source-mode read|map|map-overlap]
 // read (default): read into the ORT buffer and decrypt in place.
-// map: decode a read-only source view into a separate buffer, then unmap.
-// map-overlap: unmap on an app worker while ORT/QNN loads the plaintext.
+// map: MapViewOfFile exposes encrypted file bytes as a read-only memory view.
+// Decode reads that view into an independent ORT-allocated plaintext buffer.
+// Unmap runs on the callback thread before returning; QNN then loads plaintext.
+//
+// map-overlap: use the same mapped source and finish decoding first.
+// Move the view to a background worker for unmap, then return complete plaintext.
+// QNN loading and unmap can run concurrently. The app waits for the worker after
+// session construction, before inference.
 //
 // Example:
 //   prepare_app model.onnx ctx.onnx cipher.bin 5a input.raw answer_prepare.raw
@@ -243,6 +249,7 @@ OrtStatus* ORT_API_CALL ReadCb(void* state, const char* file_name, OrtAllocator*
         std::fprintf(stderr, "[run] cleanup worker unavailable; source cleanup completed synchronously\n");
       }
     } else {
+      // map: finish unmapping here before returning the independent plaintext.
       mapped.Reset();
     }
 #endif
