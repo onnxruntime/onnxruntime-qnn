@@ -49,6 +49,10 @@
 #include "core/providers/qnn/builder/qnn_file_mapping_interface.h"
 #endif
 
+#ifdef QNN_GRAPH_TRANSFORMER_AVAILABLE
+#include "QnnGraphTransformerConfig.h"
+#endif
+
 namespace onnxruntime {
 namespace qnn {
 
@@ -753,6 +757,30 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   QnnGpuBackend_CustomConfig_t gpu_backend_custom_config_{};
   QnnBackend_Config_t backend_config_wrapper_{};
   QnnBackend_Config_t* backend_configs_ptr_[2]{nullptr, nullptr};
+#ifdef QNN_GRAPH_TRANSFORMER_AVAILABLE
+  // QnnGraphTransformer (G2G) backend configs. backendCreate() reads backend_config_ for BOTH the
+  // primary backend and the validator backend, and those two calls happen from different functions
+  // (InitializeBackend / InitializeValidatorBackend). The configs and their backing storage must
+  // therefore be owned by this class, not by InitializeBackend()'s stack frame -- same ownership
+  // rule as the GPU configs above.
+  QnnGraphTransformer_CustomConfig_t gt_enable_cfg_ = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
+  QnnGraphTransformer_CustomConfig_t gt_enable_passes_cfg_ = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
+  QnnGraphTransformer_CustomConfig_t gt_disable_passes_cfg_ = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
+  QnnGraphTransformer_CustomConfig_t gt_dump_dlc_cfg_ = QNN_GRAPH_TRANSFORMER_DUMP_DLC_CONFIG_INIT;
+  QnnBackend_Config_t bc_enable_ = QNN_BACKEND_CONFIG_INIT;
+  QnnBackend_Config_t bc_enable_passes_ = QNN_BACKEND_CONFIG_INIT;
+  QnnBackend_Config_t bc_disable_passes_ = QNN_BACKEND_CONFIG_INIT;
+  QnnBackend_Config_t bc_dump_dlc_ = QNN_BACKEND_CONFIG_INIT;
+  // Backing storage pointed into by the configs above -- same lifetime requirement. The char*
+  // vectors point into the std::string elements, so the string vectors must not be resized or
+  // reassigned while backend_config_ is live.
+  std::vector<std::string> gt_enable_pass_names_;
+  std::vector<std::string> gt_disable_pass_names_;
+  std::vector<char*> gt_enable_pass_ptrs_;
+  std::vector<char*> gt_disable_pass_ptrs_;
+  // The null-terminated array handed to backendCreate(); backend_config_ points at its data().
+  std::vector<QnnBackend_Config_t*> gt_backend_configs_;
+#endif  // QNN_GRAPH_TRANSFORMER_AVAILABLE
   Qnn_LogHandle_t log_handle_ = nullptr;
   Qnn_LogHandle_t validator_log_handle_ = nullptr;
   Qnn_DeviceHandle_t device_handle_ = nullptr;
