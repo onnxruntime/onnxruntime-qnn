@@ -40,8 +40,8 @@ OWNERS = (
     "QnnUnit_ProviderFactoryTest.GetSupportedDevices_NpuQualcomm_CreatesEpDevice",
     "QnnUnit_BackendProfilingManagerTest.InitializeForCurrentConsumers_ProfilingOff_DoesNotCreateProfileHandle",
     *POWER, *NESTED, *GUARDS,
-    "QnnUnit_ThreadPoolTest.WaitForQueuedJobsToFinishWaitsForEveryJob",
 )
+WINDOWS_THREAD_OWNER = "QnnUnit_ThreadPoolTest.WaitForQueuedJobsToFinishWaitsForEveryJob"
 ALLOWED = {".github/workflows/qualcomm-internal-coverage.yml", *[
     "qcom/scripts/linux/and_migration_evidence/" + name
     for name in ("capture.py", "collect_linux_coverage.sh", "compare_lcov.py")
@@ -127,6 +127,20 @@ def counts(report):
     return dict(files=len(report), lines=sum(len(v["lines"]) for v in report.values()), branches=sum(len(v["branches"]) for v in report.values()))
 
 
+def retain_capture_evidence(folder):
+    # The CI artifact retains LCOV, GTest and structured coverage reports. HTML
+    # is reconstructible and is transient here to bound disk use on the runner.
+    owned = folder.resolve()
+    assert owned.parent == OUT.resolve(), "Unexpected capture output root"
+    for path in folder.iterdir():
+        assert path.resolve().is_relative_to(owned), "Output symlink escaped owned capture"
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.suffix not in (".info", ".json", ".xml", ".log"):
+            path.unlink()
+    return {path.name: sha(path) for path in folder.iterdir() if path.is_file()}
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=False)
     assert set(git("diff", "--name-only", SOURCE, "HEAD").splitlines()) == ALLOWED
@@ -150,6 +164,8 @@ def main():
                     cache_sha256=sha(BIN / "CMakeCache.txt"), run_id=os.environ.get("GITHUB_RUN_ID"),
                     runner_resources=dict(logical_cpus=os.cpu_count(), affinity_cpus=len(os.sched_getaffinity(0)),
                                           disk_free_bytes=shutil.disk_usage(ROOT).free),
+                    platform_exclusions={WINDOWS_THREAD_OWNER: "_WIN32 compile gate; retained in the approved Windows/v81 owner run",
+                                         "QnnUnit_ExecutionProviderTest.Ctor_GraphPrepareThreads*": "Windows compile gates; retained Windows parser owners"},
                     golden_status="Not generated/compared/qualified yet; no artifact publication to golden store")
     write(OUT / "identity.json", identity)
     env = dict(os.environ)
@@ -159,7 +175,7 @@ def main():
         env.pop(key, None)
     focused = [tier + sid for tier in TIERS for sid in IDS]
     selected = [LEGACY, *focused, *OWNERS]
-    assert len(OWNERS) == 17 and len(selected) == len(set(selected)) == 27
+    assert len(OWNERS) == 16 and len(selected) == len(set(selected)) == 26
     assert run([str(binary), "--gtest_list_tests", "--gtest_filter=" + ":".join(selected)], "listing", env, BIN)["exit_code"] == 0
     listing, suite = set(), ""
     for raw in (OUT / "listing.log").read_text().splitlines():
@@ -203,6 +219,7 @@ def main():
     write(OUT / "capture-plan.json", captures)
     reference_universe = None
     for label, cases in captures.items():
+        assert shutil.disk_usage(ROOT).free >= 256 * 1024 * 1024, "Less than256MiB free; no further capture started"
         folder = OUT / label
         folder.mkdir()
         invocation = run(["bash", str(HELPERS / "collect_linux_coverage.sh"), "--repo-root=" + str(ROOT), "--output-dir=" + str(folder), "--test-filter=" + ":".join(cases)], label, dict(env, GTEST_OUTPUT="json:" + str(folder / "results.json")))
@@ -223,6 +240,7 @@ def main():
         except Exception as error:
             issues.append(dict(phase=label, error=str(error)))
             outcomes[label] = dict(valid=False, invocation=invocation, error=str(error), evidence="Retained diagnostic results/LCOV; excluded from parity comparisons")
+        outcomes[label]["retained_artifact_sha256"] = retain_capture_evidence(folder)
         write(OUT / "outcomes.json", outcomes)
         write(OUT / "issues.json", issues)
         assert sha(binary) == identity["binary_sha256"], "Binary changed; stop capture"
