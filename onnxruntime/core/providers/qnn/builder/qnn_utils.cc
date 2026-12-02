@@ -4,6 +4,7 @@
 #include "core/providers/qnn/builder/qnn_utils.h"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <map>
@@ -2137,6 +2138,27 @@ Ort::Status QuantizeFloatBiasTensor(gsl::span<const float> float_bias_data,
   return Ort::Status();
 }
 
+namespace {
+
+// A float cannot hold integers above 2^24 exactly, so rescale in double straight from the integer codes.
+template <typename QuantType>
+void RequantizeBiasRun(gsl::span<const uint8_t> src, gsl::span<uint8_t> dst, double old_offset, double scale_ratio) {
+  constexpr double clip_min = static_cast<double>(std::numeric_limits<QuantType>::lowest());
+  constexpr double clip_max = static_cast<double>(std::numeric_limits<QuantType>::max());
+  for (size_t i = 0; i < src.size(); i += sizeof(QuantType)) {
+    QuantType code{};
+    std::memcpy(&code, &src[i], sizeof(code));
+    double value = std::nearbyint((static_cast<double>(code) + old_offset) * scale_ratio);
+    if (std::isnan(value)) {
+      value = 0.0;  // zero scale
+    }
+    const auto requantized = static_cast<QuantType>(std::clamp(value, clip_min, clip_max));
+    std::memcpy(&dst[i], &requantized, sizeof(requantized));
+  }
+}
+
+}  // namespace
+
 Ort::Status RequantizeBiasTensor(const std::vector<uint8_t>& original_bias_data,
                                  const std::vector<uint32_t>& bias_shape,
                                  gsl::span<const float> current_scales,
@@ -2150,18 +2172,22 @@ Ort::Status RequantizeBiasTensor(const std::vector<uint8_t>& original_bias_data,
                                  std::optional<int64_t> axis) {
   const size_t num_dims = bias_shape.size();
   const size_t num_elems = ShapeSizeCalc(bias_shape, 0, num_dims);
+  const size_t elem_size = GetElementSizeByType(data_type);
+  RETURN_IF_NOT(original_bias_data.size() == elem_size * num_elems,
+                "Cannot requantize bias because input buffer is not the correct size");
 
-  // Step 1: Dequantize the bias tensor to float
-  std::vector<float> float_bias_data(num_elems);
-  RETURN_IF_ERROR(DequantizePerChannel(original_bias_data, bias_shape, current_scales, current_offsets,
-                                       float_bias_data, data_type, axis));
-
-  // Step 2: Calculate new quantization parameters
+  size_t block_count = 1;
   size_t broadcast_dim = 1;
+  size_t block_size = num_elems;
   if (axis.has_value()) {
     size_t axis_no_neg = *axis < 0 ? static_cast<size_t>(*axis) + num_dims : static_cast<size_t>(*axis);
+    block_count = ShapeSizeCalc(bias_shape, 0, axis_no_neg);
     broadcast_dim = bias_shape[axis_no_neg];
+    block_size = ShapeSizeCalc(bias_shape, axis_no_neg + 1, num_dims);
   }
+
+  RETURN_IF_NOT(current_scales.size() == broadcast_dim, "Unexpected size of scales input buffer");
+  RETURN_IF_NOT(current_offsets.size() == broadcast_dim, "Unexpected size of offsets input buffer");
 
   // Resize output vectors
   new_scales.resize(broadcast_dim);
@@ -2175,12 +2201,34 @@ Ort::Status RequantizeBiasTensor(const std::vector<uint8_t>& original_bias_data,
     new_offsets[i] = 0;
   }
 
-  // Step 3: Quantize back with new parameters
-  size_t expected_output_bytes = GetElementSizeByType(data_type) * num_elems;
-  requantized_bias_data.resize(expected_output_bytes);
-
-  RETURN_IF_ERROR(QuantizeData(float_bias_data, bias_shape, new_scales, new_offsets,
-                               requantized_bias_data, data_type, axis));
+  requantized_bias_data.resize(elem_size * num_elems);
+  const size_t run_bytes = block_size * elem_size;
+  for (size_t run = 0; run < block_count * broadcast_dim; ++run) {
+    const size_t channel = run % broadcast_dim;
+    const double old_offset = static_cast<double>(current_offsets[channel]);
+    const double scale_ratio = static_cast<double>(current_scales[channel]) / static_cast<double>(new_scales[channel]);
+    const auto src = gsl::span<const uint8_t>(original_bias_data).subspan(run * run_bytes, run_bytes);
+    const auto dst = gsl::span<uint8_t>(requantized_bias_data).subspan(run * run_bytes, run_bytes);
+    switch (data_type) {
+      case QNN_DATATYPE_SFIXED_POINT_8:
+        RequantizeBiasRun<int8_t>(src, dst, old_offset, scale_ratio);
+        break;
+      case QNN_DATATYPE_UFIXED_POINT_8:
+        RequantizeBiasRun<uint8_t>(src, dst, old_offset, scale_ratio);
+        break;
+      case QNN_DATATYPE_SFIXED_POINT_16:
+        RequantizeBiasRun<int16_t>(src, dst, old_offset, scale_ratio);
+        break;
+      case QNN_DATATYPE_UFIXED_POINT_16:
+        RequantizeBiasRun<uint16_t>(src, dst, old_offset, scale_ratio);
+        break;
+      case QNN_DATATYPE_SFIXED_POINT_32:
+        RequantizeBiasRun<int32_t>(src, dst, old_offset, scale_ratio);
+        break;
+      default:
+        return MAKE_EP_FAIL("Unsupported quantization data type for RequantizeBiasTensor");
+    }
+  }
 
   return Ort::Status();
 }

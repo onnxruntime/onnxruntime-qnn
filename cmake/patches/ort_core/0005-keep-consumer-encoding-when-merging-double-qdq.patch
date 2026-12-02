@@ -1,0 +1,37 @@
+From 5a7c1d9e0b3f4a62c8d1e7f3a9b05c4d2e6f1a38 Mon Sep 17 00:00:00 2001
+From: ORT QNN EP team <noreply@qualcomm.com>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH 5/5] optimizer: keep the consumer's Q/DQ encoding when merging a double pair
+
+DoubleQDQPairsRemover merges Q1 -> DQ1 -> Q2 -> DQ2 into one pair. It always derived the
+new scale and zero point from the intersection of the two ranges, which changes the
+quantization grid whenever Q1's range is even slightly narrower than Q2's. Tensors the
+consumer was calibrated against (weights, quantized bias) then no longer match the
+activation scale the EP sees: a 0.16% scale drift was observed.
+
+When Q2 already saturates at both bounds of Q1's range, Q1's clamp changes nothing Q2
+would keep, so keep Q2's scale and zero point. Otherwise the clamp is binding and the
+intersection is still used.
+---
+ onnxruntime/core/optimizer/double_qdq_pairs_remover.cc | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/onnxruntime/core/optimizer/double_qdq_pairs_remover.cc b/onnxruntime/core/optimizer/double_qdq_pairs_remover.cc
+index a0f9eec..1225951 100644
+--- a/onnxruntime/core/optimizer/double_qdq_pairs_remover.cc
++++ b/onnxruntime/core/optimizer/double_qdq_pairs_remover.cc
+@@ -121,6 +121,15 @@ static bool FindNewZeroPointAndScale(const Graph& graph, const Node& node1, cons
+   float real_min2 = gsl::narrow_cast<float>(q_min - zero_point_2) * scale_2;
+   float real_max2 = gsl::narrow_cast<float>(q_max - zero_point_2) * scale_2;
+
++  // If Q2 already saturates at both bounds of Q1's range, Q1 clamps nothing Q2 would keep. Keep Q2's encoding, the one
++  // its consumers (weights, bias) were calibrated against, rather than deriving a new grid from the intersection.
++  // The comparisons are strict: on an exact tie Q2 rounds half to even and may not saturate.
++  if (real_max1 > real_max2 - 0.5f * scale_2 && real_min1 < real_min2 + 0.5f * scale_2) {
++    new_scale = scale_2;
++    new_zero_point = zero_point_2;
++    return true;
++  }
++
+   const float real_min = std::max(real_min1, real_min2);
+   const float real_max = std::min(real_max1, real_max2);
