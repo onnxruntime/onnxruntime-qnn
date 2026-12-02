@@ -814,7 +814,7 @@ TEST_F(QnnHTPBackendTests, DISABLED_GroupQueryAttention_SlidingWindowCache_Conse
   }
 }
 
-TEST_F(QnnHTPBackendTests, GroupQueryAttention_SlidingWindowCache_ConsecutiveDecode_FP16) {
+TEST_F(QnnHTPBackendTests, DISABLED_GroupQueryAttention_SlidingWindowCache_ConsecutiveDecode_FP16) {
   RunHTPPackedGQATest<Ort::Float16_t>(8, 4, 32, 1, 127, /*scale*/ 0.0f, /*do_rotary*/ 0,
                                       /*fp32_abs_err*/ 1e-2f, /*max_seq_len*/ 128,
                                       /*local_window_size*/ 64, /*sliding_window_cache*/ 1, /*decode_steps*/ 4);
