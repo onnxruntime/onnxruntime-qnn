@@ -36,7 +36,7 @@ TEST_P(QnnSnapshot_Gelu_OpBuilderTest, Case) {
   auto input = MakeMockQDQIODef("input", dtype, spec.shape, input_scale, input_zp);
   auto output = MakeMockQDQIODef("output", dtype, spec.shape, output_scale, output_zp);
   auto unit = MakeMockQDQNodeUnit("Gelu", {input}, {output}, "Gelu_node", "com.microsoft", 1, 0, {},
-                                  u16 ? "com.microsoft" : "", u16 ? 1 : 10);
+                                  u16 ? MockQDQSchema::MicrosoftV1 : MockQDQSchema::OnnxV10);
   for (const auto* qdq : {unit.Get().GetDQNodes()[0], unit.Get().GetQNodes()[0]}) {
     EXPECT_EQ(Ort::ConstNode(qdq).GetDomain(), u16 ? "com.microsoft" : "");
     EXPECT_EQ(Ort::ConstNode(qdq).GetSinceVersion(), u16 ? 1 : 10);
@@ -65,7 +65,7 @@ TEST_P(QnnSnapshot_Gelu_OpBuilderTest, Case) {
   AssertSnapshotJson(*wrapper, spec.name);
 }
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_Gelu_OpBuilderTest, ::testing::ValuesIn(GeluSpecs(true)),
+    , QnnSnapshot_Gelu_OpBuilderTest, ::testing::ValuesIn(GeluSpecs(GeluScenarioGroup::Direct)),
     [](const ::testing::TestParamInfo<GeluSpec>& info) { return std::string(info.param.name); });
 }  // namespace test
 }  // namespace onnxruntime

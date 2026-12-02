@@ -5,7 +5,8 @@
 #include <fstream>
 #include "nlohmann/json.hpp"
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
+#include "test/providers/qnn/infra/gelu_graph_assertions.h"
+#include "test/providers/qnn/infra/qnn_graph_dump_utils.h"
 #if QNN_EP_INTERNAL_SYMBOL_ACCESS
 #include "test/providers/qnn/infra/snapshot_golden_utils.h"
 #endif
@@ -30,29 +31,15 @@ inline ProviderOptions MakeHtpIrDumpProviderOptions(const std::filesystem::path&
 
 inline void AssertGeluTensorShapeInQnnGraph(const std::filesystem::path& dump_dir,
                                             const std::vector<uint32_t>& expected_shape) {
-  AssertOpInQnnGraph(dump_dir, "Gelu", 1);
-  for (const auto& file : std::filesystem::directory_iterator(dump_dir)) {
-    if (file.path().extension() != ".json" || file.path().stem().string().find("_tensor_log") != std::string::npos) {
-      continue;
-    }
-    std::ifstream stream(file.path());
-    const auto graph = nlohmann::json::parse(stream);
-    for (const auto& node : graph["graph"]["nodes"]) {
-      if (node["type"] == "Gelu") {
-        AssertTensorShapeInQnnGraph(dump_dir, node["input_names"][0].get<std::string>(), expected_shape);
-        AssertTensorShapeInQnnGraph(dump_dir, node["output_names"][0].get<std::string>(), expected_shape);
-      }
-    }
-  }
+  AssertGeluFusion(ReadQnnGraphDumps(dump_dir), true,
+                   std::vector<int64_t>(expected_shape.begin(), expected_shape.end()));
 }
 
 // Match the slow post-layout form of SegFormer-Base's MLP GELUs: channels-first rank-3 GELU,
 // followed by a sole [0, 2, 1] transpose and MatMul. Verify the HTP lowering with the IR backend.
 inline void RunRank3GeluWithTransposeConsumerIsFlattened(bool snapshot = false) {
-  const std::filesystem::path dump_dir = "Rank3GeluWithTransposeConsumerIsFlattened";
-  std::filesystem::remove_all(dump_dir);
-  ASSERT_TRUE(std::filesystem::create_directory(dump_dir));
-  auto cleanup = gsl::finally([&dump_dir]() { std::filesystem::remove_all(dump_dir); });
+  QnnGraphDumpDirectory directory("qnn_gelu_ir");
+  const auto& dump_dir = directory.path();
 
   const ProviderOptions provider_options = MakeHtpIrDumpProviderOptions(dump_dir);
 
@@ -81,17 +68,7 @@ inline void RunRank3GeluWithTransposeConsumerIsFlattened(bool snapshot = false) 
   AssertGeluTensorShapeInQnnGraph(dump_dir, {16384, 128});
 #if QNN_EP_INTERNAL_SYMBOL_ACCESS
   if (snapshot) {
-    std::vector<nlohmann::json> graphs;
-    for (const auto& file : std::filesystem::directory_iterator(dump_dir)) {
-      if (file.path().extension() != ".json" || file.path().stem().string().find("_tensor_log") != std::string::npos) continue;
-      std::ifstream stream(file.path());
-      auto graph = nlohmann::json::parse(stream);
-      if (!graph.contains("graph")) continue;
-      NormalizeQnnJSONGraph(graph);
-      graphs.push_back(std::move(graph));
-    }
-    ASSERT_EQ(graphs.size(), 1u);
-    CompareOrWriteGolden(graphs[0].dump(2) + "\n", "Rank3GeluWithTransposeConsumerIsFlattened",
+    CompareQnnGraphDumps(ReadQnnGraphDumps(dump_dir), "Rank3GeluWithTransposeConsumerIsFlattened",
                          "session_snapshot/builder/opbuilder/gelu", "Gelu IR session snapshot");
   }
 #else
@@ -102,10 +79,8 @@ inline void RunRank3GeluWithTransposeConsumerIsFlattened(bool snapshot = false) 
 // A rank-3 GELU with a non-Transpose consumer does not exhibit the slow post-layout pattern.
 // Keep its original rank instead of applying the targeted SegFormer workaround.
 inline void RunRank3GeluWithoutTransposeConsumerIsNotFlattened(bool snapshot = false) {
-  const std::filesystem::path dump_dir = "Rank3GeluWithoutTransposeConsumerIsNotFlattened";
-  std::filesystem::remove_all(dump_dir);
-  ASSERT_TRUE(std::filesystem::create_directory(dump_dir));
-  auto cleanup = gsl::finally([&dump_dir]() { std::filesystem::remove_all(dump_dir); });
+  QnnGraphDumpDirectory directory("qnn_gelu_ir");
+  const auto& dump_dir = directory.path();
 
   const ProviderOptions provider_options = MakeHtpIrDumpProviderOptions(dump_dir);
 
@@ -130,17 +105,7 @@ inline void RunRank3GeluWithoutTransposeConsumerIsNotFlattened(bool snapshot = f
   AssertGeluTensorShapeInQnnGraph(dump_dir, {1, 2, 3});
 #if QNN_EP_INTERNAL_SYMBOL_ACCESS
   if (snapshot) {
-    std::vector<nlohmann::json> graphs;
-    for (const auto& file : std::filesystem::directory_iterator(dump_dir)) {
-      if (file.path().extension() != ".json" || file.path().stem().string().find("_tensor_log") != std::string::npos) continue;
-      std::ifstream stream(file.path());
-      auto graph = nlohmann::json::parse(stream);
-      if (!graph.contains("graph")) continue;
-      NormalizeQnnJSONGraph(graph);
-      graphs.push_back(std::move(graph));
-    }
-    ASSERT_EQ(graphs.size(), 1u);
-    CompareOrWriteGolden(graphs[0].dump(2) + "\n", "Rank3GeluWithoutTransposeConsumerIsNotFlattened",
+    CompareQnnGraphDumps(ReadQnnGraphDumps(dump_dir), "Rank3GeluWithoutTransposeConsumerIsNotFlattened",
                          "session_snapshot/builder/opbuilder/gelu", "Gelu IR session snapshot");
   }
 #else

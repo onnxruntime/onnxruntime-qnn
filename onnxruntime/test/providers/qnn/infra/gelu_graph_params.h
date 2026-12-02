@@ -7,7 +7,7 @@
 namespace onnxruntime {
 namespace test {
 namespace gelu_test {
-// Plain values bridge the ORT model helpers and EP-internal snapshot TU.
+// Plain values bridge the ORT model helpers and EP-internal snapshot source file.
 struct GeluGraphQuantization {
   float input_scale;
   uint32_t input_zero_point;

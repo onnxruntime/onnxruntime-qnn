@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 #pragma once
-#include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +28,20 @@ inline ProviderOptions GeluProviderOptions(bool direct = false) {
 }
 
 inline int GeluOpset(const GeluSpec& spec) { return spec.kind == GeluKind::Direct ? 11 : 13; }
+
+// Preserve effective numerical options: Erf routes and positive Tanh routes
+// already dump graphs in legacy; direct Gelu and the three Tanh rejections do not.
+inline bool GeluLegacyUsesGraphDump(const GeluSpec& spec) {
+  switch (spec.kind) {
+    case GeluKind::Direct:
+    case GeluKind::TanhWrongCoeff:
+    case GeluKind::TanhShared:
+    case GeluKind::TanhSharedForward:
+      return false;
+    default:
+      return true;
+  }
+}
 
 inline TestInputDef<float> GeluInput(const GeluSpec& spec) {
   return spec.kind == GeluKind::Direct
@@ -117,63 +129,6 @@ inline GetTestModelFn GeluSessionModel(const GeluSpec& spec) {
   if (spec.quant == GeluQuant::U8) return GeluQuantizedSessionModel<uint8_t>(spec);
   if (spec.quant == GeluQuant::U16) return GeluQuantizedSessionModel<uint16_t>(spec);
   return GeluFloatModel(spec);
-}
-
-class GeluDumpDirectory {
- public:
-  GeluDumpDirectory() {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    std::string slot = std::string(info->test_suite_name()) + "_" + info->name();
-    for (char& c : slot)
-      if (std::string("/\\:*?\"<>|").find(c) != std::string::npos) c = '_';
-    path_ = std::filesystem::temp_directory_path() /
-            ("qnn_gelu_" + slot + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    if (!std::filesystem::create_directory(path_)) throw std::runtime_error("Could not create Gelu temporary dump directory");
-  }
-  ~GeluDumpDirectory() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-  const std::filesystem::path& path() const { return path_; }
-
- private:
-  std::filesystem::path path_;
-};
-
-inline std::vector<nlohmann::json> ReadGeluGraphs(const std::filesystem::path& directory) {
-  std::vector<nlohmann::json> graphs;
-  for (const auto& file : std::filesystem::directory_iterator(directory)) {
-    if (file.path().extension() != ".json") continue;
-    std::ifstream stream(file.path());
-    auto graph = nlohmann::json::parse(stream, nullptr, false);
-    if (!graph.is_discarded() && graph.contains("graph") && graph["graph"].contains("nodes")) {
-      graphs.push_back(std::move(graph));
-    }
-  }
-  return graphs;
-}
-
-// Inspect every partition. A missing dump must not make a rejection pass.
-inline void AssertGeluFusion(const std::vector<nlohmann::json>& graphs, bool fused,
-                             const std::vector<int64_t>& shape) {
-  ASSERT_FALSE(graphs.empty()) << "No compiled QNN graph was produced";
-  size_t gelu_count = 0;
-  for (const auto& root : graphs) {
-    const auto& graph = root.at("graph");
-    ASSERT_TRUE(graph.at("nodes").is_object());
-    for (const auto& node : graph.at("nodes")) {
-      if (node.at("type") != "Gelu") continue;
-      ++gelu_count;
-      ASSERT_EQ(node.at("input_names").size(), 1u);
-      ASSERT_EQ(node.at("output_names").size(), 1u);
-      for (const char* field : {"input_names", "output_names"}) {
-        const auto name = node.at(field)[0].get<std::string>();
-        ASSERT_TRUE(graph.at("tensors").contains(name));
-        EXPECT_EQ(graph.at("tensors").at(name).at("dims"), nlohmann::json(shape));
-      }
-    }
-  }
-  EXPECT_EQ(gelu_count, fused ? 1u : 0u);
 }
 
 // Optional generation evidence uses the actual ModelTestBuilder/CPU helper,

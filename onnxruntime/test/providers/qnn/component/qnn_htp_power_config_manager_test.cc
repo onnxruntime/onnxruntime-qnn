@@ -39,7 +39,7 @@
 #include "core/providers/qnn/builder/qnn_htp_power_config_manager.h"
 #include "core/providers/qnn/ort_api.h"
 
-#include "test/providers/qnn/infra/qnn_test_logger.h"
+#include "test/providers/qnn/infra/qnn_module_state_test_utils.h"
 #include "test/providers/qnn/integration/qnn_test_utils.h"
 
 namespace onnxruntime {
@@ -140,15 +140,27 @@ int FireTimeoutRelaxCalls(HtpPowerConfigManager& manager, const Ort::Logger& log
 }
 
 // Common fixture wiring: stub interface + active timer.
+const OrtLogger* PowerTestEnvironmentLogger(const RegisteredQnnEp& registration) {
+  if (!registration.valid) throw std::runtime_error(registration.error_message);
+  const auto* logger = GetProviderModuleDefaultLoggerForTest();
+  if (logger == nullptr) throw std::runtime_error("QNN registration did not supply the OrtEnv logger");
+  return logger;
+}
+
 struct ManagerFixture {
   // CreateTimerThread and TimerCallback use the provider module's default
   // logger, independently of the logger passed to SetState. Public registration
   // supplies the process-lifetime OrtEnv logger through the existing helper.
+  // The outer scope restores both modules after unregistering. Only the real
+  // process-lifetime environment logger may initialize the cached wrapper.
   // Keep registration alive until the timer is joined; perf calls remain stubbed.
+  ScopedQnnModuleStateRestore restore_module_state;
+  OrtGlobalApiOverride active_api{OrtGetApiBase()->GetApi(ORT_API_VERSION)};
   RegisteredQnnEp registered_qnn_ep{"qnn_power_config_manager_unit"};
-  HtpPowerConfigManager manager;
-  Ort::Logger logger = MakeNullLogger();
+  ScopedDefaultLoggerOverride active_logger{PowerTestEnvironmentLogger(registered_qnn_ep)};
+  Ort::Logger logger{PowerTestEnvironmentLogger(registered_qnn_ep)};
   QNN_INTERFACE_VER_TYPE qnn_interface = StubHtpPerfInterface::MakeInterface();
+  HtpPowerConfigManager manager;
 
   ManagerFixture() {
     if (!registered_qnn_ep.valid) {
@@ -161,6 +173,32 @@ struct ManagerFixture {
 };
 
 }  // namespace
+
+TEST(QnnUnit_HtpPowerConfigManagerTest, Fixture_RestoresModuleStateAfterTimerTeardown) {
+  ResetStubCounters reset;
+  const auto* exe_api = Ort::detail::Global::Api();
+  const auto* provider_api = GetProviderModuleOrtApiForTest();
+  const auto* exe_logger = OrtLoggingManager::GetDefaultLoggerPtr();
+  const auto* provider_logger = GetProviderModuleDefaultLoggerForTest();
+  {
+    ManagerFixture fx;
+    EXPECT_EQ(Ort::detail::Global::Api(), OrtGetApiBase()->GetApi(ORT_API_VERSION));
+    EXPECT_EQ(GetProviderModuleOrtApiForTest(), Ort::detail::Global::Api());
+    const auto* environment_logger = PowerTestEnvironmentLogger(fx.registered_qnn_ep);
+    EXPECT_EQ(OrtLoggingManager::GetDefaultLoggerPtr(), environment_logger);
+    EXPECT_EQ(GetProviderModuleDefaultLoggerForTest(), environment_logger);
+    OrtLoggingLevel severity;
+    ASSERT_NO_THROW(Ort::ThrowOnError(Ort::GetApi().Logger_GetLoggingSeverityLevel(environment_logger, &severity)));
+    EXPECT_EQ(fx.logger.GetLoggingSeverityLevel(), severity);
+    ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_START, MakeBurstConfig(), fx.logger).IsOK());
+    ASSERT_TRUE(fx.manager.SetState(GraphState::RUN_DONE, MakeBurstConfig(), fx.logger).IsOK());
+    EXPECT_GT(FireTimeoutRelaxCalls(fx.manager, fx.logger), 0);
+  }
+  EXPECT_EQ(Ort::detail::Global::Api(), exe_api);
+  EXPECT_EQ(GetProviderModuleOrtApiForTest(), provider_api);
+  EXPECT_EQ(OrtLoggingManager::GetDefaultLoggerPtr(), exe_logger);
+  EXPECT_EQ(GetProviderModuleDefaultLoggerForTest(), provider_logger);
+}
 
 // A balanced RUN_START / RUN_DONE pair leaves inflight_run_count_ at 0, so a
 // following TIMEOUT relaxes the HTP (fires setPowerConfig). This is the healthy

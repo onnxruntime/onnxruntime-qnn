@@ -3,7 +3,8 @@
 #if !defined(ORT_MINIMAL_BUILD)
 
 #include <set>
-#include "test/providers/qnn/qnn_node_group/gelu_scenario_utils.h"
+#include "test/providers/qnn/infra/qnn_graph_dump_utils.h"
+#include "test/providers/qnn/infra/gelu_test_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -14,7 +15,7 @@ TEST_F(QnnIntegration_Gelu_TraceTest, FusedGeluMapsAllFiveSourceOps) {
 #if defined(_WIN32) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
   GTEST_SKIP() << "GeluFusion not supported on Windows x86 HTP simulation";
 #else
-  gelu_test::GeluDumpDirectory directory;
+  QnnGraphDumpDirectory directory("qnn_gelu_trace");
   auto options = gelu_test::GeluProviderOptions();
   options["enable_framework_op_trace"] = "1";
   options["framework_op_trace_dir"] = directory.path().string();

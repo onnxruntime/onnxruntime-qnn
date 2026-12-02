@@ -11,8 +11,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "nlohmann/json.hpp"
@@ -150,6 +152,30 @@ inline void CompareOrWriteGolden(const std::string& current,
       << "\n"
       << drift_label << " diff detected. Regenerate with "
                         "QNN_UT_SNAPSHOT_GOLDEN_UPDATE=1.";
+}
+
+enum class QnnSnapshotFormat { SingleGraph,
+                               PartitionArray };
+
+// Preserve the caller's golden format: existing single-partition owners store
+// an object; all-partition owners store a sorted array, even for one partition.
+inline void CompareQnnGraphDumps(
+    std::vector<nlohmann::json> graphs,
+    const std::string& golden_basename,
+    const std::string& golden_subdir,
+    const char* drift_label,
+    QnnSnapshotFormat format = QnnSnapshotFormat::SingleGraph,
+    const std::function<void(const std::vector<nlohmann::json>&)>& graph_verifier = {}) {
+  ASSERT_FALSE(graphs.empty()) << "No compiled QNN graph dump was produced";
+  if (format == QnnSnapshotFormat::SingleGraph) ASSERT_EQ(graphs.size(), 1u);
+  for (auto& graph : graphs) NormalizeQnnJSONGraph(graph);
+  if (graph_verifier) {
+    graph_verifier(graphs);
+    if (::testing::Test::HasFailure()) return;
+  }
+  std::sort(graphs.begin(), graphs.end(), [](const auto& lhs, const auto& rhs) { return lhs.dump() < rhs.dump(); });
+  const auto current = format == QnnSnapshotFormat::SingleGraph ? graphs.front() : nlohmann::json(graphs);
+  CompareOrWriteGolden(current.dump(2) + "\n", golden_basename, golden_subdir, drift_label);
 }
 
 }  // namespace test

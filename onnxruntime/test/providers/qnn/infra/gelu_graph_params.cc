@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 #include "test/providers/qnn/infra/gelu_graph_params.h"
-#include "test/providers/qnn/qnn_node_group/gelu_scenario_utils.h"
+#include "test/providers/qnn/infra/gelu_test_utils.h"
 
 namespace onnxruntime {
 namespace test {

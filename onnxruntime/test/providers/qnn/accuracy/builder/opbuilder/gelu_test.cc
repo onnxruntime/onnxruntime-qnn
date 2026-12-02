@@ -4,7 +4,8 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS && \
     (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
 
-#include "test/providers/qnn/qnn_node_group/gelu_scenario_utils.h"
+#include "test/providers/qnn/infra/gelu_test_utils.h"
+#include "test/providers/qnn/infra/qnn_graph_dump_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -18,10 +19,13 @@ TEST_P(QnnAcc_Gelu_AccuracyTest, Case) {
   if (spec.kind != GeluKind::Direct) {
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   }
-  GeluDumpDirectory directory;
   auto options = GeluProviderOptions(spec.kind == GeluKind::Direct);
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.path().string();
+  std::unique_ptr<QnnGraphDumpDirectory> dump_directory;
+  if (GeluLegacyUsesGraphDump(spec)) {
+    dump_directory = std::make_unique<QnnGraphDumpDirectory>("qnn_gelu_accuracy");
+    options["dump_json_qnn_graph"] = "1";
+    options["json_qnn_graph_dir"] = dump_directory->path().string();
+  }
   const auto assignment = spec.fused ? ExpectedEPNodeAssignment::All : ExpectedEPNodeAssignment::Some;
   if (spec.quant == GeluQuant::U8) {
     TestQDQModelAccuracy(GeluFloatModel(spec), GeluQDQModel<uint8_t>(spec), options, GeluOpset(spec), assignment);
@@ -33,7 +37,6 @@ TEST_P(QnnAcc_Gelu_AccuracyTest, Case) {
                     EPVerificationParams{assignment, ElementwiseAbsoluteVerifier(spec.tolerance)});
   }
   if (::testing::Test::IsSkipped() || ::testing::Test::HasFatalFailure()) return;
-  ASSERT_NO_FATAL_FAILURE(AssertGeluFusion(ReadGeluGraphs(directory.path()), spec.fused, spec.shape));
   WriteGeluSetupEvidence(spec);
 }
 

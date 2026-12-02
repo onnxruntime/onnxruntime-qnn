@@ -78,10 +78,13 @@ inline const std::vector<GeluSpec> kGeluSpecs = {
     {"TanhGeluFusion_SharedForwardIntermediate_ShouldNotFuse", GeluKind::TanhSharedForward, {1, 2, 3, 4}, -1.000000f, 1.000000f, GeluQuant::None, false, 0.006000f, false, false},
     {"Gelu_U16_NearZeroAndTails", GeluKind::Direct, {1, 2, 3}, -6.000000f, 6.000000f, GeluQuant::U16, false, 0.006000f, true, true},
 };
-inline std::vector<GeluSpec> GeluSpecs(bool direct) {
+enum class GeluScenarioGroup { Direct,
+                               Fusion };
+
+inline std::vector<GeluSpec> GeluSpecs(GeluScenarioGroup group) {
   std::vector<GeluSpec> result;
   for (const auto& spec : kGeluSpecs) {
-    if ((spec.kind == GeluKind::Direct) == direct) result.push_back(spec);
+    if ((spec.kind == GeluKind::Direct) == (group == GeluScenarioGroup::Direct)) result.push_back(spec);
   }
   return result;
 }

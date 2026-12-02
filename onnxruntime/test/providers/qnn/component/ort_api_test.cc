@@ -37,6 +37,74 @@
 namespace onnxruntime {
 namespace test {
 
+TEST(QnnUnit_OrtApiTest, NestedGlobalApiOverrides_RestoreEachModuleAtEachScope) {
+  const auto* exe_api = Ort::detail::Global::Api();
+  const auto* provider_api = GetProviderModuleOrtApiForTest();
+  OrtApi outer = Ort::GetApi();
+  OrtApi inner = Ort::GetApi();
+  {
+    OrtGlobalApiOverride outer_scope{&outer};
+    EXPECT_EQ(Ort::detail::Global::Api(), &outer);
+    EXPECT_EQ(GetProviderModuleOrtApiForTest(), &outer);
+    {
+      OrtGlobalApiOverride inner_scope{&inner};
+      EXPECT_EQ(Ort::detail::Global::Api(), &inner);
+      EXPECT_EQ(GetProviderModuleOrtApiForTest(), &inner);
+    }
+    EXPECT_EQ(Ort::detail::Global::Api(), &outer);
+    EXPECT_EQ(GetProviderModuleOrtApiForTest(), &outer);
+  }
+  EXPECT_EQ(Ort::detail::Global::Api(), exe_api);
+  EXPECT_EQ(GetProviderModuleOrtApiForTest(), provider_api);
+}
+
+namespace {
+void AssertMockQDQSchema(std::optional<MockQDQSchema> schema, const std::string& domain, int version,
+                         ONNXTensorElementDataType dtype) {
+  OpBuilderTestContext ctx;
+  g_mock_init_reg.clear();
+  SetupMockInitRegistryStubs(ctx);
+  const auto* scale = g_mock_init_reg.AddScalarFloat("scale", 0.125f);
+  const auto* zero_point = dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16
+                               ? g_mock_init_reg.AddScalarUint16("zero_point", 128)
+                               : g_mock_init_reg.AddScalarUint8("zero_point", 128);
+  const auto input = MakeMockQDQIODef("input", dtype, std::vector<int64_t>{1, 2, 3}, scale, zero_point);
+  const auto output = MakeMockQDQIODef("output", dtype, std::vector<int64_t>{1, 2, 3}, scale, zero_point);
+  // The default contract must exercise the call with the argument omitted.
+  auto unit = schema.has_value() ? MakeMockQDQNodeUnit("Abs", {input}, {output}, "abs", "", 13, 0, {}, *schema)
+                                 : MakeMockQDQNodeUnit("Abs", {input}, {output}, "abs", "", 13);
+  ASSERT_EQ(unit.Get().GetDQNodes().size(), 1u);
+  ASSERT_EQ(unit.Get().GetQNodes().size(), 1u);
+  for (const auto* node : {unit.Get().GetDQNodes()[0], unit.Get().GetQNodes()[0]}) {
+    EXPECT_EQ(Ort::ConstNode(node).GetDomain(), domain);
+    EXPECT_EQ(Ort::ConstNode(node).GetSinceVersion(), version);
+  }
+  EXPECT_EQ(Ort::ConstNode(&unit.Get().GetNode()).GetDomain(), "");
+  EXPECT_EQ(Ort::ConstNode(&unit.Get().GetNode()).GetSinceVersion(), 13);
+  for (const auto* definitions : {&unit.Get().Inputs(), &unit.Get().Outputs()}) {
+    ASSERT_EQ(definitions->size(), 1u);
+    const auto& definition = definitions->front();
+    EXPECT_EQ(definition.type, dtype);
+    EXPECT_EQ(definition.shape, (std::vector<int64_t>{1, 2, 3}));
+    ASSERT_TRUE(definition.quant_param.has_value());
+    EXPECT_EQ(definition.quant_param->scale, scale);
+    EXPECT_EQ(definition.quant_param->zero_point, zero_point);
+  }
+}
+}  // namespace
+
+TEST(QnnUnit_OrtApiTest, MockQDQ_DefaultUsesOnnxV13) {
+  AssertMockQDQSchema(std::nullopt, "", 13, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+}
+
+TEST(QnnUnit_OrtApiTest, MockQDQ_OnnxV10PreservesQuantizedIODefs) {
+  AssertMockQDQSchema(MockQDQSchema::OnnxV10, "", 10, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+}
+
+TEST(QnnUnit_OrtApiTest, MockQDQ_MicrosoftV1PreservesU16IODefs) {
+  AssertMockQDQSchema(MockQDQSchema::MicrosoftV1, "com.microsoft", 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16);
+}
+
 // ============================================================
 // GetProviderOptionPrefix
 // ============================================================
