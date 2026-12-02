@@ -44,9 +44,9 @@ download the Qualcomm AI Runtime SDK (QAIRT SDK) from [https://qpm.qualcomm.com/
 ONNX Runtime QNN EP has been built and tested with the following SDK version combinations on Windows:
 | QNN EP Version | QAIRT SDK Version | ONNX Runtime Version |
 |----------------|-------------------|----------------------|
-| v2.8.0         | v2.52.0           | v1.29.0              |
+| v2.9.0         | v2.53.0           | v1.30.0              |
 
-> **Note**: ONNX Runtime QNN EP 2.8.0 was built and tested with ORT 1.29.0 but it is compatible with ORT >= 1.24.1
+> **Note**: ONNX Runtime QNN EP 2.9.0 was built and tested with ORT 1.30.0 but it is compatible with ORT >= 1.24.1
 
 ## Experimental QAIRT C++ API build
 
@@ -81,9 +81,9 @@ For build instructions, please see the [BUILD page](./build.md).
   - This release is validated against the following dependency versions:
     | Dependency | Maven Coordinate | Version |
     |---|---|---|
-    | ONNX Runtime Android | `com.microsoft.onnxruntime:onnxruntime-android` | `1.29.0` |
-    | QNN Runtime | `com.qualcomm.qti:qnn-runtime` | `2.52.0` |
-  - **Version note:** QNN EP v2.8.0 was built and tested with QAIRT SDK 2.52.0; the public Android Maven runtime artifact is versioned `2.52.0`.
+    | ONNX Runtime Android | `com.microsoft.onnxruntime:onnxruntime-android` | `1.30.0` |
+    | QNN Runtime | `com.qualcomm.qti:qnn-runtime` | `2.53.0` |
+  - **Version note:** QNN EP v2.9.0 was built and tested with QAIRT SDK 2.53.0; the public Android Maven runtime artifact is versioned `2.53.0`.
 
 ## Qualcomm AI Hub
 Qualcomm AI Hub can be used to optimize and run models on Qualcomm hosted devices.
@@ -159,9 +159,22 @@ Alternatively to setting profiling_level at compile time, profiling can be enabl
 |'0'|Default. Disabled.|
 |'1'|Enable VTCM backup buffer sharing across sessions. Requires QNN API version >= 2.26. Conflicts with `ep.context_embed_mode`.|
 
+For equivalent behavior, replace `enable_vtcm_backup_buffer_sharing='1'` with `htp_share_resource_optimization='1'`. Specify only one option.
+
 |`"htp_reused_io_limit_mb"`|Description|
 |---|---|
 |Size in MB (string)|Tells QNN HTP the maximum I/O your app actually keeps registered at any one time, instead of assuming every graph's I/O is live at once. Used for memory estimation and DSP PD placement when loading a context binary; a tighter value can avoid PD placement failures (QNN error 1002). See [Reused IO Limit](#reused-io-limit) below for how to choose a value (it differs between the per-context and group paths). Defaults to "0" (QNN estimates using the total I/O size of all graphs in the context). Requires QAIRT 2.45 or later (QNN API >= 2.34).|
+
+|`"htp_context_init_acceleration"`|Description|
+|---|---|
+|'0'|Initialization acceleration is disabled by default.|
+|'1'|This option enables acceleration for HTP cached-context initialization. It requires a build with QAIRT SDK 2.47 or later.|
+
+Enabling this option is expected to shorten initialization time. However, if other graphs are running inference during initialization, it may degrade their inference performance. It is recommended to disable this option in this situation.
+
+Invalid values for this option are ignored.
+
+When `htp_share_resource_optimization` is set to "1" or "2", initialization optimizations are already enabled, so this option is not required.
 
 |`"htp_performance_mode"`|Description|
 |---|---|
@@ -211,6 +224,7 @@ Alternatively to setting profiling_level at compile time, profiling can be enabl
 |'75'|HTP v75.|
 |'79'|HTP v79.|
 |'81'|HTP v81.|
+|'85'|HTP v85. Linux only.|
 
 Refer to the [QAIRT SDK documentation](https://docs.qualcomm.com/doc/80-63442-10/topic/enum_QnnHtpDevice_8h_1a0ed976142af98a86143459dfd326f717.html) for the full list of valid values.
 
@@ -237,7 +251,7 @@ Warning: Enabling HTP Monolithic LSTM may improve session creation time, but thi
 |`"enable_htp_matmul_lut"`|Description|
 |---|---|
 |`"0"`|Disable the HTP MatMul LUT kernel optimization.|
-|`"1"`|Default. Enable the HTP MatMul LUT kernel optimization. Available only on Windows with QAIRT 2.51 or later.|
+|`"1"`|Default. Enable the HTP MatMul LUT kernel optimization. Available on Windows and Linux x86_64 with QAIRT 2.51 or later.|
 
 |`"enable_htp_spill_fill_buffer"`|Description|
 |---|---|
@@ -345,9 +359,13 @@ For more information, see the [Parallel Graph Preparation](#parallel-graph-prepa
 
 |`"htp_share_resource_optimization"`|Description|
 |---|---|
-|'1'|Enable HTP VTCM backup buffer sharing across sessions. Only `'1'` is a valid value. Supersedes `enable_vtcm_backup_buffer_sharing`. Requires QNN API version >= 2.26.|
+|'0'|Default. Disable HTP resource sharing.|
+|'1'|Enable HTP resource sharing for sequential graph execution with memory optimization but without virtual address optimization. Requires QNN API version >= 2.26.|
+|'2'|Enable HTP resource sharing for sequential graph execution with virtual address and memory optimization (most aggressive). Requires QNN API version >= 2.26.|
 
-**Note:** `htp_share_resource_optimization` and `enable_vtcm_backup_buffer_sharing` both enable the same underlying feature. Prefer `htp_share_resource_optimization`.
+Levels `'1'` and `'2'` require sequential graph execution and conflict with `ep.context_embed_mode`.
+
+**Note:** `htp_share_resource_optimization` and `enable_vtcm_backup_buffer_sharing` are mutually exclusive. Specify only one option.
 
 |`"disable_file_mapped_weights"`|Description|
 |---|---|
@@ -467,9 +485,9 @@ The per-QNN-graph estimates show the I/O sizes; the `I/O` field is that QNN grap
 
 For example, consider 4 contexts, each containing 1 QNN graph with 100 MB I/O. If the app maps the I/O for only 1 QNN graph at a time across all 4 contexts, its actual peak is 100 MB.
 
-- **Default (`htp_share_resource_optimization` disabled):** QNN adds up the limits configured on independently loaded contexts. The app knows this context count from the context binaries / EP-context models it loads. Set `25` on each context in the example above so QNN totals 100 MB. Contexts with different I/O sizes or mapping lifetimes do not need equal values.
+- **Level `0` (default):** QNN adds up the limits configured on independently loaded contexts. The app knows this context count from the context binaries / EP-context models it loads. Set `25` on each context in the example above so QNN totals 100 MB. Contexts with different I/O sizes or mapping lifetimes do not need equal values.
 
-- **`htp_share_resource_optimization=1`:** the value is a single group-level property shared by all contexts, so set it to the peak directly → `100` for the same example.
+- **Level `1` or `2`:** the value is a single group-level property shared by all contexts, so set it to the peak directly → `100` for the same example.
 
 **Warning**: this value is a *hint* for memory estimation, not an enforced limit. QNN does not stop you from using more I/O at runtime than you configured, but exceeding it may cause undefined behavior (e.g. a `memRegister` failure due to running out of space). Set it to a value your actual runtime I/O will not exceed. When using this option purely to work around a context load failure (rather than from a known buffer budget), the safe value is model-dependent and has not been validated across all models; a value verified safe for one model is not guaranteed safe for another. Verify empirically for your model before relying on a specific value in production.
 
@@ -483,13 +501,15 @@ Multi-SoC mode is enabled automatically when `soc_model` and/or `htp_arch` is gi
 - The following HTP backend options may each be given `0`, `1`, or `N` values (comma-separated), where `N` matches the number of SoCs. With `0` values the default is applied to every SoC; with `1` value it is duplicated across all SoCs; with `N` values each is applied to the corresponding SoC:
   - `vtcm_mb`
 
+Multiple models can share weights within the context for each target SoC. The first session creates all target devices and contexts once; later sessions compile their models into those same contexts. The final session packages the per-SoC contexts into one shared QNN DLC. The shared binary contains the compiled graphs from all models for every configured SoC. On Windows on Snapdragon, also include `"enable_htp_cross_device_prepare": "1"` in provider options.
+
 Constraints:
 
-- Supported only on **x86_64** hosts (offline preparation). On-device preparation will soon be supported in later QAIRT version.
+- Supported on **Linux x86_64** and **Windows x86_64** hosts for offline preparation. On **Windows on Snapdragon**, set `enable_htp_cross_device_prepare=1`; this requires **QAIRT 2.51 or later (QNN API >= 2.40)**.
 - Requires the EP context cache to be enabled (`ep.context_enable=1`). `enable_htp_prepare_only` is turned on automatically (preparation only, no inference).
-- Not supported together with shared EP contexts (`share_ep_contexts` / `stop_share_ep_contexts`).
 
 **Example (Python):**
+
 ```python
 ep_options = {
     "backend_type": "htp",
@@ -698,6 +718,7 @@ ort.unregister_execution_provider_library(ep_registration_name)
 |ai.onnx:Mean||
 |ai.onnx:Min||
 |ai.onnx:Mod||
+|ai.onnx:Multinomial|Prototype: HTP only, positive static rank-2 FLOAT/FLOAT16 logits, `sample_size=1`, INT32/INT64 output. Logits must be finite and within the backend FP16 range. Centered logits are bounded before Exp to preserve FP16 underflow for large negative values. HTP uniform sampling has 8-bit precision; RNG state and distribution across executions require validation before production use.|
 |ai.onnx:Mul||
 |ai.onnx:Neg||
 |ai.onnx:NonMaxSuppression|max_output_boxes_per_class, iou_threshold, and score_threshold must be static constants; max_output_boxes_per_class must be > 0; center_point_box must be 0 (diagonal corners); GPU backend not supported|
