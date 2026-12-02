@@ -31,6 +31,8 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <stdexcept>
+
 #include <QnnInterface.h>
 #include <HTP/QnnHtpDevice.h>
 #include <HTP/QnnHtpPerfInfrastructure.h>
@@ -38,7 +40,7 @@
 #include "core/providers/qnn/builder/qnn_htp_power_config_manager.h"
 #include "core/providers/qnn/ort_api.h"
 
-#include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#include "test/providers/qnn/infra/qnn_module_state_test_utils.h"
 #include "test/providers/qnn/integration/qnn_test_utils.h"
 
 #ifdef _WIN32
