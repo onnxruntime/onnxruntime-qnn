@@ -13,6 +13,8 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from qairt_sdk_identity import require_build_sdk
+
 
 def run_test(build: Path, name: str, directory: Path, target: dict[str, int], report: Path) -> None:
     env = os.environ.copy()
@@ -44,9 +46,7 @@ def prepare(host_build: Path, destination: Path, targets_file: Path, qairt_sdk: 
     targets = json.loads(targets_file.read_text())
     if not (host_build / "onnxruntime_provider_test").is_file():
         raise RuntimeError(f"Build the Linux x86_64 provider tests first: {host_build}")
-    sdk_stamp = host_build.parent / f"qairt-sdk-path-{host_build.name}.txt"
-    if not sdk_stamp.is_file() or Path(sdk_stamp.read_text().strip()).resolve() != qairt_sdk.resolve():
-        raise RuntimeError("The context producer and destination must use the same QAIRT SDK")
+    identity = require_build_sdk(host_build, qairt_sdk)
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="custom-op-contexts-", dir=destination) as temporary:
         stage = Path(temporary)
@@ -73,6 +73,7 @@ def prepare(host_build: Path, destination: Path, targets_file: Path, qairt_sdk: 
         shutil.copy2(Path(__file__).parent / "custom_op" / name, destination / name)
     shutil.copy2(targets_file, destination / "targets.json")
     (destination / "sdk-version.txt").write_text(qairt_sdk.name + "\n")
+    (destination / "sdk-identity.json").write_text(json.dumps(identity, indent=2) + "\n")
 
 
 def main() -> None:

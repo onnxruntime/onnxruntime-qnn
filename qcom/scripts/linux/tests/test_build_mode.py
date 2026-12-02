@@ -14,9 +14,11 @@ import pytest
 
 QCOM_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(QCOM_ROOT))
+sys.path.insert(0, str(QCOM_ROOT / "scripts/all"))
 
 from build_and_test import TaskLibrary  # noqa: E402
 from ep_build.plan import TASK_DEPENDENCIES, Plan  # noqa: E402
+from qairt_sdk_identity import require_build_sdk, sdk_identity  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent.parent / "build.sh"
 MODE_FLAGS = {
@@ -44,6 +46,10 @@ def build_repo(tmp_path: Path) -> Path:
     all_scripts.mkdir()
     (all_scripts / "python_test_files.txt").touch()
     (all_scripts / "fetch_cmake_deps.py").touch()
+    shutil.copy2(QCOM_ROOT / "scripts/all/qairt_sdk_identity.py", all_scripts / "qairt_sdk_identity.py")
+    sdk = tmp_path / "fake-qairt"
+    sdk.mkdir()
+    (sdk / "sdk.yaml").write_text("version: 2.52.0\nbuild_id: 261104115025\n")
     (all_scripts / "prepare_custom_op.py").write_text(
         "import sys\nfrom pathlib import Path\nPath('custom-op-prepare.txt').write_text(' '.join(sys.argv[1:]))\n"
     )
@@ -380,6 +386,23 @@ def test_linux_arm_archive_stages_without_host_generation(build_repo, optout):
     assert result.returncode == 0, result.stderr
     assert not (build_repo / "custom-op-prepare.txt").exists()
     assert (build_repo / "custom-op-arm-prepare.txt").exists() != optout
+
+
+@pytest.mark.parametrize("mode", ["normal", "internal"])
+@pytest.mark.parametrize("arch", ["x86_64_ubuntu_22_04", "aarch64_manylinux_2_34"])
+def test_build_records_sdk_identity_independent_of_container_stamp(build_repo, mode, arch):
+    result = run_build(build_repo, mode, target_arch=arch)
+    assert result.returncode == 0, result.stderr
+    build = build_repo / f"build/linux-{arch}/RelWithDebInfo"
+    (build.parent / "qairt-sdk-path-RelWithDebInfo.txt").write_text("/ort_caches/qairt")
+    sdk = build_repo / "fake-qairt"
+    assert require_build_sdk(build, sdk) == sdk_identity(sdk)
+
+
+def test_failed_build_does_not_publish_sdk_identity(build_repo):
+    result = run_build(build_repo, "normal", fail=True)
+    assert result.returncode != 0
+    assert not (build_repo / "build/linux-x86_64/qairt-sdk-identity-RelWithDebInfo.json").exists()
 
 
 @pytest.mark.parametrize(

@@ -11,6 +11,8 @@ import struct
 import tempfile
 from pathlib import Path
 
+from qairt_sdk_identity import require_build_sdk
+
 
 def require_file(path: Path) -> None:
     if not path.is_file() or path.stat().st_size == 0:
@@ -32,13 +34,11 @@ def require_elf(path: Path, machine: int) -> None:
 
 def prepare(producer: Path, destination: Path, sdk: Path, runtime_abi: str = "aarch64-oe-linux-gcc11.2") -> None:
     producer, destination, sdk = (path.resolve() for path in (producer, destination, sdk))
-    if (producer / "sdk-version.txt").read_text().strip() != sdk.name:
+    identity = require_build_sdk(destination.parent, sdk)
+    if json.loads((producer / "sdk-identity.json").read_text()) != identity:
         raise ValueError("The Custom Op producer and Linux ARM64 runtime must use the same QAIRT SDK")
     if runtime_abi not in ("aarch64-oe-linux-gcc11.2", "aarch64-ubuntu-gcc9.4"):
         raise ValueError(f"Unsupported Linux ARM64 runtime ABI: {runtime_abi}")
-    stamp = destination.parent.parent / f"qairt-sdk-path-{destination.parent.name}.txt"
-    if not stamp.is_file() or Path(stamp.read_text().strip()).resolve() != sdk:
-        raise ValueError("The Linux ARM64 build and Custom Op runtime must use the same QAIRT SDK")
     targets = json.loads((producer / "targets.json").read_text())
     if not targets:
         raise ValueError("No Custom Op producer targets")
@@ -80,7 +80,7 @@ def prepare(producer: Path, destination: Path, sdk: Path, runtime_abi: str = "aa
             require_elf(backend_skel, 164)
             for source in (stub, backend_skel):
                 shutil.copy2(source, runtime / source.name)
-        for name in ("targets.json", "sdk-version.txt", "run_custom_op_tests.sh", "README.md"):
+        for name in ("targets.json", "sdk-version.txt", "sdk-identity.json", "run_custom_op_tests.sh", "README.md"):
             require_file(producer / name)
             shutil.copy2(producer / name, stage / name)
         if destination.exists():

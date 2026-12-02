@@ -22,6 +22,10 @@ pure EPContext consumption registers only the DSP half.
 
 Contexts are produced with the archive build's native Linux provider tests and
 QNN SDK. Packages and context binaries must stay together across SDK upgrades.
+Successful builds record a SHA-256 fingerprint of the QAIRT `sdk.yaml` build
+manifest. Context generation and Linux ARM64 staging compare that identity,
+not the SDK's absolute path or directory name. This supports Docker-to-host
+archive preparation. Rebuild older outputs that lack the identity stamp.
 Windows ARM64 AOT consumption and skel signing remain follow-up work.
 
 Native Linux ARM64 is an AOT-only consumer. Its archive contains the Linux
@@ -42,3 +46,20 @@ fixture; such archives cannot run the Custom Op QA lane.
 QA repacking preserves the complete `custom_op/` tree beside the provider test
 executable and copies its matching sibling loader libraries. Keep the tree and
 libraries together when relocating or deploying the final package.
+
+The default Linux QDC cohort runs ordinary tests without requiring CustomOp
+execution. Select an available native Linux ARM64 device with HTP V73, V75,
+V79 or V81 to enable the required AOT lane:
+
+```sh
+QDC_QLI_CUSTOM_OP_DEVICE_ID="supported-device-id" \
+QDC_QLI_CUSTOM_OP_HTP_ARCH=73 \
+python qcom/build_and_test.py test_ort_qdc_linux_aarch64_oe_gcc11_2
+```
+
+The wrapper forwards both selections to QDC. The device's queried architecture
+must match the selected cohort, and all required fixtures/tests must pass;
+missing artifacts or skipped tests remain failures. For a local Appium run,
+set `custom_op_htp_arch` in the test configuration together with the matching
+device connection. Availability of a supported Linux device and its actual
+AOT results remain separate from host staging and command-planning checks.

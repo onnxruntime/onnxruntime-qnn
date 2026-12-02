@@ -942,6 +942,12 @@ class RunnerCli:
             required=False,
         )
         parser.add_argument(
+            "--qdc-qli-custom-op-htp-arch",
+            type=int,
+            choices=(73, 75, 79, 81),
+            help="Require CustomOp AOT on the supported Linux device selected by --qdc-qli-id.",
+        )
+        parser.add_argument(
             "--qdc-windows-id",
             action="store",
             help="Run a QDC test using the specified Windows device device ID.",
@@ -1000,6 +1006,9 @@ class RunnerCli:
         self.qdc_api_url: str = args.qdc_api_url
         self.qdc_android_id: str = args.qdc_android_id
         self.qdc_qli_id: str = args.qdc_qli_id
+        self.qli_custom_op_htp_arch: int | None = args.qdc_qli_custom_op_htp_arch
+        if self.qli_custom_op_htp_arch is not None and not self.qdc_qli_id:
+            raise ValueError("Linux CustomOp requires an explicit supported device via --qdc-qli-id")
         self.qdc_windows_id: str = args.qdc_windows_id
 
         self.append_android_package: str = args.append_android_package
@@ -1071,6 +1080,7 @@ class RunnerCli:
                     Platform.QUALCOMM_LINUX,
                     testdata_archive=testdata_archive,
                     target_platform_for_testdata="linux-aarch64_oe_gcc11_2",
+                    custom_op_htp_arch=self.qli_custom_op_htp_arch,
                 )
             if windows_archive.exists() and (not self.enable_platforms or Platform.WINDOWS in self.enable_platforms):
                 if testdata_archive is None:
@@ -1135,7 +1145,7 @@ class RunnerCli:
         return True
 
     @classmethod
-    def __add_appium(cls, archive_path: Path, platform: Platform) -> None:
+    def __add_appium(cls, archive_path: Path, platform: Platform, custom_op_htp_arch: int | None = None) -> None:
         logging.info(f"Adding appium to {archive_path}.")
         cls.__add_directory(archive_path, REPO_ROOT / "qcom" / "scripts" / "linux" / "appium" / "tests", Path("tests"))
         cls.__add_file(
@@ -1153,11 +1163,15 @@ class RunnerCli:
             config_jsonc = "linux-aarch64_oe_gcc11_2.jsonc"
         else:
             raise ValueError(f"Unknown platform {platform}.")
-        cls.__add_file(
-            archive_path,
-            REPO_ROOT / "qcom" / "scripts" / "linux" / "appium" / "configs" / config_jsonc,
-            Path("test_config.jsonc"),
-        )
+        config_file = REPO_ROOT / "qcom" / "scripts" / "linux" / "appium" / "configs" / config_jsonc
+        if custom_op_htp_arch is None:
+            cls.__add_file(archive_path, config_file, Path("test_config.jsonc"))
+        else:
+            if platform != Platform.QUALCOMM_LINUX or custom_op_htp_arch not in (73, 75, 79, 81):
+                raise ValueError("CustomOp cohort must select a supported Linux HTP architecture")
+            config = config_file.read_text().replace("{", f'{{\n    "custom_op_htp_arch": {custom_op_htp_arch},', 1)
+            with zipfile.ZipFile(archive_path, mode="a") as archive:
+                archive.writestr("test_config.jsonc", config)
 
     @classmethod
     def __add_directory(cls, archive_path: Path, addendum_root: Path, prefix: Path) -> None:
@@ -1211,6 +1225,7 @@ class RunnerCli:
         append_appium: Platform | None,
         testdata_archive: Path | None = None,
         target_platform_for_testdata: str | None = None,
+        custom_op_htp_arch: int | None = None,
     ) -> Path:
         """Add the contents of a package and/or directory into the QDC payload archive."""
         new_archive_path = new_archive_dir / orig_archive_path.name
@@ -1229,7 +1244,7 @@ class RunnerCli:
             cls.__add_directory(new_archive_path, pm.get_content_dir(), Path(subdir))
 
         if append_appium is not None:
-            cls.__add_appium(new_archive_path, append_appium)
+            cls.__add_appium(new_archive_path, append_appium, custom_op_htp_arch)
 
         return new_archive_path
 

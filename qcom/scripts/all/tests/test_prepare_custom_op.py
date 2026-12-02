@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from prepare_custom_op import prepare
+from qairt_sdk_identity import sdk_identity
 
 TARGETS = Path(__file__).parents[1] / "custom_op_targets.json"
 
@@ -20,7 +21,9 @@ def producer(tmp_path: Path) -> tuple[Path, Path]:
     build.mkdir(parents=True)
     sdk = tmp_path / "sdk"
     sdk.mkdir()
+    (sdk / "sdk.yaml").write_text("version: 2.52.0\nbuild_id: 261104115025\n")
     (build.parent / "qairt-sdk-path-Release.txt").write_text(str(sdk))
+    (build.parent / "qairt-sdk-identity-Release.json").write_text(json.dumps(sdk_identity(sdk)))
     runner = build / "onnxruntime_provider_test"
     runner.write_text(
         f"#!{sys.executable}\n"
@@ -80,10 +83,19 @@ def test_skipped_producer_fails_and_preserves_previous_contexts(producer, tmp_pa
 
 
 def test_sdk_mismatch_rejected_before_generation(producer, tmp_path):
-    build, _ = producer
-    with pytest.raises(RuntimeError, match="same QAIRT SDK"):
-        prepare(build, tmp_path / "package", TARGETS, tmp_path / "different-sdk")
+    build, sdk = producer
+    (sdk / "sdk.yaml").write_text("version: 2.52.0\nbuild_id: different-build\n")
+    with pytest.raises(ValueError, match="same QAIRT SDK"):
+        prepare(build, tmp_path / "package", TARGETS, sdk)
     assert not (build / "calls.jsonl").exists()
+
+
+@pytest.mark.parametrize("sdk_path", ["/ort_caches/qairt", "/ort_caches/tools/qairt-release"])
+def test_producer_accepts_same_sdk_across_mount_paths(producer, tmp_path, sdk_path):
+    build, sdk = producer
+    (build.parent / "qairt-sdk-path-Release.txt").write_text(sdk_path)
+    prepare(build, tmp_path / "package", TARGETS, sdk)
+    assert json.loads((tmp_path / "package/sdk-identity.json").read_text()) == sdk_identity(sdk)
 
 
 @pytest.mark.parametrize("report", ["<testcase><skipped/></testcase>", '<testsuites tests="0"/>'])
@@ -107,7 +119,10 @@ def test_packaged_runner_rejects_skips_and_empty_suites(tmp_path, report):
 
 @pytest.mark.parametrize("native_linux", [False, True])
 @pytest.mark.parametrize("arch,soc", [(75, 57), (79, 69), (81, 87)])
-def test_packaged_device_runner_selects_queried_device_target(tmp_path, monkeypatch, arch, soc, native_linux):
+@pytest.mark.parametrize("required_arch", [None, 75, 68])
+def test_packaged_device_runner_selects_queried_device_target(
+    tmp_path, monkeypatch, arch, soc, native_linux, required_arch
+):
     package = tmp_path / "custom_op"
     context = package / f"contexts/{arch}"
     context.mkdir(parents=True)
@@ -139,7 +154,15 @@ def test_packaged_device_runner_selects_queried_device_target(tmp_path, monkeypa
     )
     runner.chmod(0o644 if native_linux else 0o755)
     monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
+    if required_arch is not None:
+        monkeypatch.setenv("ORT_QNN_UDO_REQUIRED_HTP_ARCH", str(required_arch))
+    else:
+        monkeypatch.delenv("ORT_QNN_UDO_REQUIRED_HTP_ARCH", raising=False)
     result = subprocess.run(["sh", str(script)], capture_output=True, text=True, check=False)
+    if required_arch is not None and required_arch != arch:
+        assert result.returncode != 0
+        assert "differs from selected CustomOp cohort" in result.stderr
+        return
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
     assert "QueryTarget" in calls[0]["name"]

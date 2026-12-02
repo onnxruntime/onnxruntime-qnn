@@ -57,6 +57,10 @@ case "$(uname -s):$(uname -m)" in
     run_test 'QnnHTPBackendTests.UDO_AOT_QueryTarget' "$build/custom_op_target.results.xml"
     device_target=$(cat "$build/custom_op_device_target.txt")
     arches=${device_target%%:*}
+    if [ -n "${ORT_QNN_UDO_REQUIRED_HTP_ARCH:-}" ] && [ "$arches" != "$ORT_QNN_UDO_REQUIRED_HTP_ARCH" ]; then
+      echo "Device V$arches differs from selected CustomOp cohort V$ORT_QNN_UDO_REQUIRED_HTP_ARCH" >&2
+      exit 1
+    fi
     [ -f "$package/contexts/$arches/target.txt" ] || { echo "No packaged context for device V$arches" >&2; exit 1; }
     export ADSP_LIBRARY_PATH="$ORT_QNN_UDO_OP_PACKAGE_DIR/hexagon-v$arches;$ADSP_LIBRARY_PATH"
     ;;

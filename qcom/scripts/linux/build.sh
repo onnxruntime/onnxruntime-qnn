@@ -163,6 +163,7 @@ fi
 build_dir="${build_root}/${build_dir_name}"
 
 qairt_sdk_file_path="${build_dir}/qairt-sdk-path-${config}.txt"
+qairt_sdk_identity_file_path="${build_dir}/qairt-sdk-identity-${config}.json"
 # build.py reruns CMake only when --update is provided. Track the resolved mode
 # so switching coverage/internal-symbol settings cannot reuse a stale CMake cache.
 qnn_build_mode_file_path="${build_dir}/qnn-build-mode-${config}.txt"
@@ -423,7 +424,7 @@ else
     # Reconfiguration may change the cache even if the subsequent build fails.
     # Keep the old mode invalid until the entire build succeeds.
     if [ -n "${build_is_dirty}" ]; then
-      rm -f "${qnn_build_mode_file_path}"
+      rm -f "${qnn_build_mode_file_path}" "${qairt_sdk_identity_file_path}"
     fi
 
     "${python_for_build}" ${REPO_ROOT}/tools/ci_build/build.py \
@@ -435,6 +436,8 @@ else
 
     # Record the resolved configuration only after CMake/build succeeds. A
     # failed reconfigure must be retried rather than treated as cache-valid.
+    python "${REPO_ROOT}/qcom/scripts/all/qairt_sdk_identity.py" \
+      --sdk "${qairt_sdk_root}" --output "${qairt_sdk_identity_file_path}"
     if [ -n "${build_is_dirty}" ]; then
       save_qairt_sdk_path "${qairt_sdk_root}"
       save_qnn_build_mode "${qnn_build_mode}"
