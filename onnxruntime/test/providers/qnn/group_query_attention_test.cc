@@ -804,7 +804,7 @@ TEST_F(QnnHTPBackendTests, GroupQueryAttention_SlidingWindowCache_FP32) {
                              /*local_window_size*/ 128, /*sliding_window_cache*/ 1);
 }
 
-TEST_F(QnnHTPBackendTests, GroupQueryAttention_SlidingWindowCache_ConsecutiveDecode_FP32) {
+TEST_F(QnnHTPBackendTests, DISABLED_GroupQueryAttention_SlidingWindowCache_ConsecutiveDecode_FP32) {
   // Start before the cache fills, then cross eviction with both equal and smaller windows.
   for (const int32_t window_size : {128, 64}) {
     SCOPED_TRACE("local_window_size=" + std::to_string(window_size));

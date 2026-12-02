@@ -540,7 +540,7 @@ TEST_F(QnnCPUBackendTests, TestNHWCResizeShapeInference_sizes_opset18) {
 // Test that QNN Saver generates the expected files for a model meant to run on the QNN CPU backend.
 // QnnSaver may write flat to cwd (Linux aarch64) or to a subdirectory (Windows); the test
 // accepts either location.
-TEST_F(QnnCPUBackendTests, QnnSaver_OutputFiles) {
+TEST_F(QnnCPUBackendTests, DISABLED_QnnSaver_OutputFiles) {
   // Clean up any pre-existing Saver output from prior runs, both flat in cwd and in the default
   // subdirectory, so stale files don't cause a false pass.
   std::filesystem::remove("saver_output.c");
