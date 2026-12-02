@@ -86,9 +86,11 @@ void RunAbsSnapshot(const AbsSpec& spec) {
   auto output = MakeMockQDQIODef("output", dtype, spec.shape, output_scale, output_zp);
   const std::string qdq_domain = std::is_same_v<QuantType, uint16_t> ? kMSDomain : kOnnxDomain;
   constexpr int qdq_since_version = std::is_same_v<QuantType, uint16_t> ? 1 : 13;
+  constexpr auto qdq_schema = std::is_same_v<QuantType, uint16_t> ? MockQDQSchema::MicrosoftV1
+                                                                  : MockQDQSchema::OnnxV13;
   auto node_unit = MakeMockQDQNodeUnit("Abs", {input}, {output}, "Abs_node", kOnnxDomain,
                                        /*since_version=*/13, /*index=*/0, {},
-                                       qdq_domain, qdq_since_version);
+                                       qdq_schema);
   ASSERT_EQ(node_unit.Get().GetDQNodes().size(), 1u);
   ASSERT_EQ(node_unit.Get().GetQNodes().size(), 1u);
   const Ort::ConstNode dq_node(node_unit.Get().GetDQNodes()[0]);
