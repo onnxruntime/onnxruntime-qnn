@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstring>
+#include <limits>
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
@@ -218,6 +220,77 @@ size_t StaticNumElements(const std::vector<uint32_t>& shape) {
   return n;
 }
 
+// Encodes a float LayerNorm bias as a symmetric int32 tensor using the bias's own range.
+// LayerNorm adds the bias after normalization, so the activation's quantization step carries
+// no meaning for beta. Deriving the scale from x_scale * gamma_scale (the Conv/Gemm
+// accumulator convention) couples bias precision to the activation range: with an 8-bit
+// activation spanning 1e6, rounding at that scale costs up to 6.1% of the output range
+// (~16 int8 LSB), and a small gamma can saturate int32. absmax(beta) / INT32_MAX spends the
+// full int32 range on the bias alone (relative error ~1e-9). The encoding mirrors gamma's
+// per-tensor/per-channel layout, the two int32 bias forms the HTP LayerNorm OpDef lists.
+Ort::Status AddSymmetricInt32Bias(QnnModelWrapper& qnn_model_wrapper,
+                                  const OrtNodeUnit& node_unit,
+                                  const OrtNodeUnitIODef& bias_def,
+                                  const QnnQuantParamsWrapper& gamma_quant_param,
+                                  std::vector<std::string>& input_names) {
+  TensorInfo bias_info{};
+  RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(bias_def, bias_info));
+  RETURN_IF_NOT(bias_info.is_initializer && bias_info.initializer_tensor != nullptr,
+                "LayerNorm: a float bias must be a constant initializer.");
+  RETURN_IF_NOT(bias_info.shape.size() == 1 && bias_info.shape[0] > 0,
+                "LayerNorm: only a non-empty rank-1 float bias can be encoded.");
+
+  const size_t num_elems = bias_info.shape[0];
+  std::vector<uint8_t> raw_bias;
+  RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(bias_info.initializer_tensor, raw_bias));
+  RETURN_IF_NOT(raw_bias.size() == num_elems * sizeof(float),
+                "LayerNorm: unexpected float bias byte size.");
+  const float* bias = reinterpret_cast<const float*>(raw_bias.data());
+
+  std::vector<float> gamma_scales;
+  RETURN_IF_ERROR(gamma_quant_param.GetScales(gamma_scales));
+  const bool per_channel = gamma_quant_param.IsPerChannel() &&
+                           num_elems > 1 && gamma_scales.size() == num_elems;
+
+  // Use double bounds: (float)INT32_MAX rounds up to 2^31, which would let the largest
+  // element overflow the int32 cast.
+  constexpr double kInt32Max = 2147483647.0;
+  std::vector<float> scales(per_channel ? num_elems : 1, 1.0f);
+  std::vector<int32_t> offsets(scales.size(), 0);
+  std::vector<int32_t> codes(num_elems, 0);
+
+  for (size_t c = 0; c < scales.size(); ++c) {
+    const size_t first = per_channel ? c : 0;
+    const size_t last = per_channel ? c + 1 : num_elems;
+    float absmax = 0.0f;
+    for (size_t i = first; i < last; ++i) {
+      absmax = std::max(absmax, std::fabs(bias[i]));
+    }
+    // An all-zero (or sub-denormal) bias needs only a positive placeholder scale.
+    const double scale = static_cast<double>(absmax) / kInt32Max;
+    const float float_scale = static_cast<float>(scale);
+    scales[c] = float_scale > 0.0f ? float_scale : 1.0f;
+  }
+
+  for (size_t i = 0; i < num_elems; ++i) {
+    const double scale = static_cast<double>(scales[per_channel ? i : 0]);
+    const double q = std::round(static_cast<double>(bias[i]) / scale);
+    codes[i] = static_cast<int32_t>(std::clamp(q, -kInt32Max, kInt32Max));
+  }
+
+  std::vector<uint8_t> bias_bytes(num_elems * sizeof(int32_t));
+  std::memcpy(bias_bytes.data(), codes.data(), bias_bytes.size());
+
+  QnnQuantParamsWrapper quant_params = per_channel
+                                           ? QnnQuantParamsWrapper::PerChannel(scales, offsets, /*axis=*/0)
+                                           : QnnQuantParamsWrapper::PerTensor(scales[0], offsets[0]);
+  const std::string bias_name = utils::UniqueNameGenerator().New(node_unit, "_bias_int32");
+  return qnn_model_wrapper.AddStaticBiasTensor(bias_name, bias_info.shape,
+                                               QNN_DATATYPE_SFIXED_POINT_32,
+                                               std::move(quant_params), std::move(bias_bytes),
+                                               input_names);
+}
+
 }  // namespace
 
 Ort::Status LayerNormalizationOpBuilder::GetLoweringPlan(QnnModelWrapper& qnn_model_wrapper,
@@ -321,16 +394,26 @@ Ort::Status LayerNormalizationOpBuilder::ProcessInputs(QnnModelWrapper& qnn_mode
   // Input[2] (bias, optional)
   const bool has_bias_input = input_count > BIAS_IDX && inputs[BIAS_IDX].Exists();
   if (has_bias_input) {
-    // A float bias next to a quantized X and scale is quantized to int32 as x_scale * scale_scale, like Conv/Gemm.
-    bool was_handled = false;
-    if (!inputs[BIAS_IDX].quant_param.has_value()) {
-      RETURN_IF_ERROR(utils::ProcessBiasForQuantizedOp(
-          qnn_model_wrapper, logger, node_unit, inputs[BIAS_IDX],
-          qnn_model_wrapper.GetQnnTensorWrapper(input_names[X_IDX]).GetQnnQuantParams(),
-          qnn_model_wrapper.GetQnnTensorWrapper(input_names[SCALE_IDX]).GetQnnQuantParams(),
-          input_names, was_handled));
+    // HTP LayerNorm has no int-activation/float-bias form, so a float bias next to a
+    // quantized X and scale is encoded as symmetric int32 from the bias's own range.
+    // Restricted to the single-op lowering: the decomposed path externalizes the bias and
+    // expects it in the model's original encoding.
+    bool encode_float_bias = false;
+    if (!inputs[BIAS_IDX].quant_param.has_value() &&
+        qnn_model_wrapper.IsConstantInput(inputs[BIAS_IDX].name) &&
+        qnn_model_wrapper.GetQnnTensorWrapper(input_names[X_IDX]).GetQnnQuantParams().IsQuantized() &&
+        qnn_model_wrapper.GetQnnTensorWrapper(input_names[SCALE_IDX]).GetQnnQuantParams().IsQuantized()) {
+      LoweringPlan plan;
+      RETURN_IF_ERROR(GetLoweringPlan(qnn_model_wrapper, node_unit, plan));
+      encode_float_bias = plan.lowering == Lowering::kSingle;
     }
-    if (!was_handled) {
+
+    if (encode_float_bias) {
+      RETURN_IF_ERROR(AddSymmetricInt32Bias(
+          qnn_model_wrapper, node_unit, inputs[BIAS_IDX],
+          qnn_model_wrapper.GetQnnTensorWrapper(input_names[SCALE_IDX]).GetQnnQuantParams(),
+          input_names));
+    } else {
       RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, inputs[BIAS_IDX], logger, input_names));
     }
   }

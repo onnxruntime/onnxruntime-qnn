@@ -2117,19 +2117,16 @@ Ort::Status QuantizeFloatBiasTensor(gsl::span<const float> float_bias_data,
   RETURN_IF(float_bias_data.empty(), "Float bias data must not be empty");
   RETURN_IF(weights_scales.empty(), "Weight scales must not be empty");
   const size_t num_channels = float_bias_data.size();
+  bias_scales.resize(num_channels);
+  bias_offsets.assign(num_channels, 0);
   // Compute bias_scale = activation_scale * weight_scale and quantize to int32.
   // If weights_scales has a single element (per-tensor weight), all channels share the same scale.
-  const bool per_tensor = weights_scales.size() == 1;
-  bias_scales.resize(per_tensor ? 1 : num_channels);
-  bias_offsets.assign(bias_scales.size(), 0);
-  for (size_t i = 0; i < bias_scales.size(); ++i) {
-    bias_scales[i] = activation_scale * ((i < weights_scales.size()) ? weights_scales[i] : weights_scales[0]);
-    RETURN_IF_NOT(bias_scales[i] > 0.0f, "Bias scale value is non-positive");
-  }
   std::vector<int32_t> quantized_bias(num_channels, 0);
   for (size_t c = 0; c < num_channels; ++c) {
-    const double bias_scale = bias_scales[per_tensor ? 0 : c];
-    const double rounded = std::round(static_cast<double>(float_bias_data[c]) / bias_scale);
+    const float weight_scale = (c < weights_scales.size()) ? weights_scales[c] : weights_scales[0];
+    bias_scales[c] = activation_scale * weight_scale;
+    RETURN_IF_NOT(bias_scales[c] > 0.0f, "Bias scale value is non-positive");
+    const double rounded = std::round(static_cast<double>(float_bias_data[c]) / static_cast<double>(bias_scales[c]));
     quantized_bias[c] = static_cast<int32_t>(std::clamp(rounded,
                                                         static_cast<double>(std::numeric_limits<int32_t>::min()),
                                                         static_cast<double>(std::numeric_limits<int32_t>::max())));
