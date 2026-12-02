@@ -142,7 +142,10 @@ class ModelTestCase:
                         raise ValueError(f"Output {name} not found in actual.")
                     atol = self.__atol[name]
                     rtol = self.__rtol[name]
-                    cosine_similarity = self.__cosine_similarity.get(name, None)
+                    try:
+                        cosine_similarity = self.__cosine_similarity[name]
+                    except KeyError:
+                        cosine_similarity = None
                     logging.info(f"Comparing actual outputs for {name} to reference.")
                     if cosine_similarity is not None:
                         am.assert_cosine_similar(actual[name], expected[ds_idx][name], cosine_similarity)
@@ -176,19 +179,21 @@ class ModelTestSuite:
         self.__enable_context = enable_context
         self.__enable_cpu_fallback = enable_cpu_fallback
         self.__default_rtol = defaultdict(
-            lambda: rtol if rtol else cast(float, config.get("rtol_default", DEFAULT_RTOL))
+            lambda: rtol if rtol is not None else cast(float, config.get("rtol_default", DEFAULT_RTOL))
         )
         self.__default_atol = defaultdict(
-            lambda: atol if atol else cast(float, config.get("atol_default", DEFAULT_ATOL))
+            lambda: atol if atol is not None else cast(float, config.get("atol_default", DEFAULT_ATOL))
+        )
+        default_cosine_similarity = (
+            cosine_similarity
+            if cosine_similarity is not None
+            else cast(
+                float | None,
+                config.get("cosine_similarity_default", config.get("cosine_similarity", DEFAULT_COSINE_SIMILARITY)),
+            )
         )
         self.__default_cosine_similarity = (
-            defaultdict(
-                lambda: cosine_similarity
-                if cosine_similarity
-                else cast(float, config.get("cosine_similarity", DEFAULT_COSINE_SIMILARITY))
-            )
-            if DEFAULT_COSINE_SIMILARITY
-            else {}
+            defaultdict(lambda: cast(float, default_cosine_similarity)) if default_cosine_similarity is not None else {}
         )
         self.__rtol_overrides = cast(dict[str, Mapping[str, float]], config.get("rtol_overrides", {}))
         self.__atol_overrides = cast(dict[str, Mapping[str, float]], config.get("atol_overrides", {}))
@@ -308,7 +313,7 @@ def initialize_logging(log_name: str) -> None:
     logging.basicConfig(level=logging.DEBUG, format=log_format, force=True)
 
 
-if __name__ == "__main__":
+def main() -> None:
     parser = argparse.ArgumentParser()
 
     parser.add_argument("--backend", default="htp", choices=get_args(BackendT), help="QNN backend to use.")
@@ -331,9 +336,9 @@ if __name__ == "__main__":
     initialize_logging("model_test.py")
 
     if args.model:
-        rtol = args.rtol if args.rtol else DEFAULT_RTOL
-        atol = args.atol if args.atol else DEFAULT_ATOL
-        cosine_similarity = args.cosine_similarity if args.cosine_similarity else DEFAULT_COSINE_SIMILARITY
+        rtol = args.rtol if args.rtol is not None else DEFAULT_RTOL
+        atol = args.atol if args.atol is not None else DEFAULT_ATOL
+        cosine_similarity = args.cosine_similarity if args.cosine_similarity is not None else DEFAULT_COSINE_SIMILARITY
 
         ModelTestCase(
             ModelTestDef(
@@ -358,3 +363,7 @@ if __name__ == "__main__":
         ).run()
     else:
         raise RuntimeError("Unknown test mode")
+
+
+if __name__ == "__main__":
+    main()
