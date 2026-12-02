@@ -9,6 +9,7 @@
 #include "gtest/gtest.h"
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "test/providers/qnn/infra/and_graph_assertions.h"
 #include "test/providers/qnn/infra/and_test_utils.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
@@ -19,8 +20,10 @@ namespace test {
 class QnnSnapshot_And_OpBuilderTest : public ::testing::TestWithParam<AndSpec> {};
 
 TEST_P(QnnSnapshot_And_OpBuilderTest, Case) {
-  // Direct OpBuilder goldens belong to the Linux x86 HTP simulator profile.
-  // Hardware numerics and legacy helper skips are owned by Accuracy.
+  // Canonical direct OpBuilder goldens use the Linux x86 HTP simulator.
+  // Preserve the existing runtime skips; an additional target graph/golden
+  // tuple needs separate qualification. Accuracy owns hardware numerics and
+  // legacy helper skips, independently of these graph-only profile gates.
   QNN_SKIP_TEST_ON_WINDOWS("Direct OpBuilder snapshots require the Linux x86 HTP simulator");
   QNN_SKIP_TEST_ON_AARCH64("Direct OpBuilder snapshots require the Linux x86 HTP simulator");
   const AndSpec& spec = GetParam();

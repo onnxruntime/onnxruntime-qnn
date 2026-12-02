@@ -1,6 +1,9 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+// Legacy And is compiled on Linux and ARM64/ARM64EC. This focused suite also
+// permits other hosts when Accuracy is enabled: bool setup is portable, while
+// helper runtime skips and runner selection remain separate from compilation.
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
 #include <string>

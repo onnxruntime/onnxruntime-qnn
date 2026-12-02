@@ -9,6 +9,7 @@
 #include "gtest/gtest.h"
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "test/providers/qnn/infra/and_graph_assertions.h"
 #include "test/providers/qnn/infra/and_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
 
