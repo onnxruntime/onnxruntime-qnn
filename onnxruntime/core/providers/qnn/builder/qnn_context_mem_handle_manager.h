@@ -71,10 +71,16 @@ class QnnContextMemHandleManager {
 
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnContextMemHandleManager);
 
+  // Makes the backing memory refer to a new registration, so releasing the memory deregisters it.
+  using AttachRegistrationFn = std::function<Ort::Status(const std::shared_ptr<QnnMemHandleRegistration>&)>;
+
   // Gets an existing QNN mem handle or registers a new one.
   // `qnn_mem_handle` is set to the QNN mem handle and `did_register` is true if `qnn_mem_handle` was newly registered.
+  // A new registration is passed to `attach_registration` before it is recorded; if that fails, the registration is
+  // deregistered and not recorded, so a cached handle never outlives memory that does not refer to it.
   Ort::Status GetOrRegister(void* shared_memory_address,
                             const Qnn_Tensor_t& qnn_tensor,
+                            const AttachRegistrationFn& attach_registration,
                             Qnn_MemHandle_t& qnn_mem_handle,
                             bool& did_register,
                             const Ort::Logger& logger);
@@ -83,12 +89,10 @@ class QnnContextMemHandleManager {
   // deregistered when the memory was released are retired on the next registration in this context.
   std::shared_ptr<QnnMemHandleRegistration> GetRegistration(const void* shared_memory_address);
 
+  // Deregisters and drops the registration for `shared_memory_address`.
   Ort::Status Unregister(void* shared_memory_address);
 
-  // Drops the record for `shared_memory_address`, if any, deregistering its handle. Allocates nothing, so it is safe
-  // on rollback paths, including during exception unwinding.
-  void Discard(const void* shared_memory_address) noexcept;
-
+  // Deregisters and drops all registrations.
   void Clear();
 
  private:
@@ -97,33 +101,12 @@ class QnnContextMemHandleManager {
   QnnBackendType qnn_backend_type_;
   QnnAllocatorType qnn_allocator_type_;
 
-  // Deregisters its registration when the record is dropped (Unregister, Clear, or context destruction).
-  struct MemHandleRecord {
-    explicit MemHandleRecord(std::shared_ptr<QnnMemHandleRegistration> registration_in)
-        : registration{std::move(registration_in)} {}
-    MemHandleRecord(MemHandleRecord&&) noexcept = default;
-    MemHandleRecord& operator=(MemHandleRecord&& other) noexcept {
-      if (this != &other) {
-        if (registration != nullptr) {
-          registration->Deregister();
-        }
-        registration = std::move(other.registration);
-      }
-      return *this;
-    }
-    MemHandleRecord(const MemHandleRecord&) = delete;
-    MemHandleRecord& operator=(const MemHandleRecord&) = delete;
-    ~MemHandleRecord() {
-      if (registration != nullptr) {
-        registration->Deregister();
-      }
-    }
-
-    std::shared_ptr<QnnMemHandleRegistration> registration;
-  };
-
-  // shared memory address -> associated mem handle record
-  InlinedHashMap<const void*, MemHandleRecord> mem_handles_;
+  // shared memory address -> associated registration
+  //
+  // Deregister an entry before dropping it unless it is already deregistered. Dropping the last owning reference is not
+  // enough: releasing the memory may hold a locked weak reference at that moment, which would delay deregistration
+  // past contextFree.
+  InlinedHashMap<const void*, std::shared_ptr<QnnMemHandleRegistration>> mem_handles_;
   std::mutex mem_handles_mutex_;  // synchronize access to mem_handles_
 };
 

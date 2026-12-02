@@ -3083,7 +3083,7 @@ Ort::Status QnnBackendManager::AddQnnContextHandle(Qnn_ContextHandle_t raw_conte
 namespace {
 // Makes the backing memory of `memory_address` deregister its registration when the memory goes away: an import
 // records the registration, and a shared-memory allocation holds a clean up hook that deregisters it.
-Ort::Status AttachContextMemHandleCleanUp(QnnContextMemHandleManager& context_mem_handle_manager,
+Ort::Status AttachContextMemHandleCleanUp(const std::shared_ptr<QnnMemHandleRegistration>& registration,
                                           void* memory_address,
                                           QnnAllocatorType qnn_allocator_type) {
   // The backing memory refers to the registration, not to the backend manager or context record: those expire
@@ -3091,9 +3091,7 @@ Ort::Status AttachContextMemHandleCleanUp(QnnContextMemHandleManager& context_me
   // them could let the memory be unmapped while QNN still has it registered. The context owns the registration and
   // drops it only after deregistering it, so the weak reference expires only once deregistration is complete; until
   // then releasing the memory deregisters it (or waits for the context to finish doing so).
-  const std::shared_ptr<QnnMemHandleRegistration> registration =
-      context_mem_handle_manager.GetRegistration(memory_address);
-  RETURN_IF(registration == nullptr, "QNN mem handle registration not found.");
+  RETURN_IF(registration == nullptr, "QNN mem handle registration should not be null.");
   const std::weak_ptr<QnnMemHandleRegistration> weak_registration = registration;
 
 #ifdef _WIN32
@@ -3143,32 +3141,20 @@ Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t
   auto& context_handle_record = context_handle_record_it->second;
   auto& context_mem_handle_manager = context_handle_record->mem_handles;
 
+  // A new registration is attached to its backing memory before the context records it. If that fails, it is not
+  // recorded: a cached handle that nothing deregisters would outlive its memory and be reused, with a stale mapping,
+  // by a later allocation or import at the same address.
+  const auto attach_registration = [memory_address, qnn_allocator_type = qnn_allocator_type_](
+                                       const std::shared_ptr<QnnMemHandleRegistration>& registration) {
+    return AttachContextMemHandleCleanUp(registration, memory_address, qnn_allocator_type);
+  };
   bool did_register{};
-  RETURN_IF_ERROR(context_mem_handle_manager->GetOrRegister(memory_address,
-                                                            qnn_tensor,
-                                                            mem_handle,
-                                                            did_register,
-                                                            *logger_ptr_));
-
-  if (did_register) {
-    // Make the backing memory refer to the new registration. If that fails, drop the registration: a cached handle
-    // that nothing deregisters would outlive its memory and be reused, with a stale mapping, by a later allocation or
-    // import at the same address.
-    Ort::Status attach_status;
-    try {
-      attach_status =
-          AttachContextMemHandleCleanUp(*context_mem_handle_manager, memory_address, qnn_allocator_type_);
-    } catch (...) {
-      attach_status = MAKE_EP_FAIL("Failed to attach QNN mem handle clean up.");
-    }
-    if (!attach_status.IsOK()) {
-      context_mem_handle_manager->Discard(memory_address);
-      mem_handle = nullptr;
-      return attach_status;
-    }
-  }
-
-  return Ort::Status();
+  return context_mem_handle_manager->GetOrRegister(memory_address,
+                                                   qnn_tensor,
+                                                   attach_registration,
+                                                   mem_handle,
+                                                   did_register,
+                                                   *logger_ptr_);
 }
 
 Ort::Status QnnBackendManager::LoadOpPackage() {
