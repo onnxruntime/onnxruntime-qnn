@@ -3067,48 +3067,6 @@ Ort::Status QnnBackendManager::AddQnnContextHandle(Qnn_ContextHandle_t raw_conte
   return Ort::Status();
 }
 
-namespace {
-// Makes the backing memory of `memory_address` deregister its registration when the memory goes away: an import
-// records the registration, and a shared-memory allocation holds a clean up hook that deregisters it.
-Ort::Status AttachContextMemHandleCleanUp(const std::shared_ptr<QnnMemHandleRegistration>& registration,
-                                          void* memory_address,
-                                          QnnAllocatorType qnn_allocator_type) {
-  // The backing memory refers to the registration, not to the backend manager or context record: those expire
-  // as soon as their destruction starts, before the context has deregistered its handles, so a hook that depended on
-  // them could let the memory be unmapped while QNN still has it registered. The context owns the registration and
-  // drops it only after deregistering it, so the weak reference expires only once deregistration is complete; until
-  // then releasing the memory deregisters it (or waits for the context to finish doing so).
-  RETURN_IF(registration == nullptr, "QNN mem handle registration should not be null.");
-  const std::weak_ptr<QnnMemHandleRegistration> weak_registration = registration;
-
-#ifdef _WIN32
-  if (QnnExternalResourceImporterImpl::FindImportMemory(memory_address) ||
-      QnnExternalResourceImporterImpl::FindImportedHostMemory(memory_address).has_value()) {
-    // Imports are long-lived and may be used by many sessions; the import prunes registrations once they have been
-    // deregistered and dropped.
-    return QnnExternalResourceImporterImpl::AddImportMemoryRegistration(memory_address, weak_registration);
-  }
-#endif  // _WIN32
-
-  auto unregister_mem_handle = [weak_registration](void* /* allocation_base_address */) {
-    if (auto live_registration = weak_registration.lock()) {
-      live_registration->Deregister();
-    }
-  };
-#ifdef _WIN32
-  if (IsDx12SharedMemoryAllocator(qnn_allocator_type)) {
-    return Dx12SharedMemoryAllocator::AddAllocationCleanUp(
-        memory_address, Dx12SharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)});
-  }
-#endif  // _WIN32
-  if (IsHtpSharedMemoryAllocator(qnn_allocator_type)) {
-    return HtpSharedMemoryAllocator::AddAllocationCleanUp(
-        memory_address, HtpSharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)});
-  }
-  return MAKE_EP_FAIL("Cannot add allocation clean up function for unsupported backend.");
-}
-}  // namespace
-
 Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t context_handle,
                                                              void* memory_address,
                                                              const Qnn_Tensor_t& qnn_tensor,
@@ -3128,17 +3086,9 @@ Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t
   auto& context_handle_record = context_handle_record_it->second;
   auto& context_mem_handle_manager = context_handle_record->mem_handles;
 
-  // A new registration is attached to its backing memory before the context records it. If that fails, it is not
-  // recorded: a cached handle that nothing deregisters would outlive its memory and be reused, with a stale mapping,
-  // by a later allocation or import at the same address.
-  const auto attach_registration = [memory_address, qnn_allocator_type = qnn_allocator_type_](
-                                       const std::shared_ptr<QnnMemHandleRegistration>& registration) {
-    return AttachContextMemHandleCleanUp(registration, memory_address, qnn_allocator_type);
-  };
   bool did_register{};
   return context_mem_handle_manager->GetOrRegister(memory_address,
                                                    qnn_tensor,
-                                                   attach_registration,
                                                    mem_handle,
                                                    did_register,
                                                    *logger_ptr_);

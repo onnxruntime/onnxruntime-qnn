@@ -71,16 +71,13 @@ class QnnContextMemHandleManager {
 
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnContextMemHandleManager);
 
-  // Makes the backing memory refer to a new registration, so releasing the memory deregisters it.
-  using AttachRegistrationFn = std::function<Ort::Status(const std::shared_ptr<QnnMemHandleRegistration>&)>;
-
   // Gets an existing QNN mem handle or registers a new one.
   // `qnn_mem_handle` is set to the QNN mem handle and `did_register` is true if `qnn_mem_handle` was newly registered.
-  // A new registration is passed to `attach_registration` before it is recorded; if that fails, the registration is
-  // deregistered and not recorded, so a cached handle never outlives memory that does not refer to it.
+  // A new registration is attached to its backing memory (an import records it; a shared-memory allocation holds a
+  // clean up hook) before it is recorded; if that fails, the registration is deregistered and not recorded, so a
+  // cached handle never outlives memory that does not refer to it.
   Ort::Status GetOrRegister(void* shared_memory_address,
                             const Qnn_Tensor_t& qnn_tensor,
-                            const AttachRegistrationFn& attach_registration,
                             Qnn_MemHandle_t& qnn_mem_handle,
                             bool& did_register,
                             const Ort::Logger& logger);

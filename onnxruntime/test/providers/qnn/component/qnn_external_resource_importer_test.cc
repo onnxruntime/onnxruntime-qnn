@@ -158,6 +158,11 @@ class QnnUnit_HostAllocationImportTest : public ::testing::Test {
     return registration;
   }
 
+  // Deregistration and import errors log through OrtLoggingManager::GetDefaultLogger(). Its first use builds a
+  // function-local static Ort::Logger that keeps the logger pointer and severity it saw then. Before any EP factory is
+  // created the default logger is null, and the real Logger_GetLoggingSeverityLevel dereferences it, so report FATAL
+  // (as the power config manager and provider factory component tests do). If a test like this builds the static
+  // first, default-logger output stays off for the rest of the process; tests assert only on session-logger output.
   static OrtApi MakeApi() {
     OrtApi api = *OrtGetApiBase()->GetApi(ORT_API_VERSION);
     api.Logger_GetLoggingSeverityLevel = [](const OrtLogger*, OrtLoggingLevel* level) noexcept -> OrtStatus* {
@@ -523,19 +528,15 @@ TEST_F(QnnUnit_HostAllocationImportTest, ContextRegistrationUsesImportFdAndOffse
   tensor.v1.dimensions = &dim;
 
   void* address = buffer.get() + kPage;
-  // As QnnBackendManager attaches it. Only called for a new registration.
-  const auto record_on_import = [address](const std::shared_ptr<qnn::QnnMemHandleRegistration>& registration) {
-    return QnnExternalResourceImporterImpl::AddImportMemoryRegistration(address, registration);
-  };
   Qnn_MemHandle_t first{};
   bool did_register = false;
-  ASSERT_TRUE(manager.GetOrRegister(address, tensor, record_on_import, first, did_register, logger).IsOK());
+  ASSERT_TRUE(manager.GetOrRegister(address, tensor, first, did_register, logger).IsOK());
   EXPECT_TRUE(did_register);
 
   // Later runs reuse the registration.
   for (int run = 0; run < 3; ++run) {
     Qnn_MemHandle_t again{};
-    ASSERT_TRUE(manager.GetOrRegister(address, tensor, record_on_import, again, did_register, logger).IsOK());
+    ASSERT_TRUE(manager.GetOrRegister(address, tensor, again, did_register, logger).IsOK());
     EXPECT_EQ(again, first);
     EXPECT_FALSE(did_register);
   }
@@ -557,7 +558,7 @@ TEST_F(QnnUnit_HostAllocationImportTest, ContextRegistrationUsesImportFdAndOffse
     narrower.v1.dataType = QNN_DATATYPE_UFIXED_POINT_8;  // 16 bytes
     for (const Qnn_Tensor_t* variant : {&reshaped, &retyped, &smaller, &narrower}) {
       Qnn_MemHandle_t reused{};
-      ASSERT_TRUE(manager.GetOrRegister(address, *variant, record_on_import, reused, did_register, logger).IsOK());
+      ASSERT_TRUE(manager.GetOrRegister(address, *variant, reused, did_register, logger).IsOK());
       EXPECT_EQ(reused, first);
       EXPECT_FALSE(did_register);
     }
@@ -570,8 +571,7 @@ TEST_F(QnnUnit_HostAllocationImportTest, ContextRegistrationUsesImportFdAndOffse
   Qnn_Tensor_t larger = tensor;
   larger.v1.dimensions = &larger_dim;
   Qnn_MemHandle_t rejected{};
-  const Ort::Status larger_status =
-      manager.GetOrRegister(address, larger, record_on_import, rejected, did_register, logger);
+  const Ort::Status larger_status = manager.GetOrRegister(address, larger, rejected, did_register, logger);
   ASSERT_FALSE(larger_status.IsOK());
   EXPECT_NE(std::string(larger_status.GetErrorMessage()).find("re-import"), std::string::npos);
   EXPECT_EQ(state.registrations, 1u);
@@ -579,11 +579,7 @@ TEST_F(QnnUnit_HostAllocationImportTest, ContextRegistrationUsesImportFdAndOffse
   // A tensor that would run past the end of the import is rejected.
   dim = static_cast<uint32_t>(kPage);  // 4 * kPage bytes
   Qnn_MemHandle_t too_big{};
-  void* const tail = buffer.get() + 2 * kPage - 64;
-  const auto record_tail_on_import = [tail](const std::shared_ptr<qnn::QnnMemHandleRegistration>& registration) {
-    return QnnExternalResourceImporterImpl::AddImportMemoryRegistration(tail, registration);
-  };
-  EXPECT_FALSE(manager.GetOrRegister(tail, tensor, record_tail_on_import, too_big, did_register, logger).IsOK());
+  EXPECT_FALSE(manager.GetOrRegister(buffer.get() + 2 * kPage - 64, tensor, too_big, did_register, logger).IsOK());
 
   Release(handle);
   EXPECT_EQ(state.deregistrations, 1u);
@@ -662,11 +658,7 @@ TEST_F(QnnUnit_HostAllocationImportTest, DeregisteredRecordsAreRetiredWithoutAdd
     ASSERT_NE(handle, nullptr);
     Qnn_MemHandle_t mem_handle{};
     bool did_register = false;
-    // As QnnBackendManager attaches it.
-    const auto record_on_import = [address](const std::shared_ptr<qnn::QnnMemHandleRegistration>& registration) {
-      return QnnExternalResourceImporterImpl::AddImportMemoryRegistration(address, registration);
-    };
-    ASSERT_TRUE(manager.GetOrRegister(address, tensor, record_on_import, mem_handle, did_register, logger).IsOK());
+    ASSERT_TRUE(manager.GetOrRegister(address, tensor, mem_handle, did_register, logger).IsOK());
     ASSERT_TRUE(did_register);
 
     // The previous buffer's record was retired by this registration, not by a rebind of its address.
