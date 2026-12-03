@@ -295,6 +295,131 @@ INSTANTIATE_TEST_SUITE_P(
                       FusionValidationCase{false, false, "FailedCandidateThenAccepted", true}),
     [](const ::testing::TestParamInfo<FusionValidationCase>& info) { return info.param.name; });
 
+// ---------------------------------------------------------------------------
+// HTP v68 float gate in QnnNodeUnitWrapper::IsSupported.
+//
+// Conv and BatchNormalization override IsOpSupported without delegating to BaseOpBuilder::IsOpSupported, so
+// the check in BaseOpBuilder::ProcessDataTypes never sees them. These tests drive the real dispatch path
+// (GetQnnNodeGroups -> QnnNodeUnitWrapper::IsSupported) and assert the gate rejects before the op builder runs:
+// a builder-level rejection would have issued at least one backendValidateOpConfig call.
+// ---------------------------------------------------------------------------
+constexpr const char* kV68FloatRejection = "HTP v68";
+
+int v68_gate_validate_calls = 0;
+
+Qnn_ErrorHandle_t CountValidateCalls(Qnn_BackendHandle_t, Qnn_OpConfig_t) {
+  ++v68_gate_validate_calls;
+  return QNN_SUCCESS;
+}
+
+class QnnUnit_NodeGroupV68FloatGateTest : public QnnUnit_NodeGroupTest {
+ protected:
+  void SetUp() override {
+    QnnUnit_NodeGroupTest::SetUp();
+    // Every graph initializer in these tests is a constant initializer.
+    ctx_.stub_ort_api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo*, bool* out) noexcept -> OrtStatus* {
+      *out = true;
+      return nullptr;
+    };
+    ctx_.stub_ort_api.ValueInfo_IsGraphOutput = [](const OrtValueInfo* vi, bool* out) noexcept -> OrtStatus* {
+      *out = reinterpret_cast<const FakeValueInfo*>(vi)->name == "y";
+      return nullptr;
+    };
+    backend_->BackendType() = qnn::QnnBackendType::HTP;
+    backend_->QnnInterface().backendValidateOpConfig = CountValidateCalls;
+    v68_gate_validate_calls = 0;
+
+    inputs_.names = {"x"};
+    inputs_.indices = {{"x", 0}};
+    outputs_.names = {"y"};
+    outputs_.indices = {{"y", 0}};
+  }
+
+  // Builds a single-node graph `x (+ initializers) -> op_type -> y`, groups it through GetQnnNodeGroups, and
+  // returns the IsSupported status of the resulting QnnNodeUnitWrapper.
+  Ort::Status RunSingleNodeIsSupported(const std::string& op_type,
+                                       std::vector<FakeValueInfo*> initializers,
+                                       QnnHtpDevice_Arch_t htp_arch) {
+    backend_->HtpArch() = htp_arch;
+
+    std::vector<FakeValueInfo*> node_inputs{&x_};
+    node_inputs.insert(node_inputs.end(), initializers.begin(), initializers.end());
+    graph_ = std::make_unique<FakeGraph>(FakeGraph{{{"node", op_type, "", 13, node_inputs, {&y_}, {}, 0}},
+                                                   {&x_},
+                                                   {&y_},
+                                                   std::move(initializers)});
+    const FakeNode& node = graph_->nodes[0];
+    x_.consumers = {&node};
+    y_.producer = &node;
+
+    node_unit_ = std::make_unique<OrtNodeUnit>(node.AsNode(), ctx_.stub_ort_api);
+    node_unit_map_ = {{node.AsNode(), node_unit_.get()}};
+    wrapper_ = std::make_unique<qnn::QnnModelWrapper>(*graph_->AsGraph(), ctx_.MakeApiPtrs(), logger_,
+                                                      *backend_->Get(), inputs_, outputs_, settings_);
+
+    groups_.clear();
+    Ort::Status status = qnn::GetQnnNodeGroups(groups_, *wrapper_, node_unit_map_, 1, logger_);
+    EXPECT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    EXPECT_EQ(groups_.size(), 1u);
+    if (groups_.size() != 1) {
+      return Ort::Status("Unexpected node group count", ORT_EP_FAIL);
+    }
+    EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
+    return groups_[0]->IsSupported(*wrapper_, logger_);
+  }
+
+  void ExpectRejectedByV68Gate(const Ort::Status& status) {
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_NE(status.GetErrorMessage().find(kV68FloatRejection), std::string::npos) << status.GetErrorMessage();
+    EXPECT_EQ(v68_gate_validate_calls, 0) << "The op builder ran; the v68 gate must reject before dispatch.";
+  }
+
+  FakeValueInfo x_{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 4, 8, 8}};
+  FakeValueInfo y_{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 4, 8, 8}};
+  std::unique_ptr<FakeGraph> graph_;
+  std::unique_ptr<OrtNodeUnit> node_unit_;
+  std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_unit_map_;
+  qnn::GraphInputOutputInfo inputs_;
+  qnn::GraphInputOutputInfo outputs_;
+  qnn::ModelSettings settings_;
+  std::unique_ptr<qnn::QnnModelWrapper> wrapper_;
+  std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> groups_;
+};
+
+// ConvOpBuilder::IsOpSupported never calls BaseOpBuilder::IsOpSupported.
+TEST_F(QnnUnit_NodeGroupV68FloatGateTest, Conv_Fp32_RejectedBeforeOpBuilder) {
+  FakeValueInfo w{"w", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4, 4, 3, 3}};
+  y_.shape = {1, 4, 6, 6};
+  ExpectRejectedByV68Gate(RunSingleNodeIsSupported("Conv", {&w}, QNN_HTP_DEVICE_ARCH_V68));
+}
+
+TEST_F(QnnUnit_NodeGroupV68FloatGateTest, Conv_Fp16_RejectedBeforeOpBuilder) {
+  x_.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+  y_.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+  FakeValueInfo w{"w", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {4, 4, 3, 3}};
+  y_.shape = {1, 4, 6, 6};
+  ExpectRejectedByV68Gate(RunSingleNodeIsSupported("Conv", {&w}, QNN_HTP_DEVICE_ARCH_V68));
+}
+
+// BatchNormalizationOpBuilder::IsOpSupported calls ProcessDataTypes through its own override, not the base guard.
+TEST_F(QnnUnit_NodeGroupV68FloatGateTest, BatchNormalization_Fp32_RejectedBeforeOpBuilder) {
+  FakeValueInfo scale{"scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+  FakeValueInfo bias{"bias", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+  FakeValueInfo mean{"mean", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+  FakeValueInfo var{"var", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+  ExpectRejectedByV68Gate(
+      RunSingleNodeIsSupported("BatchNormalization", {&scale, &bias, &mean, &var}, QNN_HTP_DEVICE_ARCH_V68));
+}
+
+// On V69 the gate must stay silent and dispatch must reach the op builder.
+TEST_F(QnnUnit_NodeGroupV68FloatGateTest, Relu_Fp32_V69_ReachesOpBuilder) {
+  const Ort::Status status = RunSingleNodeIsSupported("Relu", {}, QNN_HTP_DEVICE_ARCH_V69);
+  if (!status.IsOK()) {
+    EXPECT_EQ(status.GetErrorMessage().find(kV68FloatRejection), std::string::npos) << status.GetErrorMessage();
+  }
+  EXPECT_GT(v68_gate_validate_calls, 0) << "The op builder must run when the HTP arch is not v68.";
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace onnxruntime

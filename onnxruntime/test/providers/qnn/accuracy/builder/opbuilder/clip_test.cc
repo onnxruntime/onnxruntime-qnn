@@ -158,6 +158,18 @@ void RunClipAccuracy(const ClipSpec& spec) {
 
 // ---------- QDQ data + optional float min/max scalars ----------
 
+// Explicit min/max are FP32 initializers (not Q/DQ-wrapped), so on HTP v68 QNN EP
+// rejects the Clip node and the graph falls back to CPU. Linux ARM64 CI runs on
+// a v68 device. Default min/max cases are fully quantized and stay on QNN.
+ExpectedEPNodeAssignment ClipQDQFloatExpectedAssignment([[maybe_unused]] const ClipQDQFloatSpec& spec) {
+#if defined(__linux__) && defined(__aarch64__)
+  if (spec.min_val || spec.max_val) {
+    return ExpectedEPNodeAssignment::None;
+  }
+#endif
+  return ExpectedEPNodeAssignment::All;
+}
+
 // Float-data input + min/max for the f32 reference / qdq input pre-quant.
 // Mirrors integration `RunQDQClipTestOnHTP` line 109-110.
 template <typename QType>
@@ -171,7 +183,7 @@ void RunClipQDQFloatHelper(const ClipQDQFloatSpec& spec,
       "Clip_node", "Clip", {input_def}, min_max_defs, /*attrs=*/{},
       kOnnxDomain, spec.use_contrib_qdq);
   TestQDQModelAccuracy(f32_model_builder, qdq_model_builder, po,
-                       spec.opset, ExpectedEPNodeAssignment::All,
+                       spec.opset, ClipQDQFloatExpectedAssignment(spec),
                        QDQTolerance(),
                        OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
                        "",
@@ -213,7 +225,7 @@ void RunClipQDQFloatAccuracy(const ClipQDQFloatSpec& spec) {
   if (spec.shape.size() > 4) {
     ProviderOptions po = MakeAccuracyProviderOptions(spec.accuracy_backend);
     RunQnnModelTest(BuildClipQDQFloatRank5HandRolled(spec), po,
-                    spec.opset, EPVerificationParams{ExpectedEPNodeAssignment::All});
+                    spec.opset, EPVerificationParams{ClipQDQFloatExpectedAssignment(spec)});
     return;
   }
 
