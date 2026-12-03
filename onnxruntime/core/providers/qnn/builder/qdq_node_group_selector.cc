@@ -1309,11 +1309,13 @@ bool OrtVariadicNodeGroupSelector::Check(const OrtGraph* graph, const OrtApi& or
   // The bridge only handles per-tensor encodings, so a Concat group is relaxed only when both the
   // mismatched DQ and the output Q are per-tensor; per-channel mismatches are still rejected.
   if (dq_nodes.size() > 1) {
-    const bool is_concat = Ort::ConstNode(node).GetOperatorType() == "Concat";
     for (const OrtNode* dq_node : dq_nodes) {
       if (IsQDQPairSupported(graph, ort_api, q_nodes[0], dq_node)) {
         continue;
       }
+      // Only reached on a mismatch -- avoids calling Ort::ConstNode (which requires the global
+      // ORT C++ API to be initialized) on the common, fully-matching path.
+      const bool is_concat = Ort::ConstNode(node).GetOperatorType() == "Concat";
       const bool can_bridge = is_concat &&
                               HasPerTensorEncoding(graph, ort_api, q_nodes[0]) &&
                               HasPerTensorEncoding(graph, ort_api, dq_node);

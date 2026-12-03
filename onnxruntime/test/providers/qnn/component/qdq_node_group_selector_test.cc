@@ -432,6 +432,8 @@ TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_Accepts2DqSameType) {
 // tests below) and per-channel mismatches are still rejected.
 TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_Concat_AcceptsMismatchedPerTensorScale) {
   QdqNodeGroupSelectorTestContext ctx;
+  // The mismatch branch calls Ort::ConstNode(node).GetOperatorType(), which needs the global API.
+  OrtGlobalApiOverride global_guard(&ctx.api);
   FakeValueInfo dummy{"d", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
 
   FakeValueInfo q_scale_vi{"q_scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
@@ -506,6 +508,8 @@ TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_AcceptsDifferentScaleInitializer
 static bool CheckVariadicWithZeroPoints(int64_t q_zp, int64_t dq1_zp, int64_t dq2_zp,
                                         bool same_zp_initializer_name = false) {
   QdqNodeGroupSelectorTestContext ctx;
+  // A mismatch (if any) calls Ort::ConstNode(node).GetOperatorType(), which needs the global API.
+  OrtGlobalApiOverride global_guard(&ctx.api);
   FakeValueInfo dummy{"d", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeValueInfo scale_vi{"scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeOrtValue scale_val = FakeOrtValue::MakeFloat(0.5f);
@@ -560,6 +564,8 @@ TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_AcceptsSharedZeroPointInitialize
 static bool CheckVariadicWithVectorZeroPoints(std::vector<uint8_t> q_zp, std::vector<uint8_t> dq1_zp,
                                               std::vector<uint8_t> dq2_zp) {
   QdqNodeGroupSelectorTestContext ctx;
+  // A mismatch (if any) calls Ort::ConstNode(node).GetOperatorType(), which needs the global API.
+  OrtGlobalApiOverride global_guard(&ctx.api);
   FakeValueInfo dummy{"d", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeValueInfo scale_vi{"scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeOrtValue scale_val = FakeOrtValue::MakeFloat(0.5f);
@@ -613,6 +619,8 @@ static bool CheckVariadicWithVectorScales(std::vector<float> q_scale, std::vecto
                                           std::vector<float> dq2_scale, int64_t q_axis = 1,
                                           int64_t dq2_axis = 1) {
   QdqNodeGroupSelectorTestContext ctx;
+  // A mismatch (if any) calls Ort::ConstNode(node).GetOperatorType(), which needs the global API.
+  OrtGlobalApiOverride global_guard(&ctx.api);
   FakeValueInfo dummy{"d", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
 
   FakeOrtValue q_val = FakeOrtValue::MakeFloats(std::move(q_scale));
@@ -678,6 +686,8 @@ TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_AcceptsVectorScaleWithEquivalent
 // Q and first DQ use scale 0.5 and the second DQ uses `dq2_scale`, and returns the selector result.
 static bool CheckVariadicOpWithScales(const std::string& op_type, float dq2_scale) {
   QdqNodeGroupSelectorTestContext ctx;
+  // A mismatch (if any) calls Ort::ConstNode(node).GetOperatorType(), which needs the global API.
+  OrtGlobalApiOverride global_guard(&ctx.api);
   FakeValueInfo dummy{"d", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeValueInfo scale_vi{"scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeOrtValue scale_val = FakeOrtValue::MakeFloat(0.5f);

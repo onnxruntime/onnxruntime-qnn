@@ -143,8 +143,8 @@ Ort::Status ConcatOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
         std::string& registered_name = input_names.back();
         std::string converted_name;
         RETURN_IF_ERROR(MaybeInsertConcatInputConvert(qnn_model_wrapper, node_unit, registered_name,
-                                                       output_info.qnn_data_type, output_info.quant_param,
-                                                       do_op_validation, converted_name));
+                                                      output_info.qnn_data_type, output_info.quant_param,
+                                                      do_op_validation, converted_name));
         registered_name = converted_name;
       }
     }
