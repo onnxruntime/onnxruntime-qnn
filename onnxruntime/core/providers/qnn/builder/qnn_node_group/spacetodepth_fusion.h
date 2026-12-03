@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #include "core/providers/qnn/ort_api.h"
 
@@ -46,7 +47,7 @@ class SpaceToDepthFusion : public IQnnNodeGroup {
     // Target remains the first Reshape node regardless of optional wrap transposes.
     const bool has_head_transpose = node_units_.size() >= 4 &&
                                     node_units_[0] != nullptr &&
-                                    node_units_[0]->OpType() == "Transpose";
+                                    node_units_[0]->OpType() == kOpTranspose;
     target_node_unit_ = has_head_transpose ? node_units_[1] : node_units_[0];
   }
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(SpaceToDepthFusion);
