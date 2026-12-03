@@ -13,12 +13,17 @@ on:
         description: Must remain false; no Artifactory or golden-store publication
         type: boolean
         default: false
+      windows_only:
+        description: Run only the Windows fixture job; retain the existing Linux capture
+        type: boolean
+        default: false
       qa_tag:
         description: Unused on this isolated evidence ref
         type: string
         default: ''
 jobs:
   coverage-linux-x86_64:
+    if: ${{ !inputs.windows_only }}
     runs-on: [self-hosted, X64, Linux, Build]
     timeout-minutes: 180
     steps:
@@ -70,28 +75,27 @@ jobs:
         with:
           fetch-depth: 2
       - name: Verify bounded validation source
-        shell: pwsh
+        shell: cmd
         run: |
-          $ErrorActionPreference = 'Stop'
           git fetch --no-tags --depth=1 origin 63b6828f3c8d6c99b92fa1d417e6f0aa81254596
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if errorlevel 1 exit /b %ERRORLEVEL%
           git diff --exit-code 63b6828f3c8d6c99b92fa1d417e6f0aa81254596 HEAD -- onnxruntime cmake qcom/build_and_test.py qcom/ep_build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if errorlevel 1 exit /b %ERRORLEVEL%
           git submodule update --init --recursive
-          exit $LASTEXITCODE
+          exit /b %ERRORLEVEL%
       - name: Canonical Windows x86 internal-symbol build
-        shell: pwsh
+        shell: cmd
         run: |
-          New-Item -ItemType Directory -Path build/qnnep-migration/and -Force | Out-Null
-          python.exe qcom/build_and_test.py --target-py-version None --config RelWithDebInfo build_ort_windows_x86_64_internal_symbols *> build/qnnep-migration/and/canonical-windows-build.log
-          $andBuildExit = $LASTEXITCODE
-          Set-Content -LiteralPath build/qnnep-migration/and/canonical-windows-build-exit.txt -Value $andBuildExit
-          exit $andBuildExit
+          if not exist build\qnnep-migration\and mkdir build\qnnep-migration\and
+          python.exe qcom/build_and_test.py --target-py-version None --config RelWithDebInfo build_ort_windows_x86_64_internal_symbols > build\qnnep-migration\and\canonical-windows-build.log 2>&1
+          set "AND_BUILD_EXIT=%ERRORLEVEL%"
+          > build\qnnep-migration\and\canonical-windows-build-exit.txt echo %AND_BUILD_EXIT%
+          exit /b %AND_BUILD_EXIT%
       - name: Verify binary and isolated/mixed fixture contracts
-        shell: pwsh
+        shell: cmd
         run: |
-          & venv/Scripts/python.exe qcom/scripts/windows/and_migration_evidence/capture.py
-          exit $LASTEXITCODE
+          venv\Scripts\python.exe qcom/scripts/windows/and_migration_evidence/capture.py
+          exit /b %ERRORLEVEL%
       - name: Upload Windows fixture evidence
         if: always()
         uses: actions/upload-artifact@v7
