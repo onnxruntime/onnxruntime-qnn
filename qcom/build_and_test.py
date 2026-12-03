@@ -293,6 +293,7 @@ class TaskLibrary:
         """Cross-compile aarch64 from x86_64 container using LLVM toolchain."""
         extra_args = [
             "--qnn-arch-abi=aarch64-oe-linux-gcc11.2",
+            "--cross-compile",
         ]
 
         env = os.environ.copy()
@@ -301,15 +302,6 @@ class TaskLibrary:
             env["CCACHE_DIR"] = str(ccache_dir)
         else:
             extra_args.append("--no-use-cache")
-
-        from ep_build.tools import get_tools_dir  # noqa:PLC0415
-
-        tools_dir = get_tools_dir()
-        tc_dirs = sorted(tools_dir.glob("linux_oe_gcc112_toolchain-*"))
-        if tc_dirs:
-            tc_name = tc_dirs[-1].name
-            container_tools = Path(os.environ.get("ORT_BUILD_TOOLS_PATH", str(tools_dir)))
-            env["ORT_BUILD_LINUX_TOOLCHAIN_ROOT"] = str(container_tools / tc_name)
 
         return plan.add_step(
             BuildEpLinuxTask(
@@ -368,6 +360,7 @@ class TaskLibrary:
         """Cross-compile aarch64 internal-symbol build from x86_64 container using LLVM toolchain."""
         extra_args = [
             "--qnn-arch-abi=aarch64-oe-linux-gcc11.2",
+            "--cross-compile",
         ]
 
         env = os.environ.copy()
@@ -376,15 +369,6 @@ class TaskLibrary:
             env["CCACHE_DIR"] = str(ccache_dir)
         else:
             extra_args.append("--no-use-cache")
-
-        from ep_build.tools import get_tools_dir  # noqa:PLC0415
-
-        tools_dir = get_tools_dir()
-        tc_dirs = sorted(tools_dir.glob("linux_oe_gcc112_toolchain-*"))
-        if tc_dirs:
-            tc_name = tc_dirs[-1].name
-            container_tools = Path(os.environ.get("ORT_BUILD_TOOLS_PATH", str(tools_dir)))
-            env["ORT_BUILD_LINUX_TOOLCHAIN_ROOT"] = str(container_tools / tc_name)
 
         return plan.add_step(
             BuildEpLinuxTask(
@@ -799,6 +783,8 @@ class TaskLibrary:
                     docker_tag=MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
                     platform="linux/amd64",
                     python="python3",
+                    venv_name="venv.build.cross",
+                    clean_build_dir=True,
                 ),
             )
         return plan.add_step(
@@ -836,6 +822,8 @@ class TaskLibrary:
                     platform="linux/amd64",
                     build_dir_suffix="internal-symbols",
                     python="python3",
+                    venv_name="venv.build.cross",
+                    clean_build_dir=True,
                 ),
             )
         return plan.add_step(

@@ -16,6 +16,7 @@ from ..task import (
     RunExecutablesTask,
     RunExecutablesWithVenvTask,
     RunInTempDirectoryTask,
+    Task,
     UpdateJsonFileTask,
 )
 from ..typing import BuildConfigT, TargetArchLinuxT, TargetArchWindowsT, TargetPyVersionT
@@ -45,6 +46,8 @@ class BuildEpDockerTask(CompositeTask):
         platform: str = "linux/aarch64",
         build_dir_suffix: str | None = None,
         python: str | None = None,
+        venv_name: str = "venv.build",
+        clean_build_dir: bool = False,
     ) -> None:
         build_dir_name = f"linux-{target_arch}"
         if build_dir_suffix is not None:
@@ -57,28 +60,34 @@ class BuildEpDockerTask(CompositeTask):
         else:
             whl_glob = (REPO_ROOT / dist_rel_dir).glob("*.whl")
 
-        super().__init__(
-            group_name,
-            [
+        steps: list[Task] = []
+        if clean_build_dir:
+            steps.append(
                 RemovePathsTask(
-                    "Deleting wheels to workaround ORT build bug",
-                    whl_glob,
-                ),
-                DockerBuildAndTestTask(
-                    "Building ONNX Runtime inside a container",
-                    [inner_task],
-                    target_py_version,
-                    docker_tag,
-                    volumes={REPO_ROOT: DOCKER_REPO_ROOT},
-                    venv_path=DOCKER_REPO_ROOT / "build" / "venv.build",
-                    qairt_sdk_root=qairt_sdk_root,
-                    ccache_root=ccache_root,
-                    build_archive=build_archive,
-                    platform=platform,
-                    python=python,
-                ),
-            ],
-        )
+                    "Cleaning build directory (cross-compile requires a fresh build)",
+                    [REPO_ROOT / "build" / build_dir_name],
+                )
+            )
+        steps += [
+            RemovePathsTask(
+                "Deleting wheels to workaround ORT build bug",
+                whl_glob,
+            ),
+            DockerBuildAndTestTask(
+                "Building ONNX Runtime inside a container",
+                [inner_task],
+                target_py_version,
+                docker_tag,
+                volumes={REPO_ROOT: DOCKER_REPO_ROOT},
+                venv_path=DOCKER_REPO_ROOT / "build" / venv_name,
+                qairt_sdk_root=qairt_sdk_root,
+                ccache_root=ccache_root,
+                build_archive=build_archive,
+                platform=platform,
+                python=python,
+            ),
+        ]
+        super().__init__(group_name, steps)
 
 
 class BuildEpLinuxTask(BashScriptsWithVenvTask):
