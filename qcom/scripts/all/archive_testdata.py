@@ -10,7 +10,7 @@ The archive contains four arch-neutral top-level directories:
     testdata/            (from upstream ORT source — fetched via cmake/deps.txt)
     pytorch-converted/   (from cmake/external/onnx submodule)
     pytorch-operator/    (from cmake/external/onnx submodule)
-    node/                (from cmake/external/onnx submodule)
+    node/                (from cmake/external/onnx submodule; generated via the onnx package for ONNX >= 1.23)
 
 extract_testdata.py knows how to re-map these handles into the on-disk locations
 expected by run_tests.{ps1,sh} and the test binaries.
@@ -23,7 +23,10 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tarfile
+import tempfile
 import time
 import zipfile
 from dataclasses import dataclass
@@ -48,8 +51,11 @@ DOWNLOAD_ATTEMPTS = int(os.environ.get("ORT_BUILD_DOWNLOAD_ATTEMPTS", "3"))
 DOWNLOAD_BACKOFF_BASE_SECONDS = float(os.environ.get("ORT_BUILD_DOWNLOAD_BACKOFF_SECONDS", "2"))
 
 __all__ = [
+    "_ONNX_NODE_GEN_SNIPPET",
     "OrtCoreDep",
+    "_generate_onnx_node_tests",
     "download_and_verify",
+    "ensure_onnx_node_tests",
     "parse_deps_txt",
     "stage_sources",
     "write_archives",
@@ -140,6 +146,74 @@ def download_and_verify(url: str, sha1: str, cache_path: Path) -> Path:
     raise RuntimeError(f"Failed to download {url} after {DOWNLOAD_ATTEMPTS} attempt(s).") from last_error
 
 
+# Runs inside the onnx-capable interpreter. ONNX >= 1.23 `cmd_tools generate-data` only emits
+# model ("simple"/"real") cases, so feed its writer the node cases instead. Reusing
+# cmd_tools.generate_data keeps ONNX's type-aware serialization (tensor/sequence/map/optional)
+# and writes <out>/node/<case>/ because node TestCases have kind == "node".
+_ONNX_NODE_GEN_SNIPPET = (
+    "import argparse, sys\n"
+    "import onnx.backend.test.case.model as model_test\n"
+    "import onnx.backend.test.case.node as node_test\n"
+    "import onnx.backend.test.cmd_tools as cmd_tools\n"
+    "model_test.collect_testcases = node_test.collect_testcases\n"
+    "cmd_tools.generate_data(argparse.Namespace(output=sys.argv[1]))\n"
+)
+
+
+def _generate_onnx_node_tests(output_dir: Path) -> bool:
+    """Generate the ONNX node/ backend test corpus into output_dir.
+
+    ONNX >= 1.23.0 removed the static node/ test corpus from the source tree. This runs
+    ONNX's own test-data writer (``onnx.backend.test.cmd_tools.generate_data``) over the node
+    test cases in a subprocess so archive_testdata.py stays stdlib-only, then keeps only the
+    node/ subtree.
+
+    By default the current interpreter (sys.executable) is used. Set the environment
+    variable ARCHIVE_TESTDATA_ONNX_PYTHON to an interpreter path that has onnx installed
+    when the system Python does not (e.g. a CI venv created before invoking this script).
+
+    Returns True on success, False if generation failed (onnx missing, generator error,
+    or no node/ directory produced). output_dir is left absent on failure.
+    """
+    onnx_python = os.environ.get("ARCHIVE_TESTDATA_ONNX_PYTHON") or sys.executable
+    with tempfile.TemporaryDirectory(prefix="onnx_node_gen_") as tmp:
+        result = subprocess.run(
+            [onnx_python, "-c", _ONNX_NODE_GEN_SNIPPET, tmp],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            logging.warning(
+                "ONNX node test generation failed (interpreter: %s):\n%s", onnx_python, result.stderr.strip()
+            )
+            return False
+        generated = Path(tmp) / "node"
+        if not generated.is_dir() or not any(generated.iterdir()):
+            logging.warning("ONNX node test generation produced no node/ directory under %s", tmp)
+            return False
+        if output_dir.exists():
+            shutil.rmtree(output_dir)
+        shutil.copytree(generated, output_dir)
+    logging.info("Generated %d ONNX node test cases into %s", sum(1 for _ in output_dir.iterdir()), output_dir)
+    return True
+
+
+def ensure_onnx_node_tests(node_dir: Path) -> bool:
+    """Generate the ONNX node/ suite into node_dir unless it already has test cases.
+
+    Jobs that build and test in the same checkout have no testdata archive, so run_tests.{sh,ps1}
+    call this (via --ensure-node-tests) before the node suite. An existing non-empty node_dir, e.g.
+    one written by extract_testdata.py, is left untouched.
+    """
+    if node_dir.is_dir() and any(node_dir.iterdir()):
+        logging.info("ONNX node tests already present: %s", node_dir)
+        return True
+    logging.info("ONNX node tests missing from %s; generating them with the onnx package.", node_dir)
+    node_dir.parent.mkdir(parents=True, exist_ok=True)
+    return _generate_onnx_node_tests(node_dir)
+
+
 # Maps each handle name to its source path. Handle names must match MAPPING in extract_testdata.py.
 _HANDLES = {
     "testdata": "ort_core_src/onnxruntime/test/testdata",
@@ -151,7 +225,11 @@ _HANDLES = {
 
 def stage_sources(stage_root: Path, ort_core_src: Path, onnx_src: Path) -> None:
     """Copy the 4 source trees into stage_root under their handle names.
-    Existing stage_root contents are removed first."""
+    Existing stage_root contents are removed first.
+
+    For the 'node' handle, if the directory is absent from the ONNX submodule (removed
+    in ONNX >= 1.23.0), it is regenerated via the installed onnx Python package.
+    """
     if stage_root.exists():
         shutil.rmtree(stage_root)
     stage_root.mkdir(parents=True)
@@ -163,6 +241,15 @@ def stage_sources(stage_root: Path, ort_core_src: Path, onnx_src: Path) -> None:
         else:
             raise AssertionError(f"unknown handle root in {rel}")
         if not src.is_dir():
+            if handle == "node":
+                # ONNX >= 1.23.0 removed the static node/ test corpus (PR #7959).
+                # Regenerate it on-the-fly using the installed onnx Python package.
+                logging.info(
+                    "node/ absent from ONNX submodule (ONNX >= 1.23.0); "
+                    "generating test cases via onnx Python package..."
+                )
+                if _generate_onnx_node_tests(stage_root / handle):
+                    continue
             raise FileNotFoundError(f"Source for handle {handle!r} missing: {src}")
         shutil.copytree(src, stage_root / handle)
 
@@ -215,7 +302,22 @@ def main() -> int:
             "fetch_cmake_deps download and survives `git clean` across CI runs."
         ),
     )
+    parser.add_argument(
+        "--ensure-node-tests",
+        type=Path,
+        metavar="NODE_DIR",
+        help=(
+            "Only make sure the ONNX node/ suite exists at NODE_DIR, generating it if missing, "
+            "then exit without building archives. Used by run_tests.{sh,ps1}."
+        ),
+    )
     args = parser.parse_args()
+
+    if args.ensure_node_tests is not None:
+        if not ensure_onnx_node_tests(args.ensure_node_tests):
+            logging.error("Could not generate ONNX node tests into %s.", args.ensure_node_tests)
+            return 1
+        return 0
 
     dep = parse_deps_txt(REPO_ROOT / "cmake" / "deps.txt")
 

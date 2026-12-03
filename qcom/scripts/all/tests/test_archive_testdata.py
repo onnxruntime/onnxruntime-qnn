@@ -4,13 +4,17 @@
 import hashlib
 import http.client
 import shutil
+import sys
 import tarfile
+import types
 import zipfile
 from pathlib import Path
 
 import pytest
 from archive_testdata import (
+    _ONNX_NODE_GEN_SNIPPET,
     OrtCoreDep,
+    _generate_onnx_node_tests,
     download_and_verify,
     ort_core_cache_path,
     parse_deps_txt,
@@ -176,6 +180,158 @@ def _make_tree(root: Path, files: dict[str, str]) -> None:
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
+
+
+def test_generate_onnx_node_tests_succeeds_when_onnx_installed(tmp_path, monkeypatch):
+    """When the onnx package is importable, _generate_onnx_node_tests writes model.onnx files."""
+
+    # Simulate the generator snippet, which writes <tmp>/<kind>/<case>/; only node/ must be kept.
+    def fake_run(cmd, check, capture_output, text):
+        assert cmd[1:3] == ["-c", _ONNX_NODE_GEN_SNIPPET]
+        gen_root = Path(cmd[-1])
+        (gen_root / "simple" / "test_sign_model").mkdir(parents=True)
+        test_dir = gen_root / "node" / "test_abs"
+        test_dir.mkdir(parents=True)
+        (test_dir / "model.onnx").write_bytes(b"fake")
+        ds_dir = test_dir / "test_data_set_0"
+        ds_dir.mkdir()
+        (ds_dir / "input_0.pb").write_bytes(b"inp")
+        (ds_dir / "output_0.pb").write_bytes(b"out")
+
+        class _Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return _Result()
+
+    monkeypatch.setattr("archive_testdata.subprocess.run", fake_run)
+
+    out = tmp_path / "node_out"
+    assert _generate_onnx_node_tests(out) is True
+    assert (out / "test_abs" / "model.onnx").exists()
+    assert (out / "test_abs" / "test_data_set_0" / "input_0.pb").exists()
+    assert not (out / "simple").exists()
+
+
+def test_node_gen_snippet_feeds_node_cases_to_cmd_tools_writer(tmp_path, monkeypatch):
+    """The snippet must hand *node* test cases to cmd_tools.generate_data.
+
+    ONNX >= 1.23 cmd_tools.generate_data only collects model ("simple") cases by itself, which
+    exits 0 but writes no node/ directory. Run the snippet against stub onnx modules to check
+    that the writer sees the node cases and the requested output directory.
+    """
+    node_cases = ["node-case"]
+    seen = {}
+
+    model_mod = types.ModuleType("onnx.backend.test.case.model")
+    model_mod.collect_testcases = lambda: ["simple-case"]
+    node_mod = types.ModuleType("onnx.backend.test.case.node")
+    node_mod.collect_testcases = lambda op_type=None: node_cases
+    cmd_tools_mod = types.ModuleType("onnx.backend.test.cmd_tools")
+
+    def fake_generate_data(args):
+        seen["cases"] = model_mod.collect_testcases()
+        seen["output"] = args.output
+
+    cmd_tools_mod.generate_data = fake_generate_data
+
+    pkg_names = ["onnx", "onnx.backend", "onnx.backend.test", "onnx.backend.test.case"]
+    stubs = {name: types.ModuleType(name) for name in pkg_names}
+    stubs["onnx.backend.test.case.model"] = model_mod
+    stubs["onnx.backend.test.case.node"] = node_mod
+    stubs["onnx.backend.test.cmd_tools"] = cmd_tools_mod
+    # Wire attributes so `import a.b.c as x` resolves through the parent packages.
+    stubs["onnx"].backend = stubs["onnx.backend"]
+    stubs["onnx.backend"].test = stubs["onnx.backend.test"]
+    stubs["onnx.backend.test"].case = stubs["onnx.backend.test.case"]
+    stubs["onnx.backend.test"].cmd_tools = cmd_tools_mod
+    stubs["onnx.backend.test.case"].model = model_mod
+    stubs["onnx.backend.test.case"].node = node_mod
+    for name, mod in stubs.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    out = str(tmp_path / "gen")
+    monkeypatch.setattr(sys, "argv", ["-c", out])
+    exec(compile(_ONNX_NODE_GEN_SNIPPET, "<node-gen-snippet>", "exec"), {})
+
+    assert seen == {"cases": node_cases, "output": out}
+
+
+def test_generate_onnx_node_tests_returns_false_when_no_node_dir(tmp_path, monkeypatch):
+    """A zero exit status without a node/ subtree is treated as a failure."""
+
+    def fake_run(cmd, check, capture_output, text):
+        class _Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return _Result()
+
+    monkeypatch.setattr("archive_testdata.subprocess.run", fake_run)
+
+    out = tmp_path / "node_out"
+    assert _generate_onnx_node_tests(out) is False
+    assert not out.exists()
+
+
+def test_generate_onnx_node_tests_returns_false_when_onnx_missing(tmp_path, monkeypatch):
+    """When onnx is not installed the subprocess fails and _generate_onnx_node_tests returns False."""
+
+    def fake_run(cmd, check, capture_output, text):
+        class _Result:
+            returncode = 1
+            stdout = ""
+            stderr = "ERROR: No module named 'onnx'"
+
+        return _Result()
+
+    monkeypatch.setattr("archive_testdata.subprocess.run", fake_run)
+
+    out = tmp_path / "node_out"
+    assert _generate_onnx_node_tests(out) is False
+
+
+def test_stage_sources_generates_node_when_absent(tmp_path, monkeypatch):
+    """stage_sources calls _generate_onnx_node_tests when node/ is absent from onnx_src."""
+    ort_core_src = tmp_path / "ort_core"
+    onnx_src = tmp_path / "onnx"
+    _make_tree(ort_core_src / "onnxruntime/test/testdata", {"a.onnx": "TD-A"})
+    _make_tree(onnx_src / "backend/test/data/pytorch-converted", {"x.pb": "PC-X"})
+    _make_tree(onnx_src / "backend/test/data/pytorch-operator", {"y.pb": "PO-Y"})
+    # node/ is intentionally absent (ONNX >= 1.23.0 removed it)
+
+    def fake_generate(output_dir: Path) -> bool:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        test_dir = output_dir / "test_abs"
+        test_dir.mkdir()
+        (test_dir / "model.onnx").write_bytes(b"fake")
+        return True
+
+    monkeypatch.setattr("archive_testdata._generate_onnx_node_tests", fake_generate)
+
+    stage = tmp_path / "stage"
+    stage_sources(stage_root=stage, ort_core_src=ort_core_src, onnx_src=onnx_src)
+
+    assert (stage / "testdata" / "a.onnx").read_text() == "TD-A"
+    assert (stage / "node" / "test_abs" / "model.onnx").exists()
+
+
+def test_stage_sources_raises_when_node_absent_and_generation_fails(tmp_path, monkeypatch):
+    """stage_sources raises FileNotFoundError when node/ is absent and generation fails."""
+    ort_core_src = tmp_path / "ort_core"
+    onnx_src = tmp_path / "onnx"
+    _make_tree(ort_core_src / "onnxruntime/test/testdata", {"a.onnx": "TD-A"})
+    _make_tree(onnx_src / "backend/test/data/pytorch-converted", {"x.pb": "PC-X"})
+    _make_tree(onnx_src / "backend/test/data/pytorch-operator", {"y.pb": "PO-Y"})
+    # node/ absent and generation returns False
+
+    monkeypatch.setattr("archive_testdata._generate_onnx_node_tests", lambda _: False)
+
+    stage = tmp_path / "stage"
+    with pytest.raises(FileNotFoundError, match="node"):
+        stage_sources(stage_root=stage, ort_core_src=ort_core_src, onnx_src=onnx_src)
 
 
 def test_stage_sources_lays_out_four_handles(tmp_path):

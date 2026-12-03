@@ -59,7 +59,7 @@ GetTestModelFn BuildAveragePoolSessionModel(const AveragePoolSpec& spec) {
       opset->set_domain(domain);
       opset->set_version(version);
     }
-    f32_builder.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+    f32_builder.model_.set_ir_version(kTestModelIRVersion);
     std::string model_data;
     ASSERT_TRUE(f32_builder.model_.SerializeToString(&model_data));
     std::vector<Ort::Value> outputs;
