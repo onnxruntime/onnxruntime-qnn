@@ -920,6 +920,67 @@ static void RunMixedPrecisionOutputTest(const char* test_name, bool weight_is_in
   }
 }
 
+// V68 HTP does not support a16 x a16 MatMul (requires HTP arch >= V73). Both inputs are dynamic uint16 here
+// (attention-style Q x K^T). The EP must reject the node up front rather than fail in QNN validation.
+// See matmul_op_builder.cc (CheckInputs).
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16xU16_RejectedOnV68) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8350);
+#else
+  if (!HasPlatformAttributes() || GetPlatformAttributes().htp_arch != QNN_HTP_DEVICE_ARCH_V68) {
+    GTEST_SKIP() << "Test requires V68 HTP.";
+  }
+#endif
+
+  TestInputDef<float> input0_def({1, 2, 8, 4}, false, GetFloatDataInRange(-5.0f, 5.0f, 64));
+  TestInputDef<float> input1_def({1, 2, 4, 8}, false, GetFloatDataInRange(-6.0f, 7.0f, 64));
+
+  // Standalone Q/DQ nodes around the rejected MatMul may still be claimed by the EP, so asserting
+  // ExpectedEPNodeAssignment::None is too strict. Instead verify that the MatMul itself is not assigned to QNN EP.
+  std::function<void(const Ort::Session&)> check_matmul_not_on_qnn = [](const Ort::Session& session) {
+    bool found_matmul = false;
+    for (const auto& subgraph : session.GetEpGraphAssignmentInfo()) {
+      for (const auto& node : subgraph.GetNodes()) {
+        if (node.GetName() == "MatMul") {
+          found_matmul = true;
+          EXPECT_NE(subgraph.GetEpName(), kQnnExecutionProvider)
+              << "a16xa16 MatMul should fall back to CPU on V68.";
+        }
+      }
+    }
+    EXPECT_TRUE(found_matmul) << "MatMul node not found in EP assignment info.";
+  };
+
+  TestQDQModelAccuracy(BuildMatMulOpTestCase(input0_def, input1_def),
+                       BuildMatMulOpQDQTestCase<uint16_t, uint16_t, uint16_t>(input0_def, input1_def, false),
+                       provider_options, 21, ExpectedEPNodeAssignment::Some, QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_matmul_not_on_qnn);
+}
+
+// Regression guard: a16 x a8 MatMul must still be accepted on V68; only a16 x a16 is rejected.
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16xU8_AcceptedOnV68) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8350);
+#else
+  if (!HasPlatformAttributes() || GetPlatformAttributes().htp_arch != QNN_HTP_DEVICE_ARCH_V68) {
+    GTEST_SKIP() << "Test requires V68 HTP.";
+  }
+#endif
+
+  TestInputDef<float> input0_def({1, 2, 8, 4}, false, GetFloatDataInRange(-5.0f, 5.0f, 64));
+  TestInputDef<float> input1_def({1, 2, 4, 8}, false, GetFloatDataInRange(-6.0f, 7.0f, 64));
+
+  TestQDQModelAccuracy(BuildMatMulOpTestCase(input0_def, input1_def),
+                       BuildMatMulOpQDQTestCase<uint16_t, uint8_t, uint16_t>(input0_def, input1_def, false),
+                       provider_options, 21, ExpectedEPNodeAssignment::All, QDQTolerance());
+}
+
 TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16ActivationU8Output_StaticWeight) {
   RunMixedPrecisionOutputTest<uint16_t, uint8_t, uint8_t>("u16_u8_static", /*weight_is_initializer=*/true,
                                                           QNN_DATATYPE_UFIXED_POINT_8);
