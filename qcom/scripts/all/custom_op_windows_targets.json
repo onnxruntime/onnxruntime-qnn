@@ -1,0 +1,12 @@
+{
+  "73": {
+    "soc_model": 60,
+    "htp_arch": 73,
+    "vtcm_mb": 8
+  },
+  "81": {
+    "soc_model": 88,
+    "htp_arch": 81,
+    "vtcm_mb": 8
+  }
+}

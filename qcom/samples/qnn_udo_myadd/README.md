@@ -123,7 +123,10 @@ was enabled by CMake; otherwise the JIT tests skip. CMake selects a Python 3.10/
 and requires its fixture at runtime; the package build can be disabled explicitly.
 
 The Linux CMake build produces
-`custom_op/op_packages/htp/libQnnMyAddOpPackage.so` beside the executable. The
+`custom_op/op_packages/htp/libQnnMyAddOpPackage.so` beside the executable, plus
+`custom_op/op_packages/htp/hexagon-v<arch>/libQnnMyAddOpPackage.so` for v73, v75,
+v79, and v81. The DSP targets use Hexagon tools on Linux and require no Android
+build or NDK. The
 standalone build script produces `artifacts/libQnnMyAddOpPackage.so`, which
 can be selected with the package-directory override.
 
@@ -131,7 +134,8 @@ The unit tests generate and reload contexts within each run, including mixed
 QNN/CPU graphs. Archive production also generates reusable v73, v75, v79, and v81 contexts
 on Linux x86_64 and validates their consumption in separate processes. These
 contexts ship with both Linux and Android test archives. Only Windows ARM64
-AOT consumption and signing remain deferred.
+AOT consumption and signing remain conditional on the
+[opt-in WoS spike](../../scripts/all/custom_op/README.md#opt-in-windows-arm64-spike).
 
 ### Packaged JIT and AOT tests
 
@@ -411,3 +415,13 @@ must succeed without `ORT_QNN_CUSTOM_OP_DOMAINS`.
 - Unit test (C++ gtest): `onnxruntime/test/providers/qnn/udo_op_test.cc`
 - Build automation: `cmake/onnxruntime_unittests_udo.cmake`
 - ORT QNN EP documentation: `docs/execution_providers/QNN-ExecutionProvider.md` §"QNN User-Defined Operation"
+
+The Windows spike uses independent `73:60:8` and `81:88:8` producer profiles.
+Native Linux archiving generates these under `custom_op/windows/contexts/`;
+Windows staging consumes them while preserving the Android/Linux V81 SoC 87
+profile in `custom_op/contexts/`.
+
+Windows Custom Op validation is an opt-in manual QA test using the staged
+artifact package and standalone runner. Required per-PR CI does not depend on
+Windows Custom Op device availability or a Linux-to-Windows artifact handoff.
+The build owner prepares the package; QA runs it without producer tools.

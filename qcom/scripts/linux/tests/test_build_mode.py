@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--config")
 parser.add_argument("--target-platform")
 parser.add_argument("--qairt-sdk-root")
+parser.add_argument("--exclude-custom-op", action="store_true")
 args = parser.parse_args()
 Path("archive-call.json").write_text(json.dumps(vars(args)))
 """
@@ -415,3 +417,35 @@ def test_failed_build_does_not_publish_sdk_identity(build_repo):
 )
 def test_arm64_archives_depend_on_native_context_producer(name):
     assert "archive_ort_linux_x86_64" in TASK_DEPENDENCIES[name]
+
+
+def test_native_archive_generates_windows_context_profile(build_repo):
+    result = run_build(build_repo, "normal")
+    assert result.returncode == 0, result.stderr
+    result = run_build(build_repo, "normal", task_mode="archive")
+    assert result.returncode == 0, result.stderr
+    call = (build_repo / "custom-op-prepare.txt").read_text()
+    assert "custom_op/windows" in call
+    assert "custom_op_windows_targets.json" in call
+
+
+@pytest.mark.parametrize("target_arch", ["x86_64", "aarch64_manylinux_2_34"])
+def test_archive_off_excludes_previous_on_fixture(build_repo, target_arch):
+    result = run_build(build_repo, "normal", target_arch=target_arch, udo_packages="ON")
+    assert result.returncode == 0, result.stderr
+    release = build_repo / f"build/linux-{target_arch}/RelWithDebInfo"
+    stale = release / "custom_op/contexts/73/myadd.bin"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"previous ON fixture")
+    (release / "onnxruntime_provider_test").write_text("provider")
+    (release / "onnxruntime_provider_test").chmod(0o755)
+    shutil.copy2(QCOM_ROOT / "scripts/all/archive_tests.py", build_repo / "qcom/scripts/all/archive_tests.py")
+    archive = build_repo / f"build/onnxruntime-tests-RelWithDebInfo-linux-{target_arch}.tar.bz2"
+    for setting in ("ON", "OFF"):
+        result = run_build(build_repo, "normal", target_arch=target_arch, task_mode="archive", udo_packages=setting)
+        assert result.returncode == 0, result.stdout + result.stderr
+        with tarfile.open(archive) as package:
+            names = package.getnames()
+        assert any(name.endswith("/onnxruntime_provider_test") for name in names)
+        assert any("/custom_op/" in name for name in names) == (setting == "ON")
+    assert stale.read_bytes() == b"previous ON fixture"

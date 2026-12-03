@@ -360,7 +360,10 @@ function scrub_mirror() {
 trap scrub_mirror EXIT
 
 if [ -n "${make_test_archive}" ]; then
+  # Exclude fixtures left by an earlier enabled archive when preparation is off.
+  udo_archive_args=(--exclude-custom-op)
   if [[ "${build_udo_packages}" == "ON" ]]; then
+    udo_archive_args=()
     udo_host_build="${build_dir}/${config}"
     if [[ "${target_platform}" == "android" ]]; then
       udo_host_build="${ORT_QNN_UDO_HOST_BUILD:-${build_root}/linux-x86_64/${config}}"
@@ -369,9 +372,18 @@ if [ -n "${make_test_archive}" ]; then
       --host-build "${udo_host_build}" \
       --destination "${build_dir}/${config}/custom_op" \
       --qairt-sdk "${qairt_sdk_root}"
+    if [[ "${target_platform}" == "linux" ]]; then
+      # Preserve Android/Linux profiles while generating Windows-specific contexts.
+      python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op.py" \
+        --host-build "${udo_host_build}" \
+        --destination "${build_dir}/${config}/custom_op/windows" \
+        --targets "${REPO_ROOT}/qcom/scripts/all/custom_op_windows_targets.json" \
+        --qairt-sdk "${qairt_sdk_root}"
+    fi
   fi
   if [[ "${target_platform}" == "linux" && "${target_arch}" == aarch64* &&
         "${ORT_QNN_BUILD_UDO_OP_PACKAGES:-ON}" != "OFF" ]]; then
+    udo_archive_args=()
     udo_host_build="${ORT_QNN_UDO_HOST_BUILD:-${build_root}/linux-x86_64/${config}}"
     udo_runtime_abi="${qnn_arch_abi:-aarch64-oe-linux-gcc11.2}"
     python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op_linux_aarch64.py" \
@@ -383,6 +395,7 @@ if [ -n "${make_test_archive}" ]; then
   python "${REPO_ROOT}/qcom/scripts/all/archive_tests.py" \
     "--config=${config}" \
     "--target-platform=${build_dir_name}" \
+    "${udo_archive_args[@]}" \
     "--qairt-sdk-root=${qairt_sdk_root}"
 else
   cd "${REPO_ROOT}"

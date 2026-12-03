@@ -170,3 +170,16 @@ def test_packaged_device_runner_selects_queried_device_target(
     if native_linux:
         assert calls[1]["name"] == "QnnHTPUdoAotTests.UDO_AOT_LoadContext"
     assert all(call["target"] == f"{arch}:{soc}:8" for call in calls[2:])
+
+
+def test_windows_context_generation_preserves_android_contexts(producer):
+    build, sdk = producer
+    package = build / "custom_op"
+    prepare(build, package, TARGETS, sdk)
+    original = (package / "contexts/81/target.txt").read_text()
+    prepare(build, package / "windows", TARGETS.with_name("custom_op_windows_targets.json"), sdk)
+    assert (package / "contexts/81/target.txt").read_text() == original == "81:87:8\n"
+    assert (package / "windows/contexts/73/target.txt").read_text() == "73:60:8\n"
+    assert (package / "windows/contexts/81/target.txt").read_text() == "81:88:8\n"
+    calls = [json.loads(line) for line in (build / "calls.jsonl").read_text().splitlines()]
+    assert [call["target"] for call in calls[-4:]] == ["73:60:8", "73:60:8", "81:88:8", "81:88:8"]
