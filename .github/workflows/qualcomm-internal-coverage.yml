@@ -30,7 +30,9 @@ jobs:
           set -euo pipefail
           test '${{ inputs.nightly_coverage }}' = 'false'
           test '${{ inputs.target_py_vsn }}' = '3.10'
-          git diff --exit-code a70a56811f3774efc83ecb0a5f55b06941300afa HEAD -- onnxruntime cmake qcom/build_and_test.py qcom/ep_build
+          # The comparison commit may be outside checkout's shallow history.
+          git fetch --no-tags --depth=1 origin 63b6828f3c8d6c99b92fa1d417e6f0aa81254596
+          git diff --exit-code 63b6828f3c8d6c99b92fa1d417e6f0aa81254596 HEAD -- onnxruntime cmake qcom/build_and_test.py qcom/ep_build
           git submodule update --init --recursive
       - name: Canonical incremental coverage build
         run: |
@@ -59,3 +61,45 @@ jobs:
             build/qnnep-migration/and/independent-ci/*/*.info
             build/qnnep-migration/and/independent-ci/*/results.json
             build/qnnep-migration/and/independent-ci/goldens/**/*.json
+
+  fixture-windows-x86_64:
+    runs-on: [self-hosted, Windows, X64, Build]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - name: Verify bounded validation source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git fetch --no-tags --depth=1 origin 63b6828f3c8d6c99b92fa1d417e6f0aa81254596
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code 63b6828f3c8d6c99b92fa1d417e6f0aa81254596 HEAD -- onnxruntime cmake qcom/build_and_test.py qcom/ep_build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git submodule update --init --recursive
+          exit $LASTEXITCODE
+      - name: Canonical Windows x86 internal-symbol build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path build/qnnep-migration/and -Force | Out-Null
+          python.exe qcom/build_and_test.py --target-py-version None --config RelWithDebInfo build_ort_windows_x86_64_internal_symbols *> build/qnnep-migration/and/canonical-windows-build.log
+          $andBuildExit = $LASTEXITCODE
+          Set-Content -LiteralPath build/qnnep-migration/and/canonical-windows-build-exit.txt -Value $andBuildExit
+          exit $andBuildExit
+      - name: Verify binary and isolated/mixed fixture contracts
+        shell: pwsh
+        run: |
+          & venv/Scripts/python.exe qcom/scripts/windows/and_migration_evidence/capture.py
+          exit $LASTEXITCODE
+      - name: Upload Windows fixture evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: and-windows-fixture-evidence-${{ github.sha }}
+          retention-days: 7
+          path: |
+            build/qnnep-migration/and/canonical-windows-build.log
+            build/qnnep-migration/and/canonical-windows-build-exit.txt
+            build/qnnep-migration/and/windows-ci/*.json
+            build/qnnep-migration/and/windows-ci/*.log

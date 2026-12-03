@@ -11,7 +11,7 @@ import time
 
 from compare_lcov import parse_lcov, summarize
 
-SOURCE = "a70a56811f3774efc83ecb0a5f55b06941300afa"
+SOURCE = "63b6828f3c8d6c99b92fa1d417e6f0aa81254596"
 HELPERS = Path(__file__).resolve().parent
 ROOT = HELPERS.parents[3]
 BUILD = ROOT / "build/linux-x86_64"
@@ -42,7 +42,8 @@ OWNERS = (
     *POWER, *NESTED, *GUARDS,
 )
 WINDOWS_THREAD_OWNER = "QnnUnit_ThreadPoolTest.WaitForQueuedJobsToFinishWaitsForEveryJob"
-ALLOWED = {".github/workflows/qualcomm-internal-coverage.yml", *[
+ALLOWED = {".github/workflows/qualcomm-internal-coverage.yml",
+           "qcom/scripts/windows/and_migration_evidence/capture.py", *[
     "qcom/scripts/linux/and_migration_evidence/" + name
     for name in ("capture.py", "collect_linux_coverage.sh", "compare_lcov.py")
 ]}
