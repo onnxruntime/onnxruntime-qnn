@@ -717,7 +717,7 @@ ort.unregister_execution_provider_library(ep_registration_name)
 |ai.onnx:Or||
 |ai.onnx:OneHot|depth and values must be constant initializers; indices must be int32, int64, or uint32|
 |ai.onnx:PRelu|fp16, int32 supported since 1.18.0|
-|ai.onnx:Pad||
+|ai.onnx:Pad|Constant int64 `axes` input supported for opset 18 and later, including negative and reordered axes. Dynamic axes are not supported.|
 |ai.onnx:Pow||
 |ai.onnx:QLinearConv|All scale/zero-point inputs must be initializers; per-tensor activation/output quant; per-channel weight quant (1-D w_scale/w_zp) supported; input types int8 or uint8; optional int32 bias; 1D, 2D, and 3D convolution|
 |ai.onnx:QLinearMatMul|Per-tensor (scalar) scale/zero-point only; scale must be float32, float16, or bfloat16; quantized input/output types int8 or uint8|
