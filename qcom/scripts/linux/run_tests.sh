@@ -179,6 +179,13 @@ log_info "-=-=-=- Running ONNX model tests -=-=-=-"
 
 cd "${onnx_models_root}"
 
+# ONNX >= 1.23 does not ship the node/ suite. Generate it when this job has no extracted testdata.
+onnx_node_tests_dir="${REPO_ROOT}/cmake/external/onnx/onnx/backend/test/data/node"
+if ! "${python_exe}" "${REPO_ROOT}/qcom/scripts/all/archive_testdata.py" \
+    --ensure-node-tests "${onnx_node_tests_dir}"; then
+    log_warn "Failed to generate ONNX node tests; the node model suite will fail."
+fi
+
 declare -a model_test_runners=("run_model_test")
 for runner in "${model_test_runners[@]}"; do
 
@@ -191,7 +198,7 @@ for runner in "${model_test_runners[@]}"; do
         rm -rf "${REPO_ROOT}/cmake/external/onnx/onnx/backend/test/data/node/test_strnormalizer_export_monday_empty_output"
     fi
     
-    "${runner}" cpu node "${REPO_ROOT}/cmake/external/onnx/onnx/backend/test/data/node"
+    "${runner}" cpu node "${onnx_node_tests_dir}"
 
     #TODO: [AISW-164203] - Known issues with QDQ model suite
     if [ "$(uname -m)" != "aarch64" ]; then

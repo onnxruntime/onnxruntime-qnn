@@ -51,10 +51,11 @@ DOWNLOAD_ATTEMPTS = int(os.environ.get("ORT_BUILD_DOWNLOAD_ATTEMPTS", "3"))
 DOWNLOAD_BACKOFF_BASE_SECONDS = float(os.environ.get("ORT_BUILD_DOWNLOAD_BACKOFF_SECONDS", "2"))
 
 __all__ = [
-    "OrtCoreDep",
     "_ONNX_NODE_GEN_SNIPPET",
+    "OrtCoreDep",
     "_generate_onnx_node_tests",
     "download_and_verify",
+    "ensure_onnx_node_tests",
     "parse_deps_txt",
     "stage_sources",
     "write_archives",
@@ -198,6 +199,21 @@ def _generate_onnx_node_tests(output_dir: Path) -> bool:
     return True
 
 
+def ensure_onnx_node_tests(node_dir: Path) -> bool:
+    """Generate the ONNX node/ suite into node_dir unless it already has test cases.
+
+    Jobs that build and test in the same checkout have no testdata archive, so run_tests.{sh,ps1}
+    call this (via --ensure-node-tests) before the node suite. An existing non-empty node_dir, e.g.
+    one written by extract_testdata.py, is left untouched.
+    """
+    if node_dir.is_dir() and any(node_dir.iterdir()):
+        logging.info("ONNX node tests already present: %s", node_dir)
+        return True
+    logging.info("ONNX node tests missing from %s; generating them with the onnx package.", node_dir)
+    node_dir.parent.mkdir(parents=True, exist_ok=True)
+    return _generate_onnx_node_tests(node_dir)
+
+
 # Maps each handle name to its source path. Handle names must match MAPPING in extract_testdata.py.
 _HANDLES = {
     "testdata": "ort_core_src/onnxruntime/test/testdata",
@@ -286,7 +302,22 @@ def main() -> int:
             "fetch_cmake_deps download and survives `git clean` across CI runs."
         ),
     )
+    parser.add_argument(
+        "--ensure-node-tests",
+        type=Path,
+        metavar="NODE_DIR",
+        help=(
+            "Only make sure the ONNX node/ suite exists at NODE_DIR, generating it if missing, "
+            "then exit without building archives. Used by run_tests.{sh,ps1}."
+        ),
+    )
     args = parser.parse_args()
+
+    if args.ensure_node_tests is not None:
+        if not ensure_onnx_node_tests(args.ensure_node_tests):
+            logging.error("Could not generate ONNX node tests into %s.", args.ensure_node_tests)
+            return 1
+        return 0
 
     dep = parse_deps_txt(REPO_ROOT / "cmake" / "deps.txt")
 

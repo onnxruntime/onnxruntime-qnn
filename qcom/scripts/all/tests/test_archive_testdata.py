@@ -6,6 +6,7 @@ import http.client
 import shutil
 import sys
 import tarfile
+import types
 import zipfile
 from pathlib import Path
 
@@ -220,8 +221,6 @@ def test_node_gen_snippet_feeds_node_cases_to_cmd_tools_writer(tmp_path, monkeyp
     exits 0 but writes no node/ directory. Run the snippet against stub onnx modules to check
     that the writer sees the node cases and the requested output directory.
     """
-    import types
-
     node_cases = ["node-case"]
     seen = {}
 

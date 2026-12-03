@@ -302,8 +302,15 @@ if (-not $?) {
     throw "Could not cd to $OnnxModelsRoot"
 }
 
+# ONNX >= 1.23 does not ship the node/ suite. Generate it when this job has no extracted testdata.
+$OnnxNodeTestsDir = "$RepoRoot\cmake\external\onnx\onnx\backend\test\data\node"
+& $PythonExe "${RepoRoot}\qcom\scripts\all\archive_testdata.py" --ensure-node-tests $OnnxNodeTestsDir | Write-Host
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "Failed to generate ONNX node tests; the node model suite will fail."
+}
+
 foreach ($RunModelTests in ($TestModelsViaEpPlugin)) {
-    $Failed = (& $RunModelTests -Backend cpu -Suite node -TestPath "$RepoRoot\cmake\external\onnx\onnx\backend\test\data\node") -or $Failed
+    $Failed = (& $RunModelTests -Backend cpu -Suite node -TestPath $OnnxNodeTestsDir) -or $Failed
     $Failed = (& $RunModelTests -Backend cpu -Suite float32) -or $Failed
     $Failed = (& $RunModelTests -Backend $QdqBackend -Suite qdq) -or $Failed
 
