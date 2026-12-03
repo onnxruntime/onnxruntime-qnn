@@ -65,6 +65,21 @@ MODEL_TEST_IDS = [m.name for m in MODEL_TEST_DEFINITIONS]
 
 
 class TestOrt(TestBase):
+    def test_custom_op(self) -> None:
+        if CONFIG.build_target != "android-aarch64" and not CONFIG.build_target.startswith("linux-aarch64"):
+            pytest.skip("Custom Op device automation requires Android or Linux ARM64")
+        if CONFIG.build_target.startswith("linux-aarch64") and CONFIG.custom_op_htp_arch is None:
+            pytest.skip("Linux CustomOp AOT requires an explicitly selected supported HTP cohort")
+        if CONFIG.custom_op_htp_arch is not None:
+            assert CONFIG.custom_op_htp_arch in (73, 75, 79, 81), "Unsupported CustomOp HTP cohort"
+        script = Path(CONFIG.host_build_root) / "custom_op/run_custom_op_tests.sh"
+        assert script.is_file(), "Device CI archive must contain the Custom Op test package"
+        device_script = PurePosixPath(CONFIG.device_build_root) / "custom_op/run_custom_op_tests.sh"
+        command = ["sh", str(device_script)]
+        if CONFIG.custom_op_htp_arch is not None:
+            command = ["env", f"ORT_QNN_UDO_REQUIRED_HTP_ARCH={CONFIG.custom_op_htp_arch}", *command]
+        self.__assert_passes(self.__get_test_cmd(command))
+
     @pytest.mark.parametrize(["test_name", "test_cmd"], CTEST_PLAN.tests.items(), ids=CTEST_PLAN.names)
     def test_onnxruntime_test_suite(self, test_name: str, test_cmd: list[str]) -> None:
         if test_name in CONFIG.skip_ctests:

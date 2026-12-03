@@ -404,7 +404,13 @@ class TaskLibrary:
     if is_host_linux() or is_host_mac():
 
         @task
-        @depends(["build_ort_linux_aarch64_manylinux_2_34", "create_venv"])
+        @depends(
+            [
+                "build_ort_linux_aarch64_manylinux_2_34",
+                "create_venv",
+                (is_host_linux() and is_host_x86_64(), "archive_ort_linux_x86_64"),
+            ]
+        )
         def archive_ort_linux_aarch64_manylinux_2_34(self, plan: Plan) -> str:
             return plan.add_step(
                 BuildEpLinuxTask(
@@ -421,7 +427,13 @@ class TaskLibrary:
             )
 
         @task
-        @depends(["build_ort_linux_aarch64_manylinux_2_34_internal_symbols", "create_venv"])
+        @depends(
+            [
+                "build_ort_linux_aarch64_manylinux_2_34_internal_symbols",
+                "create_venv",
+                (is_host_linux() and is_host_x86_64(), "archive_ort_linux_x86_64"),
+            ]
+        )
         def archive_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
             return plan.add_step(
                 BuildEpLinuxTask(
@@ -442,7 +454,9 @@ class TaskLibrary:
     if (is_host_linux() and is_host_x86_64()) or is_host_mac():
 
         @task
-        @depends(["build_ort_linux_aarch64_oe_gcc11_2"])
+        @depends(
+            ["build_ort_linux_aarch64_oe_gcc11_2", (is_host_linux() and is_host_x86_64(), "archive_ort_linux_x86_64")]
+        )
         def archive_ort_linux_aarch64_oe_gcc11_2(self, plan: Plan) -> str:
             return plan.add_step(
                 BuildEpLinuxTask(
