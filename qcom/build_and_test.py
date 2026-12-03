@@ -331,7 +331,7 @@ class TaskLibrary:
 
         env = os.environ.copy()
         if self.__docker_ccache_root is not None:
-            ccache_dir = self.__docker_ccache_root / "linux-aarch64-manylinux_2_34"
+            ccache_dir = self.__docker_ccache_root / "linux-aarch64-manylinux_2_34-cross"
             env["CCACHE_DIR"] = str(ccache_dir)
         else:
             extra_args.append("--no-use-cache")
@@ -372,7 +372,7 @@ class TaskLibrary:
 
         env = os.environ.copy()
         if self.__docker_ccache_root is not None:
-            ccache_dir = self.__docker_ccache_root / "linux-aarch64-manylinux_2_34"
+            ccache_dir = self.__docker_ccache_root / "linux-aarch64-manylinux_2_34-cross"
             env["CCACHE_DIR"] = str(ccache_dir)
         else:
             extra_args.append("--no-use-cache")
