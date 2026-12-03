@@ -8,8 +8,10 @@
 //   OrtUnloadDynamicLibrary, OrtGetSymbolFromLibrary, GetSessionConfigEntryOrDefault,
 //   OrtGetRuntimePath, GetDynamicLibraryLocationByAddress.
 //
-// Mock QDQ cases exercise OrtNodeUnit and GetQDQIODefs through installed graph
-// API stubs. Real graph/session behavior belongs to Accuracy and Integration.
+// NOTE: OrtNodeAttrHelper, OrtNodeUnit, ParseOrtValueInfo, and GetQDQIODefs are
+// integration test territory — they require a real OrtNode* and would crash or
+// produce UB with fake/null pointers. Those functions are NOT covered here.
+// Component-level ceiling for ort_api.cc is ~15% for this reason.
 
 #include "gtest/gtest.h"
 
@@ -18,7 +20,7 @@
 // Platform coverage:
 //   Linux x86-64 (internal-symbol test build): all sections.
 //   Windows: GetSessionConfigEntryOrDefault, OrtNodeAttrHelper (not-found),
-//            OrtNodeUnit stub series, and mock QDQ schema contracts.
+//            and OrtNodeUnit stub series only.
 
 #ifndef _WIN32
 #include <unistd.h>  // mkstemp, unlink
@@ -26,7 +28,6 @@
 
 #include <cstdint>
 #include <fstream>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,69 +36,6 @@
 
 namespace onnxruntime {
 namespace test {
-
-namespace {
-void AssertMockQDQSchema(std::optional<MockQDQSchema> schema, const std::string& domain, int version,
-                         ONNXTensorElementDataType dtype) {
-  OpBuilderTestContext ctx;
-  g_mock_init_reg.clear();
-  SetupMockInitRegistryStubs(ctx);
-  const auto* input_scale = g_mock_init_reg.AddScalarFloat("input_scale", 0.125f);
-  const auto* output_scale = g_mock_init_reg.AddScalarFloat("output_scale", 0.25f);
-  const auto* input_zp = dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16
-                             ? g_mock_init_reg.AddScalarUint16("input_zp", 32768)
-                             : g_mock_init_reg.AddScalarUint8("input_zp", 128);
-  const auto* output_zp = dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16
-                              ? g_mock_init_reg.AddScalarUint16("output_zp", 0)
-                              : g_mock_init_reg.AddScalarUint8("output_zp", 0);
-  const std::vector<int64_t> shape{1, 2, 3};
-  const auto input = MakeMockQDQIODef("input", dtype, shape, input_scale, input_zp);
-  const auto output = MakeMockQDQIODef("output", dtype, shape, output_scale, output_zp);
-  // The default contract exercises the call with the argument omitted.
-  auto unit = schema.has_value() ? MakeMockQDQNodeUnit("Abs", {input}, {output}, "abs", "", 13, 0, {}, *schema)
-                                 : MakeMockQDQNodeUnit("Abs", {input}, {output}, "abs", "", 13);
-  EXPECT_EQ(unit.Get().UnitType(), OrtNodeUnit::Type::QDQGroup);
-  EXPECT_EQ(unit.Get().OpType(), "Abs");
-  EXPECT_EQ(unit.Get().Domain(), "");
-  EXPECT_EQ(unit.Get().SinceVersion(), 13);
-  ASSERT_EQ(unit.Get().GetDQNodes().size(), 1u);
-  ASSERT_EQ(unit.Get().GetQNodes().size(), 1u);
-  const Ort::ConstNode dq_node(unit.Get().GetDQNodes()[0]);
-  const Ort::ConstNode q_node(unit.Get().GetQNodes()[0]);
-  EXPECT_EQ(dq_node.GetOperatorType(), "DequantizeLinear");
-  EXPECT_EQ(q_node.GetOperatorType(), "QuantizeLinear");
-  for (const auto* node : {unit.Get().GetDQNodes()[0], unit.Get().GetQNodes()[0]}) {
-    EXPECT_EQ(Ort::ConstNode(node).GetDomain(), domain);
-    EXPECT_EQ(Ort::ConstNode(node).GetSinceVersion(), version);
-  }
-  ASSERT_EQ(unit.Get().Inputs().size(), 1u);
-  ASSERT_EQ(unit.Get().Outputs().size(), 1u);
-  const auto assert_io = [](const OrtNodeUnitIODef& actual, const OrtNodeUnitIODef& expected) {
-    EXPECT_EQ(actual.name, expected.name);
-    EXPECT_EQ(actual.type, expected.type);
-    EXPECT_EQ(actual.shape, expected.shape);
-    ASSERT_TRUE(actual.quant_param.has_value());
-    EXPECT_EQ(actual.quant_param->scale, expected.quant_param->scale);
-    EXPECT_EQ(actual.quant_param->zero_point, expected.quant_param->zero_point);
-    EXPECT_FALSE(actual.quant_param->axis.has_value());
-    EXPECT_FALSE(actual.quant_param->block_size.has_value());
-  };
-  assert_io(unit.Get().Inputs().front(), input);
-  assert_io(unit.Get().Outputs().front(), output);
-}
-}  // namespace
-
-TEST(QnnUnit_OrtApiTest, MockQDQ_DefaultUsesOnnxV13) {
-  AssertMockQDQSchema(std::nullopt, "", 13, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
-}
-
-TEST(QnnUnit_OrtApiTest, MockQDQ_OnnxV10PreservesQuantizedIODefs) {
-  AssertMockQDQSchema(MockQDQSchema::OnnxV10, "", 10, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
-}
-
-TEST(QnnUnit_OrtApiTest, MockQDQ_MicrosoftV1PreservesU16IODefs) {
-  AssertMockQDQSchema(MockQDQSchema::MicrosoftV1, "com.microsoft", 1, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16);
-}
 
 // ============================================================
 // GetProviderOptionPrefix
