@@ -44,9 +44,9 @@ download the Qualcomm AI Runtime SDK (QAIRT SDK) from [https://qpm.qualcomm.com/
 ONNX Runtime QNN EP has been built and tested with the following SDK version combinations on Windows:
 | QNN EP Version | QAIRT SDK Version | ONNX Runtime Version |
 |----------------|-------------------|----------------------|
-| v2.8.0         | v2.52.0           | v1.29.0              |
+| v2.9.0         | v2.53.0           | v1.30.0              |
 
-> **Note**: ONNX Runtime QNN EP 2.8.0 was built and tested with ORT 1.29.0 but it is compatible with ORT >= 1.24.1
+> **Note**: ONNX Runtime QNN EP 2.9.0 was built and tested with ORT 1.30.0 but it is compatible with ORT >= 1.24.1
 
 ## Build (Windows)
 For build instructions, please see the [BUILD page](./build.md).
@@ -71,9 +71,9 @@ For build instructions, please see the [BUILD page](./build.md).
   - This release is validated against the following dependency versions:
     | Dependency | Maven Coordinate | Version |
     |---|---|---|
-    | ONNX Runtime Android | `com.microsoft.onnxruntime:onnxruntime-android` | `1.29.0` |
-    | QNN Runtime | `com.qualcomm.qti:qnn-runtime` | `2.52.0` |
-  - **Version note:** QNN EP v2.8.0 was built and tested with QAIRT SDK 2.52.0; the public Android Maven runtime artifact is versioned `2.52.0`.
+    | ONNX Runtime Android | `com.microsoft.onnxruntime:onnxruntime-android` | `1.30.0` |
+    | QNN Runtime | `com.qualcomm.qti:qnn-runtime` | `2.53.0` |
+  - **Version note:** QNN EP v2.9.0 was built and tested with QAIRT SDK 2.53.0; the public Android Maven runtime artifact is versioned `2.53.0`.
 
 ## Qualcomm AI Hub
 Qualcomm AI Hub can be used to optimize and run models on Qualcomm hosted devices.
@@ -214,6 +214,7 @@ When `htp_share_resource_optimization` is set to "1" or "2", initialization opti
 |'75'|HTP v75.|
 |'79'|HTP v79.|
 |'81'|HTP v81.|
+|'85'|HTP v85. Linux only.|
 
 Refer to the [QAIRT SDK documentation](https://docs.qualcomm.com/doc/80-63442-10/topic/enum_QnnHtpDevice_8h_1a0ed976142af98a86143459dfd326f717.html) for the full list of valid values.
 
@@ -490,13 +491,15 @@ Multi-SoC mode is enabled automatically when `soc_model` and/or `htp_arch` is gi
 - The following HTP backend options may each be given `0`, `1`, or `N` values (comma-separated), where `N` matches the number of SoCs. With `0` values the default is applied to every SoC; with `1` value it is duplicated across all SoCs; with `N` values each is applied to the corresponding SoC:
   - `vtcm_mb`
 
+Multiple models can share weights within the context for each target SoC. The first session creates all target devices and contexts once; later sessions compile their models into those same contexts. The final session packages the per-SoC contexts into one shared QNN DLC. The shared binary contains the compiled graphs from all models for every configured SoC. On Windows on Snapdragon, also include `"enable_htp_cross_device_prepare": "1"` in provider options.
+
 Constraints:
 
-- Supported only on **x86_64** hosts (offline preparation). On-device preparation will soon be supported in later QAIRT version.
+- Supported on **Linux x86_64** and **Windows x86_64** hosts for offline preparation. On **Windows on Snapdragon**, set `enable_htp_cross_device_prepare=1`; this requires **QAIRT 2.51 or later (QNN API >= 2.40)**.
 - Requires the EP context cache to be enabled (`ep.context_enable=1`). `enable_htp_prepare_only` is turned on automatically (preparation only, no inference).
-- Not supported together with shared EP contexts (`share_ep_contexts` / `stop_share_ep_contexts`).
 
 **Example (Python):**
+
 ```python
 ep_options = {
     "backend_type": "htp",
