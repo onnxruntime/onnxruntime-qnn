@@ -9,133 +9,20 @@
 
 #include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
 #include "test/providers/qnn/qnn_test_utils.h"
+#include "test/providers/qnn/qnn_node_group/gelu_test_models.h"
 #include "gtest/gtest.h"
 
 namespace onnxruntime {
 namespace test {
 
+using gelu_test::BuildTanhGeluSharedForwardIntermediateTestCase;
+using gelu_test::BuildTanhGeluSharedIntermediateTestCase;
+using gelu_test::BuildTanhGeluTestCase;
+using gelu_test::BuildTanhGeluTestCaseFp16;
+using gelu_test::BuildTanhGeluTestCaseSwappedInputs;
+using gelu_test::BuildTanhGeluWrongCoeffTestCase;
+
 namespace {
-
-// Builds the canonical tanh-GELU approximation pattern (float32):
-//
-//  [x] --+-> Mul(x,x) -> Mul(x²,x) -> Mul(0.044715) --+
-//        |                                              v
-//        +--------------------------------------------> Add -> Mul(sqrt2pi) -> Tanh -> Add(1) -> Mul(x) -> Mul(0.5) ==>
-//
-// Equation: 0.5 * x * (1 + Tanh(sqrt(2/pi) * (x + 0.044715 * x³)))
-GetTestModelFn BuildTanhGeluTestCase(const TestInputDef<float>& input_def) {
-  return [input_def](ModelTestBuilder& builder) -> void {
-    constexpr float k0044715 = 0.044715f;
-    constexpr float kSqrt2OverPi = 0.7978845608f;
-    constexpr float kOne = 1.0f;
-    constexpr float kHalf = 0.5f;
-
-    builder.graph_->set_name("tanh_gelu_graph");
-    MakeTestInput<float>(builder, "input", input_def);
-
-    builder.AddNode("Mul_x2", "Mul", {"input", "input"}, {"x2_out"}, kOnnxDomain);
-    builder.AddNode("Mul_x3", "Mul", {"x2_out", "input"}, {"x3_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<float>("c0044715", k0044715);
-    builder.AddNode("Mul_0044715", "Mul", {"x3_out", "c0044715"}, {"mul_0044715_out"}, kOnnxDomain);
-
-    // Canonical Add: Add(input, 0.044715*x³)  — x is input[0], cubic branch is input[1]
-    builder.AddNode("Add_inner", "Add", {"input", "mul_0044715_out"}, {"add_inner_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<float>("sqrt2pi", kSqrt2OverPi);
-    builder.AddNode("Mul_coeff", "Mul", {"add_inner_out", "sqrt2pi"}, {"mul_coeff_out"}, kOnnxDomain);
-
-    builder.AddNode("Tanh", "Tanh", {"mul_coeff_out"}, {"tanh_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<float>("one", kOne);
-    builder.AddNode("Add_one", "Add", {"tanh_out", "one"}, {"add_one_out"}, kOnnxDomain);
-
-    builder.AddNode("Mul_x", "Mul", {"input", "add_one_out"}, {"mul_x_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<float>("half", kHalf);
-    builder.AddNode("Mul_half", "Mul", {"mul_x_out", "half"}, {"output"}, kOnnxDomain);
-    builder.MakeOutput("output");
-  };
-}
-
-// Same as BuildTanhGeluTestCase but with commutative-input orderings swapped at two places
-// that exercise the matcher's `for i` (add_inner branch index) and `for j` (mul_x3 child order):
-//
-//  add_inner   : Add(0.044715*x³, x)  — cubic branch is input[0] instead of input[1]  (for i loop)
-//  mul_x3      : Mul(x, x²)           — x is input[0] instead of input[1]              (for j loop)
-GetTestModelFn BuildTanhGeluTestCaseSwappedInputs(const TestInputDef<float>& input_def) {
-  return [input_def](ModelTestBuilder& builder) -> void {
-    constexpr float k0044715 = 0.044715f;
-    constexpr float kSqrt2OverPi = 0.7978845608f;
-    constexpr float kOne = 1.0f;
-    constexpr float kHalf = 0.5f;
-
-    builder.graph_->set_name("tanh_gelu_swapped_graph");
-    MakeTestInput<float>(builder, "input", input_def);
-
-    builder.AddNode("Mul_x2", "Mul", {"input", "input"}, {"x2_out"}, kOnnxDomain);
-
-    // for j: Mul(x, x²) — x in slot 0, x² in slot 1 (swapped vs canonical Mul(x²,x))
-    builder.AddNode("Mul_x3", "Mul", {"input", "x2_out"}, {"x3_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<float>("c0044715", k0044715);
-    builder.AddNode("Mul_0044715", "Mul", {"x3_out", "c0044715"}, {"mul_0044715_out"}, kOnnxDomain);
-
-    // for i: Add(0.044715*x³, x) — cubic branch is input[0] (swapped vs canonical Add(x, 0.044715*x³))
-    builder.AddNode("Add_inner", "Add", {"mul_0044715_out", "input"}, {"add_inner_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<float>("sqrt2pi", kSqrt2OverPi);
-    builder.AddNode("Mul_coeff", "Mul", {"add_inner_out", "sqrt2pi"}, {"mul_coeff_out"}, kOnnxDomain);
-
-    builder.AddNode("Tanh", "Tanh", {"mul_coeff_out"}, {"tanh_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<float>("one", kOne);
-    builder.AddNode("Add_one", "Add", {"tanh_out", "one"}, {"add_one_out"}, kOnnxDomain);
-
-    builder.AddNode("Mul_x", "Mul", {"input", "add_one_out"}, {"mul_x_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<float>("half", kHalf);
-    builder.AddNode("Mul_half", "Mul", {"mul_x_out", "half"}, {"output"}, kOnnxDomain);
-    builder.MakeOutput("output");
-  };
-}
-
-// Builds the tanh-GELU pattern using fp16 scalar constants.
-// GetScalarConstantValue supports FLOAT16 element type, so fusion must also fire for fp16 models.
-GetTestModelFn BuildTanhGeluTestCaseFp16(const TestInputDef<float>& float_input_def) {
-  return [float_input_def](ModelTestBuilder& builder) -> void {
-    const Ort::Float16_t k0044715 = static_cast<Ort::Float16_t>(0.044715f);
-    const Ort::Float16_t kSqrt2OverPi = static_cast<Ort::Float16_t>(0.7978845608f);
-    const Ort::Float16_t kOne = static_cast<Ort::Float16_t>(1.0f);
-    const Ort::Float16_t kHalf = static_cast<Ort::Float16_t>(0.5f);
-
-    builder.graph_->set_name("tanh_gelu_fp16_graph");
-    const TestInputDef<Ort::Float16_t> input_def = ConvertToFP16InputDef(float_input_def);
-    MakeTestInput<Ort::Float16_t>(builder, "input", input_def);
-
-    builder.AddNode("Mul_x2", "Mul", {"input", "input"}, {"x2_out"}, kOnnxDomain);
-    builder.AddNode("Mul_x3", "Mul", {"x2_out", "input"}, {"x3_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<Ort::Float16_t>("c0044715", k0044715);
-    builder.AddNode("Mul_0044715", "Mul", {"x3_out", "c0044715"}, {"mul_0044715_out"}, kOnnxDomain);
-
-    builder.AddNode("Add_inner", "Add", {"input", "mul_0044715_out"}, {"add_inner_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<Ort::Float16_t>("sqrt2pi", kSqrt2OverPi);
-    builder.AddNode("Mul_coeff", "Mul", {"add_inner_out", "sqrt2pi"}, {"mul_coeff_out"}, kOnnxDomain);
-
-    builder.AddNode("Tanh", "Tanh", {"mul_coeff_out"}, {"tanh_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<Ort::Float16_t>("one", kOne);
-    builder.AddNode("Add_one", "Add", {"tanh_out", "one"}, {"add_one_out"}, kOnnxDomain);
-
-    builder.AddNode("Mul_x", "Mul", {"input", "add_one_out"}, {"mul_x_out"}, kOnnxDomain);
-
-    builder.MakeScalarInitializer<Ort::Float16_t>("half", kHalf);
-    builder.AddNode("Mul_half", "Mul", {"mul_x_out", "half"}, {"output"}, kOnnxDomain);
-    builder.MakeOutput("output");
-  };
-}
 
 ProviderOptions GetProviderOptions() {
   ProviderOptions provider_options;
@@ -236,30 +123,7 @@ TEST_F(QnnHTPBackendTests, TanhGeluFusion_WrongCoeff_ShouldNotFuse) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   auto input_def = TestInputDef<float>({1, 2, 3, 4}, false, -1.0f, 1.0f);
 
-  GetTestModelFn bad_model = [&input_def](ModelTestBuilder& builder) -> void {
-    constexpr float kWrongCoeff = 0.1f;
-    constexpr float kSqrt2OverPi = 0.7978845608f;
-    constexpr float kOne = 1.0f;
-    constexpr float kHalf = 0.5f;
-
-    builder.graph_->set_name("tanh_gelu_wrong_coeff_graph");
-    MakeTestInput<float>(builder, "input", input_def);
-
-    builder.AddNode("Mul_x2", "Mul", {"input", "input"}, {"x2_out"}, kOnnxDomain);
-    builder.AddNode("Mul_x3", "Mul", {"x2_out", "input"}, {"x3_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("wrong_coeff", kWrongCoeff);
-    builder.AddNode("Mul_wrong", "Mul", {"x3_out", "wrong_coeff"}, {"mul_wrong_out"}, kOnnxDomain);
-    builder.AddNode("Add_inner", "Add", {"input", "mul_wrong_out"}, {"add_inner_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("sqrt2pi", kSqrt2OverPi);
-    builder.AddNode("Mul_coeff", "Mul", {"add_inner_out", "sqrt2pi"}, {"mul_coeff_out"}, kOnnxDomain);
-    builder.AddNode("Tanh", "Tanh", {"mul_coeff_out"}, {"tanh_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("one", kOne);
-    builder.AddNode("Add_one", "Add", {"tanh_out", "one"}, {"add_one_out"}, kOnnxDomain);
-    builder.AddNode("Mul_x", "Mul", {"input", "add_one_out"}, {"mul_x_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("half", kHalf);
-    builder.AddNode("Mul_half", "Mul", {"mul_x_out", "half"}, {"output"}, kOnnxDomain);
-    builder.MakeOutput("output");
-  };
+  GetTestModelFn bad_model = BuildTanhGeluWrongCoeffTestCase(input_def);
 
   RunQnnModelTest(bad_model,
                   GetProviderOptions(),
@@ -273,36 +137,7 @@ TEST_F(QnnHTPBackendTests, TanhGeluFusion_SharedIntermediate_ShouldNotFuse) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   auto input_def = TestInputDef<float>({1, 2, 3, 4}, false, -1.0f, 1.0f);
 
-  GetTestModelFn shared_model = [&input_def](ModelTestBuilder& builder) -> void {
-    constexpr float k0044715 = 0.044715f;
-    constexpr float kSqrt2OverPi = 0.7978845608f;
-    constexpr float kOne = 1.0f;
-    constexpr float kHalf = 0.5f;
-
-    builder.graph_->set_name("tanh_gelu_shared_graph");
-    MakeTestInput<float>(builder, "input", input_def);
-
-    // x² is shared: consumed by both Mul(x²,x) and the extra Relu below.
-    builder.AddNode("Mul_x2", "Mul", {"input", "input"}, {"x2_out"}, kOnnxDomain);
-
-    // Extra consumer of x² — prevents fusion.
-    builder.AddNode("Relu_extra", "Relu", {"x2_out"}, {"extra_out"}, kOnnxDomain);
-    builder.MakeOutput("extra_out");
-
-    builder.AddNode("Mul_x3", "Mul", {"x2_out", "input"}, {"x3_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("c0044715", k0044715);
-    builder.AddNode("Mul_0044715", "Mul", {"x3_out", "c0044715"}, {"mul_0044715_out"}, kOnnxDomain);
-    builder.AddNode("Add_inner", "Add", {"input", "mul_0044715_out"}, {"add_inner_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("sqrt2pi", kSqrt2OverPi);
-    builder.AddNode("Mul_coeff", "Mul", {"add_inner_out", "sqrt2pi"}, {"mul_coeff_out"}, kOnnxDomain);
-    builder.AddNode("Tanh", "Tanh", {"mul_coeff_out"}, {"tanh_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("one", kOne);
-    builder.AddNode("Add_one", "Add", {"tanh_out", "one"}, {"add_one_out"}, kOnnxDomain);
-    builder.AddNode("Mul_x", "Mul", {"input", "add_one_out"}, {"mul_x_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("half", kHalf);
-    builder.AddNode("Mul_half", "Mul", {"mul_x_out", "half"}, {"output"}, kOnnxDomain);
-    builder.MakeOutput("output");
-  };
+  GetTestModelFn shared_model = BuildTanhGeluSharedIntermediateTestCase(input_def);
 
   RunQnnModelTest(shared_model,
                   GetProviderOptions(),
@@ -316,35 +151,7 @@ TEST_F(QnnHTPBackendTests, TanhGeluFusion_SharedForwardIntermediate_ShouldNotFus
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   auto input_def = TestInputDef<float>({1, 2, 3, 4}, false, -1.0f, 1.0f);
 
-  GetTestModelFn forward_shared_model = [&input_def](ModelTestBuilder& builder) -> void {
-    constexpr float k0044715 = 0.044715f;
-    constexpr float kSqrt2OverPi = 0.7978845608f;
-    constexpr float kOne = 1.0f;
-    constexpr float kHalf = 0.5f;
-
-    builder.graph_->set_name("tanh_gelu_forward_shared_graph");
-    MakeTestInput<float>(builder, "input", input_def);
-
-    builder.AddNode("Mul_x2", "Mul", {"input", "input"}, {"x2_out"}, kOnnxDomain);
-    builder.AddNode("Mul_x3", "Mul", {"x2_out", "input"}, {"x3_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("c0044715", k0044715);
-    builder.AddNode("Mul_0044715", "Mul", {"x3_out", "c0044715"}, {"mul_0044715_out"}, kOnnxDomain);
-    builder.AddNode("Add_inner", "Add", {"input", "mul_0044715_out"}, {"add_inner_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("sqrt2pi", kSqrt2OverPi);
-    builder.AddNode("Mul_coeff", "Mul", {"add_inner_out", "sqrt2pi"}, {"mul_coeff_out"}, kOnnxDomain);
-    builder.AddNode("Tanh", "Tanh", {"mul_coeff_out"}, {"tanh_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("one", kOne);
-    builder.AddNode("Add_one", "Add", {"tanh_out", "one"}, {"add_one_out"}, kOnnxDomain);
-
-    // Extra consumer of add_one_out — prevents fusion of the forward tail.
-    builder.AddNode("Relu_extra", "Relu", {"add_one_out"}, {"extra_out"}, kOnnxDomain);
-    builder.MakeOutput("extra_out");
-
-    builder.AddNode("Mul_x", "Mul", {"input", "add_one_out"}, {"mul_x_out"}, kOnnxDomain);
-    builder.MakeScalarInitializer<float>("half", kHalf);
-    builder.AddNode("Mul_half", "Mul", {"mul_x_out", "half"}, {"output"}, kOnnxDomain);
-    builder.MakeOutput("output");
-  };
+  GetTestModelFn forward_shared_model = BuildTanhGeluSharedForwardIntermediateTestCase(input_def);
 
   RunQnnModelTest(forward_shared_model,
                   GetProviderOptions(),

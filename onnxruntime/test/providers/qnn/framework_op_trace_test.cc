@@ -19,6 +19,7 @@
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing_types.h"
 
 #include "test/providers/qnn/qnn_test_utils.h"
+#include "test/providers/qnn/qnn_node_group/gelu_test_models.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
 #define ORT_MODEL_FOLDER ORT_TSTR("testdata/")
@@ -1000,21 +1001,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_GeluFusion) {
   ScopedTempDir tmp;
   // Use the ONNX Gelu decomposition pattern (Mul/Div/Erf/Add) so the
   // GeluFusion node group fires. kMSDomain Gelu fails to finalize on HTP.
-  auto build_gelu = [](ModelTestBuilder& builder) {
-    constexpr float sqrt_2 = 1.4142135381698608f;
-    constexpr float half = 0.5f;
-    constexpr float one = 1.0f;
-    builder.MakeInput<float>("input", {1, 2, 8}, GetFloatDataInRange(-3.0f, 3.0f, 16));
-    builder.MakeScalarInitializer<float>("half_const", half);
-    builder.AddNode("Mul_half", "Mul", {"input", "half_const"}, {"mul_half_out"});
-    builder.MakeScalarInitializer<float>("sqrt2_const", sqrt_2);
-    builder.AddNode("Div_sqrt2", "Div", {"input", "sqrt2_const"}, {"div_out"});
-    builder.AddNode("Erf_node", "Erf", {"div_out"}, {"erf_out"});
-    builder.MakeScalarInitializer<float>("one_const", one);
-    builder.AddNode("Add_one", "Add", {"erf_out", "one_const"}, {"add_out"});
-    builder.AddNode("Mul_out", "Mul", {"add_out", "mul_half_out"}, {"Y"});
-    builder.MakeOutput("Y");
-  };
+  auto build_gelu = gelu_test::BuildGeluTraceTestCase();
 
   ProviderOptions opts;
   opts["backend_type"] = "htp";
@@ -1727,21 +1714,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_NtoM_GeluFusion) {
 #else
   ScopedTempDir tmp;
   // ONNX Gelu decomposition pattern: GeluFusion maps 5 ONNX ops → 1 QNN Gelu op.
-  auto build_gelu = [](ModelTestBuilder& builder) {
-    constexpr float sqrt_2 = 1.4142135381698608f;
-    constexpr float half = 0.5f;
-    constexpr float one = 1.0f;
-    builder.MakeInput<float>("input", {1, 2, 8}, GetFloatDataInRange(-3.0f, 3.0f, 16));
-    builder.MakeScalarInitializer<float>("half_const", half);
-    builder.AddNode("Mul_half", "Mul", {"input", "half_const"}, {"mul_half_out"});
-    builder.MakeScalarInitializer<float>("sqrt2_const", sqrt_2);
-    builder.AddNode("Div_sqrt2", "Div", {"input", "sqrt2_const"}, {"div_out"});
-    builder.AddNode("Erf_node", "Erf", {"div_out"}, {"erf_out"});
-    builder.MakeScalarInitializer<float>("one_const", one);
-    builder.AddNode("Add_one", "Add", {"erf_out", "one_const"}, {"add_out"});
-    builder.AddNode("Mul_out", "Mul", {"add_out", "mul_half_out"}, {"Y"});
-    builder.MakeOutput("Y");
-  };
+  auto build_gelu = gelu_test::BuildGeluTraceTestCase();
 
   auto j = [&]() -> nlohmann::json {
     ProviderOptions opts;

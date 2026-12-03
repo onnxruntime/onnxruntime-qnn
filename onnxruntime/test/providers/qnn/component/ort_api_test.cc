@@ -37,6 +37,27 @@
 namespace onnxruntime {
 namespace test {
 
+TEST(QnnUnit_OrtApiTest, NestedGlobalApiOverrides_RestoreEachModuleAtEachScope) {
+  const auto* exe_api = Ort::detail::Global::Api();
+  const auto* provider_api = GetProviderModuleOrtApiForTest();
+  OrtApi outer = Ort::GetApi();
+  OrtApi inner = Ort::GetApi();
+  {
+    OrtGlobalApiOverride outer_scope{&outer};
+    EXPECT_EQ(Ort::detail::Global::Api(), &outer);
+    EXPECT_EQ(GetProviderModuleOrtApiForTest(), &outer);
+    {
+      OrtGlobalApiOverride inner_scope{&inner};
+      EXPECT_EQ(Ort::detail::Global::Api(), &inner);
+      EXPECT_EQ(GetProviderModuleOrtApiForTest(), &inner);
+    }
+    EXPECT_EQ(Ort::detail::Global::Api(), &outer);
+    EXPECT_EQ(GetProviderModuleOrtApiForTest(), &outer);
+  }
+  EXPECT_EQ(Ort::detail::Global::Api(), exe_api);
+  EXPECT_EQ(GetProviderModuleOrtApiForTest(), provider_api);
+}
+
 // ============================================================
 // GetProviderOptionPrefix
 // ============================================================
