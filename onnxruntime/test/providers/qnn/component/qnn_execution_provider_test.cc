@@ -1127,24 +1127,18 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EnableHtpMonolithicLstmInvalid_LogsVe
                "Invalid value for ep.qnnexecutionprovider.enable_htp_monolithic_lstm");
 }
 
-TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpPredication_PreservedForEachSoc) {
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpPredication_ParsesBoolOption) {
   for (const std::string value : {"", "0", "1", "maybe"}) {
     SCOPED_TRACE(value);
     EpStubContext ctx;
     ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
-    ctx.session_config[EPKey("soc_model")] = "60,73";
-    ctx.session_config[EPKey("htp_arch")] = "73,75";
-    ctx.session_config["ep.context_enable"] = "1";
     if (!value.empty()) {
       ctx.session_config[EPKey("enable_htp_predication")] = value;
     }
     auto factory = MakeFactory(ctx);
-    auto ep = MakeEp(*factory, ctx);
-    const auto& configs = GetPerSocHtpGraphConfigsForTest(*ep);
-    ASSERT_EQ(configs.size(), 2u);
-    for (const auto& config : configs) {
-      EXPECT_EQ(config.enable_htp_predication, value == "1");
-    }
+    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                 "User specified " + EPKey("enable_htp_predication") + ": " + (value == "1" ? "1" : "0"));
     if (value == "maybe") {
       ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
                    "Invalid value for ep.qnnexecutionprovider.enable_htp_predication");
@@ -1689,6 +1683,7 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFie
   ctx.session_config[EPKey("enable_htp_fp16_clamp_overflow")] = "1";
   ctx.session_config[EPKey("enable_htp_matmul_lut")] = "0";
   ctx.session_config[EPKey("htp_num_cores")] = "3";
+  ctx.session_config[EPKey("enable_htp_predication")] = "1";
 #ifdef QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
   ctx.session_config[EPKey("enable_htp_cross_device_prepare")] = "1";
 #endif
@@ -1708,6 +1703,7 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFie
     EXPECT_TRUE(configs[i].enable_htp_fp16_clamp_overflow);
     EXPECT_FALSE(configs[i].enable_htp_matmul_lut);
     EXPECT_EQ(configs[i].htp_num_cores, 3u);
+    EXPECT_TRUE(configs[i].enable_htp_predication);
   }
 }
 
