@@ -1563,7 +1563,7 @@ class TaskLibrary:
                 )
             )
 
-    if (is_host_linux() and is_host_x86_64()) or is_host_mac():
+    if is_host_linux() or is_host_mac():
 
         @task
         @depends(["create_qdc_venv", "archive_ort_linux_aarch64_oe_gcc11_2"])

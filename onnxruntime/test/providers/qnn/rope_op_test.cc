@@ -10,6 +10,11 @@
 
 #include "gtest/gtest.h"
 
+// RotaryEmbedding on the QNN GPU backend is available from QAIRT 2.48.
+#if QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 37)
+#define QNN_GPU_ROTARY_EMBEDDING_AVAILABLE
+#endif
+
 namespace onnxruntime {
 namespace test {
 
@@ -26,9 +31,10 @@ static void RunRopeOpTest(const TestInputDef<DataType>& input_def,
                           const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
                           int opset_version,
                           ExpectedEPNodeAssignment expected_ep_assignment,
-                          float abs_err) {
+                          float abs_err,
+                          const std::string& backend_name = "htp") {
   ProviderOptions provider_options;
-  provider_options["backend_type"] = "htp";
+  provider_options["backend_type"] = backend_name;
 
   GetTestModelFn model_builder =
       [input_def, position_ids_def, cos_cache_def, sin_cache_def, attrs](ModelTestBuilder& builder) {
@@ -62,9 +68,10 @@ static void RunRopeOpTestNoPositionIds(const TestInputDef<DataType>& input_def,
                                        const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
                                        int opset_version,
                                        ExpectedEPNodeAssignment expected_ep_assignment,
-                                       float abs_err) {
+                                       float abs_err,
+                                       const std::string& backend_name = "htp") {
   ProviderOptions provider_options;
-  provider_options["backend_type"] = "htp";
+  provider_options["backend_type"] = backend_name;
 
   GetTestModelFn model_builder =
       [input_def, cos_cache_def, sin_cache_def, attrs](ModelTestBuilder& builder) {
@@ -372,6 +379,116 @@ TEST_F(QnnHTPBackendTests, RotaryEmbedding_DefaultRotaryDim) {
       ExpectedEPNodeAssignment::All,
       kDefaultRopeOpToleranceFp16);
 }
+
+#if (defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(QNN_GPU_ROTARY_EMBEDDING_AVAILABLE)
+
+//
+// GPU tests
+//
+
+// Runs a 4-input RotaryEmbedding (with position_ids) on the QNN GPU backend and compares against CPU EP.
+static void RunRopeGpuTest(const std::vector<int64_t>& input_shape,
+                           int64_t max_pos,
+                           const std::vector<int64_t>& position_ids,
+                           int64_t interleaved,
+                           int64_t num_heads,
+                           int64_t rotary_dim,
+                           bool is_fp16,
+                           bool set_rotary_dim_attr = true,
+                           bool use_position_ids = true) {
+  const bool is_4d = input_shape.size() == 4;
+  const int64_t batch_size = input_shape[0];
+  const int64_t seq_len = is_4d ? input_shape[2] : input_shape[1];
+  const int64_t head_size = is_4d ? input_shape[3] : input_shape[2] / num_heads;
+  const int64_t eff_rotary_dim = rotary_dim == 0 ? head_size : rotary_dim;
+  int64_t total = 1;
+  for (auto d : input_shape) total *= d;
+
+  std::vector<ONNX_NAMESPACE::AttributeProto> attrs = {test::MakeAttribute("interleaved", interleaved),
+                                                       test::MakeAttribute("num_heads", num_heads)};
+  if (set_rotary_dim_attr) {
+    attrs.push_back(test::MakeAttribute("rotary_embedding_dim", eff_rotary_dim));
+  }
+
+  auto input_f32 = GetFloatDataInRange(-1.0f, 1.0f, total);
+  const std::vector<int64_t> cache_shape = use_position_ids
+                                               ? std::vector<int64_t>{max_pos, eff_rotary_dim / 2}
+                                               : std::vector<int64_t>{batch_size, seq_len, eff_rotary_dim / 2};
+  int64_t cache_total = 1;
+  for (auto d : cache_shape) cache_total *= d;
+  auto cos_f32 = GetFloatDataInRange(-1.0f, 1.0f, cache_total);
+  auto sin_f32 = GetFloatDataInRange(-1.0f, 1.0f, cache_total);
+
+  if (is_fp16) {
+    auto input_def = ConvertToFP16InputDef(TestInputDef<float>(input_shape, false, input_f32));
+    auto cos_def = ConvertToFP16InputDef(TestInputDef<float>(cache_shape, false, cos_f32));
+    auto sin_def = ConvertToFP16InputDef(TestInputDef<float>(cache_shape, false, sin_f32));
+    if (use_position_ids) {
+      RunRopeOpTest<Ort::Float16_t>(input_def,
+                                    TestInputDef<int64_t>({batch_size, seq_len}, false, position_ids),
+                                    cos_def, sin_def, attrs, 23, ExpectedEPNodeAssignment::All,
+                                    kDefaultRopeOpToleranceFp16, "gpu");
+    } else {
+      RunRopeOpTestNoPositionIds<Ort::Float16_t>(input_def, cos_def, sin_def, attrs, 23,
+                                                 ExpectedEPNodeAssignment::All,
+                                                 kDefaultRopeOpToleranceFp16, "gpu");
+    }
+  } else {
+    TestInputDef<float> input_def(input_shape, false, input_f32);
+    TestInputDef<float> cos_def(cache_shape, false, cos_f32);
+    TestInputDef<float> sin_def(cache_shape, false, sin_f32);
+    if (use_position_ids) {
+      RunRopeOpTest<float>(input_def,
+                           TestInputDef<int64_t>({batch_size, seq_len}, false, position_ids),
+                           cos_def, sin_def, attrs, 23, ExpectedEPNodeAssignment::All, 5e-3f, "gpu");
+    } else {
+      RunRopeOpTestNoPositionIds<float>(input_def, cos_def, sin_def, attrs, 23,
+                                        ExpectedEPNodeAssignment::All, 5e-3f, "gpu");
+    }
+  }
+}
+
+// Basic 4D input with position_ids, full rotation, FP32.
+TEST_F(QnnGPUBackendTests, RotaryEmbedding_Basic) {
+  RunRopeGpuTest({1, 2, 4, 8}, 4, {0, 1, 2, 3}, 0, 2, 8, false);
+}
+
+// Rank-3 input [B, S, NH*HS] exercises the reshape/transpose adapter.
+TEST_F(QnnGPUBackendTests, RotaryEmbedding_Rank3Input) {
+  RunRopeGpuTest({1, 4, 16}, 4, {0, 1, 2, 3}, 0, 2, 8, false);
+}
+
+// 3-input form (no position_ids); cos/sin caches are 3D [B, S, rotary_dim/2].
+TEST_F(QnnGPUBackendTests, RotaryEmbedding_NoPositionIds) {
+  RunRopeGpuTest({1, 2, 4, 8}, 4, {}, 0, 2, 8, false, true, /*use_position_ids*/ false);
+}
+
+// interleaved=1.
+TEST_F(QnnGPUBackendTests, RotaryEmbedding_Interleaved) {
+  RunRopeGpuTest({1, 2, 4, 8}, 4, {0, 1, 2, 3}, 1, 2, 8, false);
+}
+
+// Partial rotation: rotary_dim < head_size.
+TEST_F(QnnGPUBackendTests, RotaryEmbedding_PartialRotation) {
+  RunRopeGpuTest({1, 2, 4, 8}, 4, {0, 1, 2, 3}, 0, 2, 4, false);
+}
+
+// Non-sequential position_ids into a larger cache.
+TEST_F(QnnGPUBackendTests, RotaryEmbedding_RandomPositionIds) {
+  RunRopeGpuTest({1, 2, 4, 8}, 16, {7, 2, 14, 0}, 0, 2, 8, false);
+}
+
+// No rotary_embedding_dim attribute: resolved to head_size.
+TEST_F(QnnGPUBackendTests, RotaryEmbedding_DefaultRotaryDim) {
+  RunRopeGpuTest({1, 2, 4, 8}, 4, {0, 1, 2, 3}, 0, 2, 0, false, /*set_rotary_dim_attr*/ false);
+}
+
+// FP16 variant.
+TEST_F(QnnGPUBackendTests, RotaryEmbedding_FP16) {
+  RunRopeGpuTest({1, 2, 4, 8}, 4, {0, 1, 2, 3}, 0, 2, 8, true);
+}
+
+#endif  // (defined(_M_ARM64) || defined(_M_ARM64EC)) && defined(QNN_GPU_ROTARY_EMBEDDING_AVAILABLE) - GPU tests
 
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
