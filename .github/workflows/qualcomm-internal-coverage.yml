@@ -79,7 +79,7 @@ jobs:
       - name: Verify bounded validation source
         shell: cmd
         run: |
-          git fetch --no-tags --depth=1 origin 63b6828f3c8d6c99b92fa1d417e6f0aa81254596
+          git fetch --no-tags --depth=1 origin 63b6828f3c8d6c99b92fa1d417e6f0aa81254596:refs/heads/and-ci-source-%GITHUB_RUN_ID%
           if errorlevel 1 exit /b %ERRORLEVEL%
           git diff --exit-code 63b6828f3c8d6c99b92fa1d417e6f0aa81254596 HEAD -- onnxruntime cmake qcom/build_and_test.py qcom/ep_build
           if errorlevel 1 exit /b %ERRORLEVEL%
