@@ -42,6 +42,11 @@
 #include "core/providers/qnn/builder/qnn_windows_file_mapper.h"
 #endif
 
+// Windows COM headers define interface as a macro; OpPackage uses it as a member name.
+#if defined(_WIN32) && defined(interface)
+#undef interface
+#endif
+
 // Flag to determine if Backend should do node validation for each opNode added
 #define DO_GRAPH_NODE_VALIDATIONS 1
 
