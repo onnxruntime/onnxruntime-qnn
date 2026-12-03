@@ -1325,9 +1325,9 @@ Ort::Status AttentionOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn
   //   mode 1 = post-softcap, pre-mask
   //   mode 2 = post-softcap+mask (pre-softmax)
   //   mode 3 = post-softmax
-  // NOTE: cmake/external/onnx is pinned at v1.20.1 (pre-errata) where mode 1
-  // was post-mask, pre-softcap — the opposite. The code below is correct per the
-  // published spec; do not "fix" it by grepping the vendored submodule.
+  // NOTE: ONNX releases before the 1.23 errata defined mode 1 as post-mask,
+  // pre-softcap — the opposite. The code below is correct per the published spec;
+  // do not "fix" it against an older ONNX schema or reference implementation.
   std::string qk_captured;  // The intermediate captured for qk_matmul_output.
   if (has_qk_output && qk_mode == 0) {
     qk_captured = scores_cur;
@@ -1338,9 +1338,8 @@ Ort::Status AttentionOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn
   // Softcap must come first: applying the causal mask (-1e9) before softcap would
   // clamp it to -softcap (e.g. -5.0), making masked positions visible to softmax.
   //
-  // NOTE: cmake/external/onnx is pinned at v1.20.1 (pre-1.23 errata), where the
-  // submodule shows mask-before-softcap. The published 1.23 errata reverses this.
-  // The ordering here is correct per the published spec.
+  // NOTE: ONNX releases before the 1.23 errata show mask-before-softcap. The
+  // published 1.23 errata reverses this; the ordering here is correct per that spec.
   if (softcap != 0.0f) {
     const std::string sc_out = utils::UniqueNameGenerator().New(node_unit, "_scores_softcap");
     RETURN_IF_ERROR(AddSoftcapNode(qnn_model_wrapper, node_unit,
