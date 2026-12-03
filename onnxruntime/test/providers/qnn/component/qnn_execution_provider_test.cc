@@ -83,8 +83,18 @@ struct LogRecord {
 // ---------------------------------------------------------------------------
 class EpStubContext : public OrtApiStubContext {
  public:
+  enum class ConfigLookupFailure { kNone,
+                                   kHasEntry,
+                                   kGetSize,
+                                   kGetValue };
+
   std::unordered_map<std::string, std::string> session_config;
   std::unordered_map<std::string, std::string> run_config;
+  ConfigLookupFailure session_config_failure = ConfigLookupFailure::kNone;
+  std::string session_config_failure_key;
+  OrtErrorCode session_config_error_code = ORT_INVALID_ARGUMENT;
+  size_t status_creations = 0;
+  size_t status_releases = 0;
 
   // Captures the most recent call to DeviceEpIncompatibilityDetails_SetDetails.
   OrtDeviceEpIncompatibilityReason last_incompatibility_reason = OrtDeviceEpIncompatibility_UNKNOWN;
@@ -120,9 +130,15 @@ class EpStubContext : public OrtApiStubContext {
 
     // Status helpers used by RETURN_IF_NOT_NULL / error paths.
     stub_ort_api.CreateStatus = [](OrtErrorCode code, const char* msg) noexcept -> OrtStatus* {
+      if (auto* self = EpStubContext::current_) {
+        ++self->status_creations;
+      }
       return reinterpret_cast<OrtStatus*>(new StatusRecord{code, msg ? msg : ""});
     };
     stub_ort_api.ReleaseStatus = [](OrtStatus* s) noexcept {
+      if (s && EpStubContext::current_) {
+        ++EpStubContext::current_->status_releases;
+      }
       delete reinterpret_cast<StatusRecord*>(s);
     };
     stub_ort_api.GetErrorMessage = [](const OrtStatus* s) noexcept -> const char* {
@@ -136,12 +152,20 @@ class EpStubContext : public OrtApiStubContext {
     stub_ort_api.HasSessionConfigEntry =
         [](const OrtSessionOptions*, const char* key, int* out) noexcept -> OrtStatus* {
       auto* self = EpStubContext::current_;
+      if (self && self->session_config_failure_key == key &&
+          self->session_config_failure == ConfigLookupFailure::kHasEntry) {
+        return self->stub_ort_api.CreateStatus(self->session_config_error_code, "Injected session config lookup failure.");
+      }
       *out = (self && self->session_config.count(key)) ? 1 : 0;
       return nullptr;
     };
     stub_ort_api.GetSessionConfigEntry =
         [](const OrtSessionOptions*, const char* key, char* buf, size_t* sz) noexcept -> OrtStatus* {
       auto* self = EpStubContext::current_;
+      const auto stage = buf ? ConfigLookupFailure::kGetValue : ConfigLookupFailure::kGetSize;
+      if (self && self->session_config_failure_key == key && self->session_config_failure == stage) {
+        return self->stub_ort_api.CreateStatus(self->session_config_error_code, "Injected session config lookup failure.");
+      }
       if (self) {
         auto it = self->session_config.find(key);
         if (it != self->session_config.end()) {
@@ -361,6 +385,66 @@ TEST_F(QnnUnit_ExecutionProviderTest, DefaultCtor_Succeeds) {
   EpStubContext ctx;
   auto factory = MakeFactory(ctx);
   ASSERT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+  EXPECT_EQ(ctx.status_creations, 0u);
+  EXPECT_EQ(ctx.status_releases, 0u);
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, SessionConfigLookupFailuresReturnErrorAndReleaseStatus) {
+  // Cover direct lookups, serializer initialization, bool/integer parsing,
+  // and the initial and per-option multi-SoC lookups.
+  const std::array config_keys = {
+      std::string("ep.context_enable"), EPKey("qnn_saver_path"), EPKey("dump_qnn_ir_dlc"),
+      EPKey("device_id"), EPKey("soc_model"), EPKey("htp_arch"), EPKey("vtcm_mb")};
+  constexpr std::array failure_stages = {
+      EpStubContext::ConfigLookupFailure::kHasEntry,
+      EpStubContext::ConfigLookupFailure::kGetSize,
+      EpStubContext::ConfigLookupFailure::kGetValue};
+  constexpr std::array error_codes = {ORT_INVALID_ARGUMENT, ORT_RUNTIME_EXCEPTION};
+
+  for (const auto& config_key : config_keys) {
+    for (const auto stage : failure_stages) {
+      for (const auto error_code : error_codes) {
+        SCOPED_TRACE(config_key);
+        SCOPED_TRACE(static_cast<int>(stage));
+        SCOPED_TRACE(error_code);
+        EpStubContext ctx;
+        ctx.session_config[EPKey("backend_type")] = "cpu";
+        ctx.session_config[config_key] = "";
+        if (config_key == EPKey("vtcm_mb")) {
+          // Reach the per-SoC option lambda rather than the single-SoC parser.
+          ctx.session_config[EPKey("htp_arch")] = "73,73";
+          ctx.session_config["ep.context_enable"] = "1";
+        }
+        ctx.session_config_failure_key = config_key;
+        ctx.session_config_failure = stage;
+        ctx.session_config_error_code = error_code;
+        auto factory = MakeFactory(ctx);
+        UseGlobalEpStubs use(ctx);
+        OrtEp* ep = reinterpret_cast<OrtEp*>(kFakeToken);
+        OrtStatus* raw_status = nullptr;
+        ASSERT_NO_THROW(raw_status = factory->CreateEp(
+                            factory.get(), nullptr, nullptr, 0,
+                            reinterpret_cast<const OrtSessionOptions*>(kFakeToken),
+                            reinterpret_cast<const OrtLogger*>(kFakeToken), &ep));
+        std::unique_ptr<OrtStatus, decltype(ctx.stub_ort_api.ReleaseStatus)> status(
+            raw_status, ctx.stub_ort_api.ReleaseStatus);
+        EXPECT_EQ(ep, nullptr);
+        if (ep) {
+          factory->ReleaseEp(factory.get(), ep);
+        }
+        ASSERT_NE(status.get(), nullptr);
+        EXPECT_EQ(ctx.stub_ort_api.GetErrorCode(status.get()), error_code);
+        const std::string message = ctx.stub_ort_api.GetErrorMessage(status.get());
+        EXPECT_NE(message.find(config_key), std::string::npos);
+        EXPECT_NE(message.find("Injected session config lookup failure."), std::string::npos);
+        // The lookup status is released before the factory returns a new caller-owned status.
+        EXPECT_EQ(ctx.status_creations, 2u);
+        EXPECT_EQ(ctx.status_releases, 1u);
+        status.reset();
+        EXPECT_EQ(ctx.status_releases, 2u);
+      }
+    }
+  }
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, CreateAllocator_NullMemoryInfo_ReturnsNullAllocator) {
@@ -1824,8 +1908,8 @@ TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_KvcacheNoGenieManager_Re
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_KvcacheRejectsMalformedValues) {
-  constexpr std::array<const char*, 6> invalid_values = {
-      "abc", "12abc", " 10", "+10", "-1", "18446744073709551616"};
+  constexpr std::array<const char*, 8> invalid_values = {
+      "", "abc", "12abc", " 10", "10 ", "+10", "-1", "18446744073709551616"};
 
   EpStubContext ctx;
   auto factory = MakeFactory(ctx);
