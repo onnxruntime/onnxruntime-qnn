@@ -21,7 +21,11 @@ from ..task import (
 )
 from ..typing import BuildConfigT, TargetArchLinuxT, TargetArchWindowsT, TargetPyVersionT
 from ..util import BASH_EXECUTABLE, REPO_ROOT, git_head_sha
-from .docker import DOCKER_REPO_ROOT, MANYLINUX_2_34_AARCH64_TAG, MANYLINUX_2_34_AARCH64_XCOMPILE_TAG, DockerBuildAndTestTask
+from .docker import (
+    DOCKER_REPO_ROOT,
+    MANYLINUX_2_34_AARCH64_TAG,
+    DockerBuildAndTestTask,
+)
 from .windows import RunPowershellScriptsTask
 
 
