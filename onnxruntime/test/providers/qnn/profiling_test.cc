@@ -1102,6 +1102,7 @@ TEST(QairtArchitectureTests, UnsupportedProviderOptionsFailExplicitly) {
            {"enable_dx12_shared_memory_allocator", "1"},
            {"op_packages", "missing-package.dll:MissingInterface:CPU"},
            {"num_graph_prepare_threads", "2"},
+           {"htp_context_init_acceleration", "1"},
            {"disable_file_mapped_weights", "0"},
            {"enable_htp_prepare_only", "1"},
            {"enable_htp_prepare_and_load", "1"},

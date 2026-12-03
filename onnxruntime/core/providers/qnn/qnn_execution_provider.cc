@@ -2551,7 +2551,7 @@ OrtStatus* QnnEp::GetOnnxGraphCapability(const OrtGraph* graph, OrtEpGraphSuppor
             Qnn_DataType_t qnn_data_type = QNN_DATATYPE_UNDEFINED;
             representable = std::all_of(shape.begin(), shape.end(), [](int64_t d) { return d >= 0; }) &&
                             qnn::utils::OnnxDataTypeToQnnDataType(elem_type, qnn_data_type, /*is_quantized=*/false,
-                                                                  ep->qnn_backend_manager_->GetQnnBackendType());
+                                                                  ep->GetSelectedBackendType());
           }
           if (representable) {
             unconsumed_inputs.push_back({input.GetName(), elem_type, std::move(shape)});

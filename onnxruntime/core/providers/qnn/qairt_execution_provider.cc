@@ -36,7 +36,9 @@ Ort::Status ReadContext(const OrtNode* node, const std::filesystem::path& model_
       }
     }
     if (io.HasReadCallback()) {
-      RETURN_IF_ERROR(io.Read(payload, bytes));
+      qnn::EpContextBuffer callback_buffer;
+      RETURN_IF_ERROR(io.Read(payload, callback_buffer));
+      bytes.assign(callback_buffer.data(), callback_buffer.data() + callback_buffer.size());
     } else {
       std::ifstream file(model_path.parent_path() / relative, std::ios::binary | std::ios::ate);
       if (!file) {
@@ -70,6 +72,7 @@ OrtStatus* QnnEp::ValidateQairtProviderOptions() try {
                              {"qnn_context_priority", "normal"},
                              {"enable_htp_cross_device_prepare", "0"},
                              {"htp_share_resource_optimization", "0"},
+                             {"htp_context_init_acceleration", "0"},
                              {"num_graph_prepare_threads", "1"},
                              {"enable_htp_matmul_lut", ""},
                              {"disable_file_mapped_weights", "1"}}) {
@@ -180,7 +183,7 @@ OrtStatus* QnnEp::CompileQairtModels(const OrtGraph** graphs, const OrtNode** fu
     }
     return nullptr;
   }
-  if (!onnx_graph_io_names_) {
+  if (!onnx_graph_io_) {
     return ort_api.CreateStatus(ORT_EP_FAIL, "Missing ONNX graph I/O names.");
   }
   for (size_t i = 0; i < count; ++i) {
@@ -188,7 +191,7 @@ OrtStatus* QnnEp::CompileQairtModels(const OrtGraph** graphs, const OrtNode** fu
     auto model = std::make_unique<qnn::QnnModel>(qairt_backend_manager_, qairt_profiling_manager_,
                                                  static_cast<const ApiPtrs&>(*this));
     qnn::QnnModelContext context{*graphs[i], *fused_nodes[i], logger_,
-                                 &onnx_graph_io_names_->first, &onnx_graph_io_names_->second, &model_settings_,
+                                 &onnx_graph_io_->inputs, &onnx_graph_io_->outputs, &model_settings_,
                                  nullptr, &tensor_name_overrides_, std::string{}};
     if (enable_framework_op_trace_) {
       context.op_trace_output = op_trace_builder_.NewSubgraphSlot();
