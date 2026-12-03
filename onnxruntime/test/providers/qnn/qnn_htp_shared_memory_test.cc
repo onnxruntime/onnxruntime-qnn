@@ -1902,6 +1902,22 @@ void RunMulWithImportedHostMemory(const ImportedHostMemoryRunOptions& opts) {
   import.reset();
 }
 
+// Registers QNN EP on its NPU device with `options`. RegisterQnnEpLibrary infers the device from backend_path, so a
+// QnnHtp.dll wrapper such as QnnMockSSR.dll would select the CPU device, whose importer does not accept host
+// allocations.
+void RegisterQnnNpuEp(RegisteredEpDeviceUniquePtr& registered_ep_device,
+                      Ort::SessionOptions& session_options,
+                      const ProviderOptions& options) {
+  ProviderOptions npu_selection = options;
+  npu_selection["backend_path"] = "QnnHtp.dll";
+  Ort::SessionOptions selection_only;  // receives the EP appended with `npu_selection`; not used for a session
+  RegisterQnnEpLibrary(registered_ep_device, selection_only, kQnnExecutionProvider, npu_selection);
+  if (registered_ep_device == nullptr) {
+    return;
+  }
+  session_options.AppendExecutionProvider_V2(*ort_env, {Ort::ConstEpDevice(registered_ep_device.get())}, options);
+}
+
 // SSR recovery with imported host memory, simulated by QnnMockSSR.dll: it forwards to QnnHtp.dll but fails the first
 // graphExecute with QNN_COMMON_ERROR_SYSTEM_COMMUNICATION. QNN EP then frees the QNN context (deregistering the
 // imports' QNN mem handles first), reloads it from the context binary on disk and binds again, which registers the
@@ -1926,7 +1942,7 @@ void RunMulWithImportedHostMemoryThroughMockSsr(bool release_handles_before_sess
   Ort::SessionOptions so;
   AttachLogCapture(so, capture);
   RegisteredEpDeviceUniquePtr registered_ep_device;
-  RegisterQnnHtpSharedMemoryEp(registered_ep_device, so, options);
+  RegisterQnnNpuEp(registered_ep_device, so, options);
   ASSERT_NE(registered_ep_device, nullptr);
 
   auto import = std::make_unique<HostImport>(registered_ep_device.get());

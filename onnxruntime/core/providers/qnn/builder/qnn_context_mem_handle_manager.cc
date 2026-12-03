@@ -15,6 +15,48 @@
 
 namespace onnxruntime::qnn {
 
+namespace {
+// Makes the backing memory of `memory_address` deregister its registration when the memory goes away: an import
+// records the registration, and a shared-memory allocation holds a clean up hook that deregisters it.
+Ort::Status AttachContextMemHandleCleanUp(const std::shared_ptr<QnnMemHandleRegistration>& registration,
+                                          void* memory_address,
+                                          QnnAllocatorType qnn_allocator_type) {
+  // The backing memory refers to the registration, not to the backend manager or context record: those expire
+  // as soon as their destruction starts, before the context has deregistered its handles, so a hook that depended on
+  // them could let the memory be unmapped while QNN still has it registered. The context owns the registration and
+  // drops it only after deregistering it, so the weak reference expires only once deregistration is complete; until
+  // then releasing the memory deregisters it (or waits for the context to finish doing so).
+  RETURN_IF(registration == nullptr, "QNN mem handle registration should not be null.");
+  const std::weak_ptr<QnnMemHandleRegistration> weak_registration = registration;
+
+#ifdef _WIN32
+  if (QnnExternalResourceImporterImpl::FindImportMemory(memory_address) ||
+      QnnExternalResourceImporterImpl::FindImportedHostMemory(memory_address).has_value()) {
+    // Imports are long-lived and may be used by many sessions; the import prunes registrations once they have been
+    // deregistered and dropped.
+    return QnnExternalResourceImporterImpl::AddImportMemoryRegistration(memory_address, weak_registration);
+  }
+#endif  // _WIN32
+
+  auto unregister_mem_handle = [weak_registration](void* /* allocation_base_address */) {
+    if (auto live_registration = weak_registration.lock()) {
+      live_registration->Deregister();
+    }
+  };
+#ifdef _WIN32
+  if (IsDx12SharedMemoryAllocator(qnn_allocator_type)) {
+    return Dx12SharedMemoryAllocator::AddAllocationCleanUp(
+        memory_address, Dx12SharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)});
+  }
+#endif  // _WIN32
+  if (IsHtpSharedMemoryAllocator(qnn_allocator_type)) {
+    return HtpSharedMemoryAllocator::AddAllocationCleanUp(
+        memory_address, HtpSharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)});
+  }
+  return MAKE_EP_FAIL("Cannot add allocation clean up function for unsupported backend.");
+}
+}  // namespace
+
 QnnMemHandleRegistration::QnnMemHandleRegistration(const QNN_INTERFACE_VER_TYPE& qnn_interface,
                                                    size_t registered_tensor_data_size)
     : qnn_interface_{qnn_interface},
@@ -86,7 +128,6 @@ QnnContextMemHandleManager::~QnnContextMemHandleManager() {
 
 Ort::Status QnnContextMemHandleManager::GetOrRegister(void* memory_address,
                                                       const Qnn_Tensor_t& qnn_tensor,
-                                                      const AttachRegistrationFn& attach_registration,
                                                       Qnn_MemHandle_t& qnn_mem_handle,
                                                       bool& did_register,
                                                       const Ort::Logger& logger) {
@@ -246,10 +287,11 @@ Ort::Status QnnContextMemHandleManager::GetOrRegister(void* memory_address,
     oss3 << "Registered QNN mem handle. mem_handle: " << raw_mem_handle;
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, oss3.str().c_str());
 
-    // Make the backing memory refer to the registration before recording it. If that fails or anything below throws,
-    // `registration` deregisters the handle as it goes out of scope, and a reference the memory already holds is weak
-    // and simply expires.
-    RETURN_IF_ERROR(attach_registration(registration));
+    // Make the backing memory refer to the registration before recording it. If that fails, it is not recorded: a
+    // cached handle that nothing deregisters would outlive its memory and be reused, with a stale mapping, by a later
+    // allocation or import at the same address. If that fails or anything below throws, `registration` deregisters the
+    // handle as it goes out of scope, and a reference the memory already holds is weak and simply expires.
+    RETURN_IF_ERROR(AttachContextMemHandleCleanUp(registration, memory_address, qnn_allocator_type_));
 
     // Retire records whose memory has gone away before adding one, including one at this address (emplace does not
     // replace it), so a long-lived context that binds many distinct, short-lived buffers keeps no more records than
