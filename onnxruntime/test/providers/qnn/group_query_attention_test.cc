@@ -1171,6 +1171,25 @@ TEST_F(QnnGPUBackendTests, GroupQueryAttention_FullCacheWindow_FP32) {
   }
 }
 
+// GPU truncating local windows and sliding_window_cache need the extended GQA op (QNN API >= 2.42).
+#ifdef QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
+// QNN GPU supports truncating local windows: the node is assigned and compared against the CPU EP.
+TEST_F(QnnGPUBackendTests, GroupQueryAttention_TruncatingWindow_FP32) {
+  GpuPackedGqaCase test_case{8, 4, 32, 1, 1024, 10.0f};
+  test_case.local_window_size = 128;
+  RunGpuPackedGQATest<float>(test_case);
+}
+
+// QNN GPU supports sliding_window_cache: the node is assigned and compared against the CPU EP.
+TEST_F(QnnGPUBackendTests, GroupQueryAttention_SlidingWindowCache_FP32) {
+  GpuPackedGqaCase test_case{8, 4, 32, 1, 1024, 10.0f};
+  test_case.local_window_size = 1024;
+  test_case.sliding_window_cache = 1;
+  RunGpuPackedGQATest<float>(test_case);
+}
+#else
+// Without the extended GQA op, QNN GPU does not support truncating local windows or sliding_window_cache:
+// the node is not assigned to the QNN EP.
 TEST_F(QnnGPUBackendTests, GroupQueryAttention_TruncatingWindow_NotAssigned) {
   GpuPackedGqaCase test_case{8, 4, 32, 1, 1024, 10.0f};
   test_case.local_window_size = 128;
@@ -1185,6 +1204,7 @@ TEST_F(QnnGPUBackendTests, GroupQueryAttention_SlidingWindowCache_NotAssigned) {
   test_case.expected_ep_assignment = ExpectedEPNodeAssignment::None;
   RunGpuPackedGQATest<float>(test_case);
 }
+#endif  // QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 
 TEST_F(QnnGPUBackendTests, GroupQueryAttention_Basic_FP16) {
   RunGpuPackedGQATest<Ort::Float16_t>({8, 4, 32, 1, 1024, 10.0f});
