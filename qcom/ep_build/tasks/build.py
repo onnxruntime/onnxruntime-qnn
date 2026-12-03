@@ -20,7 +20,7 @@ from ..task import (
 )
 from ..typing import BuildConfigT, TargetArchLinuxT, TargetArchWindowsT, TargetPyVersionT
 from ..util import BASH_EXECUTABLE, REPO_ROOT, git_head_sha
-from .docker import DOCKER_REPO_ROOT, MANYLINUX_2_34_AARCH64_TAG, DockerBuildAndTestTask
+from .docker import DOCKER_REPO_ROOT, MANYLINUX_2_34_AARCH64_TAG, MANYLINUX_2_34_AARCH64_XCOMPILE_TAG, DockerBuildAndTestTask
 from .windows import RunPowershellScriptsTask
 
 
@@ -44,18 +44,25 @@ class BuildEpDockerTask(CompositeTask):
         docker_tag: str = MANYLINUX_2_34_AARCH64_TAG,
         platform: str = "linux/aarch64",
         build_dir_suffix: str | None = None,
+        python: str | None = None,
     ) -> None:
         build_dir_name = f"linux-{target_arch}"
         if build_dir_suffix is not None:
             build_dir_name += f"-{build_dir_suffix}"
         dist_rel_dir = Path("build") / build_dir_name / config / "dist"
 
+        if target_py_version:
+            py_tag = f"cp{target_py_version.replace('.', '')}"
+            whl_glob = (REPO_ROOT / dist_rel_dir).glob(f"*-{py_tag}-*.whl")
+        else:
+            whl_glob = (REPO_ROOT / dist_rel_dir).glob("*.whl")
+
         super().__init__(
             group_name,
             [
                 RemovePathsTask(
                     "Deleting wheels to workaround ORT build bug",
-                    (REPO_ROOT / dist_rel_dir).glob("*.whl"),
+                    whl_glob,
                 ),
                 DockerBuildAndTestTask(
                     "Building ONNX Runtime inside a container",
@@ -68,6 +75,7 @@ class BuildEpDockerTask(CompositeTask):
                     ccache_root=ccache_root,
                     build_archive=build_archive,
                     platform=platform,
+                    python=python,
                 ),
             ],
         )
