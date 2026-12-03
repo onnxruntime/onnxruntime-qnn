@@ -39,6 +39,14 @@ class ConcatOpBuilder : public BaseOpBuilder {
 // (PR1106's fix), each mismatched input is bridged to the output's encoding with a single native
 // HTP Convert op -- the same pattern softmax_op_builder.cc uses to bridge Softmax's natural
 // encoding to a consumer-expected encoding.
+//
+// Restricted to NPU (HTP/DSP) backends, mirroring softmax_op_builder.cc's NeedsBoundedOutputSplit
+// gate: on the CPU/GPU backends, Convert does not reliably perform the quantization-aware
+// requantization this bridge depends on (observed empirically -- CI model tests on the QNN CPU
+// backend showed large output deviations when a Convert-bridged Concat ran there, consistent with
+// Convert being treated more like a reinterpret/Cast on that backend). On those backends, a
+// genuine mismatch is instead reported as an error so capability validation rejects the node and
+// QNN EP falls back to another provider for it, matching pre-PR1106-relaxation behavior there.
 static Ort::Status MaybeInsertConcatInputConvert(QnnModelWrapper& qnn_model_wrapper,
                                                  const OrtNodeUnit& node_unit,
                                                  const std::string& input_name,
@@ -69,6 +77,11 @@ static Ort::Status MaybeInsertConcatInputConvert(QnnModelWrapper& qnn_model_wrap
   if (input_scale == output_scale && input_offset == output_offset) {
     return Ort::Status();
   }
+
+  RETURN_IF_NOT(IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()),
+                "Concat input encoding mismatch: the Convert bridge is only supported on NPU "
+                "(HTP/DSP) backends; rejecting this node on the current backend so it falls "
+                "back to another execution provider.");
 
   const std::string convert_output_name = utils::UniqueNameGenerator().New(input_name, "_convert_to_concat_out");
   QnnTensorWrapper convert_output_tensorwrapper(convert_output_name,
