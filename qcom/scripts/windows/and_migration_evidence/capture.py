@@ -81,13 +81,24 @@ def main():
     binaries = [binary, *[binary.parent / name for name in
                         ("onnxruntime.dll", "onnxruntime_providers_qnn.dll", "onnxruntime_providers_shared.dll")]]
     assert all(path.is_file() and pe_machine(path) == 0x8664 for path in binaries)
-    project = (BUILD / "onnxruntime_provider_test.vcxproj").read_text()
-    assert "qnn_htp_power_config_manager_test.cc" in project and "and_test.cc" in project
+    project_path = BUILD / "onnxruntime_provider_test.vcxproj"
+    if project_path.is_file():
+        project = project_path.read_text()
+        assert "qnn_htp_power_config_manager_test.cc" in project and "and_test.cc" in project
+    else:
+        assert re.search(r"^CMAKE_GENERATOR:INTERNAL=Ninja$", cache, re.MULTILINE)
+        project_path = BUILD / "build.ninja"
+        project = project_path.read_text().replace("\\", "/")
+        for source in ("component/builder/opbuilder/and_test.cc", "component/qnn_htp_power_config_manager_test.cc"):
+            assert any(line.startswith("build ") and "onnxruntime_provider_test.dir/" in line and
+                       "/onnxruntime/test/providers/qnn/" + source in line for line in project.splitlines()), source
+    project_hash = sha(project_path)
     runtime_hashes = {str(path.relative_to(ROOT)): sha(path) for path in binaries}
     identity = {"source_sha": SOURCE, "validation_sha": git("rev-parse", "HEAD"), "run_id": os.environ["GITHUB_RUN_ID"],
                 "source_equivalence": True, "config": "Windows x86_64 RelWithDebInfo/internal symbols",
                 "build": "build_ort_windows_x86_64_internal_symbols final outer0",
                 "runtime_sha256": runtime_hashes, "cache_sha256": sha(cache_path),
+                "build_graph": {"path": str(project_path.relative_to(ROOT)), "sha256": project_hash},
                 "platform": "Windows EXE/provider DLL host/stub contracts; no physical-device execution",
                 "exclusions": "Four prepare-thread parsers are Windows ARM64-only; snapshots/Accuracy/goldens validated separately on Linux."}
     write("identity.json", identity)
@@ -124,6 +135,7 @@ def main():
         write("outcomes.json", outcomes)
         assert {str(path.relative_to(ROOT)): sha(path) for path in binaries} == runtime_hashes
     assert sha(cache_path) == identity["cache_sha256"] and not git("status", "--porcelain=v1", "--ignore-submodules=all")
+    assert sha(project_path) == project_hash
     write("completion.json", {"distinct_expected": 15, "overlapping_invocations": 30, "issues": issues, "execution_passed": not issues})
     if issues:
         raise RuntimeError("Failed Windows fixture phases retained; no pass claim")

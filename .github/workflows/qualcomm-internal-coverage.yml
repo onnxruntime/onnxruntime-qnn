@@ -70,6 +70,8 @@ jobs:
   fixture-windows-x86_64:
     runs-on: [self-hosted, Windows, X64, Build]
     timeout-minutes: 180
+    env:
+      AND_CI_ROOT: 'C:\qnn-and-ci\${{ github.run_id }}'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -81,10 +83,26 @@ jobs:
           if errorlevel 1 exit /b %ERRORLEVEL%
           git diff --exit-code 63b6828f3c8d6c99b92fa1d417e6f0aa81254596 HEAD -- onnxruntime cmake qcom/build_and_test.py qcom/ep_build
           if errorlevel 1 exit /b %ERRORLEVEL%
-          git submodule update --init --recursive
+          exit /b 0
+      - name: Prepare owned short source checkout
+        id: short_source
+        shell: cmd
+        run: |
+          if exist "%AND_CI_ROOT%" exit /b 1
+          mkdir "%AND_CI_ROOT%"
+          if errorlevel 1 exit /b %ERRORLEVEL%
+          >> "%GITHUB_OUTPUT%" echo owned=true
+          git clone --no-hardlinks --no-checkout "%GITHUB_WORKSPACE%" "%AND_CI_ROOT%"
+          if errorlevel 1 exit /b %ERRORLEVEL%
+          git -C "%AND_CI_ROOT%" checkout --detach "%GITHUB_SHA%"
+          if errorlevel 1 exit /b %ERRORLEVEL%
+          git -C "%AND_CI_ROOT%" diff --exit-code 63b6828f3c8d6c99b92fa1d417e6f0aa81254596 HEAD -- onnxruntime cmake qcom/build_and_test.py qcom/ep_build
+          if errorlevel 1 exit /b %ERRORLEVEL%
+          git -C "%AND_CI_ROOT%" submodule update --init --recursive
           exit /b %ERRORLEVEL%
       - name: Canonical Windows x86 internal-symbol build
         shell: cmd
+        working-directory: ${{ env.AND_CI_ROOT }}
         run: |
           if not exist build\qnnep-migration\and mkdir build\qnnep-migration\and
           python.exe qcom/build_and_test.py --target-py-version None --config RelWithDebInfo build_ort_windows_x86_64_internal_symbols > build\qnnep-migration\and\canonical-windows-build.log 2>&1
@@ -93,17 +111,36 @@ jobs:
           exit /b %AND_BUILD_EXIT%
       - name: Verify binary and isolated/mixed fixture contracts
         shell: cmd
+        working-directory: ${{ env.AND_CI_ROOT }}
         run: |
           venv\Scripts\python.exe qcom/scripts/windows/and_migration_evidence/capture.py
           exit /b %ERRORLEVEL%
       - name: Upload Windows fixture evidence
+        id: upload_windows_evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: and-windows-fixture-evidence-${{ github.sha }}
           retention-days: 7
+          if-no-files-found: error
           path: |
-            build/qnnep-migration/and/canonical-windows-build.log
-            build/qnnep-migration/and/canonical-windows-build-exit.txt
-            build/qnnep-migration/and/windows-ci/*.json
-            build/qnnep-migration/and/windows-ci/*.log
+            ${{ env.AND_CI_ROOT }}/build/qnnep-migration/and/canonical-windows-build.log
+            ${{ env.AND_CI_ROOT }}/build/qnnep-migration/and/canonical-windows-build-exit.txt
+            ${{ env.AND_CI_ROOT }}/build/qnnep-migration/and/windows-ci/*.json
+            ${{ env.AND_CI_ROOT }}/build/qnnep-migration/and/windows-ci/*.log
+      - name: Remove only the owned short source checkout
+        if: ${{ always() && steps.short_source.outputs.owned == 'true' && steps.upload_windows_evidence.outcome == 'success' }}
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_RUN_ID -notmatch '^\d+$') { throw 'Invalid run ID' }
+          $owned = [IO.Path]::GetFullPath($env:AND_CI_ROOT)
+          $expected = [IO.Path]::GetFullPath("C:\qnn-and-ci\$env:GITHUB_RUN_ID")
+          if ($owned -ne $expected -or [IO.Path]::GetDirectoryName($owned) -ne 'C:\qnn-and-ci') { throw 'Unexpected cleanup target' }
+          if (Test-Path -LiteralPath $owned) {
+            $parent = Get-Item -LiteralPath ([IO.Path]::GetDirectoryName($owned)) -Force
+            $item = Get-Item -LiteralPath $owned -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refuse redirected cleanup root' }
+            Remove-Item -LiteralPath $owned -Recurse -Force
+          }
