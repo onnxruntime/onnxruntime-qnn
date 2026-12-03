@@ -264,6 +264,9 @@ case "${target_platform}" in
           platform_args+=(--cmake_extra_defines
                           CMAKE_TOOLCHAIN_FILE:FILEPATH="${toolchain_cmake}"
                           ARM64:BOOL=TRUE)
+        # --cross-compile is the preferred trigger for this branch; the
+        # ORT_BUILD_LINUX_TOOLCHAIN_ROOT check is retained for compatibility
+        # with callers that set the env var directly without using build_and_test.py.
         elif [ -n "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT:-}" ] || [ -n "${cross_compile}" ]; then
           if [ -z "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT:-}" ] || [ ! -d "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT}" ]; then
             export ORT_BUILD_LINUX_TOOLCHAIN_ROOT="$(get_linux_oe_gcc112_toolchain_root)"
@@ -276,6 +279,10 @@ case "${target_platform}" in
                           CMAKE_TOOLCHAIN_FILE:FILEPATH="${toolchain_cmake}"
                           CMAKE_MAKE_PROGRAM:FILEPATH="$(get_ninja_bindir)/ninja"
                           ARM64:BOOL=TRUE)
+          # Signal to build.py which platform tag to stamp on the wheel.
+          if [ "${target_arch}" = "aarch64_manylinux_2_34" ] && [ -n "${cross_compile}" ]; then
+            export ORT_QNN_WHEEL_PLAT_NAME="manylinux_2_34_aarch64"
+          fi
         fi
         ;;
       test)

@@ -250,6 +250,8 @@ else:
     BASH_EXECUTABLE = run_and_get_output(["which", "bash"], quiet=True)
 
 
+# ORT_BUILD_PYTHON lets cross-compile containers override the default
+# (e.g. Ubuntu 22.04 sets "python3.10"; the cross-compile image sets "python3").
 DEFAULT_PYTHON_LINUX = Path(os.environ.get("ORT_BUILD_PYTHON", "python3.10"))
 
 DEFAULT_PYTHON_WINDOWS = Path("python.exe")

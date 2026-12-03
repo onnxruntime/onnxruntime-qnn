@@ -694,8 +694,9 @@ def build_python_wheel(
 
         args = [sys.executable, os.path.join(source_dir, "setup.py"), "bdist_wheel"]
 
-        if "aarch64" in str(build_dir) and platform.machine() != "aarch64":
-            args.append("--plat-name=manylinux_2_34_aarch64")
+        cross_plat = os.environ.get("ORT_QNN_WHEEL_PLAT_NAME")
+        if cross_plat:
+            args.append(f"--plat-name={cross_plat}")
 
         # Any combination of the following arguments can be applied
         if nightly_build:

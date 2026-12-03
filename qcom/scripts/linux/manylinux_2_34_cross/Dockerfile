@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y \
     lsb-release software-properties-common gnupg ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# LLVM snapshot signing key fingerprint: 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
 RUN wget -qO /etc/apt/trusted.gpg.d/apt.llvm.org.asc https://apt.llvm.org/llvm-snapshot.gpg.key \
     && echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" \
        > /etc/apt/sources.list.d/llvm-20.list \

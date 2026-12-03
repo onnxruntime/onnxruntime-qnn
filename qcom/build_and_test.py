@@ -287,10 +287,14 @@ class TaskLibrary:
             )
         )
 
-    @implementation_detail
-    @depends(["create_venv"])
-    def _build_ort_linux_aarch64_manylinux_2_34_cross(self, plan: Plan) -> str:
-        """Cross-compile aarch64 from x86_64 container using LLVM toolchain."""
+    def __make_aarch64_manylinux_2_34_cross_task(
+        self,
+        plan: Plan,
+        *,
+        qnn_internal_test_symbols: bool = False,
+        build_dir_suffix: str | None = None,
+    ) -> str:
+        """Shared body for the aarch64 manylinux cross-compile inner tasks."""
         extra_args = [
             "--qnn-arch-abi=aarch64-oe-linux-gcc11.2",
             "--cross-compile",
@@ -317,8 +321,16 @@ class TaskLibrary:
                 extra_args=extra_args,
                 env=env,
                 build_archive=self.__build_archive,
+                qnn_internal_test_symbols=qnn_internal_test_symbols,
+                build_dir_suffix=build_dir_suffix,
             )
         )
+
+    @implementation_detail
+    @depends(["create_venv"])
+    def _build_ort_linux_aarch64_manylinux_2_34_cross(self, plan: Plan) -> str:
+        """Cross-compile aarch64 from x86_64 container using LLVM toolchain."""
+        return self.__make_aarch64_manylinux_2_34_cross_task(plan)
 
     @implementation_detail
     @depends(["create_venv"])
@@ -358,35 +370,8 @@ class TaskLibrary:
     @depends(["create_venv"])
     def _build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross(self, plan: Plan) -> str:
         """Cross-compile aarch64 internal-symbol build from x86_64 container using LLVM toolchain."""
-        extra_args = [
-            "--qnn-arch-abi=aarch64-oe-linux-gcc11.2",
-            "--cross-compile",
-        ]
-
-        env = os.environ.copy()
-        if self.__docker_ccache_root is not None:
-            ccache_dir = self.__docker_ccache_root / "linux-aarch64-manylinux_2_34-cross"
-            env["CCACHE_DIR"] = str(ccache_dir)
-        else:
-            extra_args.append("--no-use-cache")
-
-        return plan.add_step(
-            BuildEpLinuxTask(
-                None,
-                self.__venv_path,
-                "linux",
-                "aarch64_manylinux_2_34",
-                self.__config,
-                self.__target_py_version,
-                self.__ort_prebuilt_root,
-                self.__qairt_sdk_root,
-                "build",
-                extra_args=extra_args,
-                env=env,
-                build_archive=self.__build_archive,
-                qnn_internal_test_symbols=True,
-                build_dir_suffix="internal-symbols",
-            )
+        return self.__make_aarch64_manylinux_2_34_cross_task(
+            plan, qnn_internal_test_symbols=True, build_dir_suffix="internal-symbols"
         )
 
     @implementation_detail
