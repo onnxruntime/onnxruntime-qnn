@@ -41,7 +41,6 @@
 #include "core/providers/qnn/ort_api.h"
 
 #include "test/providers/qnn/infra/qnn_module_state_test_utils.h"
-#include "test/providers/qnn/infra/qnn_test_logger.h"
 #include "test/providers/qnn/integration/qnn_test_utils.h"
 
 namespace onnxruntime {
@@ -195,24 +194,20 @@ struct ManagerFixture {
   QNN_INTERFACE_VER_TYPE qnn_interface = StubHtpPerfInterface::MakeInterface();
   HtpPowerConfigManager manager;
 
-  ManagerFixture() {
+  explicit ManagerFixture(bool create_timer = true) {
     if (!registered_qnn_ep.valid) {
       throw std::runtime_error(registered_qnn_ep.error_message);
     }
     manager.Init(qnn_interface);
-    manager.CreateTimerThread(/*htp_power_config_client_id=*/1);
+    if (create_timer) manager.CreateTimerThread(/*htp_power_config_client_id=*/1);
   }
   ~ManagerFixture() { manager.ReleaseTimerThread(); }
 };
 
-// Guard tests do not need the release timer. Keeping this fixture timer-free
-// also makes the tests independent of global ORT logger initialization order.
-struct GuardFixture {
-  HtpPowerConfigManager manager;
-  Ort::Logger logger = MakeNullLogger();
-  QNN_INTERFACE_VER_TYPE qnn_interface = StubHtpPerfInterface::MakeInterface();
-
-  GuardFixture() { manager.Init(qnn_interface); }
+// Timer-free guard tests share the same registration, real logger and
+// module-state restoration as the timer-backed manager fixture.
+struct GuardFixture : ManagerFixture {
+  GuardFixture() : ManagerFixture(/*create_timer=*/false) {}
 };
 
 }  // namespace
