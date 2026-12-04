@@ -13,6 +13,14 @@
 
 #include "test/providers/qnn/infra/qnn_module_state_test_utils.h"
 
+extern "C" const OrtApi* ORT_API_CALL QnnUnit_GetOrtApiForTesting() noexcept {
+  return Ort::detail::Global::Api();
+}
+
+extern "C" const OrtLogger* ORT_API_CALL QnnUnit_GetDefaultLoggerForTesting() noexcept {
+  return onnxruntime::OrtLoggingManager::GetDefaultLoggerPtr();
+}
+
 extern "C" const OrtApi* ORT_API_CALL QnnUnit_SetOrtApiForTesting(const OrtApi* api) noexcept {
   const OrtApi* previous = Ort::detail::Global::Api();
   Ort::detail::Global::Api(api);
