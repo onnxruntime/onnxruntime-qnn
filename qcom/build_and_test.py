@@ -290,6 +290,7 @@ class TaskLibrary:
     def __make_aarch64_manylinux_2_34_cross_task(
         self,
         plan: Plan,
+        step_id: str,
         *,
         qnn_internal_test_symbols: bool = False,
         build_dir_suffix: str | None = None,
@@ -323,14 +324,15 @@ class TaskLibrary:
                 build_archive=self.__build_archive,
                 qnn_internal_test_symbols=qnn_internal_test_symbols,
                 build_dir_suffix=build_dir_suffix,
-            )
+            ),
+            step_id=step_id,
         )
 
     @implementation_detail
     @depends(["create_venv"])
     def _build_ort_linux_aarch64_manylinux_2_34_cross(self, plan: Plan) -> str:
         """Cross-compile aarch64 from x86_64 container using LLVM toolchain."""
-        return self.__make_aarch64_manylinux_2_34_cross_task(plan)
+        return self.__make_aarch64_manylinux_2_34_cross_task(plan, "_build_ort_linux_aarch64_manylinux_2_34_cross")
 
     @implementation_detail
     @depends(["create_venv"])
@@ -371,7 +373,10 @@ class TaskLibrary:
     def _build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross(self, plan: Plan) -> str:
         """Cross-compile aarch64 internal-symbol build from x86_64 container using LLVM toolchain."""
         return self.__make_aarch64_manylinux_2_34_cross_task(
-            plan, qnn_internal_test_symbols=True, build_dir_suffix="internal-symbols"
+            plan,
+            "_build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross",
+            qnn_internal_test_symbols=True,
+            build_dir_suffix="internal-symbols",
         )
 
     @implementation_detail
