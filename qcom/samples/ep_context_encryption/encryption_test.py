@@ -11,13 +11,13 @@
 # Same-machine usage (both exes installed locally):
 #   python encryption_test.py roundtrip <prepare_app.exe> <run_app.exe> <input_model.onnx>
 #                              <input.raw> [--xor-key 5a] [--tol 1e-3]
-#                              [--workdir DIR] [--htp-arch ARCH]
+#                              [--workdir DIR] [--htp-arch ARCH] [--source-mode read|map|map-overlap]
 #
 # Cross-device usage (prepare_app and run_app run on different machines):
 #   python encryption_test.py prepare <prepare_app.exe> <input_model.onnx> <input.raw>
 #                              [--xor-key 5a] [--workdir DIR] [--htp-arch ARCH]
 #   python encryption_test.py run <run_app.exe> <ctx_model> <cipher_bin>
-#                              <input.raw> [--xor-key 5a] [--workdir DIR]
+#                              <input.raw> [--xor-key 5a] [--workdir DIR] [--source-mode read|map|map-overlap]
 #   python encryption_test.py compare <answer_prepare.raw> <answer_run.raw> [--tol 1e-3]
 
 import argparse
@@ -119,6 +119,8 @@ def do_run(args):
 
     args.answer_run = str(workdir / "answer_run.raw")
     run_cmd = [args.run_app, args.ctx_model, args.cipher_bin, args.xor_key, args.input_raw, args.answer_run]
+    if args.source_mode != "read":
+        run_cmd += ["--source-mode", args.source_mode]
     if not run_app(run_cmd, "run_app"):
         return 1
 
@@ -152,6 +154,18 @@ def main():
     p_roundtrip.add_argument("--tol", type=float, default=DEFAULT_ABS_TOL, help="max allowed abs diff")
     p_roundtrip.add_argument("--workdir", default=".", help="directory for intermediate/output files")
     p_roundtrip.add_argument("--htp-arch", default=None, help="optional target HTP arch passed to prepare_app")
+    p_roundtrip.add_argument(
+        "--source-mode",
+        choices=("read", "map", "map-overlap"),
+        default="read",
+        help=(
+            "read (default): read the encrypted file into memory and decrypt it; "
+            "map: map the encrypted file read-only, decrypt into a separate plaintext buffer, "
+            "and unmap before the callback returns; "
+            "map-overlap: same as map, but unmap the encrypted file in a background worker "
+            "so unmapping can overlap QNN context loading"
+        ),
+    )
     p_roundtrip.set_defaults(func=do_roundtrip)
 
     p_prepare = sub.add_parser("prepare", help="run only prepare_app (e.g. on the x86 compile host)")
@@ -170,6 +184,18 @@ def main():
     p_run.add_argument("input_raw", help="float32 .raw input fed to the decrypted model")
     p_run.add_argument("--xor-key", default=DEFAULT_XOR_KEY, help="1-byte XOR key in hex (default 5a)")
     p_run.add_argument("--workdir", default=".", help="directory for the run-phase output file")
+    p_run.add_argument(
+        "--source-mode",
+        choices=("read", "map", "map-overlap"),
+        default="read",
+        help=(
+            "read (default): read the encrypted file into memory and decrypt it; "
+            "map: map the encrypted file read-only, decrypt into a separate plaintext buffer, "
+            "and unmap before the callback returns; "
+            "map-overlap: same as map, but unmap the encrypted file in a background worker "
+            "so unmapping can overlap QNN context loading"
+        ),
+    )
     p_run.set_defaults(func=do_run)
 
     p_compare = sub.add_parser("compare", help="compare answer_prepare.raw against answer_run.raw")

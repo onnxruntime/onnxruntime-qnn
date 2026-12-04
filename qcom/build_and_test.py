@@ -44,7 +44,12 @@ from ep_build.tasks.build import (
     QdcTestsTask,
     RunAsanTask,
 )
-from ep_build.tasks.docker import MANYLINUX_2_34_AARCH64_TAG, UBUNTU_22_04_X86_64_TAG, DockerBuildTask
+from ep_build.tasks.docker import (
+    MANYLINUX_2_34_AARCH64_TAG,
+    MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+    UBUNTU_22_04_X86_64_TAG,
+    DockerBuildTask,
+)
 from ep_build.tasks.python import (
     CreateOrtVenvTask,
     CreateQdcVenvTask,
@@ -282,6 +287,53 @@ class TaskLibrary:
             )
         )
 
+    def __make_aarch64_manylinux_2_34_cross_task(
+        self,
+        plan: Plan,
+        step_id: str,
+        *,
+        qnn_internal_test_symbols: bool = False,
+        build_dir_suffix: str | None = None,
+    ) -> str:
+        """Shared body for the aarch64 manylinux cross-compile inner tasks."""
+        extra_args = [
+            "--qnn-arch-abi=aarch64-oe-linux-gcc11.2",
+            "--cross-compile",
+        ]
+
+        env = os.environ.copy()
+        if self.__docker_ccache_root is not None:
+            ccache_dir = self.__docker_ccache_root / "linux-aarch64-manylinux_2_34-cross"
+            env["CCACHE_DIR"] = str(ccache_dir)
+        else:
+            extra_args.append("--no-use-cache")
+
+        return plan.add_step(
+            BuildEpLinuxTask(
+                None,
+                self.__venv_path,
+                "linux",
+                "aarch64_manylinux_2_34",
+                self.__config,
+                self.__target_py_version,
+                self.__ort_prebuilt_root,
+                self.__qairt_sdk_root,
+                "build",
+                extra_args=extra_args,
+                env=env,
+                build_archive=self.__build_archive,
+                qnn_internal_test_symbols=qnn_internal_test_symbols,
+                build_dir_suffix=build_dir_suffix,
+            ),
+            step_id=step_id,
+        )
+
+    @implementation_detail
+    @depends(["create_venv"])
+    def _build_ort_linux_aarch64_manylinux_2_34_cross(self, plan: Plan) -> str:
+        """Cross-compile aarch64 from x86_64 container using LLVM toolchain."""
+        return self.__make_aarch64_manylinux_2_34_cross_task(plan, "_build_ort_linux_aarch64_manylinux_2_34_cross")
+
     @implementation_detail
     @depends(["create_venv"])
     def _build_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
@@ -318,6 +370,17 @@ class TaskLibrary:
 
     @implementation_detail
     @depends(["create_venv"])
+    def _build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross(self, plan: Plan) -> str:
+        """Cross-compile aarch64 internal-symbol build from x86_64 container using LLVM toolchain."""
+        return self.__make_aarch64_manylinux_2_34_cross_task(
+            plan,
+            "_build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross",
+            qnn_internal_test_symbols=True,
+            build_dir_suffix="internal-symbols",
+        )
+
+    @implementation_detail
+    @depends(["create_venv"])
     def _build_ort_linux_x86_64_ubuntu_22_04(self, plan: Plan) -> str:
         """In-container build steps for x86_64-ubuntu_22_04. Not to be used outside of Docker."""
         extra_args = []
@@ -343,6 +406,38 @@ class TaskLibrary:
                 extra_args=extra_args if extra_args else None,
                 env=env,
                 build_archive=self.__build_archive,
+            )
+        )
+
+    @implementation_detail
+    @depends(["create_venv"])
+    def _build_ort_linux_x86_64_ubuntu_22_04_internal_symbols(self, plan: Plan) -> str:
+        """In-container internal-symbol build steps for x86_64-ubuntu_22_04."""
+        extra_args = []
+
+        env = os.environ.copy()
+        if self.__docker_ccache_root is not None:
+            ccache_dir = self.__docker_ccache_root / "linux-x86_64-ubuntu_22_04"
+            env["CCACHE_DIR"] = str(ccache_dir)
+        else:
+            extra_args.append("--no-use-cache")
+
+        return plan.add_step(
+            BuildEpLinuxTask(
+                None,
+                self.__venv_path,
+                "linux",
+                "x86_64_ubuntu_22_04",
+                self.__config,
+                self.__target_py_version,
+                self.__ort_prebuilt_root,
+                self.__qairt_sdk_root,
+                "build",
+                extra_args=extra_args if extra_args else None,
+                env=env,
+                build_archive=self.__build_archive,
+                qnn_internal_test_symbols=True,
+                build_dir_suffix="internal-symbols",
             )
         )
 
@@ -385,6 +480,25 @@ class TaskLibrary:
                     self.__ort_prebuilt_root,
                     self.__qairt_sdk_root,
                     "archive",
+                )
+            )
+
+        @task
+        @depends(["build_ort_linux_aarch64_manylinux_2_34_internal_symbols", "create_venv"])
+        def archive_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
+            return plan.add_step(
+                BuildEpLinuxTask(
+                    "Archiving ONNX Runtime for Linux with QNN EP internal unit-test symbols",
+                    self.__venv_path,
+                    "linux",
+                    "aarch64_manylinux_2_34",
+                    self.__config,
+                    self.__target_py_version,
+                    self.__ort_prebuilt_root,
+                    self.__qairt_sdk_root,
+                    "archive",
+                    qnn_internal_test_symbols=True,
+                    build_dir_suffix="internal-symbols",
                 )
             )
 
@@ -443,6 +557,25 @@ class TaskLibrary:
                 )
             )
 
+        @task
+        @depends(["build_ort_linux_x86_64_ubuntu_22_04_internal_symbols", "create_venv"])
+        def archive_ort_linux_x86_64_ubuntu_22_04_internal_symbols(self, plan: Plan) -> str:
+            return plan.add_step(
+                BuildEpLinuxTask(
+                    "Archiving ONNX Runtime for Linux x86_64 Ubuntu 22.04 with QNN EP internal unit-test symbols",
+                    self.__venv_path,
+                    "linux",
+                    "x86_64_ubuntu_22_04",
+                    self.__config,
+                    self.__target_py_version,
+                    self.__ort_prebuilt_root,
+                    self.__qairt_sdk_root,
+                    "archive",
+                    qnn_internal_test_symbols=True,
+                    build_dir_suffix="internal-symbols",
+                )
+            )
+
     if is_host_windows():
 
         @task
@@ -458,6 +591,25 @@ class TaskLibrary:
                     self.__ort_prebuilt_root,
                     self.__qairt_sdk_root,
                     "archive",
+                )
+            )
+
+    if is_host_windows():
+
+        @task
+        @depends(["build_ort_windows_arm64_internal_symbols"])
+        def archive_ort_windows_arm64_internal_symbols(self, plan: Plan) -> str:
+            return plan.add_step(
+                BuildEpWindowsTask(
+                    "Archiving Windows ARM64 QNN internal-symbol tests for device validation",
+                    self.__venv_path,
+                    "arm64",
+                    self.__config,
+                    self.__target_py_version,
+                    self.__ort_prebuilt_root,
+                    self.__qairt_sdk_root,
+                    "archive",
+                    qnn_internal_test_symbols=True,
                 )
             )
 
@@ -600,8 +752,31 @@ class TaskLibrary:
                 raise NotImplementedError("Building for Android on this host is not supported.")
 
     @task
-    @depends(["docker_build_manylinux_2_34_aarch64"])
+    @depends(
+        [
+            (is_host_x86_64(), "docker_build_manylinux_2_34_cross"),
+            (not is_host_x86_64(), "docker_build_manylinux_2_34_aarch64"),
+        ]
+    )
     def build_ort_linux_aarch64_manylinux_2_34(self, plan: Plan) -> str:
+        if is_host_x86_64():
+            return plan.add_step(
+                BuildEpDockerTask(
+                    "Cross-compiling ONNX Runtime for Linux on AArch64 manylinux_2_34",
+                    "aarch64_manylinux_2_34",
+                    self.__config,
+                    self.__target_py_version,
+                    self.__qairt_sdk_root,
+                    self.__docker_ccache_root,
+                    self.__build_archive,
+                    inner_task="_build_ort_linux_aarch64_manylinux_2_34_cross",
+                    docker_tag=MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+                    platform="linux/amd64",
+                    python="python3",
+                    venv_name="venv.build.cross",
+                    clean_build_dir=True,
+                ),
+            )
         return plan.add_step(
             BuildEpDockerTask(
                 "Building ONNX Runtime for Linux on AArch64 manylinux_2_34",
@@ -615,8 +790,32 @@ class TaskLibrary:
         )
 
     @public_task("Build ONNX Runtime for Linux ARM64 with QNN EP internal unit-test symbols")
-    @depends(["docker_build_manylinux_2_34_aarch64"])
+    @depends(
+        [
+            (is_host_x86_64(), "docker_build_manylinux_2_34_cross"),
+            (not is_host_x86_64(), "docker_build_manylinux_2_34_aarch64"),
+        ]
+    )
     def build_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
+        if is_host_x86_64():
+            return plan.add_step(
+                BuildEpDockerTask(
+                    "Cross-compiling ONNX Runtime for Linux on AArch64 manylinux_2_34 with QNN EP internal unit-test symbols",
+                    "aarch64_manylinux_2_34",
+                    self.__config,
+                    self.__target_py_version,
+                    self.__qairt_sdk_root,
+                    self.__docker_ccache_root,
+                    self.__build_archive,
+                    inner_task="_build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross",
+                    docker_tag=MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+                    platform="linux/amd64",
+                    build_dir_suffix="internal-symbols",
+                    python="python3",
+                    venv_name="venv.build.cross",
+                    clean_build_dir=True,
+                ),
+            )
         return plan.add_step(
             BuildEpDockerTask(
                 "Building ONNX Runtime for Linux on AArch64 manylinux_2_34 with QNN EP internal unit-test symbols",
@@ -717,6 +916,25 @@ class TaskLibrary:
                 inner_task="_build_ort_linux_x86_64_ubuntu_22_04",
                 docker_tag=UBUNTU_22_04_X86_64_TAG,
                 platform="linux/amd64",
+            ),
+        )
+
+    @public_task("Build ONNX Runtime for Linux x86_64 on Ubuntu 22.04 with QNN EP internal unit-test symbols")
+    @depends(["docker_build_ubuntu_22_04_x86_64"])
+    def build_ort_linux_x86_64_ubuntu_22_04_internal_symbols(self, plan: Plan) -> str:
+        return plan.add_step(
+            BuildEpDockerTask(
+                "Building ONNX Runtime for Linux x86_64 on Ubuntu 22.04 with QNN EP internal unit-test symbols",
+                "x86_64_ubuntu_22_04",
+                self.__config,
+                self.__target_py_version,
+                self.__qairt_sdk_root,
+                self.__docker_ccache_root,
+                self.__build_archive,
+                inner_task="_build_ort_linux_x86_64_ubuntu_22_04_internal_symbols",
+                docker_tag=UBUNTU_22_04_X86_64_TAG,
+                platform="linux/amd64",
+                build_dir_suffix="internal-symbols",
             ),
         )
 
@@ -988,6 +1206,23 @@ class TaskLibrary:
         )
 
     @task
+    def docker_build_manylinux_2_34_cross(self, plan: Plan) -> str:
+        return plan.add_step(
+            DockerBuildTask(
+                "Building manylinux_2_34 cross-compile Docker image",
+                REPO_ROOT / "qcom" / "scripts" / "linux" / "manylinux_2_34_cross" / "Dockerfile",
+                MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+                build_args={
+                    "BUILD_UID": str(os.getuid()),
+                    "BUILD_GID": str(os.getgid()),
+                    "ORT_NIGHTLY_BUILD": os.environ.get("ORT_NIGHTLY_BUILD", "0"),
+                    "ORT_VERSION_SUFFIX": os.environ.get("ORT_VERSION_SUFFIX", ""),
+                },
+                platform="linux/amd64",
+            )
+        )
+
+    @task
     def docker_build_ubuntu_22_04_x86_64(self, plan: Plan) -> str:
         return plan.add_step(
             DockerBuildTask(
@@ -1006,33 +1241,44 @@ class TaskLibrary:
 
     if is_host_linux() and is_host_arm64():
 
+        def __extract_ort_linux_aarch64_manylinux_2_34(self, *, internal_symbols: bool = False) -> CompositeTask:
+            target_platform = "linux-aarch64_manylinux_2_34"
+            if internal_symbols:
+                target_platform += "-internal-symbols"
+            config_prefix = "" if self.__config == "Release" else f"{self.__config}-"
+            return CompositeTask(
+                None,
+                [
+                    ExtractArchiveTask(
+                        "Extracting per-arch ONNX Runtime archive",
+                        REPO_ROOT / "build" / f"onnxruntime-tests-{config_prefix}{target_platform}.tar.bz2",
+                        REPO_ROOT,
+                    ),
+                    RunExecutablesTask(
+                        "Extracting global testdata archive",
+                        [
+                            [
+                                str(self.__python_executable),
+                                str(REPO_ROOT / "qcom" / "scripts" / "all" / "extract_testdata.py"),
+                                "--target-platform",
+                                target_platform,
+                                "--config",
+                                self.__config,
+                                "--archive",
+                                str(REPO_ROOT / "build" / "onnxruntime-testdata.tar.bz2"),
+                            ]
+                        ],
+                    ),
+                ],
+            )
+
         @task
         def extract_ort_linux_aarch64_manylinux_2_34(self, plan: Plan) -> str:
-            return plan.add_step(
-                CompositeTask(
-                    None,
-                    [
-                        ExtractArchiveTask(
-                            "Extracting per-arch ONNX Runtime archive",
-                            REPO_ROOT / "build" / "onnxruntime-tests-linux-aarch64_manylinux_2_34.tar.bz2",
-                            REPO_ROOT,
-                        ),
-                        RunExecutablesTask(
-                            "Extracting global testdata archive",
-                            [
-                                [
-                                    str(self.__python_executable),
-                                    str(REPO_ROOT / "qcom" / "scripts" / "all" / "extract_testdata.py"),
-                                    "--target-platform",
-                                    "linux-aarch64_manylinux_2_34",
-                                    "--archive",
-                                    str(REPO_ROOT / "build" / "onnxruntime-testdata.tar.bz2"),
-                                ]
-                            ],
-                        ),
-                    ],
-                )
-            )
+            return plan.add_step(self.__extract_ort_linux_aarch64_manylinux_2_34())
+
+        @task
+        def extract_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
+            return plan.add_step(self.__extract_ort_linux_aarch64_manylinux_2_34(internal_symbols=True))
 
     @task
     def extract_ort_linux_x86_64(self, plan: Plan) -> str:
@@ -1092,6 +1338,14 @@ class TaskLibrary:
 
     @task
     def extract_ort_windows_arm64(self, plan: Plan) -> str:
+        return self._extract_windows_arm64_tests(plan)
+
+    @task
+    def extract_ort_windows_arm64_internal_symbols(self, plan: Plan) -> str:
+        return self._extract_windows_arm64_tests(plan, internal_symbols=True)
+
+    def _extract_windows_arm64_tests(self, plan: Plan, *, internal_symbols: bool = False) -> str:
+        platform = "windows-arm64-internal-symbols" if internal_symbols else "windows-arm64"
         config_prefix = "" if self.__config == "Release" else f"{self.__config}-"
         return plan.add_step(
             CompositeTask(
@@ -1099,7 +1353,7 @@ class TaskLibrary:
                 [
                     ExtractArchiveTask(
                         "Extracting per-arch ONNX Runtime archive",
-                        REPO_ROOT / "build" / f"onnxruntime-tests-{config_prefix}windows-arm64.zip",
+                        REPO_ROOT / "build" / f"onnxruntime-tests-{config_prefix}{platform}.zip",
                         REPO_ROOT,
                     ),
                     RunExecutablesTask(
@@ -1109,7 +1363,7 @@ class TaskLibrary:
                                 str(self.__python_executable),
                                 str(REPO_ROOT / "qcom" / "scripts" / "all" / "extract_testdata.py"),
                                 "--target-platform",
-                                "windows-arm64",
+                                platform,
                                 "--build-config",
                                 self.__config,
                                 "--archive",
@@ -1118,7 +1372,8 @@ class TaskLibrary:
                         ],
                     ),
                 ],
-            )
+            ),
+            step_id=f"extract_ort_{platform.replace('-', '_')}",
         )
 
     @task
@@ -1321,6 +1576,25 @@ class TaskLibrary:
                 )
             )
 
+        @task
+        @depends(["build_ort_linux_x86_64_ubuntu_22_04_internal_symbols"])
+        def test_ort_linux_x86_64_ubuntu_22_04_internal_symbols(self, plan: Plan) -> str:
+            return plan.add_step(
+                BuildEpLinuxTask(
+                    "Testing ONNX Runtime for Linux x86_64 Ubuntu 22.04 with QNN EP internal unit-test symbols",
+                    self.__venv_path,
+                    "linux",
+                    "x86_64_ubuntu_22_04",
+                    self.__config,
+                    None,  # Tests run against the activated host venv; no per-version wheel venv needed.
+                    self.__ort_prebuilt_root,
+                    self.__qairt_sdk_root,
+                    "test",
+                    qnn_internal_test_symbols=True,
+                    build_dir_suffix="internal-symbols",
+                )
+            )
+
     if is_host_linux() and is_host_arm64():
 
         @task
@@ -1408,10 +1682,15 @@ class TaskLibrary:
                 )
             )
 
-    if (is_host_linux() and is_host_x86_64()) or is_host_mac():
+    if is_host_linux() or is_host_mac():
 
         @task
-        @depends(["create_qdc_venv", "archive_ort_linux_aarch64_oe_gcc11_2"])
+        @depends(
+            [
+                "create_qdc_venv",
+                ((is_host_linux() and is_host_x86_64()) or is_host_mac(), "archive_ort_linux_aarch64_oe_gcc11_2"),
+            ]
+        )
         def test_ort_qdc_linux_aarch64_oe_gcc11_2(self, plan: Plan) -> str:
             return plan.add_step(
                 CompositeTask(
@@ -1445,22 +1724,37 @@ class TaskLibrary:
             ]
         )
         def test_ort_qdc_windows_arm64(self, plan: Plan) -> str:
+            return self._add_windows_qdc_test(plan)
+
+        @task
+        @depends(
+            [
+                "create_qdc_venv",
+                (is_host_windows(), "archive_ort_windows_arm64_internal_symbols"),
+                (is_host_windows(), "archive_testdata"),
+            ]
+        )
+        def test_ort_qdc_windows_arm64_internal_symbols(self, plan: Plan) -> str:
+            return self._add_windows_qdc_test(plan, internal_symbols=True)
+
+        def _add_windows_qdc_test(self, plan: Plan, internal_symbols: bool = False) -> str:
+            extra_args = [
+                f"--config={self.__config}",
+                f"--windows-test-mode={os.environ.get('QDC_WINDOWS_TEST_MODE', 'full')}",
+                # Preserve the existing full-suite allowance and queue admission timeout.
+                "--job-timeout-minutes=180",
+                "--queue-timeout-minutes=150",
+            ]
+            if internal_symbols:
+                extra_args.append("--windows-internal-symbols")
             return plan.add_step(
                 QdcTestsTask(
                     "Testing ONNX Runtime for Windows on ARM64 in QDC",
                     self.__venv_path,
                     ["windows"],
-                    extra_args=[
-                        f"--config={self.__config}",
-                        f"--windows-test-mode={os.environ.get('QDC_WINDOWS_TEST_MODE', 'full')}",
-                        # Full Windows execution runs CTest plus four model suites. Keep the
-                        # device-job allowance separate from the QDC queue admission timeout.
-                        "--job-timeout-minutes=180",
-                        # A preceding full Windows run can occupy the single QDC target for
-                        # around 2 hours. Allow one normal run plus setup time to clear.
-                        "--queue-timeout-minutes=150",
-                    ],
-                )
+                    extra_args=extra_args,
+                ),
+                step_id=f"test_ort_qdc_windows_arm64{'_internal_symbols' if internal_symbols else ''}",
             )
 
     if is_host_windows():
@@ -1490,6 +1784,25 @@ class TaskLibrary:
                     self.__ort_prebuilt_root,
                     self.__qairt_sdk_root,
                     "test",
+                )
+            )
+
+    if is_host_windows():
+
+        @task
+        @depends(["build_ort_windows_arm64_internal_symbols"])
+        def test_ort_windows_arm64_internal_symbols(self, plan: Plan) -> str:
+            return plan.add_step(
+                BuildEpWindowsTask(
+                    "Testing ONNX Runtime for Windows on ARM64 with QNN EP internal test symbols",
+                    self.__venv_path,
+                    "arm64",
+                    self.__config,
+                    self.__target_py_version,
+                    self.__ort_prebuilt_root,
+                    self.__qairt_sdk_root,
+                    "test",
+                    qnn_internal_test_symbols=True,
                 )
             )
 
@@ -1858,7 +2171,7 @@ def build_and_test():
         plan.print_report()
         print()
         uv_bin = args.venv_path / ("Scripts/uv.exe" if is_host_windows() else "bin/uv")
-        if uv_bin.exists():
+        if uv_bin.exists() and os.environ.get("ORT_BUILD_PRUNE_PACKAGES", "1") == "1":
             subprocess.run([str(uv_bin), "cache", "prune", "--ci"], check=False)
         if caught:
             raise caught

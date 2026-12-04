@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/gather_transpose_reshape_fusion.h"
 
 #include <gsl/gsl>
@@ -22,10 +23,6 @@
 namespace onnxruntime {
 namespace qnn {
 namespace {
-
-constexpr char kOpGather[] = "Gather";
-constexpr char kOpTranspose[] = "Transpose";
-constexpr char kOpReshape[] = "Reshape";
 
 // Forward declarations.
 #define ValidateOnQnn(qnn_model_wrapper, node_units, index_pattern, idx0, idx1, perm_4d) \

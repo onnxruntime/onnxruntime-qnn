@@ -51,6 +51,7 @@ enable_coverage=
 enable_qnn_internal_test_symbols=
 enable_asan=
 build_dir_suffix=
+cross_compile=
 for i in "$@"; do
   case $i in
     --build-archive)
@@ -91,6 +92,10 @@ for i in "$@"; do
       ;;
     --build-dir-suffix=*)
       build_dir_suffix="${i#*=}"
+      shift
+      ;;
+    --cross-compile)
+      cross_compile=1
       shift
       ;;
     --ort-home=*)
@@ -259,6 +264,25 @@ case "${target_platform}" in
           platform_args+=(--cmake_extra_defines
                           CMAKE_TOOLCHAIN_FILE:FILEPATH="${toolchain_cmake}"
                           ARM64:BOOL=TRUE)
+        # --cross-compile is the preferred trigger for this branch; the
+        # ORT_BUILD_LINUX_TOOLCHAIN_ROOT check is retained for compatibility
+        # with callers that set the env var directly without using build_and_test.py.
+        elif [ -n "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT:-}" ] || [ -n "${cross_compile}" ]; then
+          if [ -z "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT:-}" ] || [ ! -d "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT}" ]; then
+            export ORT_BUILD_LINUX_TOOLCHAIN_ROOT="$(get_linux_oe_gcc112_toolchain_root)"
+          fi
+          toolchain_cmake="${REPO_ROOT}/qcom/scripts/linux/linux-aarch64-gcc11.toolchain.cmake"
+          # Force cmake reconfiguration: the compiler and generator differ from any
+          # native aarch64 cache that may exist in the same build directory.
+          action_args+=("--update")
+          platform_args+=(--cmake_extra_defines
+                          CMAKE_TOOLCHAIN_FILE:FILEPATH="${toolchain_cmake}"
+                          CMAKE_MAKE_PROGRAM:FILEPATH="$(get_ninja_bindir)/ninja"
+                          ARM64:BOOL=TRUE)
+          # Signal to build.py which platform tag to stamp on the wheel.
+          if [ "${target_arch}" = "aarch64_manylinux_2_34" ] && [ -n "${cross_compile}" ]; then
+            export ORT_QNN_WHEEL_PLAT_NAME="manylinux_2_34_aarch64"
+          fi
         fi
         ;;
       test)
@@ -344,7 +368,7 @@ trap scrub_mirror EXIT
 if [ -n "${make_test_archive}" ]; then
   python "${REPO_ROOT}/qcom/scripts/all/archive_tests.py" \
     "--config=${config}" \
-    "--target-platform=${target_platform}-${target_arch}" \
+    "--target-platform=${build_dir_name}" \
     "--qairt-sdk-root=${qairt_sdk_root}"
 else
   cd "${REPO_ROOT}"

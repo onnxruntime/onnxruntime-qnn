@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm. All rights reserved.
 // Licensed under the MIT License
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/lpbqgemm_fusion.h"
 
 #include <algorithm>
@@ -38,7 +39,7 @@ std::unique_ptr<IQnnNodeGroup> LowPowerBlockQuantizedGemmFusion::TryFusion(
     const Ort::Logger& logger) {
   // Only HTP supports LPBQ encoding format
   // Looking for a Gemm to start search for Gemm w/ LPBQ encodings pattern.
-  if (!IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) || gemm_node_unit.OpType() != "Gemm") {
+  if (!IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) || gemm_node_unit.OpType() != kOpGemm) {
     return nullptr;
   }
 
@@ -48,7 +49,7 @@ std::unique_ptr<IQnnNodeGroup> LowPowerBlockQuantizedGemmFusion::TryFusion(
                                                             gemm_node_unit.Inputs()[0],
                                                             node_to_node_unit,
                                                             node_unit_to_qnn_node_group);
-  if (p_act_dql_node_unit == nullptr || p_act_dql_node_unit->OpType() != "DequantizeLinear") {
+  if (p_act_dql_node_unit == nullptr || p_act_dql_node_unit->OpType() != kOpDequantizeLinear) {
     return nullptr;
   }
 
@@ -58,12 +59,12 @@ std::unique_ptr<IQnnNodeGroup> LowPowerBlockQuantizedGemmFusion::TryFusion(
                                                           gemm_node_unit.Inputs()[1],
                                                           node_to_node_unit,
                                                           node_unit_to_qnn_node_group);
-  if (p_w_dql_node_unit == nullptr || p_w_dql_node_unit->OpType() != "DequantizeLinear") {
+  if (p_w_dql_node_unit == nullptr || p_w_dql_node_unit->OpType() != kOpDequantizeLinear) {
     return nullptr;
   }
 
   // Get QuantizeLinear on Weight (input 1) of Gemm node (optional)
-  const std::array<std::string_view, 1> w_dql_parent_types = {"QuantizeLinear"};
+  const std::array<std::string_view, 1> w_dql_parent_types = {kOpQuantizeLinear};
   const OrtNodeUnit* p_w_ql_node_unit = GetParentOfType(qnn_model_wrapper,
                                                         *p_w_dql_node_unit,
                                                         w_dql_parent_types,
@@ -83,7 +84,7 @@ std::unique_ptr<IQnnNodeGroup> LowPowerBlockQuantizedGemmFusion::TryFusion(
 
   const OrtNodeUnit* p_scale_dql_node_unit = nullptr;
   if (p_w_ql_node_unit != nullptr) {
-    const std::array<std::string_view, 1> w_ql_parent_types = {"DequantizeLinear"};
+    const std::array<std::string_view, 1> w_ql_parent_types = {kOpDequantizeLinear};
     p_scale_dql_node_unit = GetParentOfType(qnn_model_wrapper,
                                             *p_w_ql_node_unit,
                                             w_ql_parent_types,
@@ -105,7 +106,7 @@ std::unique_ptr<IQnnNodeGroup> LowPowerBlockQuantizedGemmFusion::TryFusion(
                                                    scale_name,
                                                    node_to_node_unit,
                                                    node_unit_to_qnn_node_group);
-    if (p_scale_dql_node_unit == nullptr || p_scale_dql_node_unit->OpType() != "DequantizeLinear") {
+    if (p_scale_dql_node_unit == nullptr || p_scale_dql_node_unit->OpType() != kOpDequantizeLinear) {
       return nullptr;
     }
   }
@@ -120,7 +121,7 @@ std::unique_ptr<IQnnNodeGroup> LowPowerBlockQuantizedGemmFusion::TryFusion(
   }
 
   // Get QuantizeLinear NodeUnit at Gemm output
-  const std::array<std::string_view, 1> gemm_child_types = {"QuantizeLinear"};
+  const std::array<std::string_view, 1> gemm_child_types = {kOpQuantizeLinear};
   const OrtNodeUnit* p_output_ql_node_unit = GetOnlyChildOfType(qnn_model_wrapper,
                                                                 gemm_node_unit,
                                                                 gemm_child_types,
@@ -219,11 +220,11 @@ Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qnn_model_wrapper,
                                   const OrtNodeUnit& output_ql_node_unit,
                                   const Ort::Logger& logger,
                                   bool validate) {
-  assert(scale_dql_node_unit.OpType() == "DequantizeLinear" &&
-         w_dql_node_unit.OpType() == "DequantizeLinear" &&
-         act_dql_node_unit.OpType() == "DequantizeLinear" &&
-         gemm_node_unit.OpType() == "Gemm" &&
-         output_ql_node_unit.OpType() == "QuantizeLinear");
+  assert(scale_dql_node_unit.OpType() == kOpDequantizeLinear &&
+         w_dql_node_unit.OpType() == kOpDequantizeLinear &&
+         act_dql_node_unit.OpType() == kOpDequantizeLinear &&
+         gemm_node_unit.OpType() == kOpGemm &&
+         output_ql_node_unit.OpType() == kOpQuantizeLinear);
   const auto& node_name = utils::UniqueNameGenerator().New(gemm_node_unit);
   const OrtNodeUnitIODef& act_dql_input_1_def = act_dql_node_unit.Inputs()[0];
   const OrtNodeUnitIODef& w_dql_input_1_def = w_dql_node_unit.Inputs()[0];
@@ -344,6 +345,7 @@ Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qnn_model_wrapper,
     const OrtNodeUnitIODef& bias_def = gemm_node_unit.Inputs()[2];
     std::string bias_tensor_name = bias_def.name;
     const OrtValueInfo* bias_tensor_proto = qnn_model_wrapper.GetConstantTensor(bias_tensor_name);
+    RETURN_IF_NOT(bias_tensor_proto != nullptr, "Bias must be a constant initializer");
     std::vector<uint32_t> bias_shape;
     RETURN_IF_NOT(qnn_model_wrapper.GetOnnxShape(
                       Ort::ConstValueInfo(bias_tensor_proto).TypeInfo().GetTensorTypeAndShapeInfo().GetShape(),

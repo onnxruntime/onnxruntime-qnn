@@ -94,6 +94,16 @@ Ort::Status CheckInputs(const QnnModelWrapper& qnn_model_wrapper, const OrtNodeU
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input_def_0, input_info_0));
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input_def_1, input_info_1));
 
+  // V68 HTP does not support 16-bit x 16-bit fixed-point MatMul (a16w16 requires HTP arch >= V73). Reject here so
+  // the EP doesn't claim the node in GetCapability and only fail later in QNN graph validation / context binary
+  // generation. The HTP arch is only set for the HTP backend; for other backends (e.g. GPU) or an unset arch (NONE)
+  // it is not V68, so this check doesn't apply and the node is left to backend validation.
+  const bool is_v68_htp = qnn_model_wrapper.GetHtpArch() == QNN_HTP_DEVICE_ARCH_V68;
+  const bool is_a16w16 = utils::IsQuant16bit(input_info_0.qnn_data_type) &&
+                         utils::IsQuant16bit(input_info_1.qnn_data_type);
+  RETURN_IF(is_v68_htp && is_a16w16,
+            "QNN EP: MatMul with two 16-bit quantized inputs (a16w16) is not supported on V68 HTP.");
+
   // LPBQ weights require Conv2D lowering (1x1 filters) on NPU backends.
   // QNN Conv2D supports LPBQ (blockwise expansion) on the filter channel axis (axis 3 in HWCN format).
   // This check must come before the FullyConnected logic so that LPBQ weights are never routed to FC.
@@ -323,6 +333,14 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
   RETURN_IF_ERROR(ProcessInput0(qnn_model_wrapper, input_info_0, org_input_0_name, input_names,
                                 logger, do_op_validation, /*use_fully_connected=*/false));
 
+  // A U16 RHS requires a U16 activation regardless of the declared output precision.
+  if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
+      input_info_0.qnn_data_type == QNN_DATATYPE_UFIXED_POINT_8 &&
+      input_info_1.qnn_data_type == QNN_DATATYPE_UFIXED_POINT_16) {
+    RETURN_IF_ERROR(utils::ConvertInputToPrecision(qnn_model_wrapper, node_unit, input_names[0],
+                                                   QNN_DATATYPE_UFIXED_POINT_16, do_op_validation));
+  }
+
   // Process input 1.
   const std::string& org_input_1_name = inputs[1].name;
   std::string input_1_name = org_input_1_name;
@@ -387,10 +405,12 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
   //                                             ^
   //                                             |
   //     input_1_uint16 --> Convert(int16_sym) --+
+  const Qnn_DataType_t activation_dtype =
+      qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]).GetTensorDataType();
   if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
       !input_info_0.is_initializer &&
-      input_info_0.qnn_data_type == input_info_1.qnn_data_type &&
-      input_info_0.qnn_data_type == QNN_DATATYPE_UFIXED_POINT_16) {
+      activation_dtype == input_info_1.qnn_data_type &&
+      activation_dtype == QNN_DATATYPE_UFIXED_POINT_16) {
     RETURN_IF_NOT(input_info_1.quant_param.IsPerTensor(),
                   "MatMul's activation inputs only support per-tensor quantization");
     const Qnn_QuantizeParams_t& quant_param = input_info_1.quant_param.Get();
@@ -860,8 +880,8 @@ Ort::Status MatMulOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
                                                      op_output_shape, do_op_validation));
   } else {
     if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType())) {
-      RETURN_IF_ERROR(utils::ConvertActivationToOutputPrecision(qnn_model_wrapper, input_names,
-                                                                output_info.qnn_data_type, do_op_validation));
+      RETURN_IF_ERROR(utils::ConvertInputToPrecision(qnn_model_wrapper, node_unit, input_names[0],
+                                                     output_info.qnn_data_type, do_op_validation));
     }
     const Qnn_DataType_t activation_qnn_data_type =
         qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]).GetTensorDataType();
