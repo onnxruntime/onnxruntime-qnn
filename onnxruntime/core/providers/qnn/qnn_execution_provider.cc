@@ -364,7 +364,8 @@ static bool ParseBoolOption(const OrtApi& ort_api,
                             const OrtSessionOptions& session_options,
                             const std::string& key,
                             bool default_value,
-                            const Ort::Logger& logger) {
+                            const Ort::Logger& logger,
+                            OrtLoggingLevel invalid_value_log_severity = ORT_LOGGING_LEVEL_VERBOSE) {
   bool result = default_value;
   std::string value_str;
   GetSessionConfigEntryOrDefault(ort_api, session_options, key, default_value ? "1" : "0", value_str);
@@ -375,8 +376,10 @@ static bool ParseBoolOption(const OrtApi& ort_api,
     result = false;
   } else {
     ORT_CXX_LOG(logger,
-                ORT_LOGGING_LEVEL_VERBOSE,
-                ("Invalid value for " + key + " (" + value_str + "). Only 0 or 1 allowed.").c_str());
+                invalid_value_log_severity,
+                ("Invalid value for " + key + " (" + value_str + "). Only 0 or 1 allowed. Using default value " +
+                 (default_value ? "1" : "0") + ".")
+                    .c_str());
   }
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("User specified " + key + ": " + (result ? "1" : "0")).c_str());
 
@@ -1307,6 +1310,14 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                       FormatEPConfigKey("use_native_matmul"),
                                                       false,
                                                       logger_);
+
+  model_settings_.htp_matmul_use_symmetric_uint16 = ParseBoolOption(
+      ort_api,
+      session_options_,
+      FormatEPConfigKey("htp_matmul_use_symmetric_uint16"),
+      false,
+      logger_,
+      ORT_LOGGING_LEVEL_WARNING);
 
   if (disable_cpu_ep_fallback_ && model_settings_.offload_graph_io_quantization) {
     ORT_CXX_LOG(logger_,

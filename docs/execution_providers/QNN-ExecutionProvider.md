@@ -263,6 +263,17 @@ Warning: Enabling HTP Monolithic LSTM may improve session creation time, but thi
 |`"0"`|Default. MatMul, Gemm, and QLinearMatMul operators are translated to QNN FullyConnected (weight transposed from [K,N] to [N,K] at session creation time).|
 |`"1"`|Enabled. MatMul, Gemm, and QLinearMatMul operators are lowered to native QNN MatMul, eliminating host-side weight transposition. Reduces session creation time and peak host memory for large GenAI/MoE models.|
 
+|`"htp_matmul_use_symmetric_uint16"`|Description|
+|---|---|
+|`"0"`|Default. For MatMul with two dynamic uint16 inputs, convert an asymmetric right-hand input to uint8.|
+|`"1"`|Convert the dynamic asymmetric right-hand input to symmetric uint16, preserving 16-bit precision. Requires HTP v73 or newer; older or unresolved architectures ignore the option and use uint8.|
+
+Only `"0"` and `"1"` are accepted; any other explicit value logs a warning and falls back to `"0"`.
+
+When the option is enabled but the resolved HTP architecture is unknown or below v73, the EP logs a warning for each
+affected MatMul input at graph construction and uses uint8 conversion for it. The resolved architecture is used, so
+the backend can discover a supported architecture on a physical device when `htp_arch` is unset.
+
 |`"enable_htp_shared_memory_allocator"`|Description|
 |---|---|
 |'0'|Default. Disabled.|
