@@ -2171,7 +2171,7 @@ def build_and_test():
         plan.print_report()
         print()
         uv_bin = args.venv_path / ("Scripts/uv.exe" if is_host_windows() else "bin/uv")
-        if uv_bin.exists():
+        if uv_bin.exists() and os.environ.get("ORT_BUILD_PRUNE_PACKAGES", "1") == "1":
             subprocess.run([str(uv_bin), "cache", "prune", "--ci"], check=False)
         if caught:
             raise caught
