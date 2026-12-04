@@ -1144,6 +1144,10 @@ Ort::Status DequantizeInt32BiasToFp16(gsl::span<const uint8_t> raw_int32_bytes,
 
 // Processes a bias tensor for quantized ops (LPBQ Conv2D, etc.).
 // Handles: INT32 quantized (check/requantize if mismatch), float (quantize).
+// The int32 encoding used here is the accumulator scale (activation_scale * weight_scale),
+// which is correct only when the op adds the bias into the int32 accumulator (Conv/Gemm).
+// Ops that add the bias after normalization (LayerNorm) must encode from the bias's own
+// range instead; see AddSymmetricInt32Bias in layernormalization_op_builder.cc.
 // Sets was_handled=true if the bias was added to input_names.
 // Sets was_handled=false if the bias should be processed normally by the caller
 // (e.g., non-initializer, or activation/weight not quantized).
