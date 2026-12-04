@@ -19,6 +19,8 @@
 #include "core/providers/qnn/shared_context.h"
 
 #ifdef _WIN32
+extern "C" const OrtApi* ORT_API_CALL QnnUnit_GetOrtApiForTesting() noexcept;
+extern "C" const OrtLogger* ORT_API_CALL QnnUnit_GetDefaultLoggerForTesting() noexcept;
 extern "C" const OrtApi* ORT_API_CALL QnnUnit_SetOrtApiForTesting(const OrtApi* api) noexcept;
 extern "C" void ORT_API_CALL QnnUnit_RestoreOrtApiForTesting(const OrtApi* previous) noexcept;
 extern "C" const OrtLogger* ORT_API_CALL QnnUnit_SetDefaultLoggerForTesting(
@@ -30,6 +32,52 @@ extern "C" void ORT_API_CALL QnnUnit_ResetSharedBackendManagerForTesting() noexc
 
 namespace onnxruntime {
 namespace test {
+
+inline const OrtApi* GetProviderModuleOrtApiForTest() {
+#ifdef _WIN32
+  return QnnUnit_GetOrtApiForTesting();
+#else
+  return Ort::detail::Global::Api();
+#endif
+}
+
+inline const OrtLogger* GetProviderModuleDefaultLoggerForTest() {
+#ifdef _WIN32
+  return QnnUnit_GetDefaultLoggerForTesting();
+#else
+  return OrtLoggingManager::GetDefaultLoggerPtr();
+#endif
+}
+
+// Registration can initialize both API and logger state. Save the actual
+// incoming pointers without changing them, and restore after unregistering.
+// This restores raw pointers, not OrtLoggingManager's immutable logger wrapper;
+// any logger used to initialize that wrapper must outlive the fixture.
+class ScopedQnnModuleStateRestore {
+ public:
+  ScopedQnnModuleStateRestore()
+      : api_(Ort::detail::Global::Api()),
+        provider_api_(GetProviderModuleOrtApiForTest()),
+        logger_(OrtLoggingManager::GetDefaultLoggerPtr()),
+        provider_logger_(GetProviderModuleDefaultLoggerForTest()) {}
+
+  ~ScopedQnnModuleStateRestore() {
+#ifdef _WIN32
+    QnnUnit_RestoreOrtApiForTesting(provider_api_);
+    QnnUnit_SetDefaultLoggerForTesting(provider_logger_);
+#endif
+    Ort::detail::Global::Api(api_);
+    OrtLoggingManager::SetDefaultLogger(logger_);
+  }
+
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(ScopedQnnModuleStateRestore);
+
+ private:
+  const OrtApi* api_;
+  const OrtApi* provider_api_;
+  const OrtLogger* logger_;
+  const OrtLogger* provider_logger_;
+};
 
 // Updates only the provider module's OrtApi state. This is a no-op when the
 // executable and provider share the same definition.
@@ -61,7 +109,7 @@ class ScopedProviderModuleOrtApiOverride {
 class OrtGlobalApiOverride {
  public:
   explicit OrtGlobalApiOverride(const OrtApi* api)
-      : previous_(OrtGetApiBase()->GetApi(ORT_API_VERSION)),
+      : previous_(Ort::detail::Global::Api()),
         provider_override_(api) {
     Ort::detail::Global::Api(api);
   }

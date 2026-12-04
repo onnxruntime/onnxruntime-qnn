@@ -24,8 +24,8 @@
 // transformers live in ORT core and are not changed by QNN EP develop PRs;
 // L2 regressions are caught by the ORT up-level CI lane (full accuracy).
 //
-// Single-partition only for now; multi-partition extension tracked under
-// the same ticket as AssertSnapshotJson's analogous gap.
+// AssertSessionSnapshotJson expects one partition; AssertSessionSnapshotJsons
+// preserves every partition in a sorted JSON array.
 //
 // Usage:
 //
@@ -52,105 +52,87 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
-#include <filesystem>
-#include <fstream>
+#include <functional>
 #include <string>
-#include <string_view>
-#include <unordered_map>
 #include <vector>
 
-#include "gtest/gtest.h"
-
-#include "nlohmann/json.hpp"
-
-#include "test/providers/qnn/qnn_test_utils.h"               // ModelTestBuilder, RegisterQnnEpLibrary, GetTestModelFn
-#include "test/providers/qnn/infra/snapshot_golden_utils.h"  // GetGoldenRootDir, NormalizeQnnJSONGraph, DeriveGoldenSubdirFromFile
+#include "test/providers/qnn/qnn_test_utils.h"
+#include "test/providers/qnn/infra/qnn_graph_dump_utils.h"
+#include "test/providers/qnn/infra/snapshot_golden_utils.h"
 
 namespace onnxruntime {
 namespace test {
 
+namespace detail {
+inline void AssertSessionSnapshot(
+    const GetTestModelFn& build_test_case,
+    ProviderOptions provider_options,
+    int opset_version,
+    const std::string& golden_basename,
+    std::string golden_subdir,
+    const char* caller_file,
+    QnnSnapshotFormat format,
+    const std::function<void(const std::vector<nlohmann::json>&)>& graph_verifier,
+    const std::function<void(const Ort::Session&)>& session_verifier) {
+  if (golden_subdir.empty()) {
+    golden_subdir = DeriveGoldenSubdirFromFile(caller_file);
+    ASSERT_FALSE(golden_subdir.empty())
+        << "Could not derive session snapshot golden_subdir from " << caller_file
+        << "; pass golden_subdir explicitly to override.";
+  }
+
+  QnnGraphDumpDirectory directory("qnn_session_snapshot");
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = directory.path().string();
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(model, build_test_case, opset_version);
+
+  // Compile during session initialization; graph snapshots do not invoke Run.
+  // Declaration order keeps registration alive through session destruction and
+  // keeps the exclusive dump directory alive until all readers finish.
+  RegisteredEpDeviceUniquePtr registered_ep_device;
+  Ort::SessionOptions session_options;
+  session_options.SetLogSeverityLevel(ORT_LOGGING_LEVEL_ERROR);
+  RegisterQnnEpLibrary(registered_ep_device, session_options, "QNNExecutionProvider", provider_options);
+  Ort::Session session(*GetOrtEnv(), model->model_data.data(), model->model_data.size(), session_options);
+  if (session_verifier) {
+    session_verifier(session);
+    if (::testing::Test::HasFailure()) return;
+  }
+  CompareQnnGraphDumps(ReadQnnGraphDumps(directory.path()), golden_basename, golden_subdir,
+                       "Session-snapshot", format, graph_verifier);
+}
+}  // namespace detail
+
+// Trailing verifier follows caller_file to preserve existing caller syntax.
+// Like the all-partition variant, it runs after normalization, before golden
+// comparison; assertion failure cannot be hidden by a missing golden skip.
 inline void AssertSessionSnapshotJson(
     const GetTestModelFn& build_test_case,
     ProviderOptions provider_options,
     int opset_version,
     const std::string& golden_basename,
     std::string golden_subdir = "",
-    const char* caller_file = __builtin_FILE()) {
-  if (golden_subdir.empty()) {
-    golden_subdir = DeriveGoldenSubdirFromFile(caller_file);
-    ASSERT_FALSE(golden_subdir.empty())
-        << "AssertSessionSnapshotJson: could not derive golden_subdir from " << caller_file
-        << "\nExpected the caller test file to live under .../providers/qnn/<tier>/<subdir>/<name>_test.cc"
-        << "\nPass golden_subdir explicitly to override.";
-  }
+    const char* caller_file = __builtin_FILE(),
+    const std::function<void(const nlohmann::json&)>& graph_verifier = {}) {
+  detail::AssertSessionSnapshot(build_test_case, std::move(provider_options), opset_version,
+                                golden_basename, std::move(golden_subdir), caller_file,
+                                QnnSnapshotFormat::SingleGraph,
+                                [&](const auto& graphs) { if (graph_verifier) graph_verifier(graphs.front()); }, {});
+}
 
-  // Stage a temp dir for QNN EP to dump JSON into. Use the test name to make
-  // concurrent test runs safe and cleanup easy to spot in /tmp.
-  const ::testing::TestInfo* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
-  std::string slot = test_info != nullptr
-                         ? std::string(test_info->test_suite_name()) + "." + test_info->name()
-                         : golden_basename;
-  std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() /
-                                  ("qnn_session_snapshot_" + slot);
-  std::error_code ec;
-  std::filesystem::remove_all(tmp_dir, ec);
-  ASSERT_TRUE(std::filesystem::create_directories(tmp_dir, ec))
-      << "Failed to create temp dir " << tmp_dir << ": " << ec.message();
-
-  provider_options["dump_json_qnn_graph"] = "1";
-  provider_options["json_qnn_graph_dir"] = tmp_dir.string();
-
-  // Build and serialize the model — same pattern as RunQnnModelTest.
-  const std::unordered_map<std::string, int> domain_to_version = {
-      {"", opset_version}, {kMSDomain, 1}};
-  ModelTestBuilder helper;
-  build_test_case(helper);
-  for (const auto& [domain, version] : domain_to_version) {
-    auto* opset_id_proto = helper.model_.add_opset_import();
-    opset_id_proto->set_domain(domain);
-    opset_id_proto->set_version(version);
-  }
-  helper.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-  std::string model_data;
-  helper.model_.SerializeToString(&model_data);
-
-  // Register QNN EP and create a session — Compile runs during session init,
-  // which triggers the JSON dump. We do not invoke Run() — session snapshot
-  // only verifies graph structure, not numerics.
-  Ort::SessionOptions session_options;
-  session_options.SetLogSeverityLevel(OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR);
-  RegisteredEpDeviceUniquePtr registered_ep_device;
-  const std::string registration_name = "QNNExecutionProvider";
-  RegisterQnnEpLibrary(registered_ep_device, session_options, registration_name, provider_options);
-
-  Ort::Session session(*GetOrtEnv(), model_data.data(), model_data.size(), session_options);
-
-  // Locate the dumped QNN graph JSON(s). Skip `_tensor_log.json` (a separate
-  // log EP writes alongside the main graph dump). PoC scope: exactly one
-  // graph partition expected.
-  std::vector<std::filesystem::path> jsons;
-  for (const auto& entry : std::filesystem::directory_iterator(tmp_dir)) {
-    const std::string name = entry.path().filename().string();
-    if (entry.path().extension() == ".json" &&
-        name.find("_tensor_log.") == std::string::npos) {
-      jsons.push_back(entry.path());
-    }
-  }
-  ASSERT_EQ(jsons.size(), 1u)
-      << "Expected exactly one QNN graph JSON dump in " << tmp_dir
-      << ", got " << jsons.size()
-      << ".\n(Multi-partition session-snapshot is out of scope for this PoC; tracked separately.)";
-
-  std::ifstream ifs(jsons[0]);
-  std::string raw_json((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-  ifs.close();
-  std::filesystem::remove_all(tmp_dir, ec);
-
-  nlohmann::json graph = nlohmann::json::parse(raw_json);
-  NormalizeQnnJSONGraph(graph);
-
-  const std::string current = graph.dump(2) + "\n";  // Match AssertSnapshotJson formatting.
-  CompareOrWriteGolden(current, golden_basename, golden_subdir, "Session-snapshot");
+inline void AssertSessionSnapshotJsons(
+    const GetTestModelFn& build_test_case,
+    ProviderOptions provider_options,
+    int opset_version,
+    const std::string& golden_basename,
+    std::string golden_subdir = "",
+    const char* caller_file = __builtin_FILE(),
+    const std::function<void(const std::vector<nlohmann::json>&)>& graph_verifier = {},
+    const std::function<void(const Ort::Session&)>& session_verifier = {}) {
+  detail::AssertSessionSnapshot(build_test_case, std::move(provider_options), opset_version,
+                                golden_basename, std::move(golden_subdir), caller_file,
+                                QnnSnapshotFormat::PartitionArray, graph_verifier, session_verifier);
 }
 
 }  // namespace test
