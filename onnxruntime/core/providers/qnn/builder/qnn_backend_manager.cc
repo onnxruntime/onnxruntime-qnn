@@ -3075,10 +3075,10 @@ Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t
   // 1) Shared memory allocation is being freed in another thread while we are processing `memory_address`.
   //    This implies incorrect usage as the memory is being freed while it is still in use. Let's assume this won't
   //    happen.
-  // 2) The shared memory allocation clean up function is being run from another thread while the
-  //    QnnContextHandleRecord or QnnBackendManager objects are being destroyed.
-  //    Usage of weak_ptrs from the clean up function should ensure that those objects are only accessed while they are
-  //    in scope.
+  // 2) The memory's clean up function is being run from another thread while the QnnContextHandleRecord or
+  //    QnnBackendManager objects are being destroyed. The clean up function only touches the shared
+  //    QnnMemHandleRegistration, which is deregistered exactly once, so QNN deregistration still completes before the
+  //    memory is unmapped or freed.
 
   const auto context_handle_record_it = context_map_.find(context_handle);
   RETURN_IF_NOT(context_handle_record_it != context_map_.end(), "QNN context not found.");
@@ -3087,62 +3087,11 @@ Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t
   auto& context_mem_handle_manager = context_handle_record->mem_handles;
 
   bool did_register{};
-  RETURN_IF_ERROR(context_mem_handle_manager->GetOrRegister(memory_address,
-                                                            qnn_tensor,
-                                                            mem_handle,
-                                                            did_register,
-                                                            *logger_ptr_));
-
-  if (did_register) {
-    // The cleanup lambda is the same for both HTP and DX12: unregister the QNN mem handle when the allocation is freed.
-    auto unregister_mem_handle =
-        [memory_address,
-         weak_backend_manager = weak_from_this(),
-         weak_context_handle_record = std::weak_ptr{context_handle_record}](
-            void* /* allocation_base_address  */) {
-          // Lock QnnBackendManager shared_ptr to ensure that QNN interface is still valid.
-          auto backend_manager = weak_backend_manager.lock();
-          if (!backend_manager) {
-            return;
-          }
-
-          // Lock QnnContextHandleRecord shared_ptr to ensure that QNN context handle is still valid.
-          auto context_handle_record = weak_context_handle_record.lock();
-          if (!context_handle_record) {
-            return;
-          }
-
-          auto& context_mem_handle_manager = context_handle_record->mem_handles;
-
-          auto unregister_status = context_mem_handle_manager->Unregister(memory_address);
-          if (!unregister_status.IsOK()) {
-            std::ostringstream oss;
-            oss << "Failed to unregister mem handle for address: "
-                << memory_address
-                << ", error: "
-                << unregister_status.GetErrorMessage();
-            ORT_CXX_LOG(OrtLoggingManager::GetDefaultLogger(), ORT_LOGGING_LEVEL_ERROR, oss.str().c_str());
-          }
-        };
-
-#ifdef _WIN32
-    if (QnnExternalResourceImporterImpl::FindImportMemory(memory_address)) {
-      RETURN_IF_ERROR(QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(
-          memory_address, QnnExternalResourceImporterImpl::ImportResourceCleanUpFn{std::move(unregister_mem_handle)}));
-    } else if (IsDx12SharedMemoryAllocator(qnn_allocator_type_)) {
-      RETURN_IF_ERROR(Dx12SharedMemoryAllocator::AddAllocationCleanUp(
-          memory_address, Dx12SharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)}));
-    } else
-#endif  // _WIN32
-      if (IsHtpSharedMemoryAllocator(qnn_allocator_type_)) {
-        RETURN_IF_ERROR(HtpSharedMemoryAllocator::AddAllocationCleanUp(
-            memory_address, HtpSharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)}));
-      } else {
-        return MAKE_EP_FAIL("Cannot add allocation clean up function for unsupported backend.");
-      }
-  }
-
-  return Ort::Status();
+  return context_mem_handle_manager->GetOrRegister(memory_address,
+                                                   qnn_tensor,
+                                                   mem_handle,
+                                                   did_register,
+                                                   *logger_ptr_);
 }
 
 Ort::Status QnnBackendManager::GetPlatformInfo() {
