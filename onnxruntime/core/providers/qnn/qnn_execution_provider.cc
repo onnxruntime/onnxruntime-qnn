@@ -1041,6 +1041,13 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                              logger_);
 #endif
 
+  // HTP predication graph finalize config
+  htp_graph_configs_.enable_htp_predication = ParseBoolOption(ort_api,
+                                                              session_options_,
+                                                              FormatEPConfigKey("enable_htp_predication"),
+                                                              false,
+                                                              logger_);
+
   // Option to enable cross device prepare. Requires QAIRT >= 2.51.
   static constexpr const char* ENABLE_HTP_CROSS_DEVICE_PREPARE = "enable_htp_cross_device_prepare";
   auto enable_htp_cross_device_prepare = ParseBoolOption(ort_api,
