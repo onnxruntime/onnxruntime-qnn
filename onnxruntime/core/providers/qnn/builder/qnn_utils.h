@@ -934,9 +934,8 @@ Ort::Status QuantizeFloatBiasTensor(gsl::span<const float> float_bias_data,
 
 // Requantizes a static bias tensor with new quantization parameters
 // This function:
-// 1. Dequantizes the bias tensor to float using current parameters
-// 2. Calculates new bias_scale[i] = weights_scale[i] * activation_scale for each channel
-// 3. Quantizes back to the target data type with new parameters
+// 1. Calculates new bias_scale[i] = weights_scale[i] * activation_scale for each channel
+// 2. Rescales each code onto the new scale in double precision, saturating to the target data type
 Ort::Status RequantizeBiasTensor(const std::vector<uint8_t>& original_bias_data,
                                  const std::vector<uint32_t>& bias_shape,
                                  gsl::span<const float> current_scales,
