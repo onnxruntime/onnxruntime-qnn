@@ -4,13 +4,14 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "HTP/QnnHtpDeviceConfigShared.h"
-#include "nlohmann/json.hpp"
+#include "nlohmann/json_fwd.hpp"
 
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_quant_params_wrapper.h"
@@ -27,6 +28,9 @@ class OpTraceCollector;
 // Prevent QnnBackendManager change triggering op builder rebuild on incremental build.
 class QnnBackendManager;
 class QnnGraphEmitter;
+namespace utils {
+class QnnJSONGraph;
+}
 
 // Stores information about an ONNX input or output tensor.
 // Filled out by QnnModelWrapper::GetTensorInfo()
@@ -65,7 +69,7 @@ class QnnModelWrapper {
                   bool is_post_layout_transform = false);
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnModelWrapper);
 
-  ~QnnModelWrapper() = default;
+  ~QnnModelWrapper();
 
   const ModelSettings& GetModelSettings() const { return model_settings_; }
 
@@ -234,9 +238,7 @@ class QnnModelWrapper {
     return graph_inputs_.indices.find(tensor_name) != graph_inputs_.indices.end();
   }
 
-  const nlohmann::json& GetQnnJSONGraph() {
-    return json_qnn_graph_.Finalize();
-  }
+  const nlohmann::json& GetQnnJSONGraph();
 
   Qnn_TensorType_t GetTensorType(const std::string& tensor_name) const {
     if (IsConstantInput(tensor_name)) {
@@ -612,7 +614,7 @@ class QnnModelWrapper {
   const GraphInputOutputInfo& graph_inputs_;
   const GraphInputOutputInfo& graph_outputs_;
   ModelSettings model_settings_ = {};
-  utils::QnnJSONGraph json_qnn_graph_;
+  std::unique_ptr<utils::QnnJSONGraph> json_qnn_graph_;
   const ApiPtrs api_ptrs_;
 
   std::unordered_map<std::string, std::string>* tensor_name_overrides_ = nullptr;
