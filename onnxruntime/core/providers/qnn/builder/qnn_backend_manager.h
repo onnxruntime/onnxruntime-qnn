@@ -301,10 +301,10 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
 
   void DeInitializePerfTimer();
 
-  // Drops a per-session power-config id from the release timer's boosted set.
-  // Call before destroying the id when the (possibly shared) timer may still be
-  // live, so it will not relax a destroyed id.
-  void DropBoostedPowerConfigId(uint32_t htp_power_config_id);
+  // Best-effort: drops a per-session power-config id from the (possibly shared)
+  // release timer's boosted set and applies the idle vote (no corner requirement). Call
+  // before DestroyHtpPowerConfigId so no elevated vote outlives the session.
+  void ReleaseHtpPowerVote(uint32_t htp_power_config_id, const Ort::Logger& logger);
 
   Ort::Status DestroyHtpPowerConfigId(uint32_t htp_power_config_id);
 

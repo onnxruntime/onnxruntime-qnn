@@ -772,11 +772,11 @@ Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
   // inflight_run_count_ under state_mutex_ *before* dispatching to the perf setter.
   // If that pre-run call fails after the increment, or an exception unwinds before
   // the paired RUN_DONE runs, the count leaks. A leaked count permanently gates the
-  // release timer (its TIMEOUT relax is skipped unless inflight_run_count_ == 0),
+  // release timer (its TIMEOUT release is skipped unless inflight_run_count_ == 0),
   // pinning the HTP boosted for the rest of the session. Establish the RUN_DONE
   // scope guard *before* the RUN_START call so it fires on every exit path,
   // including a failing pre-run call. SetState(RUN_DONE) clamps the counter at 0,
-  // so an unpaired relax (e.g. a RUN_START rejected before it incremented) is
+  // so an unpaired post-run call (e.g. after a RUN_START rejected before it incremented) is
   // harmless. The compile path already gets this guarantee via HtpPowerStateGuard;
   // this brings the per-inference hot path to parity.
   bool run_done_handled = false;
@@ -803,7 +803,8 @@ Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
 
   profiling_scope.Complete(profiling_info);
 
-  // Relax on the normal path first to preserve the original relax -> extract-profiling
+  // Apply the post-run vote on the normal path first to preserve the original
+  // post-run -> extract-profiling
   // order, then mark handled so the scope guard above becomes a no-op. Log instead of
   // early-returning on failure: the RUN_DONE decrement already happened inside SetState
   // (before its dispatch), and returning here would needlessly skip profiling extraction.
