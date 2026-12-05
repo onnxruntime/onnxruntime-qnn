@@ -32,7 +32,8 @@ QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
                                  const ModelSettings& model_settings,
                                  std::unordered_map<std::string, std::string>* tensor_name_overrides,
                                  OpTraceCollector* op_trace_collector,
-                                 bool is_post_layout_transform)
+                                 bool is_post_layout_transform,
+                                 std::unordered_set<std::string> lora_updatable_tensors)
     : ort_graph_(ort_graph),
       logger_(logger),
       qnn_backend_manager_(qnn_backend_manager),
@@ -42,6 +43,7 @@ QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
       api_ptrs_(api_ptrs),
       tensor_name_overrides_(tensor_name_overrides),
       op_trace_collector_(op_trace_collector),
+      lora_updatable_tensors_(std::move(lora_updatable_tensors)),
       is_post_layout_transform_(is_post_layout_transform) {
   // Invariant: validator interface and handle must both be set or both be null.
   // They are populated together by QnnBackendManager::LoadQnnSerializerBackend() (QnnIr flow).
@@ -1059,7 +1061,7 @@ Ort::Status QnnModelWrapper::AddReshapeNode(const std::string& input_name, const
   RETURN_IF_NOT(AddTensorWrapper(std::move(input_tensorwrapper)),
                 "QNN EP: Failed to add input tensor for inserted Reshape.");
 
-  Qnn_TensorType_t tensor_type = is_for_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
+  Qnn_TensorType_t tensor_type = is_for_output ? QNN_TENSOR_TYPE_APP_READ : GetTensorType(output_name);
   QnnTensorWrapper output_tensorwrapper(output_name, tensor_type, tensor_data_type, output_quantize_param.Copy(),
                                         std::vector<uint32_t>(output_shape));
   RETURN_IF_NOT(AddTensorWrapper(std::move(output_tensorwrapper)),

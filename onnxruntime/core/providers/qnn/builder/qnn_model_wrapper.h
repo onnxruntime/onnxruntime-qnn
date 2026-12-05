@@ -62,7 +62,8 @@ class QnnModelWrapper {
                   const ModelSettings& model_settings,
                   std::unordered_map<std::string, std::string>* tensor_name_overrides = nullptr,
                   OpTraceCollector* op_trace_collector = nullptr,
-                  bool is_post_layout_transform = false);
+                  bool is_post_layout_transform = false,
+                  std::unordered_set<std::string> lora_updatable_tensors = {});
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnModelWrapper);
 
   ~QnnModelWrapper() = default;
@@ -239,15 +240,49 @@ class QnnModelWrapper {
   }
 
   Qnn_TensorType_t GetTensorType(const std::string& tensor_name) const {
+    bool is_lora = lora_updatable_tensors_.count(tensor_name) > 0;
     if (IsConstantInput(tensor_name)) {
-      return QNN_TENSOR_TYPE_STATIC;
-    } else if (IsGraphInput(tensor_name)) {
-      return QNN_TENSOR_TYPE_APP_WRITE;
-    } else if (IsGraphOutput(tensor_name)) {
-      return QNN_TENSOR_TYPE_APP_READ;
-    } else {
-      return QNN_TENSOR_TYPE_NATIVE;
+      return is_lora ? QNN_TENSOR_TYPE_UPDATEABLE_STATIC : QNN_TENSOR_TYPE_STATIC;
     }
+    if (IsGraphInput(tensor_name)) {
+      return QNN_TENSOR_TYPE_APP_WRITE;
+    }
+    if (IsGraphOutput(tensor_name)) {
+      return QNN_TENSOR_TYPE_APP_READ;
+    }
+    return is_lora ? QNN_TENSOR_TYPE_UPDATEABLE_NATIVE : QNN_TENSOR_TYPE_NATIVE;
+  }
+
+  Ort::Status ValidateLoraUpdatableTensors() const {
+    if (lora_updatable_tensors_.empty()) return Ort::Status{nullptr};
+
+    std::vector<std::string> missing;
+    std::vector<std::string> not_updatable;
+
+    for (const auto& name : lora_updatable_tensors_) {
+      auto it = model_tensors_map_.find(name);
+      if (it == model_tensors_map_.end()) {
+        missing.push_back(name);
+      } else {
+        Qnn_TensorType_t t = it->second.GetTensorType();
+        if (t != QNN_TENSOR_TYPE_UPDATEABLE_STATIC && t != QNN_TENSOR_TYPE_UPDATEABLE_NATIVE) {
+          not_updatable.push_back(name);
+        }
+      }
+    }
+
+    if (missing.empty() && not_updatable.empty()) return Ort::Status{nullptr};
+
+    std::string msg = "LoRA tensor validation failed:";
+    if (!missing.empty()) {
+      msg += "\n  Tensors not found in QNN graph (" + std::to_string(missing.size()) + "):";
+      for (const auto& n : missing) msg += "\n    " + n;
+    }
+    if (!not_updatable.empty()) {
+      msg += "\n  Tensors present but NOT marked UPDATEABLE (" + std::to_string(not_updatable.size()) + "):";
+      for (const auto& n : not_updatable) msg += "\n    " + n;
+    }
+    return MAKE_EP_FAIL(msg.c_str());
   }
 
   Ort::Status GetTensorInfo(const OrtNodeUnitIODef& tensor, TensorInfo& tensor_info) const;
@@ -468,10 +503,7 @@ class QnnModelWrapper {
 
       RETURN_IF_ERROR(UnpackInitializerData(scale_tensor, scales));
     } else {
-      return MAKE_EP_FAIL(("Scale ONNX data type `" +
-                           std::string(typeid(T).name()) +
-                           "` is not supported for unpacking.")
-                              .c_str());
+      return MAKE_EP_FAIL("Scale ONNX data type is not supported for unpacking.");
     }
     return Ort::Status();
   }
@@ -627,6 +659,9 @@ class QnnModelWrapper {
   // QnnModel::ComposeGraph (stack-allocated unique_ptr).
   // Null when tracing is disabled.
   OpTraceCollector* op_trace_collector_ = nullptr;
+
+  // LoRA: set of tensor names (original ONNX names) that should be marked UPDATEABLE.
+  std::unordered_set<std::string> lora_updatable_tensors_;
 
   // A flag for model wrapper users (e.g., op builders, node group fusions) to know whether pre- or post-layout transform.
   bool is_post_layout_transform_ = false;

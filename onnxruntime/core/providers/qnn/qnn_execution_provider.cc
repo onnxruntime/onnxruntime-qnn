@@ -1574,6 +1574,25 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   GetSessionConfigEntryOrDefault(ort_api, session_options,
                                  FormatEPConfigKey(QNN_GT_DISABLE_PASSES), "", qnn_gt_disable_passes);
 
+  // LoRA: read tensor names from lora_tensor_names_path (one per line).
+  static const std::string LORA_TENSOR_NAMES_PATH = "lora_tensor_names_path";
+  std::string lora_names_path;
+  GetSessionConfigEntryOrDefault(ort_api,
+                                 session_options,
+                                 FormatEPConfigKey(LORA_TENSOR_NAMES_PATH),
+                                 "",
+                                 lora_names_path);
+  if (!lora_names_path.empty()) {
+    std::ifstream lora_file(lora_names_path);
+    std::string line;
+    while (std::getline(lora_file, line)) {
+      if (!line.empty()) lora_updatable_tensors_.insert(line);
+    }
+    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_INFO,
+                (std::string("Loaded ") + std::to_string(lora_updatable_tensors_.size()) +
+                 " LoRA updatable tensor names from " + lora_names_path).c_str());
+  }
+
   // Dump DLC before and after G2G optimizations (debug feature).
   static const std::string QNN_GT_DUMP_DLC = "qnn_graph_transformer_dump_dlc";
   auto qnn_gt_dump_dlc = ParseBoolOption(ort_api,
@@ -2621,6 +2640,10 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
     std::unique_ptr<qnn::QnnModel> qnn_model = std::make_unique<qnn::QnnModel>(
         qnn_backend_manager_.get(), static_cast<const ApiPtrs&>(*this));
 
+    if (!lora_updatable_tensors_.empty()) {
+      qnn_model->SetLoraData(lora_updatable_tensors_);
+    }
+
     qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> htp_graph_configs_builder(
         QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
     qnn::PopulateHtpGraphConfigs(qnn_backend_manager_->GetQnnBackendType(), htp_graph_configs, htp_graph_configs_builder);
@@ -3471,7 +3494,7 @@ void ORT_API_CALL QnnEp::ReleaseNodeComputeInfosImpl(OrtEp* this_ptr,
 OrtStatus* ORT_API_CALL QnnEp::GetPreferredDataLayoutImpl(_In_ OrtEp* this_ptr,
                                                           _Out_ OrtEpDataLayout* preferred_data_layout) noexcept {
   ORT_UNUSED_PARAMETER(this_ptr);
-  *preferred_data_layout = OrtEpDataLayout::OrtEpDataLayout_NHWC;
+  *preferred_data_layout = OrtEpDataLayout::OrtEpDataLayout_NCHW;
   return nullptr;
 }
 
