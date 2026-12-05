@@ -2142,8 +2142,9 @@ TEST_F(QnnHTPBackendTests, VariadicOp_Concat_2Inputs_2ndAxis) {
 }
 
 // Test QDQ Concat with strongly mismatched input encodings (~100x scale difference). A fused Concat
-// that copies raw quantized codes without requantizing produces wrong values here, so the QNN result
-// must still match the CPU QDQ accuracy.
+// that copies raw quantized codes without requantizing produces wrong values here. The Concat group
+// is still fused: ConcatOpBuilder bridges each mismatched input to the output encoding with a QNN
+// Convert node, so the QNN result must still match the CPU QDQ accuracy.
 TEST_F(QnnHTPBackendTests, VariadicOp_Concat_MismatchedInputEncodings) {
   RunQDQOpTest<uint8_t>("Concat",
                         {TestInputDef<float>({1, 2, 2, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 8)),
