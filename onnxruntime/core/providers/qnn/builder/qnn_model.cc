@@ -301,7 +301,8 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
                                                       *context.model_settings,
                                                       context.tensor_name_overrides,
                                                       trace_collector.get(),
-                                                      /*is_post_layout_transform=*/true);
+                                                      /*is_post_layout_transform=*/true,
+                                                      lora_updatable_tensors_);
 
   qnn::profile::ProfilingInfo profiling_info;
   QnnProfilingScope profiling_scope;
@@ -376,6 +377,9 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
 
   RETURN_IF_NOT(GetGraphInfoFromModel(qnn_model_wrapper, logger), "GetGraphInfoFromModel failed.");
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, "GetGraphInfoFromModel completed.");
+
+  RETURN_IF_ERROR(qnn_model_wrapper.ValidateLoraUpdatableTensors());
+
   return Ort::Status();
 }
 

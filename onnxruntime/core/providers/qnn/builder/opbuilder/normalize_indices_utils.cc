@@ -70,9 +70,7 @@ Ort::Status AddNormalizedIndicesTensor(QnnModelWrapper& qnn_model_wrapper,
   std::vector<uint32_t> cast_output_shape(indices_info.shape);
 
   if (!qnn_model_wrapper.IsQnnTensorWrapperExist(indices_tensor_name)) {
-    const Qnn_TensorType_t tensor_type = indices_info.is_initializer
-                                             ? QNN_TENSOR_TYPE_STATIC
-                                             : qnn_model_wrapper.GetTensorType(indices_tensor_name);
+    const Qnn_TensorType_t tensor_type = qnn_model_wrapper.GetTensorType(indices_tensor_name);
     QnnTensorWrapper input_tensorwrapper(indices_tensor_name,
                                          tensor_type,
                                          indices_info.qnn_data_type, QnnQuantParamsWrapper(),

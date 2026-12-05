@@ -4,6 +4,8 @@
 #pragma once
 
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "core/providers/qnn/builder/ep_context_io_dispatch.h"
@@ -61,6 +63,10 @@ class QnnModel {
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnModel);
 
   Ort::Status ComposeGraph(const QnnModelContext& context);
+
+  void SetLoraData(std::unordered_set<std::string> lora_updatable_tensors) {
+    lora_updatable_tensors_ = std::move(lora_updatable_tensors);
+  }
 
   Ort::Status FinalizeGraphs(const Ort::Logger& logger);
 
@@ -226,6 +232,8 @@ class QnnModel {
   QnnBackendType qnn_backend_type_ = QnnBackendType::CPU;
 
   // Mutex acquired during graph execution to support multi-threaded inference of a single session.
+  std::unordered_set<std::string> lora_updatable_tensors_;
+
   std::mutex graph_exec_mutex_;
   const ApiPtrs api_ptrs_;
 

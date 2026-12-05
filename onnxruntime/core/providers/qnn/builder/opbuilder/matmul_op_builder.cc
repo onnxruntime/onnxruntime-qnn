@@ -120,8 +120,7 @@ Ort::Status CheckInputs(const QnnModelWrapper& qnn_model_wrapper, const OrtNodeU
   // FullyConnected cannot pass the Op validation if keep_dims is true, so if input_0 is per-channel quantized tensor
   // with rank > 2, it's not easy to set the quantization parameters for the output reshaped rank 2 tensor.
   // In this case, we will not use FullyConnected.
-  use_fully_connected =
-      (input_info_1.shape.size() == 2 && input_info_1.is_initializer) || input_info_1.shape.size() == 1;
+  use_fully_connected = false;
   use_fully_connected =
       use_fully_connected && !(input_info_0.quant_param.IsPerChannel() && input_info_0.shape.size() > 2);
   // Don't use FullyConnected if both inputs are dynamic and uint16 (quantized)
@@ -792,8 +791,9 @@ Ort::Status MatMulOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
 
   const bool is_graph_output = qnn_model_wrapper.IsGraphOutput(org_output_name);
   const bool is_op_output_graph_output = is_graph_output && !reshape_output;
-  Qnn_TensorType_t op_output_tensor_type =
-      is_op_output_graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
+  Qnn_TensorType_t op_output_tensor_type = is_op_output_graph_output
+      ? QNN_TENSOR_TYPE_APP_READ
+      : qnn_model_wrapper.GetTensorType(op_output_name);
 
   // Detect a BQ (BW_FLOAT_BLOCK) MatMul from the weight tensor's quant encoding. input_names[1] is
   // the weight (BQ MatMul always has exactly 2 inputs and is never reshaped). A BQ MatMul computes
