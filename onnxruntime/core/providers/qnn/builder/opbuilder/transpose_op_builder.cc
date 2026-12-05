@@ -164,7 +164,7 @@ Ort::Status TransposeOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn
   std::vector<std::string> output_names;
 
   bool is_graph_output = qnn_model_wrapper.IsGraphOutput(output_name);
-  Qnn_TensorType_t tensor_type = is_graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
+  Qnn_TensorType_t tensor_type = qnn_model_wrapper.GetTensorType(output_name);
 
   struct CastNodeInfo {
     std::string node_name;

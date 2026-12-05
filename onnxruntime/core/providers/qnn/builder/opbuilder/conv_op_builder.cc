@@ -220,8 +220,9 @@ Ort::Status ConvOpBuilder::GetInputChannelNumber(QnnModelWrapper& qnn_model_wrap
   input_channel_number = 0;
   std::vector<uint32_t> input_shape;
   RETURN_IF_NOT(qnn_model_wrapper.GetOnnxShape(input_0.shape, input_shape), "Cannot get shape");
-  // Conv input 0 is NHWC layout now, get the channel data from the last dim.
-  input_channel_number = input_shape.back();
+  // Conv input 0 is NHWC layout only once the layout transform has run (kMSInternalNHWCDomain);
+  // otherwise it is still in the original NCHW layout, so channel is at index 1.
+  input_channel_number = (node_unit.Domain() == kMSInternalNHWCDomain) ? input_shape.back() : input_shape[1];
 
   return Ort::Status();
 }
@@ -1110,7 +1111,7 @@ Ort::Status ConvOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
   }
 
   const uint32_t group = node_helper.Get("group", static_cast<uint32_t>(1));
-  const uint32_t num_output_channels = output_shape.back();
+  const uint32_t num_output_channels = (node_unit.Domain() == kMSInternalNHWCDomain) ? output_shape.back() : output_shape[1];
   uint32_t num_input_channels = 0;
   RETURN_IF_ERROR(GetInputChannelNumber(qnn_model_wrapper, node_unit, num_input_channels));
 
@@ -1206,8 +1207,7 @@ Ort::Status ConvOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
                                                      false,
                                                      is_graph_output));
   } else {
-    const bool is_graph_output = qnn_model_wrapper.IsGraphOutput(output_name);
-    Qnn_TensorType_t tensor_type = is_graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
+    Qnn_TensorType_t tensor_type = qnn_model_wrapper.GetTensorType(output_name);
 
     if (is_bw_float_block && is_quantized_tensor) {
       // Non-native BQ Conv outputs FP16; downstream QDQ expects INT16.
