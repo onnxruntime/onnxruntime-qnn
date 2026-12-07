@@ -1,28 +1,110 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 //
-// Connected quantized Abs graphs, paired with the Accuracy scenarios.
+// Focused counterpart of simple_op_test.cc. Keep each operator's catalog and
+// applicable tier sections here; shared framework tests retain their owners.
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
+#if !defined(ORT_MINIMAL_BUILD)
 
 #include <cstdint>
-#include <memory>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "test/providers/qnn/qnn_test_utils.h"
+
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+#include <memory>
+
 #include "QnnOpDef.h"
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/abs_specs.h"
-#include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
+#endif
 
 namespace onnxruntime {
 namespace test {
+
+// Abs scenarios from simple_op_test.cc.
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS || \
+    (QNN_EP_ENABLE_ACCURACY_TESTS && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)))
 namespace {
+namespace abs_test {
+
+enum class AbsDataType {
+  UInt8,
+  UInt16,
+};
+
+struct AbsSpec {
+  const char* name;
+  AbsDataType data_type;
+  std::vector<int64_t> shape;
+  std::vector<float> input_data;
+};
+
+// Exact GetFloatDataInRange(-10, 10, 6) values from both legacy Abs cases.
+const std::vector<float> kAbsLegacyInputData = {-10.0f, -6.0f, -2.0f, 2.0f, 6.0f, 10.0f};
+
+const std::vector<AbsSpec> kAbsSpecs = {
+    {"UnaryOp_Abs", AbsDataType::UInt8, {1, 2, 3}, kAbsLegacyInputData},
+    {"UnaryOp_Abs_U16", AbsDataType::UInt16, {1, 2, 3}, kAbsLegacyInputData},
+    // Enhancement: legacy interpolation has no zero; exercise it explicitly.
+    {"Abs_U8_ZeroAndSignedValues", AbsDataType::UInt8, {2, 3}, {-10.0f, -2.0f, 0.0f, 0.5f, 2.0f, 10.0f}},
+};
+
+}  // namespace abs_test
+}  // namespace
+#endif
+
+// Abs Accuracy: retain the legacy architecture gate and helper skip defaults.
+#if QNN_EP_ENABLE_ACCURACY_TESTS && \
+    (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
+namespace {
+namespace abs_test {
+
+template <typename QuantType>
+void RunAbsAccuracy(const AbsSpec& spec) {
+  const TestInputDef<float> input{spec.shape, false, spec.input_data};
+  ProviderOptions options;
+  options["backend_type"] = "htp";
+  options["offload_graph_io_quantization"] = "0";
+  // Use the legacy builders and defaults, including CPU F32 output calibration,
+  // QDQ tolerance and the Linux ARM64 <= V68 skip policy.
+  TestQDQModelAccuracy(
+      BuildOpTestCase<float>("Abs_node", "Abs", {input}, {}, {}),
+      BuildQDQOpTestCase<QuantType>("Abs_node", "Abs", {input}, {}, {}, kOnnxDomain,
+                                    /*use_contrib_qdq=*/std::is_same_v<QuantType, uint16_t>),
+      options, /*opset_version=*/13, ExpectedEPNodeAssignment::All);
+}
+
+}  // namespace abs_test
+}  // namespace
+
+// Preserve the legacy fixture's backend/platform setup before helper skips.
+class QnnAcc_Abs_AccuracyTest : public QnnHTPBackendTests,
+                                public ::testing::WithParamInterface<abs_test::AbsSpec> {};
+
+TEST_P(QnnAcc_Abs_AccuracyTest, Case) {
+  if (GetParam().data_type == abs_test::AbsDataType::UInt16) {
+    abs_test::RunAbsAccuracy<uint16_t>(GetParam());
+  } else {
+    abs_test::RunAbsAccuracy<uint8_t>(GetParam());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnAcc_Abs_AccuracyTest, ::testing::ValuesIn(abs_test::kAbsSpecs),
+    [](const ::testing::TestParamInfo<abs_test::AbsSpec>& i) { return std::string(i.param.name); });
+
+#endif  // accuracy build on Linux or ARM64/ARM64EC
+
+// Abs Snapshot: internal graph contracts, paired with the same scenario IDs.
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+namespace {
+namespace abs_test {
 
 template <typename QuantType>
 void AssertAbsTensor(const nlohmann::json& tensor, const AbsSpec& spec,
@@ -119,26 +201,29 @@ void RunAbsSnapshot(const AbsSpec& spec) {
   ASSERT_EQ(tensors.size(), 2u);
   AssertAbsTensor(tensors.at("input"), spec, QNN_TENSOR_TYPE_APP_WRITE, input_qparams);
   AssertAbsTensor(tensors.at("output"), spec, QNN_TENSOR_TYPE_APP_READ, output_qparams);
-  AssertSnapshotJson(*wrapper, spec.name);
+  AssertSnapshotJson(*wrapper, spec.name, "snapshot/builder/opbuilder/abs");
 }
 
+}  // namespace abs_test
 }  // namespace
 
-class QnnSnapshot_Abs_OpBuilderTest : public ::testing::TestWithParam<AbsSpec> {};
+class QnnSnapshot_Abs_OpBuilderTest : public ::testing::TestWithParam<abs_test::AbsSpec> {};
 
 TEST_P(QnnSnapshot_Abs_OpBuilderTest, Case) {
-  if (GetParam().data_type == AbsDataType::UInt16) {
-    RunAbsSnapshot<uint16_t>(GetParam());
+  if (GetParam().data_type == abs_test::AbsDataType::UInt16) {
+    abs_test::RunAbsSnapshot<uint16_t>(GetParam());
   } else {
-    RunAbsSnapshot<uint8_t>(GetParam());
+    abs_test::RunAbsSnapshot<uint8_t>(GetParam());
   }
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_Abs_OpBuilderTest, ::testing::ValuesIn(kAbsSpecs),
-    [](const ::testing::TestParamInfo<AbsSpec>& i) { return std::string(i.param.name); });
+    , QnnSnapshot_Abs_OpBuilderTest, ::testing::ValuesIn(abs_test::kAbsSpecs),
+    [](const ::testing::TestParamInfo<abs_test::AbsSpec>& i) { return std::string(i.param.name); });
+
+#endif  // QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 }  // namespace test
 }  // namespace onnxruntime
 
-#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
+#endif  // !defined(ORT_MINIMAL_BUILD)
