@@ -1,17 +1,19 @@
 # Ownership is resolved per file; for each file the LAST matching pattern wins.
 
+# Docs
+/docs/ @qti-ashwshan @qti-kromero @tirupath-qti @qti-chuteng @qti-mbadnara @qti-yuduo
+
 # Build & CI
 /.github/ @qti-kromero @tirupath-qti @qti-chuteng
 /.vscode/ @qti-kromero @tirupath-qti @qti-chuteng
 /cmake/ @qti-kromero @tirupath-qti @qti-chuteng
 /csharp/ @qti-kromero @tirupath-qti @qti-chuteng
-/docs/ @qti-kromero @tirupath-qti @qti-chuteng
 /java/ @qti-kromero @tirupath-qti @qti-chuteng
-/qcom/ @qti-kromero @tirupath-qti @qti-chuteng
+/qcom/ @qti-kromero @tirupath-qti @qti-chuteng @qti-mbadnara
 /tools/ @qti-kromero @tirupath-qti @qti-chuteng
 
 # Runtime: EP core (session, context cache, allocator, telemetry, backend manager)
-/onnxruntime/core/providers/qnn/ @qti-kromero @quic-calvnguy @qti-chuteng @minfhong-qti @tirupath-qti
+/onnxruntime/core/providers/qnn/ @qti-kromero @qti-chuteng @minfhong-qti @tirupath-qti
 
 # Compiler: graph/op lowering, and all QNN EP tests
 /onnxruntime/core/providers/qnn/builder/ @qti-ashwshan @qti-shubham @minfhong-qti @qti-yuduo @tirupath-qti @qti-chuteng @yath1

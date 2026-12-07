@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.h"
 
 #include <gsl/gsl>
@@ -67,7 +68,7 @@ std::unique_ptr<IQnnNodeGroup> SequenceAtFusion::TryFusion(
   ORT_UNUSED_PARAMETER(logger);
 
   // Step 1: confirm we are starting from a SequenceConstruct SingleNode.
-  if (seq_construct_unit.OpType() != "SequenceConstruct" ||
+  if (seq_construct_unit.OpType() != kOpSequenceConstruct ||
       seq_construct_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
     return nullptr;
   }
@@ -104,7 +105,7 @@ std::unique_ptr<IQnnNodeGroup> SequenceAtFusion::TryFusion(
   // FindUniqueSequenceConsumer uses raw GetInputs() to bypass GetConsumers()
   // which silently returns empty for seq(tensor(T)) edges.
   const OrtNodeUnit* seq_at_unit_ptr =
-      FindUniqueSequenceConsumer(seq_output_name, "SequenceAt", node_to_node_unit);
+      FindUniqueSequenceConsumer(seq_output_name, kOpSequenceAt, node_to_node_unit);
   if (seq_at_unit_ptr == nullptr) {
     return nullptr;
   }

@@ -1,37 +1,51 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 //
-// run_app — "Run" stage of the compiled-model-encryption example.
+// run_app: decrypt an external EPContext from prepare_app and run it on HTP.
+// Requires ORT API v28+ and compatible ORT/QNN libraries (Windows ARM64).
+// XOR is a demo; replace Decode and prepare_app's WriteCb with your cipher.
 //
-// Loads a compiled EPContext model (from prepare_app) and registers a read
-// callback (ORT 1.28 EPContext API) that decrypts the cipher file and hands
-// the plaintext back to the QNN EP, which runs inference. ARM64 only.
+// Usage (put --source-mode last):
+//   run_app <ctx_model.onnx> <cipher.bin> [xor_key_hex] [input.raw answer.raw]
+//           [--source-mode read|map|map-overlap]
+// read (default): read into the ORT buffer and decrypt in place.
+// map: MapViewOfFile exposes encrypted file bytes as a read-only memory view.
+// Decode reads that view into an independent ORT-allocated plaintext buffer.
+// Unmap runs on the callback thread before returning; QNN then loads plaintext.
 //
-// This is an EXAMPLE: ReadCb below just XORs the bytes, to keep the callback
-// mechanism obvious. Replace ReadCb with your own decryption (matching
-// whatever WriteCb in prepare_app.cc used) to use this for real.
+// map-overlap: use the same mapped source and finish decoding first.
+// Move the view to a background worker for unmap, then return complete plaintext.
+// QNN loading and unmap can run concurrently. The app waits for the worker after
+// session construction, before inference.
 //
-// Usage:
-//   run_app <ctx_model.onnx> <cipher.bin> [xor_key_hex] [input.raw answer_run.raw]
+// Example:
+//   prepare_app model.onnx ctx.onnx cipher.bin 5a input.raw answer_prepare.raw
+//   run_app ctx.onnx cipher.bin 5a input.raw answer.raw --source-mode map-overlap
+//   python encryption_test.py compare answer_prepare.raw answer.raw
 //
-//   ctx_model.onnx     the EPContext wrapper model prepare_app wrote
-//   cipher.bin         the encrypted _qnn.bin prepare_app produced
-//   xor_key_hex        optional 1-byte key in hex (default 5a); must match prepare
-//   input.raw          optional float32 input (same one passed to prepare_app)
-//   answer_run.raw     where to write the decrypted-model output (float32)
-//
-// This app only verifies the decrypt+load+run path; it does not check the
-// output against prepare_app's answer. Use compare_answers.py for that.
-//
-// Exit 0 on success.
+// Omit input/answer to run zeroed inputs. The default XOR key is 5a.
+// Build the existing prepare_app/run_app targets with C++17.
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <future>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "enc_common.h"
 
@@ -39,44 +53,240 @@
 
 namespace {
 
-struct ReadState {
-  uint8_t key = encapp::kDefaultKey;
-  std::string cipher_path;
-  int call_count = 0;
-  size_t bytes_returned = 0;
+enum class SourceMode { Read,
+                        Map,
+                        MapOverlap };
+
+const char* SourceModeName(SourceMode mode) {
+  switch (mode) {
+    case SourceMode::Read:
+      return "read";
+    case SourceMode::Map:
+      return "map";
+    case SourceMode::MapOverlap:
+      return "map-overlap";
+  }
+  return "read";
+}
+
+#if defined(_WIN32)
+
+struct HandleCloser {
+  void operator()(void* handle) const noexcept { CloseHandle(handle); }
 };
 
-// OrtReadNamedBufferFunc: (state, file_name, allocator, out_buf, out_size).
-// Example cipher: read the ciphertext, XOR-decrypt into an allocator-owned
-// buffer, and return it. Replace this body with your own decryption.
-OrtStatus* ReadCb(void* state, const char* file_name, OrtAllocator* allocator,
-                  void** buffer, size_t* data_size) noexcept {
-  auto* s = static_cast<ReadState*>(state);
-  s->call_count++;
-  const OrtApi& c_api = Ort::GetApi();
+struct ViewUnmapper {
+  void operator()(void* view) const noexcept {
+    if (!UnmapViewOfFile(view)) {
+      std::fprintf(stderr, "[run] source unmap failed (Windows error %lu)\n", GetLastError());
+    }
+  }
+};
 
-  std::ifstream in(s->cipher_path, std::ios::binary | std::ios::ate);
-  if (!in.good()) return c_api.CreateStatus(ORT_FAIL, "run_app: cipher file missing");
-  const auto sz = static_cast<size_t>(in.tellg());
-  if (sz == 0) return c_api.CreateStatus(ORT_FAIL, "run_app: cipher file empty");
-  in.seekg(0);
-
-  void* mem = allocator->Alloc(allocator, sz);
-  if (mem == nullptr) return c_api.CreateStatus(ORT_FAIL, "run_app: allocator failed");
-  in.read(static_cast<char*>(mem), static_cast<std::streamsize>(sz));
-  if (!in) {
-    allocator->Free(allocator, mem);
-    return c_api.CreateStatus(ORT_FAIL, "run_app: cipher read failed");
+// Only the read-only view survives Open(). Handles close on every exit. Moving
+// this owner into the worker transfers source lifetime without retaining state.
+class MappedSource {
+ public:
+  bool Open(const std::filesystem::path& path, DWORD& error) {
+    const HANDLE raw_file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (raw_file == INVALID_HANDLE_VALUE) {
+      error = GetLastError();
+      return false;
+    }
+    std::unique_ptr<void, HandleCloser> file(raw_file);
+    LARGE_INTEGER length;
+    if (!GetFileSizeEx(file.get(), &length)) {
+      error = GetLastError();
+      return false;
+    }
+    if (length.QuadPart <= 0) {
+      error = ERROR_FILE_INVALID;
+      return false;
+    }
+    if (static_cast<uint64_t>(length.QuadPart) > std::numeric_limits<size_t>::max()) {
+      error = ERROR_FILE_TOO_LARGE;
+      return false;
+    }
+    std::unique_ptr<void, HandleCloser> mapping(
+        CreateFileMappingW(file.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
+    if (!mapping) {
+      error = GetLastError();
+      return false;
+    }
+    view_.reset(MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0));
+    if (!view_) {
+      error = GetLastError();
+      return false;
+    }
+    size_ = static_cast<size_t>(length.QuadPart);
+    return true;
   }
 
-  encapp::XorInPlace(static_cast<uint8_t*>(mem), sz, s->key);
-  *buffer = mem;
-  *data_size = sz;
-  s->bytes_returned = sz;
-  std::fprintf(stderr, "[run] read callback fired for \"%s\": decrypted %zu bytes\n",
-               file_name ? file_name : "<null>", sz);
-  return nullptr;
+  const uint8_t* Data() const { return static_cast<const uint8_t*>(view_.get()); }
+  size_t Size() const { return size_; }
+  void Reset() noexcept { view_.reset(); }
+
+ private:
+  std::unique_ptr<void, ViewUnmapper> view_;
+  size_t size_ = 0;
+};
+
+#endif  // _WIN32
+
+struct ReadState {
+  uint8_t key = encapp::kDefaultKey;
+  std::filesystem::path cipher_path;
+  SourceMode source_mode = SourceMode::Read;
+  int call_count = 0;
+  size_t bytes_returned = 0;
+  std::mutex mutex;
+  // Keep the task outside ReadCb; a local async future would wait at callback exit.
+  std::future<void> cleanup;
+
+  // The caller holds mutex. Repeated callbacks consume the previous task before
+  // reusing the single future; the worker never needs this mutex or state.
+  void WaitForCleanupLocked() noexcept {
+    if (cleanup.valid()) cleanup.get();
+  }
+
+  void WaitForCleanup() {
+    std::lock_guard<std::mutex> lock(mutex);
+    WaitForCleanupLocked();
+  }
+
+  ~ReadState() { WaitForCleanup(); }
+};
+
+// Replace this decoder with the cipher matching prepare_app's WriteCb. Finish
+// all source reads, output writes and authentication checks before returning.
+// XOR has equal input/output sizes and also supports the read path's in-place
+// buffer. A real cipher may require a different plaintext allocation/length.
+void Decode(const uint8_t* source, size_t source_size, uint8_t* output, uint8_t key) {
+  for (size_t i = 0; i < source_size; ++i) output[i] = source[i] ^ key;
 }
+
+// Standard OrtReadNamedBufferFunc: name identifies data, while this application
+// chooses cipher_path in every mode. Only complete plaintext crosses this API.
+OrtStatus* ORT_API_CALL ReadCb(void* state, const char* file_name, OrtAllocator* allocator,
+                               void** buffer, size_t* data_size) noexcept {
+  if (buffer != nullptr) *buffer = nullptr;
+  if (data_size != nullptr) *data_size = 0;
+  const OrtApi& c_api = Ort::GetApi();
+  if (state == nullptr || allocator == nullptr || buffer == nullptr || data_size == nullptr) {
+    return c_api.CreateStatus(ORT_INVALID_ARGUMENT, "run_app: invalid read callback arguments");
+  }
+
+  try {
+    auto& s = *static_cast<ReadState*>(state);
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.WaitForCleanupLocked();
+    ++s.call_count;
+
+    SourceMode actual_mode = SourceMode::Read;
+    const uint8_t* source = nullptr;
+    size_t source_size = 0;
+#if defined(_WIN32)
+    MappedSource mapped;
+    if (s.source_mode != SourceMode::Read) {
+      DWORD error = ERROR_SUCCESS;
+      if (mapped.Open(s.cipher_path, error)) {
+        source = mapped.Data();
+        source_size = mapped.Size();
+        actual_mode = s.source_mode;
+      } else {
+        std::fprintf(stderr, "[run] %s source mapping failed (Windows error %lu); using read fallback\n",
+                     SourceModeName(s.source_mode), error);
+      }
+    }
+#else
+    if (s.source_mode != SourceMode::Read) {
+      std::fprintf(stderr, "[run] %s source mapping is unavailable on this platform; using read fallback\n",
+                   SourceModeName(s.source_mode));
+    }
+#endif
+
+    std::ifstream in;
+    if (source == nullptr) {
+      in.open(s.cipher_path, std::ios::binary | std::ios::ate);
+      if (!in.good()) return c_api.CreateStatus(ORT_FAIL, "run_app: cannot open cipher file");
+      const std::streamoff length = in.tellg();
+      if (length <= 0) return c_api.CreateStatus(ORT_FAIL, "run_app: cipher file empty or size unavailable");
+      if (static_cast<uint64_t>(length) > std::numeric_limits<size_t>::max() ||
+          length > std::numeric_limits<std::streamsize>::max()) {
+        return c_api.CreateStatus(ORT_FAIL, "run_app: cipher file too large to read");
+      }
+      source_size = static_cast<size_t>(length);
+      in.seekg(0);
+    }
+
+    // XOR output length equals source length. Adjust this for your cipher's
+    // format; source and output ownership/lengths must remain independent.
+    const size_t output_size = source_size;
+    auto free_output = [allocator](void* mem) { allocator->Free(allocator, mem); };
+    std::unique_ptr<void, decltype(free_output)> output(allocator->Alloc(allocator, output_size), free_output);
+    if (!output) return c_api.CreateStatus(ORT_FAIL, "run_app: allocator failed");
+    if (source == nullptr) {
+      in.read(static_cast<char*>(output.get()), static_cast<std::streamsize>(source_size));
+      if (!in) return c_api.CreateStatus(ORT_FAIL, "run_app: cipher read failed");
+      source = static_cast<const uint8_t*>(output.get());
+    }
+    Decode(source, source_size, static_cast<uint8_t*>(output.get()), s.key);
+
+    s.bytes_returned = output_size;
+    std::fprintf(stderr, "[run] read callback fired for \"%s\": decrypted %zu bytes (source-mode=%s)\n",
+                 file_name ? file_name : "<null>", output_size, SourceModeName(actual_mode));
+
+#if defined(_WIN32)
+    if (actual_mode == SourceMode::MapOverlap) {
+      try {
+        // All source reads are finished; QNN only needs the independent output.
+        // Move the view to the worker so the callback can return before unmap ends.
+        s.cleanup = std::async(std::launch::async, [owner = std::move(mapped)]() mutable noexcept { owner.Reset(); });
+      } catch (...) {
+        // If launch fails, the moved capture (or local owner) unmaps via RAII.
+        // The plaintext is already complete, so no decoder retry is needed.
+        std::fprintf(stderr, "[run] cleanup worker unavailable; source cleanup completed synchronously\n");
+      }
+    } else {
+      // map: finish unmapping here before returning the independent plaintext.
+      mapped.Reset();
+    }
+#endif
+
+    *data_size = output_size;
+    *buffer = output.release();
+    return nullptr;
+  } catch (const std::exception& e) {
+    return c_api.CreateStatus(ORT_FAIL, e.what());
+  } catch (...) {
+    return c_api.CreateStatus(ORT_FAIL, "run_app: unknown read callback exception");
+  }
+}
+
+// Declare before all options/sessions/state that use the plugin. This guard
+// unloads it after their destruction, including every early return/unwind.
+class QnnLibraryGuard {
+ public:
+  explicit QnnLibraryGuard(Ort::Env& env) : env_(env) {
+#if defined(_WIN32)
+    env_.RegisterExecutionProviderLibrary(encapp::QnnEpName(), ORT_TSTR("onnxruntime_providers_qnn.dll"));
+#else
+    env_.RegisterExecutionProviderLibrary(encapp::QnnEpName(), ORT_TSTR("libonnxruntime_providers_qnn.so"));
+#endif
+  }
+
+  ~QnnLibraryGuard() {
+    const OrtApi& api = Ort::GetApi();
+    if (auto* status = api.UnregisterExecutionProviderLibrary(env_, encapp::QnnEpName())) {
+      std::fprintf(stderr, "[run] provider unregister failed: %s\n", api.GetErrorMessage(status));
+      api.ReleaseStatus(status);
+    }
+  }
+
+ private:
+  Ort::Env& env_;
+};
 
 uint8_t ParseKey(const char* arg) {
   if (arg == nullptr) return encapp::kDefaultKey;
@@ -111,13 +321,34 @@ size_t ElemSize(ONNXTensorElementDataType t) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  SourceMode source_mode = SourceMode::Read;
+  // The optional mode flag follows all positional arguments.
+  if (argc >= 2 && std::strcmp(argv[argc - 1], "--source-mode") == 0) {
+    std::fprintf(stderr, "[error] --source-mode requires a value.\n");
+    return 2;
+  }
+  if (argc >= 3 && std::strcmp(argv[argc - 2], "--source-mode") == 0) {
+    const char* mode = argv[argc - 1];
+    if (std::strcmp(mode, "read") == 0) {
+      source_mode = SourceMode::Read;
+    } else if (std::strcmp(mode, "map") == 0) {
+      source_mode = SourceMode::Map;
+    } else if (std::strcmp(mode, "map-overlap") == 0) {
+      source_mode = SourceMode::MapOverlap;
+    } else {
+      std::fprintf(stderr, "[error] source mode must be read, map, or map-overlap.\n");
+      return 2;
+    }
+    argc -= 2;
+  }
   if (argc < 3) {
     std::fprintf(stderr,
-                 "usage: %s <ctx_model.onnx> <cipher.bin> [xor_key_hex] [input.raw answer_run.raw]\n",
+                 "usage: %s <ctx_model.onnx> <cipher.bin> [xor_key_hex] [input.raw answer_run.raw] "
+                 "[--source-mode read|map|map-overlap]\n",
                  argv[0]);
     return 2;
   }
-  const std::string ctx_model = argv[1];
+  const std::filesystem::path ctx_model(argv[1]);
   const char* cipher_path = argv[2];
   const uint8_t key = ParseKey(argc >= 4 ? argv[3] : nullptr);
   // Optional real-input / answer-output pair. Both or neither.
@@ -138,19 +369,24 @@ int main(int argc, char** argv) {
 
   try {
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "run_app");
+    QnnLibraryGuard library(env);
 
     // Everything touching the QNN EP plugin library (SessionOptions, Session,
     // and every Ort::Value from it) must be destroyed before
-    // env.UnregisterExecutionProviderLibrary() unloads it below — hence this
-    // nested scope, which closes before that call.
+    // the library guard unloads it — hence this
+    // nested scope, which closes before the guard.
     int rs_call_count = 0;
     size_t rs_bytes_returned = 0;
     size_t num_outputs_returned = 0;
     {
+      ReadState rs;  // Must outlive all options/sessions that reference it.
+      rs.key = key;
+      rs.cipher_path = cipher_path;
+      rs.source_mode = source_mode;
       Ort::SessionOptions session_options;
       std::unordered_map<std::string, std::string> ep_options;
       ep_options["backend_type"] = "htp";
-      const bool has_htp = encapp::RegisterAndAppendQnnEp(env, session_options, ep_options);
+      const bool has_htp = encapp::AppendQnnEp(env, session_options, ep_options);
 
       // Fail fast if there's no real HTP device — run_app only works on ARM64.
       if (!has_htp) {
@@ -158,13 +394,8 @@ int main(int argc, char** argv) {
                      "[error] no HTP (NPU) device available — run_app requires real QNN HTP "
                      "hardware and only runs on ARM64. This host reports a compile-only CPU "
                      "device (expected on x86_64); use prepare_app there instead.\n");
-        env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
         return 1;
       }
-
-      ReadState rs;
-      rs.key = key;
-      rs.cipher_path = cipher_path;
 
       auto* set_fn =
           Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(&c_api);
@@ -172,28 +403,20 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "[error] SetEpContextDataReadFunc_SinceV28 not available — "
                      "ORT runtime is older than 1.28.\n");
-        env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
         return 1;
       }
       if (auto* st = set_fn(session_options, ReadCb, &rs)) {
-        c_api.ReleaseStatus(st);
-        std::fprintf(stderr, "[error] SetEpContextDataReadFunc returned non-OK\n");
-        env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
-        return 1;
+        Ort::ThrowOnError(st);
       }
 
-#if defined(_WIN32)
-      std::wstring ctx_w(ctx_model.begin(), ctx_model.end());
-      Ort::Session session(env, ctx_w.c_str(), session_options);
-#else
       Ort::Session session(env, ctx_model.c_str(), session_options);
-#endif
+      // Include cleanup in initialization timing; wait before starting inference.
+      rs.WaitForCleanup();
 
       if (rs.call_count == 0) {
         std::fprintf(stderr,
                      "[error] read callback never fired — the model may not have an "
                      "external _qnn.bin, or file mapping bypassed the callback.\n");
-        env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
         return 1;
       }
 
@@ -203,11 +426,9 @@ int main(int argc, char** argv) {
       if (input_raw != nullptr) {
         std::vector<float> actual;
         if (!encapp::RunWithFloatInput(session, input_raw, actual)) {
-          env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
           return 1;
         }
         if (!encapp::WriteFloatRaw(answer_raw, actual)) {
-          env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
           return 1;
         }
 
@@ -287,7 +508,6 @@ int main(int argc, char** argv) {
       // while the QNN EP library is still loaded.
     }
 
-    env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
     return 0;
   } catch (const Ort::Exception& e) {
     std::fprintf(stderr, "[error] Ort exception: %s\n", e.what());
