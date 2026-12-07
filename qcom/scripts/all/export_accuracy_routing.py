@@ -51,12 +51,30 @@ def snapshot_status(case: dict) -> str:
     return "untrusted" if failures else "match"
 
 
+def read_snapshot_report(path: Path) -> dict:
+    """Validate report health before its cases can authorize Accuracy skips."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("testsuites"), list):
+        raise ValueError("Malformed Snapshot report")
+    errors = data.get("errors", 0)
+    if type(errors) is not int or errors != 0:
+        raise ValueError("Snapshot report contains invalid or nonzero errors")
+    for suite in data["testsuites"]:
+        if not isinstance(suite, dict) or not isinstance(suite.get("testsuite", []), list):
+            raise ValueError("Malformed Snapshot suite")
+        errors = suite.get("errors", 0)
+        if type(errors) is not int or errors != 0:
+            raise ValueError("Snapshot suite contains errors")
+        for case in suite.get("testsuite", []):
+            if not isinstance(case, dict) or case.get("errors") not in (None, [], 0):
+                raise ValueError("Snapshot testcase contains errors")
+    return data
+
+
 def load_snapshot_cases(path: Path) -> dict[tuple[str, str], str]:
     result = {}
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = read_snapshot_report(path)
     for suite in data["testsuites"]:
-        if suite.get("errors", 0):
-            raise ValueError("Snapshot suite contains errors")
         for case in suite.get("testsuite", []):
             identity = (suite["name"], case["name"])
             if identity in result:

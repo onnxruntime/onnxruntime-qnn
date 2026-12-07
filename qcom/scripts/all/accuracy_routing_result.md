@@ -33,8 +33,12 @@ same tier exclusions and the same selector.
 `export_accuracy_routing.py` builds evidence and `select_accuracy_from_routing.py`
 validates the current invocation's verdict, full registered Accuracy inventory,
 versions, source SHA, and required Snapshot pairs before emitting a filter.
+Both report loading and routing-only failure classification use the same
+report-health checks, including root/suite error counts and testcase errors,
+even when the provider process exits zero. An unsuccessful or missing runner
+outcome, or a crash/timeout Snapshot exit, cannot authorize Accuracy skips.
 Neither job routes from operator groups or copies `runner_action` blindly.
-The XML-only observation publisher and coverage-specific gate have been
+The previous XML-only observation publisher and coverage-specific gate have been
 replaced by this shared flow. Windows jobs and production artifact validation
 remain on their existing paths.
 
@@ -149,3 +153,18 @@ architecture from a profile label.
 
 Target Integration and legacy E2E tests continue under their existing execution
 policy. Per-operator legacy disposition is separate from artifact publication.
+
+## CI test reports
+
+Both Linux entry points retain the original GTest JSON and routing JSON and
+convert the same execution results into JUnit XML under
+`snapshot_accuracy_results/`. Conversion does not execute tests again. Accuracy
+cases skipped by routing appear as skipped, rather than passed; unobserved run
+cases are not invented. Missing or malformed evidence cannot publish an empty
+passing report.
+
+CI publishes Accuracy results and a separate non-gating Snapshot report, and
+archives JSON together with XML. Snapshot drift remains visible without becoming
+an additional CI failure gate; the runner retains its existing exit-code rules.
+Only successfully generated fresh XML paths are exposed as step outputs. Report
+conversion failures warn and preserve the original test verdict.

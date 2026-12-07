@@ -63,3 +63,24 @@ qnn_snapshot_failure_is_routing_only() {
     "${PYTHON_BIN:-python3}" "${REPO_ROOT}/qcom/scripts/all/select_accuracy_from_routing.py" \
         --snapshot-json="$1" --snapshot-exit="$2" --check-snapshot-exit
 }
+
+qnn_write_junit_reports() {
+    local bin_dir="$1" snapshot_json="$2" accuracy_json="$3" verdict="$4"
+    local report_dir="${bin_dir}/snapshot_accuracy_results" tier source output
+    for tier in snapshot accuracy; do
+        source="${snapshot_json}"
+        [ "${tier}" != accuracy ] || source="${accuracy_json}"
+        output="${report_dir}/${tier}.results.xml"
+        local options=()
+        [ "${tier}" != accuracy ] || options+=(--routing="${verdict}")
+        if "${PYTHON_BIN:-python3}" "${REPO_ROOT}/qcom/scripts/all/gtest_json_to_junit_xml.py" \
+            --input="${source}" --output="${output}" "${options[@]}"; then
+            if [ -f "${output}" ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
+                printf '%s_junit_path=%s\n' "${tier}" "${output}" >> "${GITHUB_OUTPUT}" || \
+                    echo "WARNING: Could not publish ${tier} JUnit path." >&2
+            fi
+        else
+            echo "WARNING: ${tier} JUnit conversion failed; test verdict is unchanged." >&2
+        fi
+    done
+}

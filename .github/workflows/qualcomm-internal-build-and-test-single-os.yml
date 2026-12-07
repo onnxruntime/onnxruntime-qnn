@@ -295,6 +295,18 @@ jobs:
           verbose_summary:  false
           report_paths: |
             ${{ github.workspace }}/build/${{inputs.target_os}}-${{env.BUILD_DIR_ARCH}}/${{ env.BUILD_CONFIG_DIR }}/*.results.xml
+            ${{ steps.linux_snapshot_routing.outputs.accuracy_junit_path }}
+
+      - name: Publish Snapshot Test Report (non-gating)
+        uses: mikepenz/action-junit-report@v6
+        if: ${{ always() && steps.linux_snapshot_routing.outputs.snapshot_junit_path != '' && github.event.pull_request.head.repo.fork != true }}
+        with:
+          check_name: linux-x86_64-snapshot-results
+          fail_on_failure: false
+          group_reports: false
+          include_passed: true
+          detailed_summary: true
+          report_paths: ${{ steps.linux_snapshot_routing.outputs.snapshot_junit_path }}
 
       - name: Upload Test Results
         uses: actions/upload-artifact@v7
@@ -305,6 +317,8 @@ jobs:
           path: |
             ${{ github.workspace }}/build/${{inputs.target_os}}-${{env.BUILD_DIR_ARCH}}/${{ env.BUILD_CONFIG_DIR }}/*.results.xml
             ${{ github.workspace }}/build/${{inputs.target_os}}-${{env.BUILD_DIR_ARCH}}/${{ env.BUILD_CONFIG_DIR }}/snapshot_accuracy_results/*.json
+            ${{ steps.linux_snapshot_routing.outputs.snapshot_junit_path }}
+            ${{ steps.linux_snapshot_routing.outputs.accuracy_junit_path }}
 
       - name: Upload Test Archive to Artifactory
         if: ${{ inputs.has_code_changes && inputs.upload_test_archive && env.BUILD_ARTIFACTORY_REPO != '' }}

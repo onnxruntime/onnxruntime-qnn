@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -84,6 +85,9 @@ for suite,names in inventory.items():
   cases.append(case)
  if cases: report['testsuites'].append({{'name':suite,'testsuite':cases,'errors':0}})
 has_snapshot = any(s['name'].startswith('QnnSnapshot_') for s in report['testsuites'])
+if has_snapshot and mode == 'root_error': report['errors'] = 1
+if has_snapshot and mode == 'suite_error': report['testsuites'][0]['errors'] = 1
+if has_snapshot and mode == 'case_error': report['testsuites'][0]['testsuite'][0]['errors'] = ['Backend error']
 out = next((a.split('json:',1)[1] for a in args if a.startswith('--gtest_output=json:')), None)
 if out:
  Path(out).write_text('{{' if mode == 'malformed' and has_snapshot else json.dumps(report))
@@ -149,6 +153,9 @@ Path(a[a.index('--output')+1]).write_text('<coverage/>')
         ("match", True, {"Match", "Drift", "Both", "Unpaired"}, 0),
         ("malformed", False, {"Match", "Drift", "Both", "Unpaired"}, 1),
         ("error", False, {"Match", "Drift", "Both", "Unpaired"}, 1),
+        ("root_error", False, {"Match", "Drift", "Both", "Unpaired"}, 0),
+        ("suite_error", False, {"Match", "Drift", "Both", "Unpaired"}, 0),
+        ("case_error", False, {"Match", "Drift", "Both", "Unpaired"}, 0),
     ],
 )
 def test_linux_and_coverage_share_inventory_selection_and_failure_paths(provider, mode, force, expected, exit_code):
@@ -182,6 +189,11 @@ def test_linux_and_coverage_share_inventory_selection_and_failure_paths(provider
     assert regular.returncode == exit_code, regular.stderr
     regular_events = [json.loads(line) for line in log.read_text().splitlines()]
     assert {name.split(".")[-1] for name in regular_events if name.startswith(ACCURACY)} == expected
+    accuracy_report = ET.parse(build / "snapshot_accuracy_results/accuracy.results.xml").getroot()
+    assert accuracy_report.get("tests") == "4"
+    assert {
+        case.get("name") for case in accuracy_report.findall("testsuite/testcase") if case.find("skipped") is None
+    } == expected
     log.unlink()
     coverage = subprocess.run(
         ["bash", str(COVERAGE), f"--build-dir={build.parent}", "--config=Release", *options],
@@ -197,6 +209,8 @@ def test_linux_and_coverage_share_inventory_selection_and_failure_paths(provider
     assert coverage_events[:-1] == regular_events
     assert len(coverage_events[:-1]) == len(set(coverage_events[:-1]))
     assert (build / "coverage/coverage.xml").exists()
+    coverage_report = ET.parse(build / "snapshot_accuracy_results/accuracy.results.xml").getroot()
+    assert ET.tostring(coverage_report) == ET.tostring(accuracy_report)
 
 
 def test_active_ubuntu_caller_assigns_each_tier_to_one_owner():
@@ -226,6 +240,9 @@ def test_active_ubuntu_caller_assigns_each_tier_to_one_owner():
         ("versions", 0),
         ("observation", 0),
         ("incomplete", 0),
+        ("runner_failure", 0),
+        ("missing_runner_outcome", 0),
+        ("unexpected_snapshot_exit", 0),
         ("digest", 1),
         ("inventory", 1),
         ("pair_type", 1),
@@ -248,6 +265,12 @@ def test_selector_rejects_untrusted_or_incomplete_verdicts(provider, mutation, e
         data["mode"] = "provider_observation"
     elif mutation == "incomplete":
         data["selection_complete"] = False
+    elif mutation == "runner_failure":
+        data["runner_exit_code"] = 1
+    elif mutation == "missing_runner_outcome":
+        data.pop("runner_exit_code")
+    elif mutation == "unexpected_snapshot_exit":
+        data["snapshot_exit_code"] = 124
     elif mutation == "inventory":
         data["accuracy_decisions"].pop()
     elif mutation == "pair_type":
@@ -319,12 +342,15 @@ def test_actual_routing_step_runs_without_artifact_and_records_baseline_failure(
     events = [json.loads(line) for line in log.read_text().splitlines()]
     assert sum(name.startswith("QnnSnapshot_") for name in events) == 4
     assert [name for name in events if name.startswith(ACCURACY)] == [ACCURACY + ".Unpaired"]
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert Path(outputs["snapshot_junit_path"]).exists()
+    assert Path(outputs["accuracy_junit_path"]).exists()
     if artifact_ready:
-        result_path = Path(output.read_text().strip().split("=", 1)[1])
+        result_path = Path(outputs["routing_result_path"])
         result = json.loads(result_path.read_text())
         assert result["runner_exit_code"] == int(upstream_exit)
     else:
-        assert not output.exists()
+        assert "routing_result_path" not in outputs
         assert not (artifact_dir / "accuracy_routing.json").exists()
 
 
