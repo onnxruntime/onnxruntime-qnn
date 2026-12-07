@@ -249,6 +249,8 @@ Ort::Status PadOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_model
     const auto& axes_input = inputs[3];
     RETURN_IF(!axes_input.shape.has_value() || axes_input.shape->size() != 1,
               "QNN Pad: axes input must be one-dimensional.");
+    // The ONNX schema allows int32 axes, but ORT shape inference currently rejects them before QNN sees the
+    // node, so only the int64 path is covered by integration tests.
     const bool axes_are_int32 = axes_input.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
     RETURN_IF(!axes_are_int32 && axes_input.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
               "QNN Pad: axes input must use int32 or int64.");
@@ -277,7 +279,10 @@ Ort::Status PadOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_model
   bool has_negative = std::any_of(tensor_data, tensor_data + size, [](int64_t item) { return item < 0; });
   bool has_positive = std::any_of(tensor_data, tensor_data + size, [](int64_t item) { return item > 0; });
 
-  // Onnx Pads are int64, Qnn uses uint32
+  // Onnx Pads are int64, Qnn uses uint32. Reject values SafeInt cannot narrow instead of throwing.
+  RETURN_IF(std::any_of(tensor_data, tensor_data + size,
+                        [](int64_t item) { return item > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()); }),
+            "QNN Pad: pad amount exceeds uint32 range.");
   std::vector<uint32_t> pad_amount;
   std::transform(tensor_data, tensor_data + size, std::back_inserter(pad_amount),
                  [](int64_t item) { return item < 0 ? SafeInt<uint32_t>(0) : SafeInt<uint32_t>(item); });

@@ -29,10 +29,9 @@ static void DeclareEmptyPadAxesOutputShape(ModelTestBuilder& builder, const std:
   }
 }
 
-template <typename AxesT = int64_t>
 static GetTestModelFn BuildPadAxesTestCase(const TestInputDef<float>& data_def,
                                            const std::vector<int64_t>& pads,
-                                           const TestInputDef<AxesT>& axes_def,
+                                           const TestInputDef<int64_t>& axes_def,
                                            const std::string& mode = "constant",
                                            bool has_constant_value = false,
                                            bool empty_axes_slot = false,
@@ -63,10 +62,9 @@ static GetTestModelFn BuildPadAxesTestCase(const TestInputDef<float>& data_def,
   };
 }
 
-template <typename AxesT = int64_t>
 static void RunPadAxesTest(const std::vector<int64_t>& shape,
                            const std::vector<int64_t>& pads,
-                           const TestInputDef<AxesT>& axes_def,
+                           const TestInputDef<int64_t>& axes_def,
                            const std::string& mode = "constant",
                            bool has_constant_value = false,
                            ExpectedEPNodeAssignment expected_assignment = ExpectedEPNodeAssignment::All,
@@ -120,12 +118,12 @@ TEST_F(QnnCPUBackendTests, PadAxes_DynamicAxesFallback) {
                  ExpectedEPNodeAssignment::None);
 }
 
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
-template <typename QuantType, typename AxesT = int64_t>
+template <typename QuantType>
 static void RunQDQPadAxesTest(const std::vector<int64_t>& shape,
                               const std::vector<int64_t>& pads,
-                              const TestInputDef<AxesT>& axes_def,
+                              const TestInputDef<int64_t>& axes_def,
                               const std::string& mode = "constant",
                               bool add_chain = false,
                               bool has_constant_value = false) {
@@ -218,7 +216,7 @@ TEST_F(QnnHTPBackendTests, PadAxes_U8DownstreamChain) {
                              "constant", true);
 }
 
-#endif  // HTP tests
+#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 #if defined(_M_ARM64) || defined(_M_ARM64EC)
 
