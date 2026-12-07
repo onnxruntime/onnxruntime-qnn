@@ -99,6 +99,18 @@ def test_duplicate_snapshot_identity_fails_closed(tmp_path):
     assert result["accuracy_decisions"][0]["status"] == "untrusted"
 
 
+@pytest.mark.parametrize("errors", [1, "0", None, [], {}])
+def test_root_report_errors_cannot_supply_matches(tmp_path, errors):
+    data = snapshot(PASS)
+    data["errors"] = errors
+
+    result = export(tmp_path, data, MANIFEST, ("--selection-complete",))
+
+    assert result["snapshots"][0]["status"] == "untrusted"
+    assert result["accuracy_decisions"][0]["status"] == "untrusted"
+    assert result["accuracy_decisions"][0]["runner_action"] == "run"
+
+
 @pytest.mark.parametrize("suite", [None, [], False, 0, "invalid"])
 def test_malformed_snapshot_suite_discards_partial_evidence(tmp_path, suite):
     data = snapshot(PASS)
@@ -353,7 +365,13 @@ raise SystemExit(int({drift!r}) if is_snapshot else {accuracy_exit})
     assert result["accuracy_decisions"][0]["runner_action"] == ("run" if drift else "skip")
     assert result["runner_exit_code"] == accuracy_exit
     assert execution_log.read_text() == baseline_execution
-    assert github_output.read_text().strip() == f"routing_result_path={output}"
+
+    def published_outputs():
+        if not github_output.exists():
+            return {}
+        return dict(line.split("=", 1) for line in github_output.read_text().splitlines())
+
+    assert published_outputs()["routing_result_path"] == str(output)
 
     # A failed write must preserve the same test outcome and leave no usable file.
     blocker = tmp_path / "blocker"
@@ -370,7 +388,7 @@ raise SystemExit(int({drift!r}) if is_snapshot else {accuracy_exit})
     assert failed_export.returncode == accuracy_exit
     assert "Routing artifact export failed" in failed_export.stderr
     assert execution_log.read_text() == baseline_execution
-    assert not github_output.exists()
+    assert "routing_result_path" not in published_outputs()
 
     # Preparation errors at the output or temporary path must not stop tests.
     output_directory = tmp_path / "output-directory"
@@ -389,7 +407,7 @@ raise SystemExit(int({drift!r}) if is_snapshot else {accuracy_exit})
         assert preparation_failure.returncode == accuracy_exit
         assert execution_log.read_text() == baseline_execution
         assert "Routing artifact preparation failed" in preparation_failure.stderr
-        assert not github_output.exists()
+        assert "routing_result_path" not in published_outputs()
 
     # Inject canonicalization/cleanup failure for a regular stale destination.
     for tool, content in (
@@ -413,7 +431,7 @@ raise SystemExit(int({drift!r}) if is_snapshot else {accuracy_exit})
         assert preparation_failure.returncode == accuracy_exit
         assert execution_log.read_text() == baseline_execution
         assert output.read_text() == "stale result"
-        assert not github_output.exists()
+        assert "routing_result_path" not in published_outputs()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX workflow shell fixture")

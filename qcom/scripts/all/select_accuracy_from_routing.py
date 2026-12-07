@@ -10,24 +10,28 @@ import json
 import os
 from pathlib import Path
 
-from export_accuracy_routing import GOLDEN_PROFILE, SNAPSHOT_GROUP, parse_test_list, routing_payload_sha256
+from export_accuracy_routing import (
+    GOLDEN_PROFILE,
+    SNAPSHOT_GROUP,
+    parse_test_list,
+    read_snapshot_report,
+    routing_payload_sha256,
+)
 
 
 def routing_only_failure(path: Path, exit_code: int) -> bool:
-    if exit_code == 0:
-        return True
-    if exit_code != 1:
+    if exit_code not in (0, 1):
         return False  # crashes, timeouts, and setup errors are not golden drift
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if data.get("errors", 0) or any(suite.get("errors", 0) for suite in data["testsuites"]):
-            return False
+        data = read_snapshot_report(path)
         failures = [
             failure
             for suite in data["testsuites"]
             for case in suite.get("testsuite", [])
             for failure in case.get("failures", [])
         ]
+        if exit_code == 0:
+            return not failures
         return bool(failures) and all(
             isinstance(failure, dict)
             and isinstance(failure.get("failure"), str)
@@ -81,6 +85,8 @@ def select_cases(result: dict, cases: list[tuple[str, str]], source_commit: str,
         and result.get("selection_complete") is True
         and result.get("mode") == "compare"
         and result.get("decision_granularity") == "testcase"
+        and result.get("runner_exit_code") == 0
+        and result.get("snapshot_exit_code") in (0, 1)
     )
     if not trusted:
         return identities

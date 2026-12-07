@@ -334,6 +334,8 @@ fi
 # ---------------------------------------------------------------------------
 # Final verdict
 # ---------------------------------------------------------------------------
+qnn_write_junit_reports "${bin_dir}" "${snapshot_json}" "${accuracy_json}" "${results_dir}/selection.json"
+
 if [ ${accuracy_exit} -eq 0 ]; then
     if [ "${generate_goldens}" = true ]; then
         log_info "=== PASS: Goldens updated and accuracy verified ==="

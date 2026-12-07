@@ -266,6 +266,7 @@ run_test_phase() {
 # Snapshot-phase JSON report path. The accuracy-routing gate reads it per-case to
 # decide which accuracy tests to run. Holds QnnSnapshot_* per-case results.
 snapshot_json="${build_dir}/${config}/snapshot_results.json"
+accuracy_json="${build_dir}/${config}/accuracy_results.json"
 
 # Accuracy-routing gate artifacts.
 snapshot_list_file="${build_dir}/${config}/routing_snapshot_tests.txt"
@@ -277,7 +278,7 @@ gate_summary_file="${build_dir}/${config}/accuracy_gate_summary.txt"
 # These are routing inputs, not durable reports. Remove all prior-run data before
 # snapshot starts: if snapshot fails before producing fresh JSON, the gate must
 # see the missing file and select the full-accuracy fallback.
-rm -f "${snapshot_json}" \
+rm -f "${snapshot_json}" "${accuracy_json}" \
       "${snapshot_list_file}" "${verdict_file}" \
       "${accuracy_list_file}" \
       "${accuracy_filter_file}" \
@@ -353,7 +354,7 @@ else
         if [ "${accuracy_filter}" = "QnnAcc_ZZZ_NoCasesSelected.None" ]; then
             log_info "All Accuracy cases have trusted matching evidence; skipping Accuracy execution."
         else
-            run_test_phase "accuracy" "${accuracy_filter}" || accuracy_exit=$?
+            run_test_phase "accuracy" "${accuracy_filter}" "${accuracy_json}" || accuracy_exit=$?
         fi
     fi
 fi
@@ -369,6 +370,8 @@ if [ -f "${verdict_file}" ]; then
         "${accuracy_list_file}" "${verdict_file}" "${snapshot_exit}" "${mode}" "${validation_exit}" true ||
         log_warn "Could not finalize coverage routing verdict; coverage collection continues."
 fi
+
+qnn_write_junit_reports "${build_dir}/${config}" "${snapshot_json}" "${accuracy_json}" "${verdict_file}"
 
 gcda_count=$(find "${build_dir}" -name '*.gcda' | wc -l)
 if [ "${gcda_count}" -eq 0 ]; then
