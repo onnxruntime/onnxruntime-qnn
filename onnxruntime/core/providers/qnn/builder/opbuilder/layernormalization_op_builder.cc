@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <unordered_map>
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
@@ -90,20 +91,22 @@ class LayerNormalizationOpBuilder : public BaseOpBuilder {
   // Lowers LayerNormalization with axis != rank-1 on HTP (which only normalizes the last
   // axis) by flattening the trailing reduced axes into one: Reshape -> LayerNorm(last axis)
   // -> Reshape. ONNX reductions are always trailing ([axis, rank)), so the flatten is exact.
-  // Only handles static shapes with scale/bias sized exactly to the flattened norm shape;
-  // anything else keeps its CPU fallback.
+  // Only handles static shapes. Scale/bias sized exactly to the flattened norm shape are folded
+  // into LayerNorm; otherwise they are applied as Mul/Add on the unflattened output.
   Ort::Status BuildFlattenedLayerNorm(QnnModelWrapper& qnn_model_wrapper,
                                       const OrtNodeUnit& node_unit,
                                       const std::vector<std::string>& input_names,
                                       bool do_op_validation,
                                       const Ort::Logger& logger) const ORT_MUST_USE_RESULT;
 
-  // Verifies a multi-axis (axis != rank-1) LayerNorm flattens exactly: static X shape and
-  // scale/bias (if present) sized exactly to X.shape[axis:]. Fails (CPU fallback) otherwise.
+  // Verifies a multi-axis (axis != rank-1) LayerNorm can be flattened (static X shape) and reports
+  // whether scale/bias must be externalized (applied as Mul/Add after LayerNorm) because their
+  // size is not exactly X.shape[axis:]. Externalizing scale forces externalizing bias.
   static Ort::Status CheckFlattenableLayerNorm(QnnModelWrapper& qnn_model_wrapper,
                                                const OrtNodeUnit& node_unit,
                                                const std::vector<uint32_t>& input_shape,
-                                               size_t ln_axis);
+                                               size_t ln_axis,
+                                               bool& externalize_scale, bool& externalize_bias);
 };
 
 namespace {
@@ -127,6 +130,80 @@ Ort::Status StoreQuantizedFixedPoint(Qnn_DataType_t dtype, uint8_t* dst, size_t 
     default:
       return MAKE_EP_FAIL("Unsupported fixed-point dtype for quantized store.");
   }
+}
+
+// Adds a STATIC all-ones tensor of `norm_shape` to the graph and returns its name in `ln_scale_name`.
+// Used as LayerNorm's (required) scale input when the real scale is applied outside the op.
+// The tensor matches the user scale's dtype + quant params so the LN op sees the type it expects
+// in slot 1. Encoding 1.0 in the user's quant scheme is what makes this an identity scale.
+Ort::Status AddIdentityScaleTensor(QnnModelWrapper& qnn_model_wrapper,
+                                   const OrtNodeUnit& node_unit,
+                                   const TensorInfo& scale_info,
+                                   const std::vector<uint32_t>& norm_shape,
+                                   /*out*/ std::string& ln_scale_name) {
+  size_t num_norm_elems = 0;
+  RETURN_IF_ERROR(utils::GetQnnTensorDataSizeInBytes(norm_shape, QNN_DATATYPE_UINT_8, num_norm_elems));
+
+  const Qnn_DataType_t scale_dtype = scale_info.qnn_data_type;
+  size_t const_buf_size = 0;
+  RETURN_IF_ERROR(utils::GetQnnTensorDataSizeInBytes(norm_shape, scale_dtype, const_buf_size));
+  std::vector<uint8_t> const_buf;
+
+  if (scale_info.quant_param.IsQuantized()) {
+    // Per-tensor or per-channel quantized: quantize 1.0 using the user scale's params and fill.
+    RETURN_IF_NOT(scale_info.quant_param.IsPerTensor(/*include_bw*/ true),
+                  "LayerNorm scale decomposition: per-channel quantized scale is not supported.");
+    float quant_scale = 0.0f;
+    int32_t quant_offset = 0;
+    RETURN_IF_ERROR(scale_info.quant_param.GetPerTensorScaleOffset(quant_scale, quant_offset));
+    int quant_one = 0;
+    RETURN_IF_ERROR(utils::Quantize(1.0, quant_scale, quant_offset, scale_dtype, quant_one));
+    // utils::Quantize silently saturates. If the user's scale can't represent 1.0 within an
+    // LSB (e.g. small-amplitude gamma like u8 over [0, 0.005] → quant_one rounds to 51000 and
+    // clips to 255 ≈ 0.005), the synthesized "ones" tensor is silently off by orders of
+    // magnitude. Reject so the node falls back to CPU.
+    const double deq_one = utils::Dequantize(quant_offset, quant_scale, static_cast<double>(quant_one));
+    RETURN_IF_NOT(std::abs(deq_one - 1.0) <= static_cast<double>(quant_scale),
+                  "LayerNorm scale decomposition: user scale's quantization range cannot represent 1.0; "
+                  "synthesized identity scale would saturate.");
+    const size_t elem_bytes = utils::GetElementSizeByType(scale_dtype);
+    RETURN_IF_NOT(elem_bytes > 0, "LayerNorm scale decomposition: unsupported quantized scale dtype.");
+    const_buf.assign(const_buf_size, 0);
+    for (size_t i = 0; i < num_norm_elems; ++i) {
+      RETURN_IF_ERROR(StoreQuantizedFixedPoint(scale_dtype, const_buf.data(), i, quant_one));
+    }
+  } else {
+    switch (scale_dtype) {
+      case QNN_DATATYPE_FLOAT_32: {
+        const_buf.resize(const_buf_size);
+        float* p = reinterpret_cast<float*>(const_buf.data());
+        std::fill(p, p + num_norm_elems, 1.0f);
+        break;
+      }
+      case QNN_DATATYPE_FLOAT_16: {
+        const_buf.resize(const_buf_size);
+        Ort::Float16_t* p = reinterpret_cast<Ort::Float16_t*>(const_buf.data());
+        std::fill(p, p + num_norm_elems, static_cast<Ort::Float16_t>(1.0f));
+        break;
+      }
+      default:
+        return MAKE_EP_FAIL("LayerNorm scale decomposition: unsupported float scale dtype.");
+    }
+  }
+
+  RETURN_IF_NOT(const_buf.size() == const_buf_size,
+                "LayerNorm scale decomposition: synthesized scale data size does not match its shape and dtype.");
+
+  ln_scale_name = utils::UniqueNameGenerator().New(node_unit, "_ln_scale_one");
+  QnnTensorWrapper scale_one_tensor(ln_scale_name,
+                                    QNN_TENSOR_TYPE_STATIC,
+                                    scale_dtype,
+                                    scale_info.quant_param.Copy(),
+                                    std::vector<uint32_t>(norm_shape),
+                                    std::move(const_buf));
+  RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(scale_one_tensor)),
+                "Failed to add LN identity scale tensor.");
+  return Ort::Status();
 }
 
 // Requantize a per-tensor packed static buffer from (src_dtype, src_scale, src_offset) to
@@ -218,6 +295,245 @@ size_t StaticNumElements(const std::vector<uint32_t>& shape) {
   return n;
 }
 
+// LN output quant params. With externalize_scale, LN emits standardized values
+// (|x| <= sqrt(N-1)); use a symmetric range over that bound so the external Mul isn't
+// fed clipped values. Otherwise LN already applies the user scale — reuse final_output's
+// qp, since the sqrt(N-1) bound assumes scale~=1 and loses precision at small scales.
+Ort::Status ComputeLnIntermediateQp(size_t num_norm_elems,
+                                    Qnn_DataType_t x_qnn_data_type,
+                                    const QnnQuantParamsWrapper& final_quant_param,
+                                    bool externalize_scale,
+                                    /*out*/ QnnQuantParamsWrapper& ln_intermediate_qp) {
+  if (externalize_scale && final_quant_param.IsQuantized()) {
+    // Hard bound is sqrt(N-1), but real data sits within ~3-sigma; cap at min(sqrt(N-1), 3.0)
+    // so narrow dtypes (uint8: 256 levels) don't waste range on an unused tail. Values past 3.0
+    // saturate, but are rare enough not to dominate per-tensor error.
+    const float hard_bound = num_norm_elems > 1
+                                 ? std::sqrt(static_cast<float>(num_norm_elems - 1))
+                                 : 1.0f;
+    constexpr float kStatisticalLnBound = 3.0f;
+    const float ln_abs_max = std::min(hard_bound, kStatisticalLnBound);
+    float ln_scale = 0.0f;
+    int32_t ln_offset = 0;
+    RETURN_IF_ERROR(utils::GetQuantParams(-ln_abs_max, ln_abs_max, x_qnn_data_type,
+                                          ln_scale, ln_offset, /*symmetric=*/false));
+    ln_intermediate_qp = QnnQuantParamsWrapper::PerTensor(ln_scale, ln_offset);
+  } else {
+    // FP path
+    ln_intermediate_qp = final_quant_param.Copy();
+  }
+  return Ort::Status();
+}
+
+// Applies the externalized scale (Mul) and/or bias (Add) after LayerNorm. `current` is the name of
+// the LN output tensor (shape x_shape). The last stage written writes `final_output_name`. If only
+// Mul is present, Mul writes final_output_name. Earlier intermediates are NATIVE tensors of
+// x_shape and x dtype. Moves quant_param/shape out of final_output_info.
+Ort::Status AddExternalizedScaleBiasStages(QnnModelWrapper& qnn_model_wrapper,
+                                           const OrtNodeUnit& node_unit,
+                                           const std::vector<std::string>& input_names,
+                                           const TensorInfo& scale_info,
+                                           bool externalize_scale,
+                                           bool externalize_bias,
+                                           const std::vector<uint32_t>& x_shape,
+                                           Qnn_DataType_t x_qnn_data_type,
+                                           std::string current,
+                                           const std::string& final_output_name,
+                                           Qnn_TensorType_t final_tensor_type,
+                                           TensorInfo& final_output_info,
+                                           bool do_op_validation,
+                                           const Ort::Logger& logger) {
+  if (externalize_scale) {
+    // Mul produces z*gamma, whose magnitude is bounded by gamma * sqrt(N-1) — well past
+    // ln_intermediate_qp's sqrt(N-1) range whenever |gamma| > 1. final_output_info.quant_param
+    // is sized for z*gamma+beta and trivially covers z*gamma. Owned copy: the
+    // externalize_bias=false branch moves .quant_param into the Mul output tensor below; the
+    // externalize_bias=true branch hands it to the Add output later. Either way, mul_out_qp must
+    // not alias storage that gets moved out before the requant predicates / scale reads run.
+    const QnnQuantParamsWrapper mul_out_qp = final_output_info.quant_param.Copy();
+
+    // QNN ELEMENT_WISE_MULTIPLY requires both operands to share a dtype. In QDQ pipelines (e.g.
+    // A16W8) the LN output adopts X's dtype while the user scale is still in its own (often
+    // narrower) dtype. Requantize the static scale initializer to x_qnn_data_type so the Mul
+    // sees matching operand dtypes. ONNX LN spec demands X/scale/bias share dtype, so a mismatch
+    // here implies a quantized graph where the original initializer is available.
+    std::string mul_scale_name = input_names[1];
+    if (scale_info.qnn_data_type != x_qnn_data_type) {
+      RETURN_IF_NOT(scale_info.is_initializer && scale_info.initializer_tensor != nullptr,
+                    "LayerNorm decomposition: externalized scale must be a static initializer.");
+      RETURN_IF_NOT(scale_info.quant_param.IsPerTensor(/*include_bw*/ true),
+                    "LayerNorm decomposition: externalized scale must be per-tensor quantized.");
+      RETURN_IF_NOT(mul_out_qp.IsPerTensor(/*include_bw*/ true),
+                    "LayerNorm decomposition: requantized scale requires per-tensor intermediate quant params.");
+
+      float src_scale = 0.0f;
+      int32_t src_offset = 0;
+      RETURN_IF_ERROR(scale_info.quant_param.GetPerTensorScaleOffset(src_scale, src_offset));
+      float dst_scale = 0.0f;
+      int32_t dst_offset = 0;
+      RETURN_IF_ERROR(mul_out_qp.GetPerTensorScaleOffset(dst_scale, dst_offset));
+
+      switch (scale_info.qnn_data_type) {
+        case QNN_DATATYPE_SFIXED_POINT_16:
+        case QNN_DATATYPE_UFIXED_POINT_16:
+        case QNN_DATATYPE_SFIXED_POINT_8:
+        case QNN_DATATYPE_UFIXED_POINT_8:
+          break;
+        default:
+          return MAKE_EP_FAIL("LayerNorm decomposition: unsupported externalized scale dtype.");
+      }
+
+      std::vector<uint8_t> raw_scale;
+      RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(scale_info.initializer_tensor, raw_scale));
+
+      std::vector<uint8_t> requant_scale;
+      RETURN_IF_ERROR(RequantizePerTensorStatic(raw_scale,
+                                                scale_info.qnn_data_type,
+                                                src_scale, src_offset,
+                                                x_qnn_data_type,
+                                                dst_scale, dst_offset,
+                                                logger,
+                                                requant_scale));
+
+      const std::string requant_scale_name =
+          utils::UniqueNameGenerator().New(node_unit, "_ln_decomposed_scale_requant");
+      QnnTensorWrapper requant_scale_tensor(requant_scale_name,
+                                            QNN_TENSOR_TYPE_STATIC,
+                                            x_qnn_data_type,
+                                            mul_out_qp.Copy(),
+                                            std::vector<uint32_t>(scale_info.shape),
+                                            std::move(requant_scale));
+      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(requant_scale_tensor)),
+                    "Failed to add requantized scale tensor.");
+      mul_scale_name = requant_scale_name;
+    }  // End of requantize scale
+
+    // Mul output: either an internal handoff to the Add (NATIVE, x_dtype, mul_out_qp, x_shape)
+    // or the graph output (final_tensor_type, final dtype/qp/shape). Splitting the two cases
+    // makes the move-from-final_output_info contract obvious — the final-output branch is the
+    // sole writer, so reads of final_output_info.{quant_param,shape} below it are forbidden.
+    std::string mul_out_name;
+    if (externalize_bias) {
+      mul_out_name = utils::UniqueNameGenerator().New(node_unit, "_ln_decomposed_mul_out");
+      QnnTensorWrapper mul_out_tensor(mul_out_name,
+                                      QNN_TENSOR_TYPE_NATIVE,
+                                      x_qnn_data_type,
+                                      mul_out_qp.Copy(),
+                                      std::vector<uint32_t>(x_shape));
+      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(mul_out_tensor)),
+                    "Failed to add decomposed Mul output tensor.");
+    } else {
+      mul_out_name = final_output_name;
+      QnnTensorWrapper mul_out_tensor(mul_out_name,
+                                      final_tensor_type,
+                                      final_output_info.qnn_data_type,
+                                      std::move(final_output_info.quant_param),
+                                      std::move(final_output_info.shape));
+      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(mul_out_tensor)),
+                    "Failed to add decomposed Mul output tensor.");
+    }
+    std::string mul_node_name = utils::UniqueNameGenerator().New(node_unit, "_ln_decomposed_mul");
+    RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(mul_node_name,
+                                                  QNN_OP_PACKAGE_NAME_QTI_AISW,
+                                                  QNN_OP_ELEMENT_WISE_MULTIPLY,
+                                                  {current, mul_scale_name},
+                                                  {mul_out_name},
+                                                  {},
+                                                  do_op_validation),
+                  "Failed to add decomposed Mul node.");
+    current = mul_out_name;
+  }
+
+  if (externalize_bias) {
+    // Bias is the Add RHS; size it to cover beta directly. final_output_info.quant_param is
+    // sized for z*gamma+beta and so covers beta alone with room to spare. ln_intermediate_qp
+    // is too narrow here (its sqrt(N-1) range was sized for z, not beta — a bias whose magnitude
+    // exceeds sqrt(N-1) would silently saturate during requantize).
+    std::string bias_name = input_names[2];
+    TensorInfo bias_info{};
+    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(node_unit.Inputs()[2], bias_info));
+
+    // QDQ pipelines feed LayerNorm's bias as int32 to satisfy QNN's quantized-LN bias convention
+    // (ONNX LN itself requires B to share X's dtype — the int32 only appears once the QDQ pipeline
+    // has rewritten it). QNN's LayerNorm op accepts the int32, but ELEMENT_WISE_ADD requires both
+    // operands to share a dtype — requantize the static bias to match LN output dtype. The ONNX-
+    // level dtype-match invariant means a mismatch here implies a QDQ graph with the original
+    // initializer available.
+    if (bias_info.qnn_data_type != x_qnn_data_type) {
+      RETURN_IF_NOT(bias_info.is_initializer && bias_info.initializer_tensor != nullptr,
+                    "LayerNorm decomposition: externalized bias must be a static initializer.");
+      RETURN_IF_NOT(bias_info.quant_param.IsPerTensor(/*include_bw*/ true),
+                    "LayerNorm decomposition: externalized bias must be per-tensor quantized.");
+      RETURN_IF_NOT(final_output_info.quant_param.IsPerTensor(/*include_bw*/ true),
+                    "LayerNorm decomposition: requantized bias requires per-tensor final output quant params.");
+
+      float src_scale = 0.0f;
+      int32_t src_offset = 0;
+      RETURN_IF_ERROR(bias_info.quant_param.GetPerTensorScaleOffset(src_scale, src_offset));
+      float dst_scale = 0.0f;
+      int32_t dst_offset = 0;
+      RETURN_IF_ERROR(final_output_info.quant_param.GetPerTensorScaleOffset(dst_scale, dst_offset));
+
+      // Allowlist bias dtypes upfront so a future QDQ pipeline emitting an unknown bias dtype
+      // fails loudly here, rather than silently producing an all-zero requantized bias via the
+      // helper's load default branch.
+      switch (bias_info.qnn_data_type) {
+        case QNN_DATATYPE_SFIXED_POINT_32:
+        case QNN_DATATYPE_INT_32:
+        case QNN_DATATYPE_SFIXED_POINT_16:
+        case QNN_DATATYPE_UFIXED_POINT_16:
+        case QNN_DATATYPE_SFIXED_POINT_8:
+        case QNN_DATATYPE_UFIXED_POINT_8:
+          break;
+        default:
+          return MAKE_EP_FAIL("LayerNorm decomposition: unsupported externalized bias dtype.");
+      }
+
+      std::vector<uint8_t> raw_bias;
+      RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(bias_info.initializer_tensor, raw_bias));
+
+      std::vector<uint8_t> requant_bias;
+      RETURN_IF_ERROR(RequantizePerTensorStatic(raw_bias,
+                                                bias_info.qnn_data_type,
+                                                src_scale, src_offset,
+                                                x_qnn_data_type,
+                                                dst_scale, dst_offset,
+                                                logger,
+                                                requant_bias));
+
+      const std::string requant_bias_name = utils::UniqueNameGenerator().New(node_unit, "_ln_decomposed_bias_requant");
+      QnnTensorWrapper requant_bias_tensor(requant_bias_name,
+                                           QNN_TENSOR_TYPE_STATIC,
+                                           x_qnn_data_type,
+                                           final_output_info.quant_param.Copy(),
+                                           std::vector<uint32_t>(bias_info.shape),
+                                           std::move(requant_bias));
+      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(requant_bias_tensor)),
+                    "Failed to add requantized bias tensor.");
+      bias_name = requant_bias_name;
+    }  // end of requant bias
+
+    QnnTensorWrapper add_out_tensor(final_output_name,
+                                    final_tensor_type,
+                                    final_output_info.qnn_data_type,
+                                    std::move(final_output_info.quant_param),
+                                    std::move(final_output_info.shape));
+    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(add_out_tensor)),
+                  "Failed to add decomposed Add output tensor.");
+    std::string add_node_name = utils::UniqueNameGenerator().New(node_unit, "_ln_decomposed_add");
+    RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(add_node_name,
+                                                  QNN_OP_PACKAGE_NAME_QTI_AISW,
+                                                  QNN_OP_ELEMENT_WISE_ADD,
+                                                  {current, bias_name},
+                                                  {final_output_name},
+                                                  {},
+                                                  do_op_validation),
+                  "Failed to add decomposed Add node.");
+  }
+
+  return Ort::Status();
+}
+
 }  // namespace
 
 Ort::Status LayerNormalizationOpBuilder::GetLoweringPlan(QnnModelWrapper& qnn_model_wrapper,
@@ -246,7 +562,8 @@ Ort::Status LayerNormalizationOpBuilder::GetLoweringPlan(QnnModelWrapper& qnn_mo
 
   // HTP normalizes only the last axis.
   if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) && ln_axis != plan.x_rank - 1) {
-    RETURN_IF_ERROR(CheckFlattenableLayerNorm(qnn_model_wrapper, node_unit, plan.x_shape, ln_axis));
+    RETURN_IF_ERROR(CheckFlattenableLayerNorm(qnn_model_wrapper, node_unit, plan.x_shape, ln_axis,
+                                              plan.externalize_scale, plan.externalize_bias));
     plan.lowering = Lowering::kFlattened;
     return Ort::Status();
   }
@@ -443,29 +760,10 @@ Ort::Status LayerNormalizationOpBuilder::BuildDecomposedLayerNorm(QnnModelWrappe
   TensorInfo final_output_info{};
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(outputs[0], final_output_info));
 
-  // ln_intermediate_qp: LN output. With externalize_scale, LN emits standardized values
-  // (|x| <= sqrt(N-1)); use a symmetric range over that bound so the external Mul isn't
-  // fed clipped values. Otherwise LN already applies the user scale — reuse final_output's
-  // qp, since the sqrt(N-1) bound assumes scale~=1 and loses precision at small scales.
+  // ln_intermediate_qp: LN output quant params (see ComputeLnIntermediateQp).
   QnnQuantParamsWrapper ln_intermediate_qp;
-  if (externalize_scale && final_output_info.quant_param.IsQuantized()) {
-    // Hard bound is sqrt(N-1), but real data sits within ~3-sigma; cap at min(sqrt(N-1), 3.0)
-    // so narrow dtypes (uint8: 256 levels) don't waste range on an unused tail. Values past 3.0
-    // saturate, but are rare enough not to dominate per-tensor error.
-    const float hard_bound = num_norm_elems > 1
-                                 ? std::sqrt(static_cast<float>(num_norm_elems - 1))
-                                 : 1.0f;
-    constexpr float kStatisticalLnBound = 3.0f;
-    const float ln_abs_max = std::min(hard_bound, kStatisticalLnBound);
-    float ln_scale = 0.0f;
-    int32_t ln_offset = 0;
-    RETURN_IF_ERROR(utils::GetQuantParams(-ln_abs_max, ln_abs_max, x_qnn_data_type,
-                                          ln_scale, ln_offset, /*symmetric=*/false));
-    ln_intermediate_qp = QnnQuantParamsWrapper::PerTensor(ln_scale, ln_offset);
-  } else {
-    // FP path
-    ln_intermediate_qp = final_output_info.quant_param.Copy();
-  }
+  RETURN_IF_ERROR(ComputeLnIntermediateQp(num_norm_elems, x_qnn_data_type, final_output_info.quant_param,
+                                          externalize_scale, ln_intermediate_qp));
 
   // Fetch scale_info once; used by the synth-ones branch, the SDK 2.17-2.20 implicit-bias guard,
   // and the requantize-scale path. Each of those used to fetch independently.
@@ -476,69 +774,7 @@ Ort::Status LayerNormalizationOpBuilder::BuildDecomposedLayerNorm(QnnModelWrappe
   if (!externalize_scale) {
     ln_scale_name = input_names[1];
   } else {
-    // Match the synthesized ones tensor to the user-provided scale's dtype + quant params so the
-    // LN op sees the type it expects in slot 1. Encoding 1.0 in the user's quant scheme is what
-    // makes this an identity scale at runtime.
-
-    const Qnn_DataType_t scale_dtype = scale_info.qnn_data_type;
-    size_t const_buf_size = 0;
-    RETURN_IF_ERROR(utils::GetQnnTensorDataSizeInBytes(norm_shape, scale_dtype, const_buf_size));
-    std::vector<uint8_t> const_buf;
-
-    if (scale_info.quant_param.IsQuantized()) {
-      // Per-tensor or per-channel quantized: quantize 1.0 using the user scale's params and fill.
-      RETURN_IF_NOT(scale_info.quant_param.IsPerTensor(/*include_bw*/ true),
-                    "LayerNorm scale decomposition: per-channel quantized scale is not supported.");
-      float quant_scale = 0.0f;
-      int32_t quant_offset = 0;
-      RETURN_IF_ERROR(scale_info.quant_param.GetPerTensorScaleOffset(quant_scale, quant_offset));
-      int quant_one = 0;
-      RETURN_IF_ERROR(utils::Quantize(1.0, quant_scale, quant_offset, scale_dtype, quant_one));
-      // utils::Quantize silently saturates. If the user's scale can't represent 1.0 within an
-      // LSB (e.g. small-amplitude gamma like u8 over [0, 0.005] → quant_one rounds to 51000 and
-      // clips to 255 ≈ 0.005), the synthesized "ones" tensor is silently off by orders of
-      // magnitude. Reject so the node falls back to CPU.
-      const double deq_one = utils::Dequantize(quant_offset, quant_scale, static_cast<double>(quant_one));
-      RETURN_IF_NOT(std::abs(deq_one - 1.0) <= static_cast<double>(quant_scale),
-                    "LayerNorm scale decomposition: user scale's quantization range cannot represent 1.0; "
-                    "synthesized identity scale would saturate.");
-      const size_t elem_bytes = utils::GetElementSizeByType(scale_dtype);
-      RETURN_IF_NOT(elem_bytes > 0, "LayerNorm scale decomposition: unsupported quantized scale dtype.");
-      const_buf.assign(const_buf_size, 0);
-      for (size_t i = 0; i < num_norm_elems; ++i) {
-        RETURN_IF_ERROR(StoreQuantizedFixedPoint(scale_dtype, const_buf.data(), i, quant_one));
-      }
-    } else {
-      switch (scale_dtype) {
-        case QNN_DATATYPE_FLOAT_32: {
-          const_buf.resize(const_buf_size);
-          float* p = reinterpret_cast<float*>(const_buf.data());
-          std::fill(p, p + num_norm_elems, 1.0f);
-          break;
-        }
-        case QNN_DATATYPE_FLOAT_16: {
-          const_buf.resize(const_buf_size);
-          Ort::Float16_t* p = reinterpret_cast<Ort::Float16_t*>(const_buf.data());
-          std::fill(p, p + num_norm_elems, static_cast<Ort::Float16_t>(1.0f));
-          break;
-        }
-        default:
-          return MAKE_EP_FAIL("LayerNorm scale decomposition: unsupported float scale dtype.");
-      }
-    }
-
-    RETURN_IF_NOT(const_buf.size() == const_buf_size,
-                  "LayerNorm scale decomposition: synthesized scale data size does not match its shape and dtype.");
-
-    ln_scale_name = utils::UniqueNameGenerator().New(node_unit, "_ln_scale_one");
-    QnnTensorWrapper scale_one_tensor(ln_scale_name,
-                                      QNN_TENSOR_TYPE_STATIC,
-                                      scale_dtype,
-                                      scale_info.quant_param.Copy(),
-                                      std::move(norm_shape),
-                                      std::move(const_buf));
-    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(scale_one_tensor)),
-                  "Failed to add LN identity scale tensor.");
+    RETURN_IF_ERROR(AddIdentityScaleTensor(qnn_model_wrapper, node_unit, scale_info, norm_shape, ln_scale_name));
   }
 
   // The Add (if present) is always last and writes to final_output_name. If only Mul is present,
@@ -580,201 +816,18 @@ Ort::Status LayerNormalizationOpBuilder::BuildDecomposedLayerNorm(QnnModelWrappe
                                                 do_op_validation),
                 "Failed to add decomposed LayerNorm node.");
 
-  std::string current = ln_out_name;
-
-  if (externalize_scale) {
-    // Mul produces z*gamma, whose magnitude is bounded by gamma * sqrt(N-1) — well past
-    // ln_intermediate_qp's sqrt(N-1) range whenever |gamma| > 1. final_output_info.quant_param
-    // is sized for z*gamma+beta and trivially covers z*gamma. Owned copy: the
-    // externalize_bias=false branch moves .quant_param into the Mul output tensor below; the
-    // externalize_bias=true branch hands it to the Add output later. Either way, mul_out_qp must
-    // not alias storage that gets moved out before the requant predicates / scale reads run.
-    const QnnQuantParamsWrapper mul_out_qp = final_output_info.quant_param.Copy();
-
-    // QNN ELEMENT_WISE_MULTIPLY requires both operands to share a dtype. In QDQ pipelines (e.g.
-    // A16W8) the LN output adopts X's dtype while the user scale is still in its own (often
-    // narrower) dtype. Requantize the static scale initializer to x_qnn_data_type so the Mul
-    // sees matching operand dtypes. ONNX LN spec demands X/scale/bias share dtype, so a mismatch
-    // here implies a quantized graph where the original initializer is available.
-    std::string mul_scale_name = input_names[1];
-    if (scale_info.qnn_data_type != x_qnn_data_type) {
-      RETURN_IF_NOT(scale_info.is_initializer && scale_info.initializer_tensor != nullptr,
-                    "LayerNorm decomposition: externalized scale must be a static initializer.");
-      RETURN_IF_NOT(scale_info.quant_param.IsPerTensor(/*include_bw*/ true),
-                    "LayerNorm decomposition: externalized scale must be per-tensor quantized.");
-      RETURN_IF_NOT(mul_out_qp.IsPerTensor(/*include_bw*/ true),
-                    "LayerNorm decomposition: requantized scale requires per-tensor intermediate quant params.");
-
-      float src_scale = 0.0f;
-      int32_t src_offset = 0;
-      RETURN_IF_ERROR(scale_info.quant_param.GetPerTensorScaleOffset(src_scale, src_offset));
-      float dst_scale = 0.0f;
-      int32_t dst_offset = 0;
-      RETURN_IF_ERROR(mul_out_qp.GetPerTensorScaleOffset(dst_scale, dst_offset));
-
-      switch (scale_info.qnn_data_type) {
-        case QNN_DATATYPE_SFIXED_POINT_16:
-        case QNN_DATATYPE_UFIXED_POINT_16:
-        case QNN_DATATYPE_SFIXED_POINT_8:
-        case QNN_DATATYPE_UFIXED_POINT_8:
-          break;
-        default:
-          return MAKE_EP_FAIL("LayerNorm decomposition: unsupported externalized scale dtype.");
-      }
-
-      std::vector<uint8_t> raw_scale;
-      RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(scale_info.initializer_tensor, raw_scale));
-
-      std::vector<uint8_t> requant_scale;
-      RETURN_IF_ERROR(RequantizePerTensorStatic(raw_scale,
-                                                scale_info.qnn_data_type,
-                                                src_scale, src_offset,
-                                                x_qnn_data_type,
-                                                dst_scale, dst_offset,
-                                                logger,
-                                                requant_scale));
-
-      const std::string requant_scale_name = utils::UniqueNameGenerator().New(node_unit, "_ln_decomposed_scale_requant");
-      QnnTensorWrapper requant_scale_tensor(requant_scale_name,
-                                            QNN_TENSOR_TYPE_STATIC,
-                                            x_qnn_data_type,
-                                            mul_out_qp.Copy(),
-                                            std::vector<uint32_t>(scale_info.shape),
-                                            std::move(requant_scale));
-      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(requant_scale_tensor)),
-                    "Failed to add requantized scale tensor.");
-      mul_scale_name = requant_scale_name;
-    }  // End of requantize scale
-
-    // Mul output: either an internal handoff to the Add (NATIVE, x_dtype, mul_out_qp, x_shape)
-    // or the graph output (final_tensor_type, final dtype/qp/shape). Splitting the two cases
-    // makes the move-from-final_output_info contract obvious — the final-output branch is the
-    // sole writer, so reads of final_output_info.{quant_param,shape} below it are forbidden.
-    std::string mul_out_name;
-    if (externalize_bias) {
-      mul_out_name = utils::UniqueNameGenerator().New(node_unit, "_ln_decomposed_mul_out");
-      QnnTensorWrapper mul_out_tensor(mul_out_name,
-                                      QNN_TENSOR_TYPE_NATIVE,
-                                      x_qnn_data_type,
-                                      mul_out_qp.Copy(),
-                                      std::vector<uint32_t>(x_shape));
-      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(mul_out_tensor)),
-                    "Failed to add decomposed Mul output tensor.");
-    } else {
-      mul_out_name = final_output_name;
-      QnnTensorWrapper mul_out_tensor(mul_out_name,
-                                      final_tensor_type,
-                                      final_output_info.qnn_data_type,
-                                      std::move(final_output_info.quant_param),
-                                      std::move(final_output_info.shape));
-      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(mul_out_tensor)),
-                    "Failed to add decomposed Mul output tensor.");
-    }
-    std::string mul_node_name = utils::UniqueNameGenerator().New(node_unit, "_ln_decomposed_mul");
-    RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(mul_node_name,
-                                                  QNN_OP_PACKAGE_NAME_QTI_AISW,
-                                                  QNN_OP_ELEMENT_WISE_MULTIPLY,
-                                                  {current, mul_scale_name},
-                                                  {mul_out_name},
-                                                  {},
-                                                  do_op_validation),
-                  "Failed to add decomposed Mul node.");
-    current = mul_out_name;
-  }
-
-  if (externalize_bias) {
-    // Bias is the Add RHS; size it to cover beta directly. final_output_info.quant_param is
-    // sized for z*gamma+beta and so covers beta alone with room to spare. ln_intermediate_qp
-    // is too narrow here (its sqrt(N-1) range was sized for z, not beta — a bias whose magnitude
-    // exceeds sqrt(N-1) would silently saturate during requantize).
-    std::string bias_name = input_names[2];
-    TensorInfo bias_info{};
-    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(node_unit.Inputs()[2], bias_info));
-
-    // QDQ pipelines feed LayerNorm's bias as int32 to satisfy QNN's quantized-LN bias convention
-    // (ONNX LN itself requires B to share X's dtype — the int32 only appears once the QDQ pipeline
-    // has rewritten it). QNN's LayerNorm op accepts the int32, but ELEMENT_WISE_ADD requires both
-    // operands to share a dtype — requantize the static bias to match LN output dtype. The ONNX-
-    // level dtype-match invariant means a mismatch here implies a QDQ graph with the original
-    // initializer available.
-    if (bias_info.qnn_data_type != x_qnn_data_type) {
-      RETURN_IF_NOT(bias_info.is_initializer && bias_info.initializer_tensor != nullptr,
-                    "LayerNorm decomposition: externalized bias must be a static initializer.");
-      RETURN_IF_NOT(bias_info.quant_param.IsPerTensor(/*include_bw*/ true),
-                    "LayerNorm decomposition: externalized bias must be per-tensor quantized.");
-      RETURN_IF_NOT(final_output_info.quant_param.IsPerTensor(/*include_bw*/ true),
-                    "LayerNorm decomposition: requantized bias requires per-tensor final output quant params.");
-
-      float src_scale = 0.0f;
-      int32_t src_offset = 0;
-      RETURN_IF_ERROR(bias_info.quant_param.GetPerTensorScaleOffset(src_scale, src_offset));
-      float dst_scale = 0.0f;
-      int32_t dst_offset = 0;
-      RETURN_IF_ERROR(final_output_info.quant_param.GetPerTensorScaleOffset(dst_scale, dst_offset));
-
-      // Allowlist bias dtypes upfront so a future QDQ pipeline emitting an unknown bias dtype
-      // fails loudly here, rather than silently producing an all-zero requantized bias via the
-      // helper's load default branch.
-      switch (bias_info.qnn_data_type) {
-        case QNN_DATATYPE_SFIXED_POINT_32:
-        case QNN_DATATYPE_INT_32:
-        case QNN_DATATYPE_SFIXED_POINT_16:
-        case QNN_DATATYPE_UFIXED_POINT_16:
-        case QNN_DATATYPE_SFIXED_POINT_8:
-        case QNN_DATATYPE_UFIXED_POINT_8:
-          break;
-        default:
-          return MAKE_EP_FAIL("LayerNorm decomposition: unsupported externalized bias dtype.");
-      }
-
-      std::vector<uint8_t> raw_bias;
-      RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(bias_info.initializer_tensor, raw_bias));
-
-      std::vector<uint8_t> requant_bias;
-      RETURN_IF_ERROR(RequantizePerTensorStatic(raw_bias,
-                                                bias_info.qnn_data_type,
-                                                src_scale, src_offset,
-                                                x_qnn_data_type,
-                                                dst_scale, dst_offset,
-                                                logger,
-                                                requant_bias));
-
-      const std::string requant_bias_name = utils::UniqueNameGenerator().New(node_unit, "_ln_decomposed_bias_requant");
-      QnnTensorWrapper requant_bias_tensor(requant_bias_name,
-                                           QNN_TENSOR_TYPE_STATIC,
-                                           x_qnn_data_type,
-                                           final_output_info.quant_param.Copy(),
-                                           std::vector<uint32_t>(bias_info.shape),
-                                           std::move(requant_bias));
-      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(requant_bias_tensor)),
-                    "Failed to add requantized bias tensor.");
-      bias_name = requant_bias_name;
-    }  // end of requant bias
-
-    QnnTensorWrapper add_out_tensor(final_output_name,
-                                    final_tensor_type,
-                                    final_output_info.qnn_data_type,
-                                    std::move(final_output_info.quant_param),
-                                    std::move(final_output_info.shape));
-    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(add_out_tensor)),
-                  "Failed to add decomposed Add output tensor.");
-    std::string add_node_name = utils::UniqueNameGenerator().New(node_unit, "_ln_decomposed_add");
-    RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(add_node_name,
-                                                  QNN_OP_PACKAGE_NAME_QTI_AISW,
-                                                  QNN_OP_ELEMENT_WISE_ADD,
-                                                  {current, bias_name},
-                                                  {final_output_name},
-                                                  {},
-                                                  do_op_validation),
-                  "Failed to add decomposed Add node.");
-  }
-
-  return Ort::Status();
+  return AddExternalizedScaleBiasStages(qnn_model_wrapper, node_unit, input_names, scale_info,
+                                        externalize_scale, externalize_bias, x_shape, x_qnn_data_type,
+                                        ln_out_name, final_output_name, final_tensor_type,
+                                        final_output_info, do_op_validation, logger);
 }
 
 Ort::Status LayerNormalizationOpBuilder::CheckFlattenableLayerNorm(
     QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit,
-    const std::vector<uint32_t>& input_shape, size_t ln_axis) {
+    const std::vector<uint32_t>& input_shape, size_t ln_axis,
+    bool& externalize_scale, bool& externalize_bias) {
+  externalize_scale = false;
+  externalize_bias = false;
   RETURN_IF(ln_axis >= input_shape.size(), "QNN LayerNorm: axis out of range.");
   RETURN_IF(StaticNumElements(input_shape) == 0,
             "QNN LayerNorm on HTP only supports normalization along the last axis "
@@ -785,16 +838,39 @@ Ort::Status LayerNormalizationOpBuilder::CheckFlattenableLayerNorm(
   std::vector<uint32_t> scale_shape;
   RETURN_IF_NOT(qnn_model_wrapper.GetOnnxShape(inputs[1].shape, scale_shape),
                 "Cannot get shape of input 1 (scale)");
-  RETURN_IF(StaticNumElements(scale_shape) != num_norm_elems,
-            "QNN LayerNorm on HTP only supports normalization along the last axis "
-            "(scale cannot be flattened exactly).");
+  RETURN_IF(scale_shape.size() > input_shape.size(),
+            "QNN LayerNorm: scale rank exceeds input rank; model violates ONNX broadcasting spec.");
+
+  // A param can be folded into the flattened LayerNorm (reshaped to [N], N = prod(X.shape[axis:]))
+  // only if BOTH hold:
+  //   (a) it has no non-1 dim before `axis` (it does not vary over the prefix dims), and
+  //   (b) its element count is exactly N (it spans every normalized element).
+  // Otherwise it is externalized: applied as Mul/Add on the original shape after LayerNorm,
+  // where normal ONNX broadcasting gives the right result.
+  //
+  // Neither check is sufficient alone. Example: X = [4,4,h,w], axis = 1, so N = 4*h*w:
+  //
+  //   param shape      | count == N | non-1 dim before axis | result
+  //   -----------------+------------+-----------------------+-----------------------------
+  //   [4,h,w]          | yes        | no                    | fold into LN
+  //   [4,1,1] (C,1,1)  | no         | no                    | externalize (count check)
+  //   [4,1,h,w]        | yes        | yes (dim 0 = 4)       | externalize (prefix check);
+  //                    |            |                       | folding would apply one flat
+  //                    |            |                       | scale to every batch row
+  auto needs_externalize = [&](const std::vector<uint32_t>& param_shape) {
+    return StaticNumElements(param_shape) != num_norm_elems ||
+           HasNonOneDimBeforeAxis(param_shape, input_shape.size(), ln_axis);
+  };
+
+  externalize_scale = needs_externalize(scale_shape);
   if (inputs.size() > 2 && inputs[2].Exists()) {
     std::vector<uint32_t> bias_shape;
     RETURN_IF_NOT(qnn_model_wrapper.GetOnnxShape(inputs[2].shape, bias_shape),
                   "Cannot get shape of input 2 (bias)");
-    RETURN_IF(StaticNumElements(bias_shape) != num_norm_elems,
-              "QNN LayerNorm on HTP only supports normalization along the last axis "
-              "(bias cannot be flattened exactly).");
+    RETURN_IF(bias_shape.size() > input_shape.size(),
+              "QNN LayerNorm: bias rank exceeds input rank; model violates ONNX broadcasting spec.");
+    // Bias cannot be applied before scaling, so if scale is externalized then bias must be too.
+    externalize_bias = externalize_scale || needs_externalize(bias_shape);
   }
   return Ort::Status();
 }
@@ -803,7 +879,6 @@ Ort::Status LayerNormalizationOpBuilder::BuildFlattenedLayerNorm(
     QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit,
     const std::vector<std::string>& input_names, bool do_op_validation,
     const Ort::Logger& logger) const {
-  ORT_UNUSED_PARAMETER(logger);
   const auto& inputs = node_unit.Inputs();
   const auto& outputs = node_unit.Outputs();
   const std::string& final_output_name = outputs[0].name;
@@ -829,10 +904,13 @@ Ort::Status LayerNormalizationOpBuilder::BuildFlattenedLayerNorm(
   RETURN_IF(ln_axis < 0 || static_cast<size_t>(ln_axis) >= input_rank,
             "QNN LayerNorm: axis out of range after normalization.");
 
-  // Flatten X.shape[axis:] into one norm dim: [prefix, N]. Exact flattenability is
-  // established by CheckFlattenableLayerNorm (also called here so this stays safe standalone).
+  // Flatten X.shape[axis:] into one norm dim: [prefix, N]. Flattenability and whether
+  // scale/bias must be externalized come from CheckFlattenableLayerNorm (also called here so this
+  // stays safe standalone).
+  bool externalize_scale = false;
+  bool externalize_bias = false;
   RETURN_IF_ERROR(CheckFlattenableLayerNorm(qnn_model_wrapper, node_unit, x_shape,
-                                            static_cast<size_t>(ln_axis)));
+                                            static_cast<size_t>(ln_axis), externalize_scale, externalize_bias));
   size_t num_prefix_elems = 1;
   for (size_t i = 0; i < static_cast<size_t>(ln_axis); ++i) {
     num_prefix_elems *= x_shape[i];
@@ -867,19 +945,25 @@ Ort::Status LayerNormalizationOpBuilder::BuildFlattenedLayerNorm(
     return Ort::Status();
   };
 
-  std::string flat_x_name, flat_scale_name, flat_bias_name;
+  std::string flat_x_name;
   RETURN_IF_ERROR(flatten_input(0, x_info, flat_x_shape, "_ln_flat_x", flat_x_name));
-  RETURN_IF_ERROR(flatten_input(1, scale_info, flat_param_shape, "_ln_flat_scale", flat_scale_name));
-  if (has_bias_input) {
-    RETURN_IF_ERROR(
-        flatten_input(2, bias_info, flat_param_shape, "_ln_flat_bias", flat_bias_name));
+  std::vector<std::string> ln_inputs = {flat_x_name};
+  if (!externalize_scale) {
+    std::string flat_scale_name;
+    RETURN_IF_ERROR(flatten_input(1, scale_info, flat_param_shape, "_ln_flat_scale", flat_scale_name));
+    ln_inputs.push_back(flat_scale_name);
+  } else {
+    std::string ln_scale_name;
+    RETURN_IF_ERROR(AddIdentityScaleTensor(qnn_model_wrapper, node_unit, scale_info, flat_param_shape, ln_scale_name));
+    ln_inputs.push_back(ln_scale_name);
   }
 
-  // Flattened LayerNorm over the single last axis.
-  std::vector<std::string> ln_inputs = {flat_x_name, flat_scale_name};
-  if (has_bias_input) {
+  if (has_bias_input && !externalize_bias) {
+    std::string flat_bias_name;
+    RETURN_IF_ERROR(flatten_input(2, bias_info, flat_param_shape, "_ln_flat_bias", flat_bias_name));
     ln_inputs.push_back(flat_bias_name);
   }
+
   std::vector<std::string> param_tensor_names;
   RETURN_IF_ERROR(AddQnnScalar<float>(qnn_model_wrapper, node_unit.Index(), node_unit.Name(), epsilon,
                                       QNN_OP_LAYER_NORM_PARAM_EPSILON, param_tensor_names));
@@ -890,38 +974,65 @@ Ort::Status LayerNormalizationOpBuilder::BuildFlattenedLayerNorm(
   param_tensor_names.push_back(axes_param.GetParamTensorName());
   qnn_model_wrapper.AddParamWrapper(std::move(axes_param));
 
-  // Flattened LN output carries final values, so it takes the final output's dtype/qp.
-  // When X is already flat (rank-2), the LN writes directly to the real output.
+  // Chain: LayerNorm -> [Reshape] -> [Mul] -> [Add]. LN and Reshape are built here; Mul/Add (the
+  // externalized scale/bias) are built by AddExternalizedScaleBiasStages, shared with the
+  // decomposed path. Only the last stage writes the real output (final_tensor_type); earlier stages
+  // are NATIVE intermediates.
   const bool is_graph_output = qnn_model_wrapper.IsGraphOutput(final_output_name);
   const Qnn_TensorType_t final_tensor_type =
       is_graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
   const bool needs_unflatten = (flat_x_shape != final_output_info.shape);
-  const std::string flat_y_name =
-      needs_unflatten ? utils::UniqueNameGenerator().New(node_unit, "_ln_flat_out") : final_output_name;
-  QnnTensorWrapper flat_y_tensor(flat_y_name,
-                                 needs_unflatten ? QNN_TENSOR_TYPE_NATIVE : final_tensor_type,
-                                 final_output_info.qnn_data_type, final_output_info.quant_param.Copy(),
-                                 std::vector<uint32_t>(flat_x_shape));
-  RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(flat_y_tensor)),
-                "Failed to add flattened LayerNorm output tensor.");
-  RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(
-                    utils::UniqueNameGenerator().New(node_unit, "_ln_flat"),
-                    QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_LAYER_NORM,
-                    std::move(ln_inputs), {flat_y_name}, std::move(param_tensor_names),
-                    do_op_validation),
-                "Failed to add flattened LayerNorm node.");
+  const bool has_externalized_stages = externalize_scale || externalize_bias;
 
-  if (needs_unflatten) {
-    // Reshape back to the real output.
-    QnnTensorWrapper y_tensor(final_output_name, final_tensor_type, final_output_info.qnn_data_type,
-                              final_output_info.quant_param.Copy(), std::vector<uint32_t>(final_output_info.shape));
-    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(y_tensor)),
-                  "Failed to add LayerNorm output tensor.");
+  QnnQuantParamsWrapper ln_intermediate_qp;
+  RETURN_IF_ERROR(ComputeLnIntermediateQp(num_norm_elems, final_output_info.qnn_data_type,
+                                          final_output_info.quant_param, externalize_scale,
+                                          ln_intermediate_qp));
+
+  enum class FlattenedLayers {
+    kLayerNorm,
+    kReshape
+  };
+
+  std::unordered_map<FlattenedLayers, std::string> layers_map = {
+      {FlattenedLayers::kLayerNorm, QNN_OP_LAYER_NORM},
+      {FlattenedLayers::kReshape, QNN_OP_RESHAPE}};
+
+  std::vector<FlattenedLayers> stages = {FlattenedLayers::kLayerNorm};
+  if (needs_unflatten) stages.push_back(FlattenedLayers::kReshape);
+
+  auto is_final_stage = [&](size_t i) {
+    return !has_externalized_stages && i == stages.size() - 1;
+  };
+
+  std::vector<std::string> current = ln_inputs;
+  for (size_t i = 0; i < stages.size(); i++) {
+    std::string stage = layers_map.at(stages[i]);
+    const std::string name = is_final_stage(i)
+                                 ? final_output_name
+                                 : utils::UniqueNameGenerator().New(node_unit, "_ln_" + stage + "_out");
+    std::vector<uint32_t> shape = (stages[i] == FlattenedLayers::kLayerNorm) ? flat_x_shape : final_output_info.shape;
+    QnnTensorWrapper tensor(name, is_final_stage(i) ? final_tensor_type : QNN_TENSOR_TYPE_NATIVE,
+                            final_output_info.qnn_data_type, ln_intermediate_qp.Copy(), std::move(shape));
+    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(tensor)),
+                  ("Failed to add " + stage + " tensor").c_str());
+    std::vector<std::string> params;
+    if (stages[i] == FlattenedLayers::kLayerNorm) {
+      params = std::move(param_tensor_names);
+    }
     RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(
-                      utils::UniqueNameGenerator().New(node_unit, "_ln_unflatten_reshape"),
-                      QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_RESHAPE,
-                      {flat_y_name}, {final_output_name}, {}, do_op_validation),
-                  "Failed to add unflatten Reshape node.");
+                      utils::UniqueNameGenerator().New(node_unit, "_ln_" + stage),
+                      QNN_OP_PACKAGE_NAME_QTI_AISW, stage,
+                      std::move(current), {name}, std::move(params), do_op_validation),
+                  ("Failed to add " + stage + " node").c_str());
+    current = {name};
+  }
+
+  if (has_externalized_stages) {
+    return AddExternalizedScaleBiasStages(qnn_model_wrapper, node_unit, input_names, scale_info,
+                                          externalize_scale, externalize_bias, final_output_info.shape,
+                                          final_output_info.qnn_data_type, current[0], final_output_name,
+                                          final_tensor_type, final_output_info, do_op_validation, logger);
   }
   return Ort::Status();
 }
