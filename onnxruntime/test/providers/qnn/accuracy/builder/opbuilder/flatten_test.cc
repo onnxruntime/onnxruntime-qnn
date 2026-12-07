@@ -16,10 +16,9 @@
 
 #include "gtest/gtest.h"
 
-#include "test/providers/qnn/infra/flatten_graph_assertions.h"
-#include "test/providers/qnn/infra/flatten_test_data.h"
 #include "test/providers/qnn/infra/specs/builder/opbuilder/flatten_specs.h"
 #include "test/providers/qnn/qnn_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/flatten/flatten_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
@@ -29,20 +28,23 @@ template <typename QType>
 GetTestQDQModelFn<QType> BuildCheckedQdqFlatten(const FlattenSpec& s,
                                                 const TestInputDef<float>& input,
                                                 const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs) {
-  const auto data = GetFlattenQdqData(s.input_shape, std::is_same_v<QType, uint16_t>);
+  const auto input_values = MakeRandomFloatInput(s.input_shape, s.input_data);
+  const auto quant_type = std::is_same_v<QType, uint16_t> ? QnnTestQuantType::UInt16 : QnnTestQuantType::UInt8;
+  // Flatten preserves values, so its output range is the actual input range.
+  const auto output_qparams = ComputeTestQparams(input_values, quant_type);
   auto build = BuildQDQOpTestCase<QType>("flatten_node", "Flatten", {input}, {}, attrs,
                                          kOnnxDomain, std::is_same_v<QType, uint16_t>);
-  return [build, data](ModelTestBuilder& model, std::vector<QuantParams<QType>>& output_params) {
+  return [build, input_values, output_qparams](ModelTestBuilder& model, std::vector<QuantParams<QType>>& output_params) {
     ASSERT_EQ(output_params.size(), 1u);
     // TestQDQModelAccuracy obtains these from a real CPU float session.
     // Equality also qualifies the paired Snapshot's derived metadata.
-    EXPECT_FLOAT_EQ(output_params[0].scale, data.output.scale);
-    EXPECT_EQ(output_params[0].zero_point, data.output.zero_point);
+    EXPECT_FLOAT_EQ(output_params[0].scale, output_qparams.scale);
+    EXPECT_EQ(output_params[0].zero_point, output_qparams.zero_point);
     build(model, output_params);
     const auto& actual = model.feeds_.at("quant_input_defs_0");
-    ASSERT_EQ(actual.GetTensorTypeAndShapeInfo().GetElementCount(), data.input_values.size());
+    ASSERT_EQ(actual.GetTensorTypeAndShapeInfo().GetElementCount(), input_values.size());
     const auto* values = actual.GetTensorData<float>();
-    for (size_t i = 0; i < data.input_values.size(); ++i) EXPECT_EQ(values[i], data.input_values[i]);
+    for (size_t i = 0; i < input_values.size(); ++i) EXPECT_EQ(values[i], input_values[i]);
   };
 }
 
@@ -117,7 +119,8 @@ TEST_P(QnnAcc_Flatten_AccuracyTest, Case) {
                     options, 13, EPVerificationParams{ExpectedEPNodeAssignment::All});
     return;
   }
-  const TestInputDef<float> input(s.input_shape, false, -10.0f, 10.0f);
+  TestInputDef<float> input(s.input_shape, false, MakeRandomFloatInput(s.input_shape, s.input_data));
+  input.OverrideValueRange(s.input_data.min, s.input_data.max);
   auto float_model = BuildOpTestCase<float>("flatten_node", "Flatten", {input}, {}, attrs);
   options["offload_graph_io_quantization"] = "0";
   if (s.profile == FlattenProfile::QdqU16) {

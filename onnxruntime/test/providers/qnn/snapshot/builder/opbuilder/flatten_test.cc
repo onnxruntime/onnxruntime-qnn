@@ -12,11 +12,10 @@
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
-#include "test/providers/qnn/infra/flatten_graph_assertions.h"
-#include "test/providers/qnn/infra/flatten_test_data.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/infra/specs/builder/opbuilder/flatten_specs.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/flatten/flatten_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
@@ -31,23 +30,28 @@ TEST_P(QnnSnapshot_Flatten_OpBuilderTest, Case) {
                          : (s.profile == FlattenProfile::Int32 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
                                                                : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
 
-  // Compute data with the real ORT API before OpBuilderTestContext installs
-  // its fake API. Both input and output qparams match legacy helper results.
   const bool graph_io = s.profile == FlattenProfile::QdqU8GraphIO;
-  const auto data = qdq && !graph_io ? GetFlattenQdqData(s.input_shape, u16)
-                                     : FlattenQdqData{{}, {1.0f, 0}, {1.0f, 0}};
+  QnnTestQparams input_qparams{1.0f, 0};
+  QnnTestQparams output_qparams{1.0f, 0};
+  if (qdq && !graph_io) {
+    const auto quant_type = u16 ? QnnTestQuantType::UInt16 : QnnTestQuantType::UInt8;
+    const auto values = MakeRandomFloatInput(s.input_shape, s.input_data);
+    input_qparams = ComputeTestQparams(s.input_data.min, s.input_data.max, quant_type);
+    // Flatten preserves values, so its output range is the actual input range.
+    output_qparams = ComputeTestQparams(values, quant_type);
+  }
   g_mock_init_reg.clear();
   const OrtValueInfo* input_scale = nullptr;
   const OrtValueInfo* input_zero_point = nullptr;
   const OrtValueInfo* output_scale = nullptr;
   const OrtValueInfo* output_zero_point = nullptr;
   if (qdq) {
-    input_scale = g_mock_init_reg.AddScalarFloat("input_scale", data.input.scale);
-    output_scale = g_mock_init_reg.AddScalarFloat("output_scale", data.output.scale);
-    input_zero_point = u16 ? g_mock_init_reg.AddScalarUint16("input_zero_point", static_cast<uint16_t>(data.input.zero_point))
-                           : g_mock_init_reg.AddScalarUint8("input_zero_point", static_cast<uint8_t>(data.input.zero_point));
-    output_zero_point = u16 ? g_mock_init_reg.AddScalarUint16("output_zero_point", static_cast<uint16_t>(data.output.zero_point))
-                            : g_mock_init_reg.AddScalarUint8("output_zero_point", static_cast<uint8_t>(data.output.zero_point));
+    input_scale = g_mock_init_reg.AddScalarFloat("input_scale", input_qparams.scale);
+    output_scale = g_mock_init_reg.AddScalarFloat("output_scale", output_qparams.scale);
+    input_zero_point = u16 ? g_mock_init_reg.AddScalarUint16("input_zero_point", static_cast<uint16_t>(input_qparams.zero_point))
+                           : g_mock_init_reg.AddScalarUint8("input_zero_point", static_cast<uint8_t>(input_qparams.zero_point));
+    output_zero_point = u16 ? g_mock_init_reg.AddScalarUint16("output_zero_point", static_cast<uint16_t>(output_qparams.zero_point))
+                            : g_mock_init_reg.AddScalarUint8("output_zero_point", static_cast<uint8_t>(output_qparams.zero_point));
   }
 
   OpBuilderTestContext ctx;
@@ -74,7 +78,7 @@ TEST_P(QnnSnapshot_Flatten_OpBuilderTest, Case) {
   ASSERT_NO_FATAL_FAILURE(AssertFlattenReshapeGraph(wrapper->GetQnnJSONGraph(), "input", "output",
                                                     s.input_shape, s.output_shape, qnn_dtype, !qdq || graph_io));
   if (qdq) {
-    for (const auto& entry : std::vector<std::pair<std::string, FlattenQparams>>{{"input", data.input}, {"output", data.output}}) {
+    for (const auto& entry : std::vector<std::pair<std::string, QnnTestQparams>>{{"input", input_qparams}, {"output", output_qparams}}) {
       const auto& quant = wrapper->GetQnnTensorWrapper(entry.first).GetQnnQuantParams().Get();
       const auto scale_offset = quant.quantizationEncoding == QNN_QUANTIZATION_ENCODING_BW_SCALE_OFFSET
                                     ? Qnn_ScaleOffset_t{quant.bwScaleOffsetEncoding.scale, quant.bwScaleOffsetEncoding.offset}

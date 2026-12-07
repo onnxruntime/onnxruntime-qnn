@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "onnxruntime_c_api.h"
+#include "test/providers/qnn/test_support/qnn_test_data.h"
 
 namespace onnxruntime {
 namespace test {
@@ -25,6 +26,7 @@ struct FlattenSpec {
   std::vector<int64_t> input_shape;
   std::vector<int64_t> output_shape;
   std::optional<int64_t> axis;
+  RandomFloatInputSpec input_data{-10.0f, 10.0f, 2345};
 };
 
 inline const std::vector<FlattenSpec> kFlattenSpecs = {
