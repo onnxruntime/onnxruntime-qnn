@@ -2,7 +2,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: MIT
 
-# Shared provider execution, tier scopes, verdict export and Accuracy selection.
+# Shared Linux provider execution, tier scopes, verdict export and Accuracy selection.
 QNN_NON_ROUTED_EXCLUSIONS='QnnSnapshot_*:QnnAcc_*'
 QNN_SNAPSHOT_SCOPE='QnnSnapshot_*'
 QNN_ACCURACY_SCOPE='QnnAcc_*'

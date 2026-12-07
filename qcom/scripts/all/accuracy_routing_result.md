@@ -10,7 +10,7 @@ when preparation succeeds, and new results are replaced atomically.
 ## Shared Linux CI and coverage flow
 
 The active Ubuntu internal-symbol caller and instrumented coverage job share
-`qnn_test_stages.sh` for provider execution, tier scopes, version resolution,
+`qcom/scripts/linux/qnn_test_stages.sh` for provider execution, tier scopes, version resolution,
 verdict export, and Accuracy selection:
 
 ```text

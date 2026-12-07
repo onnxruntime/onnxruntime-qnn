@@ -135,7 +135,7 @@ if [ "$(uname -m)" == "aarch64" ]; then
 fi
 
 if [ -n "${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}" ]; then
-    source "${REPO_ROOT}/qcom/scripts/all/qnn_test_stages.sh"
+    source "${REPO_ROOT}/qcom/scripts/linux/qnn_test_stages.sh"
     log_info "-=-=-=- Running provider baseline -=-=-=-"
     # This build registers only the provider test with CTest. Run its baseline
     # directly, leaving Snapshot and Accuracy to the dedicated two-pass runner.
