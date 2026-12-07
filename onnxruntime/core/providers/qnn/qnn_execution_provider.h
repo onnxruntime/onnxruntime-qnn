@@ -335,6 +335,9 @@ class QnnEp : public OrtEp, public ApiPtrs {
   // ONNX graph I/O names in declaration order: {input_names, output_names}.
   mutable std::optional<std::pair<std::vector<std::string>, std::vector<std::string>>> onnx_graph_io_names_;
 
+  // LoRA tensor marking: populated in constructor from lora_tensor_names_path EP option.
+  std::unordered_set<std::string> lora_updatable_tensors_;
+
   // Genie pathway-specific variables
   std::shared_ptr<qnn::GenieBackendManager> genie_backend_manager_;
   mutable std::shared_ptr<GenieApiLoader> genie_api_loader_;
