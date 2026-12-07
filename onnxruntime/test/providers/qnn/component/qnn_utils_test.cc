@@ -161,7 +161,7 @@ TEST(QnnUnit_NormalizeIndicesTest, Int64RejectsValueAboveInt32MaxWithoutTruncati
   bool has_negative_indices = false;
 
   EXPECT_FALSE(qnn::utils::NormalizeIndicesBytes<int64_t>(
-      input, [index](size_t) { return index + 1; }, output, has_negative_indices));
+      input, [i = index](size_t) { return i + 1; }, output, has_negative_indices));
   EXPECT_FALSE(has_negative_indices);
 }
 
@@ -172,7 +172,7 @@ TEST(QnnUnit_NormalizeIndicesTest, Int64AcceptsInt32Max) {
   bool has_negative_indices = false;
 
   ASSERT_TRUE(qnn::utils::NormalizeIndicesBytes<int64_t>(
-      input, [index](size_t) { return index + 1; }, output, has_negative_indices));
+      input, [i = index](size_t) { return i + 1; }, output, has_negative_indices));
   ASSERT_EQ(output.size(), sizeof(int32_t));
   EXPECT_EQ(*reinterpret_cast<const int32_t*>(output.data()), std::numeric_limits<int32_t>::max());
   EXPECT_FALSE(has_negative_indices);
