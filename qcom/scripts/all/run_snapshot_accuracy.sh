@@ -32,7 +32,7 @@
 REPO_ROOT=$(git rev-parse --show-toplevel)
 
 set -euo pipefail
-source "${REPO_ROOT}/qcom/scripts/all/qnn_test_stages.sh"
+source "${REPO_ROOT}/qcom/scripts/linux/qnn_test_stages.sh"
 if [ "${BASH_VERSINFO:-0}" -gt 3 ]; then
     shopt -s inherit_errexit
 fi

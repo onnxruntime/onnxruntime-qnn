@@ -167,7 +167,7 @@ def test_linux_and_coverage_share_inventory_selection_and_failure_paths(provider
         [
             "bash",
             "-c",
-            'source qcom/scripts/all/qnn_test_stages.sh; qnn_run_provider "$1" "$2" --gtest_filter="*:-${QNN_NON_ROUTED_EXCLUSIONS}"',
+            'source qcom/scripts/linux/qnn_test_stages.sh; qnn_run_provider "$1" "$2" --gtest_filter="*:-${QNN_NON_ROUTED_EXCLUSIONS}"',
             "fixture",
             str(build / "onnxruntime_provider_test"),
             str(build),

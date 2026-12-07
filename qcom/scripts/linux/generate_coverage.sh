@@ -24,7 +24,7 @@ source "${REPO_ROOT}/qcom/scripts/linux/common.sh"
 source "${REPO_ROOT}/qcom/scripts/linux/tools.sh"
 
 set_strict_mode
-source "${REPO_ROOT}/qcom/scripts/all/qnn_test_stages.sh"
+source "${REPO_ROOT}/qcom/scripts/linux/qnn_test_stages.sh"
 
 # ---------------------------------------------------------------------------
 # Parse arguments
