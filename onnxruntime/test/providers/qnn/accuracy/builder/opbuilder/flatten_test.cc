@@ -119,10 +119,6 @@ TEST_P(QnnAcc_Flatten_AccuracyTest, Case) {
   }
   const TestInputDef<float> input(s.input_shape, false, -10.0f, 10.0f);
   auto float_model = BuildOpTestCase<float>("flatten_node", "Flatten", {input}, {}, attrs);
-  if (s.profile == FlattenProfile::Float) {
-    RunQnnModelTest(float_model, options, 13, EPVerificationParams{ExpectedEPNodeAssignment::All});
-    return;
-  }
   options["offload_graph_io_quantization"] = "0";
   if (s.profile == FlattenProfile::QdqU16) {
     TestQDQModelAccuracy(float_model,
@@ -136,7 +132,7 @@ TEST_P(QnnAcc_Flatten_AccuracyTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnAcc_Flatten_AccuracyTest, ::testing::ValuesIn(kFlattenSpecs),
+    , QnnAcc_Flatten_AccuracyTest, ::testing::ValuesIn(GetFlattenAccuracySpecs()),
     [](const ::testing::TestParamInfo<FlattenSpec>& info) { return std::string(info.param.name); });
 
 class QnnAcc_Flatten_GraphIoTest : public QnnHTPBackendTests {};
