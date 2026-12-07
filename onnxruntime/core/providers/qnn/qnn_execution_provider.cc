@@ -1582,6 +1582,13 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                          false,
                                          logger_);
 
+  // Semicolon-separated converter config params forwarded to QGT as OPTION_QUANTIZER_ARGS.
+  static const std::string QNN_GT_CONVERTER_QGT_ARGS = "qnn_graph_transformer_converter_qgt_args";
+  std::string qnn_gt_converter_qgt_args;
+  GetSessionConfigEntryOrDefault(ort_api, session_options,
+                                 FormatEPConfigKey(QNN_GT_CONVERTER_QGT_ARGS), "",
+                                 qnn_gt_converter_qgt_args);
+
   // For context binary generation with weight sharing enabled, use the QnnBackendManager from the shared context if it exists
   // so that all graphs from later sessions will be compiled into the same QNN context. Keep the result from a single lookup:
   // another session may clear the singleton, but this session must retain the manager it adopted.
@@ -1612,7 +1619,8 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                      enable_qnn_graph_transformer,
                                      qnn_gt_enable_passes,
                                      qnn_gt_disable_passes,
-                                     qnn_gt_dump_dlc},
+                                     qnn_gt_dump_dlc,
+                                     qnn_gt_converter_qgt_args},
         static_cast<const ApiPtrs&>(*this), logger_);
   }
 
