@@ -2737,6 +2737,10 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
     }
 
     RETURN_IF_NOT_OK(qnn_model->ComposeGraph(context));
+    if (qnn_backend_manager_->GetQnnBackendType() == qnn::QnnBackendType::HTP &&
+        htp_graph_configs.enable_htp_predication) {
+      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, "HTP graph predication enabled during preparation.");
+    }
 #if defined(_WIN32) && QNN_ARCH_ARM64
     if (use_multithreaded_prepare) {
       auto& model_info = model_infos.emplace_back();
