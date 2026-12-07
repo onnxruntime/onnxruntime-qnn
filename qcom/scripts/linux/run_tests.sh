@@ -134,7 +134,6 @@ if [ "$(uname -m)" == "aarch64" ]; then
         { echo "ERROR: failed to apply Linux ARM64 provider-test filter"; exit 1; }
 fi
 
-log_info "-=-=-=- Running ctests -=-=-=-"
 if [[ "$(uname -m)" == "aarch64" ]]; then
     if [[ -n "${ORT_QNN_UDO_REQUIRED_HTP_ARCH:-}" ]]; then
         count_errors sh "${build_dir}/custom_op/run_custom_op_tests.sh"
@@ -144,22 +143,19 @@ elif [[ -f "${build_dir}/custom_op/run_custom_op_tests.sh" &&
           "$(cat "${build_dir}/custom_op_policy.txt")" != OFF ) ]]; then
     count_errors sh "${build_dir}/custom_op/run_custom_op_tests.sh"
 fi
-exclude_args=()
 if [ -n "${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}" ]; then
     source "${REPO_ROOT}/qcom/scripts/all/qnn_test_stages.sh"
-    # Snapshot drift is a routing signal, not a failure: the CI workflow runs
-    # the two-pass runner after this baseline suite to verify only the paired
-    # accuracy cases. Keep the ordinary provider tests in this step, but leave
-    # both snapshot and accuracy tiers to that runner.
-    count_errors ./ctest --verbose --timeout 10800 --stop-on-failure \
-        --exclude-regex '^onnxruntime_provider_test$' "${exclude_args[@]}"
+    log_info "-=-=-=- Running provider baseline -=-=-=-"
+    # This build registers only the provider test with CTest. Run its baseline
+    # directly, leaving Snapshot and Accuracy to the dedicated two-pass runner.
     provider_report="${build_dir}/onnxruntime_provider_test.${BUILD_CONFIG_DIR:-$(basename "${build_dir}")}.results.xml"
     rm -f -- "${build_dir}/onnxruntime_provider_test.results.xml" "${provider_report}"
     count_errors qnn_run_provider "${build_dir}/onnxruntime_provider_test" "${build_dir}" \
         --gtest_filter="-${QNN_NON_ROUTED_EXCLUSIONS}" \
         --gtest_output="xml:${provider_report}"
 else
-    count_errors ./ctest --verbose --timeout 10800 --stop-on-failure "${exclude_args[@]}"
+    log_info "-=-=-=- Running ctests -=-=-=-"
+    count_errors ./ctest --verbose --timeout 10800 --stop-on-failure
 fi
 
 # TODO: We will support python wheel in linux
