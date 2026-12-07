@@ -191,7 +191,6 @@ if platform.system() == "Linux" or platform.system() == "AIX":
         "libQnnHtpV85Stub.so",
         "libQnnIr.so",
         "libQnnSaver.so",
-        "libonnxruntime_qnn_saver_compat.so",
         "libQnnSystem.so",
     ]
     dl_libs.extend(qnn_deps)

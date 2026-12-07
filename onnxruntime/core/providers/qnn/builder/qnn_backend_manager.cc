@@ -428,12 +428,15 @@ Ort::Status QnnBackendManager::LoadQnnSerializerBackend() {
 
 #ifdef QNN_SAVER_COMPAT
   if (qnn_serializer_config_->IsSaver()) {
-    std::string error_msg;
-    saver_compat_lib_handle_ = LoadLib("libonnxruntime_qnn_saver_compat.so",
-                                       static_cast<int>(DlOpenFlag::DL_NOW) | static_cast<int>(DlOpenFlag::DL_GLOBAL),
-                                       error_msg);
-    RETURN_IF(nullptr == saver_compat_lib_handle_,
-              ("Unable to load QnnSaver compatibility library, error: " + error_msg + " " + DlError()).c_str());
+    Dl_info provider_info{};
+    // This local function identifies the provider even in internal-symbol test builds.
+    RETURN_IF(0 == ::dladdr(reinterpret_cast<const void*>(&DlError), &provider_info),
+              "Unable to locate the QNN provider for QnnSaver.");
+    void* provider_handle = ::dlopen(provider_info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
+    RETURN_IF(nullptr == provider_handle,
+              ("Unable to make QNN provider symbols visible for QnnSaver: " + std::string(DlError())).c_str());
+    RETURN_IF(0 != ::dlclose(provider_handle),
+              ("Failed to release QNN provider reference for QnnSaver: " + std::string(DlError())).c_str());
   }
 #endif
 
@@ -2823,17 +2826,6 @@ void QnnBackendManager::ReleaseResources() {
                       ("Failed to unload backend library: " + result.GetErrorMessage()).c_str());
     }
     backend_lib_handle_ = nullptr;
-  }
-
-  // Saver must be unloaded before its PAL compatibility functions.
-  if (saver_compat_lib_handle_) {
-    result = UnloadLib(saver_compat_lib_handle_);
-    if (!result.IsOK()) {
-      ORT_CXX_LOG_PTR(logger_ptr_,
-                      ORT_LOGGING_LEVEL_ERROR,
-                      ("Failed to unload QnnSaver compatibility library: " + result.GetErrorMessage()).c_str());
-    }
-    saver_compat_lib_handle_ = nullptr;
   }
 
   if (validator_backend_lib_handle_) {

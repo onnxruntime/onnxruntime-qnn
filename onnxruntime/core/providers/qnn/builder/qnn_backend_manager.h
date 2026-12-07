@@ -769,7 +769,6 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   QNN_INTERFACE_VER_TYPE qnn_validator_interface_ = QNN_INTERFACE_VER_TYPE_INIT;
   QNN_SYSTEM_INTERFACE_VER_TYPE qnn_sys_interface_ = QNN_SYSTEM_INTERFACE_VER_TYPE_INIT;
   void* backend_lib_handle_ = nullptr;
-  void* saver_compat_lib_handle_ = nullptr;
   void* validator_backend_lib_handle_ = nullptr;
   void* system_lib_handle_ = nullptr;
   Qnn_BackendHandle_t backend_handle_ = nullptr;
