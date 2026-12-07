@@ -98,6 +98,7 @@ inline void PopulateHtpGraphConfigs(
   }
 #endif
 
+#ifdef QNN_HTP_PREDICATION_AVAILABLE
   if (configs.enable_htp_predication) {
     gsl::not_null<QnnHtpGraph_CustomConfig_t*> htp_graph_predication_config = configs_builder.PushCustomConfig();
     htp_graph_predication_config->option = QNN_HTP_GRAPH_CONFIG_OPTION_ENABLE_PREDICATION;
@@ -107,6 +108,7 @@ inline void PopulateHtpGraphConfigs(
     graph_predication_config->option = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
     graph_predication_config->customConfig = htp_graph_predication_config;
   }
+#endif
 }
 
 }  // namespace qnn

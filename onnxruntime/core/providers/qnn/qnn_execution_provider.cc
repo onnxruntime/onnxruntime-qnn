@@ -1038,6 +1038,15 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                               false,
                                                               logger_);
 
+#ifndef QNN_HTP_PREDICATION_AVAILABLE
+  if (htp_graph_configs_.enable_htp_predication) {
+    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_WARNING,
+                "enable_htp_predication was requested but the QNN HTP SDK in use does "
+                "not support it (requires QAIRT >= 2.49). Ignoring.");
+    htp_graph_configs_.enable_htp_predication = false;
+  }
+#endif
+
   // Option to enable cross device prepare. Requires QAIRT >= 2.51.
   static constexpr const char* ENABLE_HTP_CROSS_DEVICE_PREPARE = "enable_htp_cross_device_prepare";
   auto enable_htp_cross_device_prepare = ParseBoolOption(ort_api,

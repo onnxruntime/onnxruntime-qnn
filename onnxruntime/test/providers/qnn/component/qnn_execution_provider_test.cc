@@ -1146,8 +1146,25 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpPredication_ParsesBoolOption) {
     if (!value.empty()) {
       ctx.session_config[EPKey("enable_htp_predication")] = value;
     }
+    ctx.session_config[EPKey("soc_model")] = "60,73";
+    ctx.session_config["ep.context_enable"] = "1";
     auto factory = MakeFactory(ctx);
-    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+    auto ep = MakeEp(*factory, ctx);
+    const auto& configs = GetPerSocHtpGraphConfigsForTest(*ep);
+    ASSERT_EQ(configs.size(), 2u);
+    for (const auto& config : configs) {
+#ifdef QNN_HTP_PREDICATION_AVAILABLE
+      EXPECT_EQ(config.enable_htp_predication, value == "1");
+#else
+      EXPECT_FALSE(config.enable_htp_predication);
+#endif
+    }
+#ifndef QNN_HTP_PREDICATION_AVAILABLE
+    if (value == "1") {
+      ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING,
+                   "enable_htp_predication was requested but the QNN HTP SDK in use does not support it");
+    }
+#endif
     ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
                  "User specified " + EPKey("enable_htp_predication") + ": " + (value == "1" ? "1" : "0"));
     if (value == "maybe") {
@@ -1741,7 +1758,11 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFie
     EXPECT_TRUE(configs[i].enable_htp_fp16_clamp_overflow);
     EXPECT_FALSE(configs[i].enable_htp_matmul_lut);
     EXPECT_EQ(configs[i].htp_num_cores, 3u);
+#ifdef QNN_HTP_PREDICATION_AVAILABLE
     EXPECT_TRUE(configs[i].enable_htp_predication);
+#else
+    EXPECT_FALSE(configs[i].enable_htp_predication);
+#endif
   }
 }
 
@@ -2073,6 +2094,7 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, NumCoresZero_NotPushed) {
   EXPECT_EQ(found, nullptr);
 }
 
+#ifdef QNN_HTP_PREDICATION_AVAILABLE
 TEST(QnnUnit_PopulateHtpGraphConfigsTest, PredicationEnabled_Pushed) {
   qnn::HtpGraphConfigs_t configs{};
   configs.enable_htp_predication = true;
@@ -2093,6 +2115,21 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, PredicationDefault_NotPushed) {
 
   EXPECT_EQ(FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_ENABLE_PREDICATION), nullptr);
 }
+
+#else
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, PredicationUnavailable_NotPushed) {
+  qnn::HtpGraphConfigs_t configs{};
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> baseline(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, baseline);
+
+  configs.enable_htp_predication = true;
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> enabled(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, enabled);
+  EXPECT_EQ(enabled.GetSize(), baseline.GetSize());
+}
+#endif
 
 TEST(QnnUnit_PopulateHtpGraphConfigsTest, NonHtpBackend_SkipsAll) {
   qnn::HtpGraphConfigs_t configs{};

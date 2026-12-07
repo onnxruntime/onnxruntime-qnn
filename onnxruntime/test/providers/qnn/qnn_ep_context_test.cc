@@ -3,6 +3,7 @@
 
 #include <stdlib.h>
 
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <string>
@@ -289,7 +290,8 @@ static void CreateTestModel(test::GetTestModelFn graph_builder,
 // Helper that checks that a compiled model has the expected number of EPContext nodes.
 static void CheckEpContextNodeCounts(const ONNX_NAMESPACE::ModelProto& model_proto,
                                      int expected_ep_context_node_count,
-                                     int expected_other_node_count) {
+                                     int expected_other_node_count,
+                                     int expected_ep_context_input_count = 1) {
   int ep_context_node_count = 0;
   int non_ep_context_node_count = 0;
 
@@ -298,7 +300,7 @@ static void CheckEpContextNodeCounts(const ONNX_NAMESPACE::ModelProto& model_pro
     if (node.op_type() == "EPContext") {
       ++ep_context_node_count;
       // validate the fix for the partition issue relate to QDQ model
-      ASSERT_EQ(node.input_size(), 1);
+      ASSERT_EQ(node.input_size(), expected_ep_context_input_count);
     } else {
       ++non_ep_context_node_count;
     }
@@ -323,11 +325,12 @@ static void CheckEpContextNodeCounts(const ORTCHAR_T* model_path,
 // Helper to check that a compiled model (stored in a buffer) has the expected number of EPContext nodes.
 static void CheckEpContextNodeCounts(void* model_buffer, size_t model_buffer_size,
                                      int expected_ep_context_node_count,
-                                     int expected_other_node_count) {
+                                     int expected_other_node_count,
+                                     int expected_ep_context_input_count = 1) {
   ONNX_NAMESPACE::ModelProto model_proto;
   ASSERT_TRUE(model_proto.ParseFromArray(model_buffer, static_cast<int>(model_buffer_size)))
       << "Failed to parse model from buffer";
-  CheckEpContextNodeCounts(model_proto, expected_ep_context_node_count, expected_other_node_count);
+  CheckEpContextNodeCounts(model_proto, expected_ep_context_node_count, expected_other_node_count, expected_ep_context_input_count);
 }
 
 // Test workflow that:
@@ -3415,6 +3418,84 @@ TEST_F(QnnHTPBackendTests, PrepareOnly_RunReturnsError) {
   }
 
   CleanUpCtxFile(ctx_path);
+}
+
+TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
+#if !(defined(QNN_SDK_VERSION_MAJOR) && defined(QNN_SDK_VERSION_MINOR) && \
+      (QNN_SDK_VERSION_MAJOR > 2 || (QNN_SDK_VERSION_MAJOR == 2 && QNN_SDK_VERSION_MINOR >= 49)))
+  GTEST_SKIP() << "HTP predication requires QAIRT SDK 2.49+.";
+#else
+  TestModel test_model;
+  CreateTestModel([](ModelTestBuilder& builder) {
+    MakeTestInput(builder, "condition", TestInputDef<bool>({1}, false, {false}));
+    MakeTestInput(builder, "x", TestInputDef<float>({4}, false, {1.0f, 2.0f, 3.0f, 4.0f}));
+    MakeTestInput(builder, "y", TestInputDef<float>({4}, false, {5.0f, 6.0f, 7.0f, 8.0f}));
+    const auto x = AddQDQNodePair<uint8_t>(builder, "x", "x", 1.0f, 0);
+    const auto y = AddQDQNodePair<uint8_t>(builder, "y", "y", 1.0f, 0);
+    builder.AddNode("where", "Where", {"condition", x, y}, {"selected"});
+    AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "out", "selected", 1.0f, 0);
+  },
+                  18, ORT_LOGGING_LEVEL_ERROR, test_model);
+  const auto model_data = test_model.Serialize();
+
+  bool condition = false;
+  std::array<float, 4> x = {1.0f, 2.0f, 3.0f, 4.0f};
+  std::array<float, 4> y = {5.0f, 6.0f, 7.0f, 8.0f};
+  const int64_t condition_shape[] = {1};
+  const int64_t data_shape[] = {4};
+  auto memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+  std::array<Ort::Value, 3> inputs = {
+      Ort::Value::CreateTensor<bool>(memory_info, &condition, 1, condition_shape, 1),
+      Ort::Value::CreateTensor<float>(memory_info, x.data(), x.size(), data_shape, 1),
+      Ort::Value::CreateTensor<float>(memory_info, y.data(), y.size(), data_shape, 1)};
+  const char* input_names[] = {"condition", "x", "y"};
+  const char* output_names[] = {"out_dq_out"};
+  auto check_outputs = [&](Ort::Session& session) {
+    for (bool value : {false, true}) {
+      SCOPED_TRACE(value);
+      condition = value;
+      auto outputs = session.Run(Ort::RunOptions{}, input_names, inputs.data(), inputs.size(), output_names, 1);
+      ASSERT_EQ(outputs.size(), 1u);
+      ASSERT_EQ(outputs[0].GetTensorTypeAndShapeInfo().GetShape(), std::vector<int64_t>({4}));
+      const auto* actual = outputs[0].GetTensorData<float>();
+      const auto& expected = value ? x : y;
+      for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(actual[i], expected[i]);
+      }
+    }
+  };
+
+  for (const char* enabled : {"0", "1"}) {
+    SCOPED_TRACE(enabled);
+    Ort::SessionOptions so;
+    so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    RegisteredEpDeviceUniquePtr registered_ep_device;
+    RegisterQnnEpLibrary(registered_ep_device, so, kQnnExecutionProvider,
+                         {{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}, {"enable_htp_predication", enabled}});
+    ScopedOrtSession jit(std::move(registered_ep_device),
+                         Ort::Session(*ort_env, model_data.data(), model_data.size(), so));
+    check_outputs(jit.session());
+
+    Ort::AllocatorWithDefaultOptions allocator;
+    void* output_model = nullptr;
+    size_t output_model_size = 0;
+    Ort::ModelCompilationOptions compile_options(*ort_env, so);
+    compile_options.SetInputModelFromBuffer(model_data.data(), model_data.size());
+    compile_options.SetOutputModelBuffer(allocator, &output_model, &output_model_size);
+    compile_options.SetEpContextEmbedMode(true);
+    compile_options.SetFlags(OrtCompileApiFlags_ERROR_IF_NO_NODES_COMPILED);
+    auto status = Ort::CompileModel(*ort_env, compile_options);
+    std::unique_ptr<void, std::function<void(void*)> > output_owner(
+        output_model, [&allocator](void* buffer) { allocator.Free(buffer); });
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    ASSERT_NE(output_model, nullptr);
+    ASSERT_GT(output_model_size, 0u);
+    CheckEpContextNodeCounts(output_model, output_model_size, 1, 0, 3);
+
+    Ort::Session cached(*ort_env, output_model, output_model_size, so);
+    check_outputs(cached);
+  }
+#endif
 }
 
 // ============================================================

@@ -248,7 +248,7 @@ Warning: Enabling HTP Monolithic LSTM may improve session creation time, but thi
 |`"enable_htp_predication"`|Description|
 |---|---|
 |`"0"`|Default. Do not enable HTP graph predication.|
-|`"1"`|Enable HTP graph predication during preparation/finalization, allowing eligible operations to be skipped based on runtime conditions. Backend support is required.|
+|`"1"`|Enable HTP graph predication during preparation/finalization, allowing eligible operations to be skipped based on runtime conditions. Requires a build with QAIRT SDK 2.49 or later and backend support. Older SDK builds ignore an enabled request with a warning.|
 
 For AOT context generation, set this option when compiling the graph. Changing it when loading an existing context binary does not change the prepared graph; regenerate the context binary to apply it.
 
