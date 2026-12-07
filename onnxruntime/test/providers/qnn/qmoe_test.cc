@@ -144,6 +144,10 @@ static void RunQMoETest(const QMoETestParams& params,
     std::vector<std::string> input_names;
     RandomValueGenerator random{1234};
     const int64_t rows = params.batch_size * params.num_tokens;
+    if (rows > 1) {
+      // Batched (batch_size * num_tokens > 1) QMoE requires an 8xx-tier GPU.
+      SKIP_GPU_TEST_ON_ADRENO_TIER_LESS_THAN(800);
+    }
 
     // input: (batch, seq, hidden) or (num_tokens, hidden)
     const std::vector<int64_t> input_shape = params.input_2d
@@ -235,7 +239,6 @@ TEST_F(QnnGPUBackendTests, QMoE_Tokens1_H128_I128_E8_K4) {
   RunQMoETest(params);
 }
 
-// Batched (num_tokens > 1) QMoE requires an 8xx-tier GPU.
 TEST_F(QnnGPUBackendTests, QMoE_Tokens8_H128_I128_E8_K4) {
   QMoETestParams params;
   params.num_tokens = 8;
@@ -308,7 +311,6 @@ TEST_F(QnnGPUBackendTests, QMoE_Large_Tokens1_H1024_I1024_E16_K4) {
   RunQMoETest(params, ExpectedEPNodeAssignment::All, CosineSimilarityVerifier{0.999f});
 }
 
-// Batched (num_tokens > 1) QMoE requires an 8xx-tier GPU.
 TEST_F(QnnGPUBackendTests, QMoE_Large_Tokens8_H1024_I1024_E16_K4) {
   QMoETestParams params;
   params.num_tokens = 8;
