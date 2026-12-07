@@ -8,6 +8,9 @@
        "${ONNXRUNTIME_ROOT}/core/providers/qnn/*.h"
        "${ONNXRUNTIME_ROOT}/core/providers/qnn/*.cc"
   )
+  # The PAL symbols must live in their own globally loaded library, outside the provider's exports.
+  set(qnn_saver_compat_source "${ONNXRUNTIME_ROOT}/core/providers/qnn/qnn_saver_compat.cc")
+  list(REMOVE_ITEM onnxruntime_providers_qnn_ep_srcs "${qnn_saver_compat_source}")
 
   function(extract_qnn_sdk_version_from_yaml QNN_SDK_YAML_FILE QNN_VERSION_OUTPUT)
     file(READ "${QNN_SDK_YAML_FILE}" QNN_SDK_YAML_CONTENT)
@@ -72,6 +75,18 @@
   endif()
 
   add_dependencies(onnxruntime_providers_qnn ort_core_target)
+
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND QNN_SDK_VERSION VERSION_EQUAL "2.53.0")
+    add_library(onnxruntime_qnn_saver_compat SHARED "${qnn_saver_compat_source}")
+    set_target_properties(onnxruntime_qnn_saver_compat PROPERTIES CXX_VISIBILITY_PRESET hidden)
+    target_link_libraries(onnxruntime_qnn_saver_compat PRIVATE ${CMAKE_DL_LIBS})
+    target_link_options(onnxruntime_qnn_saver_compat PRIVATE
+      "LINKER:--version-script=${ONNXRUNTIME_ROOT}/core/providers/qnn/qnn_saver_compat.lds")
+    target_compile_definitions(onnxruntime_providers_qnn PRIVATE QNN_SAVER_COMPAT=1)
+    add_dependencies(onnxruntime_providers_qnn onnxruntime_qnn_saver_compat)
+    install(TARGETS onnxruntime_qnn_saver_compat EXPORT ${PROJECT_NAME}Targets
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
+  endif()
 
   # ----------------------------------------------------------------------------
   # Generated header: QNN_EP_MIN_ORT_API_VERSION
@@ -212,6 +227,15 @@
           COMMENT "Copying QNN library to onnxruntime_qnn for Python Wheel: ${QNN_LIB_FILE}"
         )
       endforeach()
+    endif()
+
+    if(TARGET onnxruntime_qnn_saver_compat)
+      add_custom_command(
+        TARGET ${onnxruntime_providers_qnn_target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:onnxruntime_qnn_saver_compat>
+            $<TARGET_FILE_DIR:${onnxruntime_providers_qnn_target}>/onnxruntime_qnn
+        COMMENT "Copying QnnSaver compatibility library to onnxruntime_qnn for Python Wheel"
+      )
     endif()
 
     # Copy onnxruntime_providers_qnn.dll to onnxruntime_qnn directory

@@ -1,0 +1,9 @@
+{
+  global:
+    _ZN3pal14dynamicloading6dlOpenEPKci;
+    _ZN3pal14dynamicloading5dlSymEPvPKc;
+    _ZN3pal14dynamicloading7dlCloseEPv;
+    _ZN3pal14dynamicloading7dlErrorEv;
+  local:
+    *;
+};

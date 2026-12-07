@@ -143,6 +143,8 @@ class QnnSaverConfig : public QnnSerializerConfig {
   bool SupportsArbitraryGraphConfigs() const override {
     return true;
   }
+
+  bool IsSaver() const override { return true; }
 };
 
 QnnSerializerConfig::~QnnSerializerConfig() = default;
@@ -423,6 +425,17 @@ Ort::Status QnnBackendManager::LoadQnnSerializerBackend() {
   if (!skip_backend_op_validation_) {
     qnn_validator_interface_ = backend_interface_provider->QNN_INTERFACE_VER_NAME;
   }
+
+#ifdef QNN_SAVER_COMPAT
+  if (qnn_serializer_config_->IsSaver()) {
+    std::string error_msg;
+    saver_compat_lib_handle_ = LoadLib("libonnxruntime_qnn_saver_compat.so",
+                                       static_cast<int>(DlOpenFlag::DL_NOW) | static_cast<int>(DlOpenFlag::DL_GLOBAL),
+                                       error_msg);
+    RETURN_IF(nullptr == saver_compat_lib_handle_,
+              ("Unable to load QnnSaver compatibility library, error: " + error_msg + " " + DlError()).c_str());
+  }
+#endif
 
   // Load the serializer backend and set it as the activate backend.
   QnnInterface_t* serializer_interface_provider{nullptr};
@@ -1056,7 +1069,9 @@ Ort::Status QnnBackendManager::ReleaseValidatorDevice() {
     return Ort::Status();
   }
 
-  RETURN_IF_ERROR(ReleaseDeviceCommon(qnn_validator_interface_, validator_device_handle_));
+  if (validator_device_handle_ != nullptr) {
+    RETURN_IF_ERROR(ReleaseDeviceCommon(qnn_validator_interface_, validator_device_handle_));
+  }
 
   validator_device_created_ = false;
   return Ort::Status();
@@ -2808,6 +2823,17 @@ void QnnBackendManager::ReleaseResources() {
                       ("Failed to unload backend library: " + result.GetErrorMessage()).c_str());
     }
     backend_lib_handle_ = nullptr;
+  }
+
+  // Saver must be unloaded before its PAL compatibility functions.
+  if (saver_compat_lib_handle_) {
+    result = UnloadLib(saver_compat_lib_handle_);
+    if (!result.IsOK()) {
+      ORT_CXX_LOG_PTR(logger_ptr_,
+                      ORT_LOGGING_LEVEL_ERROR,
+                      ("Failed to unload QnnSaver compatibility library: " + result.GetErrorMessage()).c_str());
+    }
+    saver_compat_lib_handle_ = nullptr;
   }
 
   if (validator_backend_lib_handle_) {
