@@ -3,6 +3,8 @@
 
 """Exercise CustomOp target validation through the production CMake module."""
 
+import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -14,6 +16,8 @@ MODULE = Path(__file__).resolve().parents[4] / "cmake/onnxruntime_unittests_udo.
 @pytest.mark.parametrize("system,arch", [("Linux", "aarch64"), ("Windows", "arm64"), ("Android", "x86_64")])
 @pytest.mark.parametrize("override", ["ON", "OFF", None])
 def test_unsupported_custom_op_target(tmp_path: Path, system: str, arch: str, override: str | None) -> None:
+    cmake = os.environ.get("CMAKE_EXECUTABLE") or shutil.which("cmake")
+    assert cmake, "CMake is required; provision it and set CMAKE_EXECUTABLE"
     # No compiler or SDK is needed: unsupported ON must fail before tool discovery.
     (tmp_path / "CMakeLists.txt").write_text(
         "cmake_minimum_required(VERSION 3.20)\n"
@@ -27,7 +31,7 @@ def test_unsupported_custom_op_target(tmp_path: Path, system: str, arch: str, ov
         'file(WRITE "${CMAKE_BINARY_DIR}/option.txt" "${onnxruntime_QNN_BUILD_UDO_OP_PACKAGES}")\n'
     )
     build = tmp_path / "build"
-    command = ["cmake", "-S", str(tmp_path), "-B", str(build)]
+    command = [cmake, "-S", str(tmp_path), "-B", str(build)]
     if override is not None:
         command.append(f"-Donnxruntime_QNN_BUILD_UDO_OP_PACKAGES={override}")
     result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=30)
