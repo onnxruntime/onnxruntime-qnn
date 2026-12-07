@@ -217,6 +217,10 @@ void RegisterQnnEpLibrary(RegisteredEpDeviceUniquePtr& registered_ep_device,
 #endif
   }
 
+  OrtStatus* unregister_status = c_api.UnregisterExecutionProviderLibrary(*ort_env, registration_name.c_str());
+  if (unregister_status != nullptr) {
+    c_api.ReleaseStatus(unregister_status);
+  }
   ASSERT_ORTSTATUS_OK(c_api.RegisterExecutionProviderLibrary(*ort_env,
                                                              registration_name.c_str(),
                                                              library_path.c_str()));
@@ -323,6 +327,12 @@ void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions prov
   if (QNNTestEnvironment::GetInstance().dump_json()) {
     provider_options["dump_json_qnn_graph"] = "1";
     provider_options["json_qnn_graph_dir"] = output_dir.string();
+  }
+  if (QNNTestEnvironment::GetInstance().dump_qgt_dlc()) {
+    provider_options["enable_qgt_dump_dlc"] = "1";
+  }
+  if (!QNNTestEnvironment::GetInstance().disable_qgt_passes().empty()) {
+    provider_options["disable_qgt_passes"] = QNNTestEnvironment::GetInstance().disable_qgt_passes();
   }
 
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
@@ -469,7 +479,15 @@ void VerifyQnnEpModelAssignment(const std::string& model_data,
   const std::string registration_name = "QNNExecutionProvider";
   Ort::SessionOptions session_options;
 
-  RegisterQnnEpLibrary(registered_ep_device, session_options, registration_name, provider_options);
+  ProviderOptions ep_options(provider_options);
+  if (QNNTestEnvironment::GetInstance().dump_qgt_dlc()) {
+    ep_options["enable_qgt_dump_dlc"] = "1";
+  }
+  if (!QNNTestEnvironment::GetInstance().disable_qgt_passes().empty()) {
+    ep_options["disable_qgt_passes"] = QNNTestEnvironment::GetInstance().disable_qgt_passes();
+  }
+
+  RegisterQnnEpLibrary(registered_ep_device, session_options, registration_name, ep_options);
 
   session_options.SetLogId(log_id);
   session_options.SetLogSeverityLevel(log_severity);

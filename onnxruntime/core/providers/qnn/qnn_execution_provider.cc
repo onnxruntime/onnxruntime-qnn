@@ -1546,6 +1546,26 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                     false,
                                                     logger_);
 
+  std::string disable_qgt_passes_str;
+  GetSessionConfigEntryOrDefault(ort_api,
+                                 session_options_,
+                                 FormatEPConfigKey("disable_qgt_passes"),
+                                 "",
+                                 disable_qgt_passes_str);
+  std::vector<std::string> disabled_qgt_passes;
+  for (std::string_view pass_name : qnn::utils::SplitString(disable_qgt_passes_str, ",")) {
+    disabled_qgt_passes.emplace_back(std::string(pass_name));
+  }
+  ORT_CXX_LOG(logger_,
+              ORT_LOGGING_LEVEL_VERBOSE,
+              ("User specified disable_qgt_passes: " + disable_qgt_passes_str).c_str());
+
+  const bool enable_qgt_dump_dlc = ParseBoolOption(ort_api,
+                                                   session_options_,
+                                                   FormatEPConfigKey("enable_qgt_dump_dlc"),
+                                                   false,
+                                                   logger_);
+
   // For context binary generation with weight sharing enabled, use the QnnBackendManager from the shared context if it exists
   // so that all graphs from later sessions will be compiled into the same QNN context. Keep the result from a single lookup:
   // another session may clear the singleton, but this session must retain the manager it adopted.
@@ -1573,7 +1593,9 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                      skip_backend_op_validation,
                                      reused_io_limit_mb,
                                      enable_htp_cross_device_prepare,
-                                     htp_context_init_acceleration},
+                                     htp_context_init_acceleration,
+                                     std::move(disabled_qgt_passes),
+                                     enable_qgt_dump_dlc},
         static_cast<const ApiPtrs&>(*this), logger_);
   }
 
