@@ -361,11 +361,6 @@ block()
   target_include_directories(qnn_sdk_headers_include INTERFACE
     ${onnxruntime_QNN_HOME}/include
     ${onnxruntime_QNN_HOME}/include/QNN)
-  if(QNN_SDK_VERSION_MAJOR AND QNN_SDK_VERSION_MINOR)
-    target_compile_definitions(qnn_sdk_headers_include INTERFACE
-      QNN_SDK_VERSION_MAJOR=${QNN_SDK_VERSION_MAJOR}
-      QNN_SDK_VERSION_MINOR=${QNN_SDK_VERSION_MINOR})
-  endif()
   target_link_libraries(onnxruntime_provider_test PRIVATE qnn_sdk_headers_include)
 
   if(onnxruntime_USE_QNN)

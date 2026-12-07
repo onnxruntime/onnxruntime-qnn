@@ -3421,8 +3421,8 @@ TEST_F(QnnHTPBackendTests, PrepareOnly_RunReturnsError) {
 }
 
 TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
-#if !(defined(QNN_SDK_VERSION_MAJOR) && defined(QNN_SDK_VERSION_MINOR) && \
-      (QNN_SDK_VERSION_MAJOR > 2 || (QNN_SDK_VERSION_MAJOR == 2 && QNN_SDK_VERSION_MINOR >= 49)))
+#if QNN_API_VERSION_MAJOR < 2 || \
+    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR < 38)
   GTEST_SKIP() << "HTP predication requires QAIRT SDK 2.49+.";
 #else
   TestModel test_model;
