@@ -173,6 +173,22 @@ class PrintMessageTask(NoOpTask):
         logging.info(self.__message)
 
 
+class WriteTextTask(Task):
+    """Write text to a file, creating parent directories as needed."""
+
+    def __init__(self, group_name: str | None, path: Path, content: str) -> None:
+        super().__init__(group_name)
+        self.__path = path
+        self.__content = content
+
+    def does_work(self) -> bool:
+        return True
+
+    def run_task(self) -> None:
+        self.__path.parent.mkdir(parents=True, exist_ok=True)
+        self.__path.write_text(self.__content)
+
+
 class RemovePathsTask(Task):
     """
     A path to remove files and directories.
