@@ -13,11 +13,17 @@
 #include <type_traits>
 #include "nlohmann/json.hpp"
 
-#include "test/providers/qnn/infra/specs/builder/opbuilder/add_specs.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 
 namespace onnxruntime {
 namespace test {
+
+enum class AddScenario { U8,
+                         U16,
+                         ExplicitConvert,
+                         MixedSignedness,
+                         FP64,
+                         StaticBroadcastU8 };
 
 inline std::vector<TestInputDef<float>> AddInputDefs(AddScenario scenario) {
   if (scenario == AddScenario::U8) {
@@ -188,56 +194,6 @@ inline GetTestModelFn BuildAddFP64Model() {
                         static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType::TensorProto_DataType_FLOAT))});
     builder.MakeOutput("output");
   };
-}
-
-inline GetTestModelFn BuildAddFloatModel(const AddSpec& spec) {
-  return spec.scenario == AddScenario::FP64
-             ? BuildAddFP64Model()
-             : BuildOpTestCase<float>("Add_node", "Add", AddInputDefs(spec.scenario), {}, {}, kOnnxDomain);
-}
-
-template <typename QType>
-inline GetTestQDQModelFn<QType> BuildAddQDQModel(const AddSpec& spec) {
-  const auto inputs = AddInputDefs(spec.scenario);
-  if constexpr (std::is_same_v<QType, uint16_t>) {
-    if (spec.scenario == AddScenario::ExplicitConvert) {
-      return BuildQDQConvertAddTestCase(inputs[0], inputs[1]);
-    }
-  } else {
-    if (spec.scenario == AddScenario::MixedSignedness) {
-      return BuildQDQBinaryMixedDtypeTestCase<uint8_t, int8_t, uint8_t>("Add", inputs[0], inputs[1]);
-    }
-  }
-  return BuildQDQOpTestCase<QType>("Add_node", "Add", inputs, {}, {}, kOnnxDomain,
-                                   spec.scenario == AddScenario::U16);
-}
-
-inline ProviderOptions AddProviderOptions(const AddSpec& spec) {
-  ProviderOptions options{{"backend_type", "htp"}};
-  if (spec.scenario == AddScenario::FP64) {
-    options["enable_htp_fp16_precision"] = "1";
-#if defined(__linux__) && !defined(__aarch64__)
-    options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
-#endif
-  } else {
-    options["offload_graph_io_quantization"] = "0";
-  }
-  return options;
-}
-
-// CPU F32 output-derived encoding, identical to TestQDQModelAccuracy. The
-// caller must run this before installing a mock global OrtApi override.
-template <typename QType>
-inline QuantParams<QType> AddOutputQuantParams(const AddSpec& spec) {
-  std::unique_ptr<ModelAndBuilder> model;
-  CreateModelInMemory(model, BuildAddFloatModel(spec), spec.opset);
-  std::vector<Ort::Value> outputs;
-  InferenceModelCPU(model->model_data, "add_snapshot_f32", model->builder.feeds_, outputs);
-  QNN_ASSERT(outputs.size() == 1);
-  const auto info = outputs[0].GetTensorTypeAndShapeInfo();
-  QNN_ASSERT(info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
-  return GetDataQuantParams<QType>(
-      gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()));
 }
 
 }  // namespace test
