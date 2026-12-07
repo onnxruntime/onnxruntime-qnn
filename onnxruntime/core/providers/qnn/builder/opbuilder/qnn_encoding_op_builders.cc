@@ -299,8 +299,21 @@ Ort::Status QnnEncDequantizeOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapp
   // (the upstream QnnQuantize builder will have registered it; AddTensorWrapper is a no-op
   // for already-registered tensors, so this is safe to call unconditionally).
   QnnTensorWrapper input_wrapper(input_name, QNN_TENSOR_TYPE_NATIVE, qnn_data_type,
-                                 std::move(qp), std::vector<uint32_t>(input_info.shape));
+                                 qp.Copy(), std::vector<uint32_t>(input_info.shape));
   qnn_model_wrapper.AddTensorWrapper(std::move(input_wrapper));
+
+  // Pre-register the float output carrying the same encoding. AddDequantizeNode would
+  // otherwise create it with a default-constructed (UNDEFINED) quant param, which makes the
+  // Q/DQ pair look asymmetric to SquashQuantNodes/RemoveQuantNodes downstream. See the
+  // equivalent comment in OnnxDequantizeLinearOpBuilder::ProcessAttributesAndOutputs.
+  if (!qnn_model_wrapper.IsQnnTensorWrapperExist(output_name)) {
+    QnnTensorWrapper output_wrapper(output_name,
+                                    qnn_model_wrapper.GetTensorType(output_name),
+                                    QNN_DATATYPE_FLOAT_32,
+                                    std::move(qp),
+                                    std::vector<uint32_t>(input_info.shape));
+    qnn_model_wrapper.AddTensorWrapper(std::move(output_wrapper));
+  }
 
   RETURN_IF_ERROR(qnn_model_wrapper.AddDequantizeNode(
       input_name, output_name, QNN_DATATYPE_FLOAT_32,
@@ -459,14 +472,23 @@ Ort::Status OnnxDequantizeLinearOpBuilder::ProcessAttributesAndOutputs(QnnModelW
                 "QNN EP: DequantizeLinear cannot get output shape.");
 
   // Pre-register the output tensor with the correct type (APP_READ for graph outputs).
-  // AddDequantizeNode hardcodes QNN_TENSOR_TYPE_NATIVE; pre-registering ensures the right
-  // type is used when the output is a model graph output. AddTensorWrapper is a no-op if
-  // the tensor is already registered.
+  // AddDequantizeNode hardcodes QNN_TENSOR_TYPE_NATIVE and a default-constructed (UNDEFINED)
+  // quant param; pre-registering wins because AddTensorWrapper is a no-op for an already
+  // registered tensor.
+  //
+  // Carry the input's encoding onto the dequantized float output. In QAISW IR a float tensor
+  // that also holds an encoding is the "quantizable float" representation downstream passes
+  // expect: SquashQuantNodes compares the Quantize output's encoding against the Dequantize
+  // output's and rejects the pair outright when only one side has one, and RemoveQuantNodes
+  // likewise assumes the DQ output holds the real encoding. Leaving it UNDEFINED makes an
+  // otherwise valid Q/DQ pair look asymmetric.
   if (!qnn_model_wrapper.IsQnnTensorWrapperExist(outputs[0].name)) {
+    QnnQuantParamsWrapper out_qp;
+    RETURN_IF_ERROR(out_qp.Init(qnn_model_wrapper, node_unit.Inputs()[0]));
     QnnTensorWrapper out_wrapper(outputs[0].name,
                                  qnn_model_wrapper.GetTensorType(outputs[0].name),
                                  QNN_DATATYPE_FLOAT_32,
-                                 QnnQuantParamsWrapper(),
+                                 std::move(out_qp),
                                  std::vector<uint32_t>(output_shape));
     qnn_model_wrapper.AddTensorWrapper(std::move(out_wrapper));
   }

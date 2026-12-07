@@ -469,8 +469,10 @@ class QnnModelWrapper {
 
       RETURN_IF_ERROR(UnpackInitializerData(scale_tensor, scales));
     } else {
+      // typeid(T) would need RTTI, which this build disables; report the actual ONNX tensor
+      // element type that was rejected instead of the (unavailable) C++ template type name.
       return MAKE_EP_FAIL(("Scale ONNX data type `" +
-                           std::string(typeid(T).name()) +
+                           std::to_string(static_cast<int>(onnx_data_type)) +
                            "` is not supported for unpacking.")
                               .c_str());
     }

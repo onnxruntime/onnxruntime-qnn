@@ -1920,9 +1920,18 @@ Ort::Status AddOpWithQuantizedOutput(QnnModelWrapper& qnn_model_wrapper,
                                      std::vector<uint32_t>&& output_shape,
                                      Qnn_DataType_t activation_qnn_data_type,
                                      bool do_op_validation) {
+  // The fp16 cast path exists for genuinely-unquantized float activations feeding
+  // an op whose weights are quantized. In the QDQ-preserving convergence flow
+  // (disable_qdq_fusion=1) the activation is float-typed but still carries an
+  // encoding, propagated from the Dequantize output. Casting there would inject
+  // fp16 Convert ops into a graph QGT is about to requantize, so require the
+  // activation to be encoding-free as well.
   const bool is_float_act_quant_weight = IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
                                          activation_qnn_data_type == QNN_DATATYPE_FLOAT_32 &&
                                          input_names.size() > 1 &&
+                                         !qnn_model_wrapper.GetQnnTensorWrapper(input_names[0])
+                                              .GetQnnQuantParams()
+                                              .IsQuantized() &&
                                          qnn_model_wrapper.GetQnnTensorWrapper(input_names[1])
                                              .GetQnnQuantParams()
                                              .IsQuantized();

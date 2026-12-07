@@ -731,10 +731,14 @@ Ort::Status QnnBackendManager::InitializeBackend(bool enable_gpu_weight_sharing)
   QnnGraphTransformer_CustomConfig_t gt_enable_passes_cfg = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
   QnnGraphTransformer_CustomConfig_t gt_disable_passes_cfg = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
   QnnGraphTransformer_CustomConfig_t gt_dump_dlc_cfg = QNN_GRAPH_TRANSFORMER_DUMP_DLC_CONFIG_INIT;
+  QnnGraphTransformer_CustomConfig_t gt_enable_quantizer_cfg = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
+  QnnGraphTransformer_CustomConfig_t gt_quantizer_args_cfg = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
   QnnBackend_Config_t bc_enable = QNN_BACKEND_CONFIG_INIT;
   QnnBackend_Config_t bc_enable_passes = QNN_BACKEND_CONFIG_INIT;
   QnnBackend_Config_t bc_disable_passes = QNN_BACKEND_CONFIG_INIT;
   QnnBackend_Config_t bc_dump_dlc = QNN_BACKEND_CONFIG_INIT;
+  QnnBackend_Config_t bc_enable_quantizer = QNN_BACKEND_CONFIG_INIT;
+  QnnBackend_Config_t bc_quantizer_args = QNN_BACKEND_CONFIG_INIT;
 
   auto SplitPassNames = [](const std::string& csv) -> std::vector<std::string> {
     std::vector<std::string> out;
@@ -751,6 +755,24 @@ Ort::Status QnnBackendManager::InitializeBackend(bool enable_gpu_weight_sharing)
   std::vector<char*> enable_pass_ptrs, disable_pass_ptrs;
   for (auto& s : enable_pass_names) enable_pass_ptrs.push_back(s.data());
   for (auto& s : disable_pass_names) disable_pass_ptrs.push_back(s.data());
+
+  // Quantizer args arrive as a CSV of key=value pairs and are handed to QGT as two
+  // parallel char* arrays. The backing strings must outlive backendCreate, which is
+  // why they live at function scope alongside the pass-name vectors.
+  std::vector<std::string> quantizer_arg_keys, quantizer_arg_values;
+  for (auto& kv : SplitPassNames(qnn_graph_transformer_quantizer_args_)) {
+    const size_t eq = kv.find('=');
+    if (eq == std::string::npos || eq == 0) {
+      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_WARNING,
+                      ("Ignoring malformed QGT quantizer arg (expected key=value): " + kv).c_str());
+      continue;
+    }
+    quantizer_arg_keys.push_back(kv.substr(0, eq));
+    quantizer_arg_values.push_back(kv.substr(eq + 1));
+  }
+  std::vector<char*> quantizer_arg_key_ptrs, quantizer_arg_value_ptrs;
+  for (auto& s : quantizer_arg_keys) quantizer_arg_key_ptrs.push_back(s.data());
+  for (auto& s : quantizer_arg_values) quantizer_arg_value_ptrs.push_back(s.data());
 
   std::vector<QnnBackend_Config_t*> gt_backend_configs;
 
@@ -784,6 +806,25 @@ Ort::Status QnnBackendManager::InitializeBackend(bool enable_gpu_weight_sharing)
       bc_dump_dlc.option = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
       bc_dump_dlc.customConfig = static_cast<QnnBackend_CustomConfig_t>(&gt_dump_dlc_cfg);
       gt_backend_configs.push_back(&bc_dump_dlc);
+    }
+    if (qnn_graph_transformer_enable_quantizer_) {
+      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE,
+                      "Enabling QnnGraphTransformer quantizer (ApplyEncodings).");
+      gt_enable_quantizer_cfg.option = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_OPTION_ENABLE_QUANTIZER;
+      gt_enable_quantizer_cfg.enableQuantizerInQnnGraphTransformer = true;
+      bc_enable_quantizer.option = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
+      bc_enable_quantizer.customConfig = static_cast<QnnBackend_CustomConfig_t>(&gt_enable_quantizer_cfg);
+      gt_backend_configs.push_back(&bc_enable_quantizer);
+
+      if (!quantizer_arg_key_ptrs.empty()) {
+        gt_quantizer_args_cfg.option = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_OPTION_QUANTIZER_ARGS;
+        gt_quantizer_args_cfg.quantizerArgs.keys = quantizer_arg_key_ptrs.data();
+        gt_quantizer_args_cfg.quantizerArgs.values = quantizer_arg_value_ptrs.data();
+        gt_quantizer_args_cfg.quantizerArgs.size = static_cast<int>(quantizer_arg_key_ptrs.size());
+        bc_quantizer_args.option = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
+        bc_quantizer_args.customConfig = static_cast<QnnBackend_CustomConfig_t>(&gt_quantizer_args_cfg);
+        gt_backend_configs.push_back(&bc_quantizer_args);
+      }
     }
   } else {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Disabling QnnGraphTransformer (G2G) pipeline.");

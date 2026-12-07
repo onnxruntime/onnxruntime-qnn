@@ -1589,6 +1589,22 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                          false,
                                          logger_);
 
+  // Enable the G2G quantizer (ApplyEncodings) flow, which quantizes the IR graph
+  // after the optimization passes have folded Q/DQ encodings onto tensors.
+  static const std::string QNN_GT_ENABLE_QUANTIZER = "qnn_graph_transformer_enable_quantizer";
+  auto qnn_gt_enable_quantizer = ParseBoolOption(ort_api,
+                                                 session_options,
+                                                 FormatEPConfigKey(QNN_GT_ENABLE_QUANTIZER),
+                                                 false,
+                                                 logger_);
+
+  // Comma-separated key=value pairs forwarded verbatim to the G2G quantizer, e.g.
+  // "quantizer_log=/tmp/q.txt,quantizer_log_level=TRACE,target_soc_model=SM8650".
+  static const std::string QNN_GT_QUANTIZER_ARGS = "qnn_graph_transformer_quantizer_args";
+  std::string qnn_gt_quantizer_args;
+  GetSessionConfigEntryOrDefault(ort_api, session_options,
+                                 FormatEPConfigKey(QNN_GT_QUANTIZER_ARGS), "", qnn_gt_quantizer_args);
+
   // For context binary generation with weight sharing enabled, use the QnnBackendManager from the shared context if it exists
   // so that all graphs from later sessions will be compiled into the same QNN context. Keep the result from a single lookup:
   // another session may clear the singleton, but this session must retain the manager it adopted.
@@ -1619,7 +1635,9 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                      enable_qnn_graph_transformer,
                                      qnn_gt_enable_passes,
                                      qnn_gt_disable_passes,
-                                     qnn_gt_dump_dlc},
+                                     qnn_gt_dump_dlc,
+                                     qnn_gt_enable_quantizer,
+                                     qnn_gt_quantizer_args},
         static_cast<const ApiPtrs&>(*this), logger_);
   }
 
