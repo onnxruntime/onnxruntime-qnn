@@ -332,18 +332,7 @@ Ort::Status GroupQueryAttentionOpBuilder::ProcessAttributesAndOutputs(QnnModelWr
       output_names.push_back(output_name);
 
       TensorInfo output_info = {};
-      // GPU: present_key/present_value share the past_key/past_value buffers, so take their
-      // data type, quantization and static shape from the corresponding past input.
-      if (IsGpuBackend(qnn_model_wrapper.GetQnnBackendType()) && (output_idx == 1u || output_idx == 2u)) {
-        const size_t past_kv_qnn_idx = output_idx + 4u;
-        const auto& past_kv_wrapper =
-            qnn_model_wrapper.GetQnnTensorWrapper(input_names[past_kv_qnn_idx]);
-        output_info.qnn_data_type = past_kv_wrapper.GetTensorDataType();
-        output_info.quant_param = past_kv_wrapper.GetQnnQuantParams().Copy();
-        output_info.shape = past_kv_wrapper.GetTensorDims();
-      } else {
-        RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(outputs[output_idx], output_info));
-      }
+      RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(outputs[output_idx], output_info));
 
       bool is_graph_output = qnn_model_wrapper.IsGraphOutput(output_name);
       Qnn_TensorType_t tensor_type = is_graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
