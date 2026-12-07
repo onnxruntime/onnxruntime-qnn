@@ -7,6 +7,16 @@
 #include <cmath>
 #include <filesystem>
 #include <string>
+#include <string_view>
+
+#include <atomic>
+#include <cstdarg>
+#include <cstring>
+#ifdef _WIN32
+#include <Windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include "onnxruntime_cxx_api.h"
 #include "onnxruntime_ep_device_ep_metadata_keys.h"
@@ -3420,7 +3430,68 @@ TEST_F(QnnHTPBackendTests, PrepareOnly_RunReturnsError) {
   CleanUpCtxFile(ctx_path);
 }
 
-TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
+// Backend debug hooks provide direct skip evidence without timing assertions.
+class ScopedHtpPredicationLog {
+ public:
+  ScopedHtpPredicationLog() {
+#ifdef _WIN32
+    library_ = LoadLibraryW(L"QnnHtp.dll");
+    auto get_symbol = [&](const char* name) { return GetProcAddress(static_cast<HMODULE>(library_), name); };
+#else
+    library_ = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
+    auto get_symbol = [&](const char* name) { return dlsym(library_, name); };
+#endif
+    if (!library_) return;
+    auto get_callback = reinterpret_cast<Callback (*)()>(get_symbol("GetLogCallbackFunc"));
+    auto get_level = reinterpret_cast<int (*)()>(get_symbol("GetLogPriorityLevel"));
+    set_callback_ = reinterpret_cast<void (*)(Callback)>(get_symbol("SetLogCallbackFunc"));
+    set_level_ = reinterpret_cast<void (*)(int)>(get_symbol("SetLogPriorityLevel"));
+    if (!get_callback || !get_level || !set_callback_ || !set_level_) return;
+    previous_callback_ = get_callback();
+    previous_level_ = get_level();
+    skipped_ops_ = 0;
+    set_callback_(Capture);
+    set_level_(11);
+    active_ = true;
+  }
+
+  ~ScopedHtpPredicationLog() {
+    if (active_) {
+      set_level_(previous_level_);
+      set_callback_(previous_callback_);
+    }
+    if (library_) {
+#ifdef _WIN32
+      FreeLibrary(static_cast<HMODULE>(library_));
+#else
+      dlclose(library_);
+#endif
+    }
+  }
+
+  bool IsActive() const { return active_; }
+  size_t SkippedOps() const { return skipped_ops_.load(); }
+
+  ScopedHtpPredicationLog(const ScopedHtpPredicationLog&) = delete;
+  ScopedHtpPredicationLog& operator=(const ScopedHtpPredicationLog&) = delete;
+
+ private:
+  using Callback = void (*)(int, const char*, va_list);
+
+  static void Capture(int, const char* format, va_list) {
+    if (format && std::strstr(format, "Skipping op execution")) ++skipped_ops_;
+  }
+
+  inline static std::atomic<size_t> skipped_ops_{0};
+  void* library_ = nullptr;
+  void (*set_callback_)(Callback) = nullptr;
+  void (*set_level_)(int) = nullptr;
+  Callback previous_callback_ = nullptr;
+  int previous_level_ = 0;
+  bool active_ = false;
+};
+
+static void RunHtpPredicationJitAndAotRoundTrip([[maybe_unused]] bool verify_skipping = false) {
 #if QNN_API_VERSION_MAJOR < 2 || \
     (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR < 38)
   GTEST_SKIP() << "HTP predication requires QAIRT SDK 2.49+.";
@@ -3450,11 +3521,23 @@ TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
       Ort::Value::CreateTensor<float>(memory_info, y.data(), y.size(), data_shape, 1)};
   const char* input_names[] = {"condition", "x", "y"};
   const char* output_names[] = {"out_dq_out"};
-  auto check_outputs = [&](Ort::Session& session) {
+  auto check_outputs = [&](Ort::Session& session, [[maybe_unused]] bool expect_skipping = false) {
     for (bool value : {false, true}) {
       SCOPED_TRACE(value);
       condition = value;
+      std::unique_ptr<ScopedHtpPredicationLog> log;
+      if (verify_skipping) {
+        log = std::make_unique<ScopedHtpPredicationLog>();
+        ASSERT_TRUE(log->IsActive()) << "HTP backend debug logging hooks are unavailable";
+      }
       auto outputs = session.Run(Ort::RunOptions{}, input_names, inputs.data(), inputs.size(), output_names, 1);
+      if (log) {
+        if (expect_skipping) {
+          EXPECT_GT(log->SkippedOps(), 0u) << "The unselected branch must skip operation execution";
+        } else {
+          EXPECT_EQ(log->SkippedOps(), 0u);
+        }
+      }
       ASSERT_EQ(outputs.size(), 1u);
       ASSERT_EQ(outputs[0].GetTensorTypeAndShapeInfo().GetShape(), std::vector<int64_t>({4}));
       const auto* actual = outputs[0].GetTensorData<float>();
@@ -3474,7 +3557,7 @@ TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
                          {{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}, {"enable_htp_predication", enabled}});
     ScopedOrtSession jit(std::move(registered_ep_device),
                          Ort::Session(*ort_env, model_data.data(), model_data.size(), so));
-    check_outputs(jit.session());
+    if (!verify_skipping) check_outputs(jit.session());
 
     Ort::AllocatorWithDefaultOptions allocator;
     void* output_model = nullptr;
@@ -3493,9 +3576,21 @@ TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
     CheckEpContextNodeCounts(output_model, output_model_size, 1, 0, 3);
 
     Ort::Session cached(*ort_env, output_model, output_model_size, so);
-    check_outputs(cached);
+    check_outputs(cached, std::string_view(enabled) == "1");
   }
 #endif
+}
+
+TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
+  RunHtpPredicationJitAndAotRoundTrip();
+}
+
+TEST_F(QnnHTPBackendTests, HtpPredication_AotSkipsUnselectedBranch) {
+  {
+    ScopedHtpPredicationLog log;
+    if (!log.IsActive()) GTEST_SKIP() << "HTP backend debug logging hooks are unavailable.";
+  }
+  RunHtpPredicationJitAndAotRoundTrip(true);
 }
 
 // ============================================================
