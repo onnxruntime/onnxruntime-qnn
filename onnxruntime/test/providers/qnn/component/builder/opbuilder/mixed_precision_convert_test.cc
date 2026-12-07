@@ -138,7 +138,7 @@ TEST_P(QnnUnit_MatMulComponentTest, DynamicU16Conversion) {
     ctx.backend_manager.HtpArch() = test_case.arch;
     qnn::ModelSettings settings;
     settings.use_native_matmul = true;
-    settings.htp_matmul_use_symmetric_uint16 = test_case.enabled;
+    settings.force_symmetric_uint16_on_matmul = test_case.enabled;
     auto wrapper = ctx.CreateWrapper(settings, test_case.backend_type);
 
     auto lhs = MakeMockQDQIODef("input0", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16,

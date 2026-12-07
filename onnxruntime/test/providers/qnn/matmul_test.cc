@@ -871,7 +871,7 @@ static void RunDynamicInput1QuantErrorTest(const char* test_name,
 
   ProviderOptions provider_options = GetQDQMatMulProviderOptions(graph_dir);
   if (symmetric_u16_option) {
-    provider_options["htp_matmul_use_symmetric_uint16"] = symmetric_u16_option;
+    provider_options["force_symmetric_uint16_on_matmul"] = symmetric_u16_option;
   }
 
   TestInputDef<float> input0_def(shape_0, false, GetFloatDataInRange(-0.1f, 0.1f, SizeOfShape(shape_0)));
@@ -1060,7 +1060,7 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_LowQuantErrorUsesAsymme
   RunDynamicInput1QuantErrorTest("low_error", 0.0f, 60.0f, QNN_DATATYPE_UFIXED_POINT_8);
 }
 
-// Symmetric U16 is no longer chosen automatically; it requires htp_matmul_use_symmetric_uint16.
+// Symmetric U16 is no longer chosen automatically; it requires force_symmetric_uint16_on_matmul.
 TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_HighQuantErrorUsesSymmetricU16) {
   RunDynamicInput1QuantErrorTest("high_error", 0.0f, 80.0f, QNN_DATATYPE_UFIXED_POINT_16, 1, "1");
 }
@@ -1118,7 +1118,7 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_DotProdu
   auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
 
   ProviderOptions provider_options = GetQDQMatMulProviderOptions(graph_dir);
-  provider_options["htp_matmul_use_symmetric_uint16"] = "1";
+  provider_options["force_symmetric_uint16_on_matmul"] = "1";
 
   constexpr size_t kHeadSize = 128;
   std::vector<float> rhs(kHeadSize * 2);
@@ -1153,7 +1153,7 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_NonU16Input1DoesNotUseU16ConversionGate)
   auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
 
   ProviderOptions provider_options = GetQDQMatMulProviderOptions(graph_dir);
-  provider_options["htp_matmul_use_symmetric_uint16"] = "1";
+  provider_options["force_symmetric_uint16_on_matmul"] = "1";
 
   TestInputDef<float> input0_def({2, 3}, false, GetFloatDataInRange(-0.1f, 0.1f, 6));
   TestInputDef<float> input1_def({3, 2}, false, GetFloatDataInRange(0.0f, 100.0f, 6));

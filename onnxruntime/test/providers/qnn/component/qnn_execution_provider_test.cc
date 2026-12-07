@@ -1437,21 +1437,21 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_UseNativeMatMulInvalidValue_LogsVerbo
                "Invalid value for ep.qnnexecutionprovider.use_native_matmul");
 }
 
-TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpMatMulUseSymmetricUint16_ParsesValues) {
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_ForceSymmetricUint16OnMatMul_ParsesValues) {
   for (const char* value : {static_cast<const char*>(nullptr), "0", "1", "2"}) {
     SCOPED_TRACE(value ? value : "default");
     EpStubContext ctx;
     ctx.log_severity = ORT_LOGGING_LEVEL_WARNING;
     if (value) {
-      ctx.session_config[EPKey("htp_matmul_use_symmetric_uint16")] = value;
+      ctx.session_config[EPKey("force_symmetric_uint16_on_matmul")] = value;
     }
     auto factory = MakeFactory(ctx);
     auto ep = MakeEp(*factory, ctx);
-    EXPECT_EQ(GetModelSettingsForTest(*ep).htp_matmul_use_symmetric_uint16,
+    EXPECT_EQ(GetModelSettingsForTest(*ep).force_symmetric_uint16_on_matmul,
               value && std::string(value) == "1");
     size_t invalid_value_logs = 0;
     for (const auto& record : ctx.log_records) {
-      if (record.message.find("Invalid value for ep.qnnexecutionprovider.htp_matmul_use_symmetric_uint16") !=
+      if (record.message.find("Invalid value for ep.qnnexecutionprovider.force_symmetric_uint16_on_matmul") !=
           std::string::npos) {
         ++invalid_value_logs;
         EXPECT_EQ(record.severity, ORT_LOGGING_LEVEL_WARNING);

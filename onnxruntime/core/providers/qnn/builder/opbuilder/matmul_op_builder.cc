@@ -375,12 +375,12 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
   //     input_1_uint16 -----+
   //
   // Dynamic asymmetric U16 input[1] is converted to U8 by default, or to symmetric U16 when
-  // htp_matmul_use_symmetric_uint16 is enabled on HTP v73 or newer:
+  // force_symmetric_uint16_on_matmul is enabled on HTP v73 or newer:
   //     input_0_uint16 ----------------------------------> MatMul ---> output_uint16
   //                                                        ^
   //                                                        |
   //     input_1_uint16 (default) --> Convert(uint8_asym) -+
-  //     input_1_uint16 (option on, v73+) --> Convert(uint16_sym) -+
+  //     input_1_uint16 (option on, requires v73+) --> Convert(uint16_sym) -+
   //
   // For static weights, QNN graph that passes validation:
   //     input_0_uint16 ---------------------> MatMul ---> output_uint16
@@ -410,13 +410,13 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
       if (quant_param.scaleOffsetEncoding.offset != kSymmetricU16Offset) {
         const auto htp_arch = qnn_model_wrapper.GetHtpArch();
         const bool supports_symmetric_u16 = htp_arch >= QNN_HTP_DEVICE_ARCH_V73;
-        const bool symmetric_u16_requested = qnn_model_wrapper.GetModelSettings().htp_matmul_use_symmetric_uint16;
+        const bool symmetric_u16_requested = qnn_model_wrapper.GetModelSettings().force_symmetric_uint16_on_matmul;
         if (symmetric_u16_requested && !supports_symmetric_u16) {
           const std::string arch_name = htp_arch == QNN_HTP_DEVICE_ARCH_NONE
                                             ? "unknown"
                                             : "v" + std::to_string(htp_arch);
           ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
-                      ("htp_matmul_use_symmetric_uint16 requires HTP v73 or newer, but the resolved HTP architecture is " +
+                      ("force_symmetric_uint16_on_matmul requires HTP v73 or newer, but the resolved HTP architecture is " +
                        arch_name + ". Ignoring the option and using uint8 conversion for MatMul input '" +
                        convert_input_name + "'.")
                           .c_str());
