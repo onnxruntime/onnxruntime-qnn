@@ -149,6 +149,7 @@ struct QnnBackendManagerConfig {
   std::string qnn_graph_transformer_enable_passes;
   std::string qnn_graph_transformer_disable_passes;
   bool qnn_graph_transformer_dump_dlc = false;
+  std::string qnn_graph_transformer_converter_qgt_args;
 };
 
 class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager> {
@@ -189,6 +190,7 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
         qnn_graph_transformer_enable_passes_(config.qnn_graph_transformer_enable_passes),
         qnn_graph_transformer_disable_passes_(config.qnn_graph_transformer_disable_passes),
         qnn_graph_transformer_dump_dlc_(config.qnn_graph_transformer_dump_dlc),
+        qnn_graph_transformer_converter_qgt_args_(config.qnn_graph_transformer_converter_qgt_args),
         htp_power_config_manager_(power::HtpPowerConfigManager()),
         api_ptrs_(api_ptrs),
         logger_ptr_(&logger) {}
@@ -814,6 +816,7 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   std::string qnn_graph_transformer_enable_passes_;
   std::string qnn_graph_transformer_disable_passes_;
   bool qnn_graph_transformer_dump_dlc_ = false;
+  std::string qnn_graph_transformer_converter_qgt_args_;
 
   power::HtpPowerConfigManager htp_power_config_manager_;
 

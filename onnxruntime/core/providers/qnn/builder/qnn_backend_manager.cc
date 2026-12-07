@@ -785,6 +785,46 @@ Ort::Status QnnBackendManager::InitializeBackend(bool enable_gpu_weight_sharing)
       bc_dump_dlc.customConfig = static_cast<QnnBackend_CustomConfig_t>(&gt_dump_dlc_cfg);
       gt_backend_configs.push_back(&bc_dump_dlc);
     }
+
+    // Forward all converter config params to QGT via OPTION_QUANTIZER_ARGS.
+    // Despite the name "QUANTIZER_ARGS", this is QGT's generic key-value transport —
+    // it carries all 30 converter config params (enable_qgt, layout transforms,
+    // quantizer settings, etc.) so QGT can read and act on them.
+    QnnGraphTransformer_CustomConfig_t gt_converter_args_cfg = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
+    QnnBackend_Config_t               bc_converter_args      = QNN_BACKEND_CONFIG_INIT;
+    std::vector<std::string> conv_keys_storage, conv_vals_storage;
+    std::vector<char*>       conv_key_ptrs,     conv_val_ptrs;
+
+    if (!qnn_graph_transformer_converter_qgt_args_.empty()) {
+      std::stringstream ss(qnn_graph_transformer_converter_qgt_args_);
+      std::string token;
+      while (std::getline(ss, token, ';')) {
+        const auto eq = token.find('=');
+        if (eq != std::string::npos) {
+          conv_keys_storage.push_back(token.substr(0, eq));
+          conv_vals_storage.push_back(token.substr(eq + 1));
+        }
+      }
+      for (auto& k : conv_keys_storage) conv_key_ptrs.push_back(k.data());
+      for (auto& v : conv_vals_storage) conv_val_ptrs.push_back(v.data());
+
+      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE,
+                      "[QGT] converter_qgt_args received in QnnBackendManager — "
+                      "forwarding to QGT via OPTION_QUANTIZER_ARGS:");
+      for (size_t i = 0; i < conv_keys_storage.size(); ++i) {
+        ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE,
+                        (std::string("  [QGT]  ") + conv_keys_storage[i] +
+                         " = " + conv_vals_storage[i]).c_str());
+      }
+
+      gt_converter_args_cfg.option               = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_OPTION_QUANTIZER_ARGS;
+      gt_converter_args_cfg.quantizerArgs.keys   = conv_key_ptrs.data();
+      gt_converter_args_cfg.quantizerArgs.values = conv_val_ptrs.data();
+      gt_converter_args_cfg.quantizerArgs.size   = static_cast<int>(conv_key_ptrs.size());
+      bc_converter_args.option                   = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
+      bc_converter_args.customConfig             = static_cast<QnnBackend_CustomConfig_t>(&gt_converter_args_cfg);
+      gt_backend_configs.push_back(&bc_converter_args);
+    }
   } else {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Disabling QnnGraphTransformer (G2G) pipeline.");
   }
