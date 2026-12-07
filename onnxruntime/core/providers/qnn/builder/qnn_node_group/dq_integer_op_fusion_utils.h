@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #include "core/providers/qnn/builder/qnn_quant_params_wrapper.h"
 #include "core/providers/qnn/ort_api.h"
@@ -16,12 +17,6 @@ namespace onnxruntime {
 namespace qnn {
 
 class QnnModelWrapper;
-
-// Op-type string constants shared by the DQ-IntegerOp fusion family.
-constexpr char kOpDynamicQuantizeLinear[] = "DynamicQuantizeLinear";
-constexpr char kOpCast[] = "Cast";
-constexpr char kOpMul[] = "Mul";
-constexpr char kOpAdd[] = "Add";
 
 // Result of walking up an IntegerOp's a_q input to its producing DynamicQuantizeLinear.
 struct DqlLookupResult {

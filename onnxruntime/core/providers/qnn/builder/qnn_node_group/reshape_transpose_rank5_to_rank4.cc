@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/reshape_transpose_rank5_to_rank4.h"
 
 #include <gsl/gsl>
@@ -27,8 +28,6 @@ namespace {
 
 constexpr size_t kRank5 = 5;
 constexpr size_t kRank4 = 4;
-constexpr const char* kOpTypeReshape = "Reshape";
-constexpr const char* kOpTypeTranspose = "Transpose";
 constexpr const char* kAttrTransposePerm = "perm";
 
 using MapNodeToNodeUnit = std::unordered_map<const OrtNode*, const OrtNodeUnit*>;
@@ -40,18 +39,18 @@ std::optional<std::array<const OrtNodeUnit*, 3>> MatchRank5ToRank4Pattern(
     const MapNodeToNodeUnit& node_to_node_unit,
     const MapNodeUnitToGroup& node_unit_to_qnn_node_group,
     [[maybe_unused]] const Ort::Logger& logger) {
-  if (reshape1->OpType() != kOpTypeReshape) {
+  if (reshape1->OpType() != kOpReshape) {
     return std::nullopt;
   }
 
   const OrtNodeUnit* transpose = GetChildNodeUnitAllowQdq(
-      qnn_model_wrapper, *reshape1, kOpTypeTranspose, node_to_node_unit, node_unit_to_qnn_node_group);
+      qnn_model_wrapper, *reshape1, kOpTranspose, node_to_node_unit, node_unit_to_qnn_node_group);
   if (transpose == nullptr) {
     return std::nullopt;
   }
 
   const OrtNodeUnit* reshape2 = GetChildNodeUnitAllowQdq(
-      qnn_model_wrapper, *transpose, kOpTypeReshape, node_to_node_unit, node_unit_to_qnn_node_group);
+      qnn_model_wrapper, *transpose, kOpReshape, node_to_node_unit, node_unit_to_qnn_node_group);
   if (reshape2 == nullptr) {
     return std::nullopt;
   }
