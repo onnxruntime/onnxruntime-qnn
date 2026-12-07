@@ -7,8 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "gtest/gtest.h"
-#include "nlohmann/json.hpp"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
@@ -25,18 +24,13 @@ inline void AssertFlattenReshapeGraph(const nlohmann::json& json,
   const auto& graph = json.at("graph");
   const auto& nodes = graph.at("nodes");
   ASSERT_EQ(nodes.size(), 1u);
-  const auto node = nodes.begin().value();
-  EXPECT_EQ(node.at("type"), "Reshape");
-  EXPECT_EQ(node.at("input_names"), nlohmann::json(std::vector<std::string>{input_name}));
-  EXPECT_EQ(node.at("output_names"), nlohmann::json(std::vector<std::string>{output_name}));
+  AssertQnnGraphNode(nodes.begin().value(), "Reshape", {input_name}, {output_name});
   const auto& input = graph.at("tensors").at(input_name);
   const auto& output = graph.at("tensors").at(output_name);
-  EXPECT_EQ(input.at("dims"), nlohmann::json(input_shape));
-  EXPECT_EQ(output.at("dims"), nlohmann::json(output_shape));
-  EXPECT_EQ(input.at("data_type"), dtype);
-  EXPECT_EQ(output.at("data_type"), dtype);
+  AssertQnnGraphTensor(input, input_shape, dtype);
+  AssertQnnGraphTensor(output, output_shape, dtype);
   if (expect_equal_qparams) {
-    EXPECT_EQ(input.at("quant_params"), output.at("quant_params"));
+    AssertQnnGraphQuantParamsEqual(input, output);
   }
 }
 
