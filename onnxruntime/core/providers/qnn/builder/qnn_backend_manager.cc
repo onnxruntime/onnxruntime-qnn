@@ -42,6 +42,11 @@
 #include "core/providers/qnn/builder/qnn_windows_file_mapper.h"
 #endif
 
+// Windows COM headers define interface as a macro; OpPackage uses it as a member name.
+#if defined(_WIN32) && defined(interface)
+#undef interface
+#endif
+
 // Flag to determine if Backend should do node validation for each opNode added
 #define DO_GRAPH_NODE_VALIDATIONS 1
 
@@ -497,6 +502,14 @@ Ort::Status QnnBackendManager::SetGlobalConfig() {
 #ifdef QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
   QnnGlobalConfig_t machine_type_config = QNN_GLOBAL_CONFIG_INIT;
   if (configure_host_mode_) {
+    // QNN forbids setting global config after backend creation. A retained HOST
+    // backend for this same loaded library already applied the only HTP global
+    // setting; each compilation still creates its own device and context.
+    if (host_backend_anchor_ && host_backend_anchor_->backend_initialized_ &&
+        host_backend_anchor_->configure_host_mode_ &&
+        host_backend_anchor_->backend_lib_handle_ == backend_lib_handle_) {
+      return Ort::Status();
+    }
     machine_type_config.option = QNN_GLOBAL_CONFIG_OPTION_MACHINE_TYPE;
     machine_type_config.machineType = QNN_GLOBAL_CONFIG_OPTION_MACHINE_TYPE_HOST;
     configs.push_back(&machine_type_config);
@@ -3140,6 +3153,84 @@ Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t
       } else {
         return MAKE_EP_FAIL("Cannot add allocation clean up function for unsupported backend.");
       }
+  }
+
+  return Ort::Status();
+}
+
+Ort::Status QnnBackendManager::LoadOpPackage() {
+  // assume op_packages passed in represented in
+  // op_packages|<OpTpye>:<PackagePath>:<InterfaceSymbolName>:<OptionalTarget>,<OpTpye2>:<PackagePath2>:<InterfaceSymbolName2>:<OptionalTarget2>
+  for (const auto& op_package : op_packages_) {
+    RETURN_IF(nullptr == qnn_interface_.backendRegisterOpPackage, "backendRegisterOpPackageFnHandle is nullptr.");
+
+    Qnn_ErrorHandle_t result = qnn_interface_.backendRegisterOpPackage(
+        backend_handle_,
+        op_package.path.c_str(),
+        op_package.interface.c_str(),
+        op_package.target.c_str());
+
+    if (result != QNN_SUCCESS) {
+      switch (result) {
+        case QNN_BACKEND_ERROR_INVALID_ARGUMENT:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Invalid argument, please check if op package path or interface provider is NULL.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_NOT_FOUND:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          ("Could not open op package path. op_pack_path: " + op_package.path).c_str());
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_IF_PROVIDER_NOT_FOUND:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Could not find interfaceProvider symbol in op package library.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_REGISTRATION_FAILED:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "Op package registration failed.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_UNSUPPORTED_VERSION:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Op package has interface version not supported by this backend.");
+          break;
+        case QNN_BACKEND_ERROR_NOT_SUPPORTED:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "Op package registration is not supported.");
+          break;
+        case QNN_BACKEND_ERROR_INVALID_HANDLE:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "backend is not a valid handle.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_DUPLICATE:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "OpPackageName+OpName must be unique. Op package content information can be be obtained with"
+                          "QnnOpPackage interface. Indicates that an Op with the same package name and op name was"
+                          "already registered.");
+          break;
+        case QNN_COMMON_ERROR_SYSTEM_COMMUNICATION:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "SSR occurrence (successful recovery).");
+          break;
+        case QNN_COMMON_ERROR_SYSTEM_COMMUNICATION_FATAL:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "SSR occurrence (unsuccessful recovery).");
+          break;
+        default:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Unknown error occurred while initializing logging in the QNN backend.");
+          break;
+      }
+    }
+    RETURN_IF(QNN_SUCCESS != result,
+              ("Failed to register op package to backend. Error: " + QnnErrorHandleToString(result)).c_str());
+    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Successfully register the op package.");
+    std::string op_package_for_registration = op_package.interface;
+    std::string suffix = "InterfaceProvider";
+    if (op_package_for_registration.size() >= suffix.size() &&
+        op_package_for_registration.compare(op_package_for_registration.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      op_package_for_registration.erase(op_package_for_registration.size() - suffix.size());
+    }
+    registerUDO(op_package.op_type, op_package_for_registration);
   }
 
   return Ort::Status();
