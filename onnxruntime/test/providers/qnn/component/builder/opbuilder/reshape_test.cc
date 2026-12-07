@@ -49,8 +49,15 @@ void CheckAllowZero(const std::vector<int64_t>& input_shape,
   const auto status = builder->IsOpSupported(*wrapper, node, ctx.ort_logger);
   EXPECT_EQ(status.IsOK(), expected_supported) << status.GetErrorMessage();
   if (expected_supported) {
+    std::vector<uint32_t> expected_dims;
+    expected_dims.reserve(output_shape.size());
+    for (int64_t dim : output_shape) {
+      ASSERT_GE(dim, int64_t{0});
+      ASSERT_LE(dim, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()));
+      expected_dims.push_back(static_cast<uint32_t>(dim));
+    }
     EXPECT_EQ(wrapper->GetQnnTensorWrapper("output").GetTensorDims(),
-              std::vector<uint32_t>(output_shape.begin(), output_shape.end()));
+              expected_dims);
     EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("shape"));
   } else {
     EXPECT_NE(std::string(status.GetErrorMessage()).find(error), std::string::npos) << status.GetErrorMessage();

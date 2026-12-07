@@ -12,13 +12,16 @@ namespace {
 
 template <typename QType>
 FlattenQdqData MakeFlattenQdqData(const std::vector<int64_t>& shape) {
-  const TestInputDef<float> definition(shape, false, -10.0f, 10.0f);
+  constexpr float input_min = -10.0f;
+  constexpr float input_max = 10.0f;
+  const TestInputDef<float> definition(shape, false, input_min, input_max);
   ModelTestBuilder model;
   MakeTestInput<float>(model, "input", definition);
   const auto& tensor = model.feeds_.at("input");
   const auto count = tensor.GetTensorTypeAndShapeInfo().GetElementCount();
   const auto* values = tensor.GetTensorData<float>();
-  const auto input_params = GetTestInputQuantParams<QType>(definition);
+  // The random definition's configured range is also its quantization range.
+  const auto input_params = QuantParams<QType>::Compute(input_min, input_max);
   // Flatten preserves every value: its CPU output range is the actual input
   // range, whereas the random input definition advertises [-10,10]. Use the
   // existing helper for both rounding and range calculation, without copying
