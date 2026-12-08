@@ -5,7 +5,6 @@ import os
 import stat
 import subprocess
 import zipfile
-from pathlib import Path
 from types import SimpleNamespace
 
 import package_manager
