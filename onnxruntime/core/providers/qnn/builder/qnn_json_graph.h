@@ -19,7 +19,7 @@ class QnnOpConfigWrapper;
 namespace utils {
 
 // Class that allows building a JSON representation of a QNN graph.
-// The JSON graph is built in a format that can be loaded with Qualcomm's QNN Netron visualizer.
+// The JSON graph is built in a format that can be loaded with Qualcomm's qairt-visualizer.
 // Field names, QNN tensor/node identities, ordered I/O names, parameter values and
 // quantization encodings are preserved. Object keys use nlohmann::json's ordering;
 // op_types is a set with unspecified order.

@@ -320,7 +320,7 @@ QnnJSONGraph::QnnJSONGraph() {
   using json = nlohmann::json;
 
   json_ = {
-      // Use dummy model.cpp and model.bin files when loading JSON with QNN Netron.
+      // Use dummy model.cpp and model.bin files when loading JSON with qairt-visualizer.
       // They don't have to exist in order to visualize the graph.
       {"model.cpp", "N/A"},
       {"model.bin", "N/A"},
