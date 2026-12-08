@@ -202,6 +202,15 @@ Environment variables
     return args
 
 
+def _needs_custom_op_package_builder() -> bool:
+    return (
+        is_host_linux()
+        and is_host_x86_64()
+        and os.environ.get("ORT_QNN_BUILD_UDO_OP_PACKAGES") != "OFF"
+        and not os.environ.get("ORT_QNN_UDO_HOST_BUILD")
+    )
+
+
 class TaskLibrary:
     """
     The collection of tasks the build is capable of running and the relationships between them.
@@ -467,7 +476,13 @@ class TaskLibrary:
     if is_host_linux() or is_host_mac():
 
         @task
-        @depends(["build_ort_linux_aarch64_manylinux_2_34", "create_venv"])
+        @depends(
+            [
+                "build_ort_linux_aarch64_manylinux_2_34",
+                "create_venv",
+                (_needs_custom_op_package_builder(), "archive_ort_linux_x86_64"),
+            ]
+        )
         def archive_ort_linux_aarch64_manylinux_2_34(self, plan: Plan) -> str:
             return plan.add_step(
                 BuildEpLinuxTask(
@@ -484,7 +499,13 @@ class TaskLibrary:
             )
 
         @task
-        @depends(["build_ort_linux_aarch64_manylinux_2_34_internal_symbols", "create_venv"])
+        @depends(
+            [
+                "build_ort_linux_aarch64_manylinux_2_34_internal_symbols",
+                "create_venv",
+                (_needs_custom_op_package_builder(), "archive_ort_linux_x86_64"),
+            ]
+        )
         def archive_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
             return plan.add_step(
                 BuildEpLinuxTask(
@@ -505,7 +526,9 @@ class TaskLibrary:
     if (is_host_linux() and is_host_x86_64()) or is_host_mac():
 
         @task
-        @depends(["build_ort_linux_aarch64_oe_gcc11_2"])
+        @depends(
+            ["build_ort_linux_aarch64_oe_gcc11_2", (_needs_custom_op_package_builder(), "archive_ort_linux_x86_64")]
+        )
         def archive_ort_linux_aarch64_oe_gcc11_2(self, plan: Plan) -> str:
             return plan.add_step(
                 BuildEpLinuxTask(

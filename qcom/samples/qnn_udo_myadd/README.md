@@ -128,15 +128,53 @@ standalone build script produces `artifacts/libQnnMyAddOpPackage.so`, which
 can be selected with the package-directory override.
 
 The unit tests generate and reload contexts within each run, including mixed
-QNN/CPU graphs. Cross-platform Hybrid AOT context generation, artifact transfer,
-and Windows ARM64 execution are deferred to a follow-up that adds the producer
-and CI consumer together. Windows builds and device execution remain unvalidated.
+QNN/CPU graphs. Build and archive stages package the CustomOp libraries and
+metadata; context generation and validation run only in the test stage.
+
+### Packaged JIT and AOT tests
+
+```bash
+python qcom/build_and_test.py --config Release --target-py-version None archive_ort_linux_x86_64
+sh build/linux-x86_64/Release/custom_op/run_custom_op_tests.sh
+```
+
+Archive mode verifies the built libraries and QAIRT SDK identity, then includes
+the runner and target metadata from `qcom/scripts/all/custom_op_targets.json`.
+It does not run the provider tests or generate contexts.
+
+The test runner checks JIT, then generates and loads contexts in separate
+provider-test processes without the custom-domain environment variable during
+loading. The models, external binaries and metadata are test outputs under
+`custom_op_contexts/<arch>/` beside the executable. Set
+`ORT_QNN_UDO_CONTEXT_DIR` to choose another output root. Failed or skipped tests
+fail the runner. The Linux test wrapper invokes it automatically.
+
+Linux ARM64 is an AOT-only consumer: generate contexts in the Linux x86 test
+stage and transfer the matching test outputs to the ARM64 test stage. Its
+archive contains DSP packages and runtime libraries, without generated
+contexts. See the packaged `custom_op/README.md` for the two-stage test flow
+and QDC selection. Windows hybrid AOT and signing are outside M2.
+
+For Android archive production, enable the Android packages:
+
+```bash
+ORT_QNN_BUILD_UDO_OP_PACKAGES=ON python qcom/build_and_test.py --config Release archive_ort_android_aarch64
+```
+
+The archive task builds Android and packages its runner, ARM-side library and
+DSP packages. Android CI invokes the packaged script through a filtered Appium
+case, independently of the full provider-test suite exclusion. Deploy the
+archive and run `sh custom_op/run_custom_op_tests.sh` beside the Android provider
+test executable. It queries the actual device target, tests JIT, then generates
+and reloads an Android-native context in separate processes. Context loading
+leaves the custom domain unset, disables CPU fallback and registers only the
+DSP package. JIT and generation register the host and DSP halves.
 
 ---
 
 ## Android aarch64 JIT unit tests
 
-Android package builds are opt-in until device CI runs these tests:
+Android developer builds remain opt-in; Android CI enables the packages:
 
 ```bash
 ORT_QNN_BUILD_UDO_OP_PACKAGES=ON python qcom/build_and_test.py --config Release build_ort_android_aarch64
@@ -144,13 +182,17 @@ ORT_QNN_BUILD_UDO_OP_PACKAGES=ON python qcom/build_and_test.py --config Release 
 CMake produces both halves of the HTP package beside the test executable:
 
 - `custom_op/op_packages/htp/libQnnMyAddOpPackage.so`: ARM64 preparation library (`:CPU`).
-- `custom_op/op_packages/htp/hexagon-v81/libQnnMyAddOpPackage.so`: Hexagon execution library (`:HTP`).
+- `custom_op/op_packages/htp/hexagon-v<arch>/libQnnMyAddOpPackage.so`: Hexagon execution libraries (`:HTP`) for v73, v75, v79, and v81.
 
-The CMake cache setting `onnxruntime_QNN_UDO_HTP_ARCH` defaults to `81`.
-Select an architecture matching the device before building for another target.
-The tests check the built DSP architecture against the device and register both
-libraries automatically. `ORT_QNN_UDO_OP_PACKAGE_DIR` overrides the root containing
-the host library and its `hexagon-v<arch>/` DSP subdirectory. Both libraries belong to the `MyAdd` HTP package.
+The target definitions in `qcom/scripts/all/custom_op_targets.json` select the
+DSP architectures to build; Android context generation uses the queried device
+target. The tests query the
+actual device architecture and select its matching package subdirectory.
+The device runner records the target in `custom_op_device_target.txt` and uses
+it for native context generation and loading. Missing device artifacts fail
+with the searched paths. `ORT_QNN_UDO_OP_PACKAGE_DIR` overrides the root containing
+the host library and its `hexagon-v<arch>/` DSP subdirectories. Both halves
+belong to the `MyAdd` HTP package.
 
 Deploy the test executable, ORT/QNN EP libraries, and the entire `custom_op`
 directory. Also deploy the matching QAIRT Android `libQnnHtp.so`,
@@ -159,10 +201,10 @@ with its catalog. Add the Android libraries to `LD_LIBRARY_PATH` and the DSP
 library directories to `ADSP_LIBRARY_PATH`.
 
 Run `./onnxruntime_provider_test --gtest_filter='*UDO_Op_MyAdd*'`.
-The seven JIT tests cover graph
+The filtered Custom Op tests cover graph
 preparation, inference, domain registration, negative cases, and context round trips.
 Android aarch64 JIT and V81 context round trips were manually validated with QAIRT 2.52;
-these tests are not yet run by Android CI.
+the packaged JIT and AOT script is included in the Android CI test plan.
 
 ---
 

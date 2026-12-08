@@ -14,9 +14,11 @@ import pytest
 
 QCOM_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(QCOM_ROOT))
+sys.path.insert(0, str(QCOM_ROOT / "scripts/all"))
 
 from build_and_test import TaskLibrary  # noqa: E402
-from ep_build.plan import Plan  # noqa: E402
+from ep_build.plan import TASK_DEPENDENCIES, Plan  # noqa: E402
+from qairt_sdk_identity import require_build_sdk, sdk_identity  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent.parent / "build.sh"
 MODE_FLAGS = {
@@ -38,12 +40,26 @@ def build_repo(tmp_path: Path) -> Path:
         "get_ninja_bindir() { get_tools_dir; }\n"
         "get_llvm_contentdir() { get_tools_dir; }\n"
         "get_hexagon_sdk_contentdir() { get_tools_dir; }\n"
+        "get_java17_bindir() { get_tools_dir; }\n"
+        "get_java17_contentdir() { get_tools_dir; }\n"
+        "get_android_sdk_root() { get_tools_dir; }\n"
+        "get_android_ndk_root() { get_tools_dir; }\n"
     )
     (scripts / "run_tests.sh").touch()
     all_scripts = tmp_path / "qcom/scripts/all"
     all_scripts.mkdir()
     (all_scripts / "python_test_files.txt").touch()
     (all_scripts / "fetch_cmake_deps.py").touch()
+    shutil.copy2(QCOM_ROOT / "scripts/all/qairt_sdk_identity.py", all_scripts / "qairt_sdk_identity.py")
+    sdk = tmp_path / "fake-qairt"
+    sdk.mkdir()
+    (sdk / "sdk.yaml").write_text("version: 2.52.0\nbuild_id: 261104115025\n")
+    (all_scripts / "prepare_custom_op.py").write_text(
+        "import sys\nfrom pathlib import Path\nPath('custom-op-prepare.txt').write_text(' '.join(sys.argv[1:]))\n"
+    )
+    (all_scripts / "prepare_custom_op_linux_aarch64.py").write_text(
+        "import sys\nfrom pathlib import Path\nPath('custom-op-arm-prepare.txt').write_text(' '.join(sys.argv[1:]))\n"
+    )
     (all_scripts / "archive_tests.py").write_text(
         """import argparse
 import json
@@ -109,6 +125,7 @@ def run_build(
     build_dir_suffix: str | None = None,
     task_mode: str = "build",
     target_arch: str = "x86_64",
+    target_platform: str = "linux",
     udo_packages: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ | {
@@ -125,7 +142,7 @@ def run_build(
     args = [
         "bash",
         str(SCRIPT),
-        "--target-platform=linux",
+        f"--target-platform={target_platform}",
         f"--target-arch={target_arch}",
         "--config=RelWithDebInfo",
         f"--mode={task_mode}",
@@ -362,3 +379,178 @@ def test_ubuntu_custom_op_opt_in_reconfigures(build_repo: Path) -> None:
     assert all(call["update"] for call in calls)
     definitions = json.loads((root / "RelWithDebInfo/built-mode.json").read_text())
     assert definitions["onnxruntime_QNN_BUILD_UDO_OP_PACKAGES:BOOL"] == "ON"
+
+
+@pytest.mark.parametrize("optout", [False, True])
+def test_linux_arm_archive_stages_without_host_generation(build_repo, optout):
+    result = run_build(build_repo, "normal", target_arch="aarch64", udo_packages="OFF" if optout else "ON")
+    assert result.returncode == 0, result.stderr
+    result = run_build(
+        build_repo, "normal", target_arch="aarch64", task_mode="archive", udo_packages="OFF" if optout else "ON"
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (build_repo / "custom-op-prepare.txt").exists()
+    assert (build_repo / "custom-op-arm-prepare.txt").exists() != optout
+
+
+@pytest.mark.parametrize("optout", [False, True])
+def test_android_archive_does_not_require_linux_producer(build_repo, optout):
+    result = run_build(
+        build_repo,
+        "normal",
+        target_platform="android",
+        target_arch="aarch64",
+        task_mode="archive",
+        udo_packages="OFF" if optout else "ON",
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (build_repo / "build/linux-x86_64").exists()
+    preparation = build_repo / "custom-op-prepare.txt"
+    assert preparation.exists() != optout
+    if not optout:
+        assert "--build" in preparation.read_text()
+        assert "--host-build" not in preparation.read_text()
+    archive = json.loads((build_repo / "archive-call.json").read_text())
+    assert archive["target_platform"] == "android-aarch64"
+
+
+@pytest.mark.parametrize("mode", ["normal", "internal"])
+@pytest.mark.parametrize("arch", ["x86_64_ubuntu_22_04", "aarch64_manylinux_2_34"])
+def test_build_records_sdk_identity_independent_of_container_stamp(build_repo, mode, arch):
+    result = run_build(build_repo, mode, target_arch=arch)
+    assert result.returncode == 0, result.stderr
+    build = build_repo / f"build/linux-{arch}/RelWithDebInfo"
+    (build.parent / "qairt-sdk-path-RelWithDebInfo.txt").write_text("/ort_caches/qairt")
+    sdk = build_repo / "fake-qairt"
+    assert require_build_sdk(build, sdk) == sdk_identity(sdk)
+
+
+def test_failed_build_does_not_publish_sdk_identity(build_repo):
+    result = run_build(build_repo, "normal", fail=True)
+    assert result.returncode != 0
+    assert not (build_repo / "build/linux-x86_64/qairt-sdk-identity-RelWithDebInfo.json").exists()
+
+
+@pytest.mark.parametrize("change", ["manifest", "missing-stamp", "corrupt-stamp"])
+def test_sdk_identity_change_replaces_cached_outputs(build_repo, change):
+    assert run_build(build_repo, "normal").returncode == 0
+    build = build_repo / "build/linux-x86_64/RelWithDebInfo"
+    stale_runtime = build / "libQnnHtp.so"
+    stale_runtime.write_text("previous SDK runtime")
+    stamp = build.parent / "qairt-sdk-identity-RelWithDebInfo.json"
+    sdk = build_repo / "fake-qairt"
+    if change == "manifest":
+        (sdk / "sdk.yaml").write_text("version: 2.53.0\nbuild_id: replacement\n")
+    elif change == "missing-stamp":
+        stamp.unlink()
+    else:
+        stamp.write_text("invalid json")
+    result = run_build(build_repo, "normal")
+    assert result.returncode == 0, result.stderr
+    assert not stale_runtime.exists()
+    calls = [json.loads(line) for line in (build.parent / "calls.jsonl").read_text().splitlines()]
+    assert calls[-1]["update"]
+    assert require_build_sdk(build, sdk) == sdk_identity(sdk)
+
+
+def test_failed_sdk_replacement_does_not_certify_old_outputs(build_repo):
+    assert run_build(build_repo, "normal").returncode == 0
+    build = build_repo / "build/linux-x86_64/RelWithDebInfo"
+    (build / "libQnnHtp.so").write_text("previous SDK runtime")
+    (build_repo / "fake-qairt/sdk.yaml").write_text("version: 2.53.0\nbuild_id: replacement\n")
+    assert run_build(build_repo, "normal", fail=True).returncode == 17
+    assert not (build / "libQnnHtp.so").exists()
+    assert not (build.parent / "qairt-sdk-identity-RelWithDebInfo.json").exists()
+    assert run_build(build_repo, "normal").returncode == 0
+    require_build_sdk(build, build_repo / "fake-qairt")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "archive_ort_linux_aarch64_manylinux_2_34",
+        "archive_ort_linux_aarch64_manylinux_2_34_internal_symbols",
+        "archive_ort_linux_aarch64_oe_gcc11_2",
+    ],
+)
+def test_arm64_archives_depend_on_built_dsp_packages(name):
+    assert "archive_ort_linux_x86_64" in TASK_DEPENDENCIES[name]
+
+
+@pytest.mark.parametrize(
+    "packages,external,expected", [("ON", "", True), ("OFF", "", False), ("ON", "/producer", False)]
+)
+def test_arm64_package_dependency_respects_fixture_selection(packages, external, expected):
+    env = os.environ | {"ORT_QNN_BUILD_UDO_OP_PACKAGES": packages, "ORT_QNN_UDO_HOST_BUILD": external}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json,sys; sys.path.insert(0,sys.argv[1]); import build_and_test; "
+            "from ep_build.plan import TASK_DEPENDENCIES; "
+            "print(json.dumps({k:v for k,v in TASK_DEPENDENCIES.items() if k.startswith('archive_ort_linux_aarch64')}))",
+            str(QCOM_ROOT),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    dependencies = json.loads(result.stdout)
+    assert len(dependencies) == 3
+    assert all(("archive_ort_linux_x86_64" in deps) == expected for deps in dependencies.values())
+
+
+@pytest.mark.parametrize(
+    "arch,required,policy,fixture,executes",
+    [
+        ("aarch64", "", "ON", True, False),
+        ("aarch64", "73", "ON", True, True),
+        ("aarch64", "73", "OFF", False, True),
+        ("x86_64", "", "ON", True, True),
+        ("x86_64", "", "OFF", True, False),
+        ("x86_64", "", "OFF", False, False),
+    ],
+)
+def test_ordinary_runner_requires_arm64_cohort(build_repo, arch, required, policy, fixture, executes):
+    build = build_repo / "build/Release"
+    build.mkdir(parents=True)
+    shutil.copy2(SCRIPT.parent / "run_tests.sh", build / "run_tests.sh")
+    (build / "custom_op_policy.txt").write_text(policy + "\n")
+    (build / "CTestTestfile.cmake").write_text(
+        "# Build directory: /previous/build\nadd_test(onnxruntime_provider_test --gtest_filter=-QnnAcc_*)\n"
+    )
+    tools = build_repo / "fake-tools"
+    (tools / "uname").write_text(f"#!/bin/sh\necho {arch}\n")
+    (tools / "uname").chmod(0o755)
+    for name in ("ctest", "onnxruntime_plugin_ep_onnx_test"):
+        (build / name).write_text("#!/bin/sh\nexit 0\n")
+        (build / name).chmod(0o755)
+    if fixture:
+        (build / "custom_op").mkdir()
+        (build / "custom_op/run_custom_op_tests.sh").write_text("#!/bin/sh\nexit 23\n")
+    with (build_repo / "qcom/scripts/linux/tools.sh").open("a") as stream:
+        stream.write('get_onnx_models_dir() { echo "${REPO_ROOT}/models"; }\n')
+    (build_repo / "models/testdata/qdq-with-context-cache").mkdir(parents=True)
+    scripts = build_repo / "qcom/scripts/all"
+    (scripts / "model_test_filter.py").write_text(
+        "import sys\nfrom pathlib import Path\nPath(sys.argv[sys.argv.index('--destination')+1]).mkdir()\n"
+    )
+    (scripts / "model_test_log_to_junit_xml.py").write_text("print('<testsuite/>')\n")
+    env = os.environ | {
+        "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+        "ORT_QNN_UDO_REQUIRED_HTP_ARCH": required,
+        "QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY": "",
+        "ORT_BUILD_XTRACE": "",
+    }
+    result = subprocess.run(
+        ["bash", str(build / "run_tests.sh")],
+        cwd=build_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # The mocked CustomOp test fails; ordinary ctest/model runners pass. This
+    # checks both activation and failure propagation, including missing fixtures.
+    assert result.returncode == int(executes), result.stdout + result.stderr

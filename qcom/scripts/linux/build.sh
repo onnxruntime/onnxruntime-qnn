@@ -19,6 +19,9 @@ function update_needed() {
   elif [ "$(cat "${qairt_sdk_file_path}")" != "${2}" ]; then
     log_debug "New QAIRT SDK detected"
     echo "1"
+  elif [ -z "${sdk_build_matches}" ]; then
+    log_debug "QAIRT SDK build identity changed or is missing"
+    echo "1"
   elif [ ! -f "${qnn_build_mode_file_path}" ]; then
     log_debug "No record of previous QNN build mode"
     echo "1"
@@ -153,6 +156,10 @@ build_udo_packages="${ORT_QNN_BUILD_UDO_OP_PACKAGES:-${build_udo_packages}}"
 if [[ "${build_udo_packages}" != "ON" && "${build_udo_packages}" != "OFF" ]]; then
   die "ORT_QNN_BUILD_UDO_OP_PACKAGES must be ON or OFF"
 fi
+if [[ "${target_platform}" == "linux" && "${target_arch}" == aarch64* ]]; then
+  # ARM64 consumes prebuilt contexts; it never builds the host generator.
+  build_udo_packages=OFF
+fi
 udo_generator_python="$(command -v python)"
 qnn_build_mode="coverage=${coverage_cmake_value};internal_symbols=${internal_symbols_cmake_value};udo=${build_udo_packages}"
 
@@ -164,6 +171,7 @@ fi
 build_dir="${build_root}/${build_dir_name}"
 
 qairt_sdk_file_path="${build_dir}/qairt-sdk-path-${config}.txt"
+qairt_sdk_identity_file_path="${build_dir}/qairt-sdk-identity-${config}.json"
 # build.py reruns CMake only when --update is provided. Track the resolved mode
 # so switching coverage/internal-symbol settings cannot reuse a stale CMake cache.
 qnn_build_mode_file_path="${build_dir}/qnn-build-mode-${config}.txt"
@@ -182,6 +190,17 @@ if [[ "${build_udo_packages}" == "ON" ]]; then
   PATH="${llvm_contentdir}/bin:${PATH}"
 fi
 
+sdk_build_matches=
+if python "${REPO_ROOT}/qcom/scripts/all/qairt_sdk_identity.py" \
+    --sdk "${qairt_sdk_root}" --check-build "${build_dir}/${config}" > /dev/null 2>&1; then
+  sdk_build_matches=1
+fi
+# Runtime copies run at POST_BUILD, and package generators may have unchanged
+# headers. A new SDK identity therefore requires fresh outputs, not just CMake.
+if [[ "${mode}" == "build" && -z "${sdk_build_matches}" ]]; then
+  rm -rf "${build_dir}/${config}"
+  rm -f "${qairt_sdk_identity_file_path}"
+fi
 mkdir -p "${build_dir}/${config}"
 
 build_is_dirty=
@@ -310,7 +329,7 @@ case "${target_platform}" in
     ;;
 
   android)
-    if [ -n "${build_is_dirty}" ]; then
+    if [[ "${mode}" == "build" && -n "${build_is_dirty}" ]]; then
       # The ORT Android build doesn't seem to support --update, but our QNN root has changed
       # so we really want to re-run cmake. Blow away the build.
       log_debug "Build is dirty: blowing away ${build_dir}/${config}"
@@ -379,6 +398,26 @@ function scrub_mirror() {
 trap scrub_mirror EXIT
 
 if [ -n "${make_test_archive}" ]; then
+  archive_custom_op="${build_udo_packages}"
+  if [[ "${target_platform}" == "linux" && "${target_arch}" == aarch64* ]]; then
+    archive_custom_op="${ORT_QNN_BUILD_UDO_OP_PACKAGES:-ON}"
+  fi
+  if [[ "${build_udo_packages}" == "ON" ]]; then
+    python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op.py" \
+      --build "${build_dir}/${config}" \
+      --qairt-sdk "${qairt_sdk_root}"
+  fi
+  if [[ "${target_platform}" == "linux" && "${target_arch}" == aarch64* &&
+        "${ORT_QNN_BUILD_UDO_OP_PACKAGES:-ON}" != "OFF" ]]; then
+    udo_host_build="${ORT_QNN_UDO_HOST_BUILD:-${build_root}/linux-x86_64/${config}}"
+    udo_runtime_abi="${qnn_arch_abi:-aarch64-oe-linux-gcc11.2}"
+    python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op_linux_aarch64.py" \
+      --producer-package "${udo_host_build}/custom_op" \
+      --destination "${build_dir}/${config}/custom_op" \
+      --qairt-sdk "${qairt_sdk_root}" \
+      --runtime-abi "${udo_runtime_abi}"
+  fi
+  echo "${archive_custom_op}" > "${build_dir}/${config}/custom_op_policy.txt"
   python "${REPO_ROOT}/qcom/scripts/all/archive_tests.py" \
     "--config=${config}" \
     "--target-platform=${build_dir_name}" \
@@ -423,7 +462,7 @@ else
     # Reconfiguration may change the cache even if the subsequent build fails.
     # Keep the old mode invalid until the entire build succeeds.
     if [ -n "${build_is_dirty}" ]; then
-      rm -f "${qnn_build_mode_file_path}"
+      rm -f "${qnn_build_mode_file_path}" "${qairt_sdk_identity_file_path}"
     fi
 
     "${python_for_build}" ${REPO_ROOT}/tools/ci_build/build.py \
@@ -435,6 +474,9 @@ else
 
     # Record the resolved configuration only after CMake/build succeeds. A
     # failed reconfigure must be retried rather than treated as cache-valid.
+    python "${REPO_ROOT}/qcom/scripts/all/qairt_sdk_identity.py" \
+      --sdk "${qairt_sdk_root}" --output "${qairt_sdk_identity_file_path}"
+    echo "${build_udo_packages}" > "${build_dir}/${config}/custom_op_policy.txt"
     if [ -n "${build_is_dirty}" ]; then
       save_qairt_sdk_path "${qairt_sdk_root}"
       save_qnn_build_mode "${qnn_build_mode}"

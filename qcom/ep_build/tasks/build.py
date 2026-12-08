@@ -1,6 +1,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: MIT
 
+import json
 import os
 from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
@@ -458,6 +459,16 @@ class QdcTestsTask(RunExecutablesWithVenvTask):
 
         if len(platforms) > 0:
             cmd.extend(["--enable-platforms", *platforms])
+
+        if set(platforms) == {"qualcomm_linux"}:
+            custom_op_device = os.environ.get("QDC_QLI_CUSTOM_OP_DEVICE_ID")
+            custom_op_arch = os.environ.get("QDC_QLI_CUSTOM_OP_HTP_ARCH")
+            if custom_op_device or custom_op_arch:
+                if not custom_op_device or custom_op_arch not in json.loads(
+                    (REPO_ROOT / "qcom/scripts/all/custom_op_targets.json").read_text()
+                ):
+                    raise ValueError("Select a QDC_QLI_CUSTOM_OP_DEVICE_ID and supported QDC_QLI_CUSTOM_OP_HTP_ARCH")
+                cmd.extend(["--qdc-qli-id", custom_op_device, "--qdc-qli-custom-op-htp-arch", custom_op_arch])
 
         if extra_args is not None:
             cmd.extend(extra_args)

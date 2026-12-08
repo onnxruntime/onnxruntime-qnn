@@ -40,6 +40,7 @@ _TOP_LEVEL_EXACT_NAMES = {
     "ctest",
     "ctest.exe",
     "python_test_files.txt",
+    "custom_op_policy.txt",
 }
 _TOP_LEVEL_PYTHON_TEST_RE = re.compile(r"^onnxruntime_test_python.*\.py$")
 _QCOM_SCRIPTS_RE = re.compile(r"^qcom/scripts/")
@@ -212,8 +213,12 @@ def _add_msvc_redist(zf: zipfile.ZipFile, vc_redist_dir: Path | None, target_pla
 
 def _select_release_entries(release_dir: Path, rules: PerArchAcceptRules, repo_root: Path = REPO_ROOT):
     """Yield (filesystem_path, arcname_relative_to_REPO_ROOT) for accepted Release/ files."""
+    policy = release_dir / "custom_op_policy.txt"
+    include_custom_op = not policy.is_file() or policy.read_text().strip() != "OFF"
     for p in _iter_release_files(release_dir):
         rel_to_release = p.relative_to(release_dir)
+        if not include_custom_op and rel_to_release.parts[0] == "custom_op":
+            continue
         if rel_to_release.parent == Path("."):
             # Top-level under Release/
             if rules.accept_top_level_with_path(p):
