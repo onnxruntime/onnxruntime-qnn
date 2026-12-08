@@ -221,8 +221,9 @@ def test_active_ubuntu_caller_assigns_each_tier_to_one_owner():
         for job in caller["jobs"].values()
         if job.get("with", {}).get("target_arch") == "x86_64_ubuntu_22_04"
     )
-    assert active["qnn_internal_test_symbols"] and active["run_tests"] and active["build_test_same_runner"]
-    steps = workflow["jobs"]["build"]["steps"]
+    assert active["qnn_internal_test_symbols"] and active["run_tests"]
+    assert active["build_test_same_runner"] is False
+    steps = workflow["jobs"]["test"]["steps"]
     baseline = next(step for step in steps if step.get("id") == "platform_validation")
     routed = next(step for step in steps if step.get("id") == "linux_snapshot_routing")
     assert "x86_64_ubuntu_22_04" in baseline["env"]["QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY"]
@@ -317,7 +318,7 @@ def test_actual_routing_step_runs_without_artifact_and_records_baseline_failure(
 ):
     build, env, log = provider
     workflow = yaml.safe_load((REPO / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml").read_text())
-    step = next(step for step in workflow["jobs"]["build"]["steps"] if step.get("id") == "linux_snapshot_routing")
+    step = next(step for step in workflow["jobs"]["test"]["steps"] if step.get("id") == "linux_snapshot_routing")
     output = build.parents[2] / "github-output"
     artifact_dir = build.parents[2] / "artifact"
     artifact_dir.mkdir()
