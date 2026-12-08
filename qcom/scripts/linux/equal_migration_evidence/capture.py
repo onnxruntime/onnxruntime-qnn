@@ -260,6 +260,19 @@ native("pre-publication-combined", OPERATOR + SELECTORS)
 if os.environ.get("EQUAL_PUBLISH_GOLDENS") == "1":
     if run(publisher + ["--skip-regen", "--publish"], ART / "golden-publication.log"):
         raise RuntimeError("Qualified golden publication failed")
+    # Verify the store actually read by consumers, using the same build tuple.
+    readback = ART / "published-golden-readback"
+    prepare = ["bash", str(ROOT / "qcom/scripts/linux/prepare_snapshot_goldens.sh"),
+               "--build-dir=" + str(BIN), "--golden-dir=" + str(readback),
+               "--golden-profile=linux-x86_64-htp-simulator"]
+    if run(prepare, ART / "golden-readback.log") or not (readback / "manifest.json").is_file():
+        raise RuntimeError("Published golden readback is absent or disabled")
+    published_manifest = json.loads((readback / "manifest.json").read_text())
+    if (published_manifest.get("git_sha") != HEAD or
+            "LogicalCompare" not in published_manifest.get("passing_groups", [])):
+        raise RuntimeError("Published golden source/group identity mismatch")
+    dump(ART / "published-golden-manifest.json", published_manifest)
+    ENV["QNN_UT_SNAPSHOT_GOLDEN_DIR"] = str(readback)
 native("post-publication-graph-compare", SNAPSHOT)
 native("post-publication-combined", OPERATOR + SELECTORS)
 dump(ART / "complete.json", {"source_sha": CONFIG["pr_head_sha"], "evidence_sha": HEAD,
