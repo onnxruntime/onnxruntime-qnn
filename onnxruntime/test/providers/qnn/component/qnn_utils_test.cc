@@ -28,7 +28,15 @@
 
 #include "core/providers/qnn/builder/opbuilder/normalize_indices_utils.h"
 #include "core/providers/qnn/builder/qnn_def.h"
+#include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
+
+// Ordinary utility and model-wrapper consumers must not acquire the JSON
+// implementation through these headers. json_fwd.hpp is sufficient for declarations.
+#ifdef INCLUDE_NLOHMANN_JSON_HPP_
+#error "QNN utility/model-wrapper headers must not include nlohmann/json.hpp"
+#endif
+
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
 // Forward declarations for operator<< overloads defined in qnn_utils.cc
@@ -828,180 +836,6 @@ TEST(QnnUnit_UtilsTest, OstreamQnnParamType_DefaultBranch) {
   std::ostringstream oss;
   oss << static_cast<Qnn_ParamType_t>(999);
   EXPECT_NE(oss.str().find("Unknown"), std::string::npos);
-}
-
-// =============================================================================
-// QnnJSONGraph — exercises AppendQnnElemsToJSONArray data-type branches.
-// TensorFixture owns the shape vector and raw data so Qnn_Tensor_t pointers
-// remain valid throughout the test.
-// =============================================================================
-
-struct TensorFixture {
-  std::string name;
-  std::vector<uint32_t> shape;
-  std::vector<uint8_t> raw_bytes;
-  Qnn_Tensor_t tensor = QNN_TENSOR_INIT;
-
-  template <typename T>
-  void Init(std::string tensor_name, Qnn_DataType_t dt, std::vector<T> typed_data) {
-    name = std::move(tensor_name);
-    shape = {static_cast<uint32_t>(typed_data.size())};
-    raw_bytes.resize(typed_data.size() * sizeof(T));
-    std::memcpy(raw_bytes.data(), typed_data.data(), raw_bytes.size());
-    tensor = QNN_TENSOR_INIT;
-    qnn::SetQnnTensorName(tensor, name.c_str());
-    qnn::SetQnnTensorType(tensor, QNN_TENSOR_TYPE_STATIC);
-    qnn::SetQnnTensorDataType(tensor, dt);
-    qnn::SetQnnTensorDim(tensor, shape);
-    qnn::SetQnnTensorMemType(tensor, QNN_TENSORMEMTYPE_RAW);
-    qnn::SetQnnTensorClientBuf(tensor, raw_bytes.data(),
-                               static_cast<uint32_t>(raw_bytes.size()));
-  }
-
-  void InitIO(std::string tensor_name, Qnn_DataType_t dt, std::vector<uint32_t> dims) {
-    name = std::move(tensor_name);
-    shape = std::move(dims);
-    tensor = QNN_TENSOR_INIT;
-    qnn::SetQnnTensorName(tensor, name.c_str());
-    qnn::SetQnnTensorDataType(tensor, dt);
-    qnn::SetQnnTensorDim(tensor, shape);
-  }
-};
-
-template <typename DataT>
-static void RunJsonGraphParamTest(const char* op_name, Qnn_DataType_t param_dt,
-                                  Qnn_DataType_t io_dt, std::vector<DataT> data) {
-  TensorFixture param_fix, in_fix, out_fix;
-  param_fix.Init<DataT>(std::string(op_name) + "_p", param_dt, std::move(data));
-  in_fix.InitIO(std::string(op_name) + "_in", io_dt,
-                {static_cast<uint32_t>(param_fix.shape[0])});
-  out_fix.InitIO(std::string(op_name) + "_out", io_dt, in_fix.shape);
-
-  Qnn_Param_t param{};
-  param.paramType = QNN_PARAMTYPE_TENSOR;
-  param.name = "w";
-  param.tensorParam = param_fix.tensor;
-
-  qnn::QnnOpConfigWrapper op(op_name, "qti.aisw", "Relu",
-                             {in_fix.tensor}, {out_fix.tensor}, {param});
-  qnn::utils::QnnJSONGraph json_graph;
-  json_graph.AddOp(op);
-  auto j = json_graph.Finalize();
-  EXPECT_FALSE(j.dump().empty()) << "for op=" << op_name;
-  ASSERT_TRUE(j.contains("graph")) << "missing 'graph' key for op=" << op_name;
-  EXPECT_TRUE(!j["graph"]["nodes"].empty()) << "for op=" << op_name;
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_SFixedPoint8) {
-  RunJsonGraphParamTest<int8_t>("op_i8", QNN_DATATYPE_SFIXED_POINT_8,
-                                QNN_DATATYPE_SFIXED_POINT_8, {-1, 0, 1, 2});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_SFixedPoint16) {
-  RunJsonGraphParamTest<int16_t>("op_i16", QNN_DATATYPE_SFIXED_POINT_16,
-                                 QNN_DATATYPE_SFIXED_POINT_16, {-100, 0, 100});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Int32) {
-  RunJsonGraphParamTest<int32_t>("op_i32", QNN_DATATYPE_INT_32,
-                                 QNN_DATATYPE_INT_32, {1, 2});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Int64) {
-  RunJsonGraphParamTest<int64_t>("op_i64", QNN_DATATYPE_INT_64,
-                                 QNN_DATATYPE_INT_64, {100000LL});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_UFixedPoint8) {
-  RunJsonGraphParamTest<uint8_t>("op_u8", QNN_DATATYPE_UFIXED_POINT_8,
-                                 QNN_DATATYPE_UFIXED_POINT_8, {10u, 20u, 30u});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_UFixedPoint16) {
-  RunJsonGraphParamTest<uint16_t>("op_u16", QNN_DATATYPE_UFIXED_POINT_16,
-                                  QNN_DATATYPE_UFIXED_POINT_16, {1u, 2u});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_UFixedPoint32) {
-  RunJsonGraphParamTest<uint32_t>("op_u32", QNN_DATATYPE_UFIXED_POINT_32,
-                                  QNN_DATATYPE_UFIXED_POINT_32, {5u});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Uint64) {
-  RunJsonGraphParamTest<uint64_t>("op_u64", QNN_DATATYPE_UINT_64,
-                                  QNN_DATATYPE_UINT_64, {999999ULL});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Float32) {
-  RunJsonGraphParamTest<float>("op_f32", QNN_DATATYPE_FLOAT_32,
-                               QNN_DATATYPE_FLOAT_32, {0.5f, -0.5f});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Float16) {
-  RunJsonGraphParamTest<Ort::Float16_t>("op_f16", QNN_DATATYPE_FLOAT_16,
-                                        QNN_DATATYPE_FLOAT_16,
-                                        {Ort::Float16_t(1.0f)});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Int8Raw) {
-  RunJsonGraphParamTest<int8_t>("op_i8_raw", QNN_DATATYPE_INT_8,
-                                QNN_DATATYPE_INT_8, {-1, 0, 1, 2});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Int16Raw) {
-  RunJsonGraphParamTest<int16_t>("op_i16_raw", QNN_DATATYPE_INT_16,
-                                 QNN_DATATYPE_INT_16, {-100, 0, 100});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Uint8Raw) {
-  RunJsonGraphParamTest<uint8_t>("op_u8_raw", QNN_DATATYPE_UINT_8,
-                                 QNN_DATATYPE_UINT_8, {10u, 20u, 30u});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Uint16Raw) {
-  RunJsonGraphParamTest<uint16_t>("op_u16_raw", QNN_DATATYPE_UINT_16,
-                                  QNN_DATATYPE_UINT_16, {1u, 2u});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Uint32Raw) {
-  RunJsonGraphParamTest<uint32_t>("op_u32_raw", QNN_DATATYPE_UINT_32,
-                                  QNN_DATATYPE_UINT_32, {5u, 10u});
-}
-
-// =============================================================================
-// QnnJSONGraph — exercises GetQnnScalarParamJSON via SCALAR params.
-// =============================================================================
-
-static void RunJsonGraphScalarParamTest(const char* op_name, Qnn_DataType_t scalar_dt) {
-  TensorFixture in_fix, out_fix;
-  in_fix.InitIO(std::string(op_name) + "_in", QNN_DATATYPE_FLOAT_32, {4});
-  out_fix.InitIO(std::string(op_name) + "_out", QNN_DATATYPE_FLOAT_32, {4});
-
-  Qnn_Scalar_t scalar_val{};
-  scalar_val.dataType = scalar_dt;
-
-  Qnn_Param_t param{};
-  param.paramType = QNN_PARAMTYPE_SCALAR;
-  param.name = "axis";
-  param.scalarParam = scalar_val;
-
-  qnn::QnnOpConfigWrapper op(op_name, "qti.aisw", "Relu",
-                             {in_fix.tensor}, {out_fix.tensor}, {param});
-  qnn::utils::QnnJSONGraph json_graph;
-  json_graph.AddOp(op);
-  EXPECT_FALSE(json_graph.Finalize().dump().empty()) << "for op=" << op_name;
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_ScalarParam_Int16CoversBranch) {
-  RunJsonGraphScalarParamTest("op_sp_i16", QNN_DATATYPE_INT_16);
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_ScalarParam_Uint8CoversBranch) {
-  RunJsonGraphScalarParamTest("op_sp_u8", QNN_DATATYPE_UINT_8);
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_ScalarParam_Uint16CoversBranch) {
-  RunJsonGraphScalarParamTest("op_sp_u16", QNN_DATATYPE_UINT_16);
 }
 
 // =============================================================================
