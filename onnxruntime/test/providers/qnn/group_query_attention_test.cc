@@ -289,7 +289,8 @@ static void CompareQnnVsCpuOutputs(Ort::Session& cpu_session,
                                    const std::vector<std::string>& output_names,
                                    const std::vector<const Ort::Value*>& qnn_outputs,
                                    const TensorVerifier& tensor_verifier,
-                                   std::vector<Ort::Value>* cpu_outputs_for_next_step = nullptr) {
+                                   std::vector<Ort::Value>* cpu_outputs_for_next_step = nullptr,
+                                   std::optional<int64_t> valid_cache_rows = std::nullopt) {
   Ort::RunOptions cpu_run_options;
   std::vector<Ort::Value> cpu_outputs;
   // The CPU EP can do GQA without buffer sharing, so we can just use RunWithEP
@@ -299,6 +300,39 @@ static void CompareQnnVsCpuOutputs(Ort::Session& cpu_session,
   ASSERT_EQ(cpu_outputs.size(), output_names.size());
   ASSERT_EQ(qnn_outputs.size(), output_names.size());
   for (size_t i = 0; i < output_names.size(); i++) {
+    if (valid_cache_rows.has_value() &&
+        (output_names[i] == "present_key" || output_names[i] == "present_value")) {
+      const auto info = cpu_outputs[i].GetTensorTypeAndShapeInfo();
+      const auto shape = info.GetShape();
+      ASSERT_EQ(shape, qnn_outputs[i]->GetTensorTypeAndShapeInfo().GetShape());
+      ASSERT_EQ(info.GetElementType(), qnn_outputs[i]->GetTensorTypeAndShapeInfo().GetElementType());
+      ASSERT_EQ(cpu_outputs[i].GetTensorSizeInBytes(), qnn_outputs[i]->GetTensorSizeInBytes());
+      ASSERT_EQ(shape.size(), 4u);
+      ASSERT_EQ(shape[0], 1);
+      ASSERT_GT(shape[1], 0);
+      ASSERT_GT(*valid_cache_rows, 0);
+      ASSERT_LE(*valid_cache_rows, shape[2]);
+      const size_t slices = static_cast<size_t>(shape[1]);
+      const size_t slice_bytes = cpu_outputs[i].GetTensorSizeInBytes() / slices;
+      const size_t valid_bytes = slice_bytes / static_cast<size_t>(shape[2]) *
+                                 static_cast<size_t>(*valid_cache_rows);
+      const int64_t valid_shape[] = {*valid_cache_rows, shape[3]};
+      const auto* expected = static_cast<const std::byte*>(cpu_outputs[i].GetTensorRawData());
+      const auto* actual = static_cast<const std::byte*>(qnn_outputs[i]->GetTensorRawData());
+      const auto memory_info = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+      // Only resident tokens are defined; each KV head can have an unused tail.
+      for (size_t slice = 0; slice < slices; ++slice) {
+        SCOPED_TRACE("KV cache head " + std::to_string(slice));
+        auto expected_view = Ort::Value::CreateTensor(memory_info,
+                                                      const_cast<std::byte*>(expected + slice * slice_bytes),
+                                                      valid_bytes, valid_shape, 2, info.GetElementType());
+        auto actual_view = Ort::Value::CreateTensor(memory_info,
+                                                    const_cast<std::byte*>(actual + slice * slice_bytes),
+                                                    valid_bytes, valid_shape, 2, info.GetElementType());
+        VerifyOutput(output_names[i], expected_view, actual_view, tensor_verifier);
+      }
+      continue;
+    }
     VerifyOutput(output_names[i], cpu_outputs[i], *qnn_outputs[i], tensor_verifier);
   }
   if (cpu_outputs_for_next_step != nullptr) {
@@ -421,8 +455,21 @@ static void RunGQATest(const GqaTestConfig<T, M>& config) {
                                                      output_names_cstr, qnn_feeds, input_name_to_index,
                                                      owned_qnn_outputs, qnn_outputs));
     std::vector<Ort::Value> cpu_outputs;
+    std::optional<int64_t> valid_cache_rows;
+    if (config.decode_steps > 1) {
+      ASSERT_TRUE(config.past_key_def.has_value());
+      ASSERT_TRUE(config.local_window_size.has_value());
+      const int64_t capacity = config.past_key_def->GetShape()[2];
+      const int64_t window = *config.local_window_size;
+      ASSERT_GT(window, 0);
+      ASSERT_LE(window, capacity);
+      const int64_t length = helper.feeds_.at("total_sequence_length").template GetTensorData<M>()[0];
+      const int64_t gap = capacity - window + 1;
+      // Match the CPU reference's gap-sized eviction when the cache fills.
+      valid_cache_rows = length <= capacity ? length : length - ((length - capacity + gap - 1) / gap) * gap;
+    }
     ASSERT_NO_FATAL_FAILURE(CompareQnnVsCpuOutputs(cpu_session, helper.feeds_, output_names,
-                                                   qnn_outputs, config.tensor_verifier, &cpu_outputs));
+                                                   qnn_outputs, config.tensor_verifier, &cpu_outputs, valid_cache_rows));
     if (step + 1 == config.decode_steps) {
       break;
     }
@@ -804,8 +851,7 @@ TEST_F(QnnHTPBackendTests, GroupQueryAttention_SlidingWindowCache_FP32) {
                              /*local_window_size*/ 128, /*sliding_window_cache*/ 1);
 }
 
-// TODO: Re-enable after resolving sliding-window cache mismatches observed with QAIRT 2.53.0.
-TEST_F(QnnHTPBackendTests, DISABLED_GroupQueryAttention_SlidingWindowCache_ConsecutiveDecode_FP32) {
+TEST_F(QnnHTPBackendTests, GroupQueryAttention_SlidingWindowCache_ConsecutiveDecode_FP32) {
   // Start before the cache fills, then cross eviction with both equal and smaller windows.
   for (const int32_t window_size : {128, 64}) {
     SCOPED_TRACE("local_window_size=" + std::to_string(window_size));
@@ -815,8 +861,7 @@ TEST_F(QnnHTPBackendTests, DISABLED_GroupQueryAttention_SlidingWindowCache_Conse
   }
 }
 
-// TODO: Re-enable after resolving sliding-window cache mismatches observed with QAIRT 2.53.0.
-TEST_F(QnnHTPBackendTests, DISABLED_GroupQueryAttention_SlidingWindowCache_ConsecutiveDecode_FP16) {
+TEST_F(QnnHTPBackendTests, GroupQueryAttention_SlidingWindowCache_ConsecutiveDecode_FP16) {
   RunHTPPackedGQATest<Ort::Float16_t>(8, 4, 32, 1, 127, /*scale*/ 0.0f, /*do_rotary*/ 0,
                                       /*fp32_abs_err*/ 1e-2f, /*max_seq_len*/ 128,
                                       /*local_window_size*/ 64, /*sliding_window_cache*/ 1, /*decode_steps*/ 4);
@@ -1113,6 +1158,7 @@ struct GpuPackedGqaCase {
   int32_t local_window_size{-1};
   int32_t sliding_window_cache{0};
   ExpectedEPNodeAssignment expected_ep_assignment{ExpectedEPNodeAssignment::All};
+  bool use_head_sink{false};
 };
 
 template <typename T>
@@ -1139,6 +1185,10 @@ static void RunGpuPackedGQATest(const GpuPackedGqaCase& test_case) {
                                true, static_cast<T>(-1.0f), static_cast<T>(1.0f));
   config.sin_cache_def.emplace(std::vector<int64_t>{test_case.total_seq_len, test_case.head_size / 2},
                                true, static_cast<T>(-1.0f), static_cast<T>(1.0f));
+  if (test_case.use_head_sink) {
+    config.head_sink_def.emplace(std::vector<int64_t>{test_case.num_heads},
+                                 true, static_cast<T>(-0.1f), static_cast<T>(0.1f));
+  }
   config.do_rotary = 1;
   config.kv_num_heads = test_case.kv_num_heads;
   config.num_heads = test_case.num_heads;
@@ -1174,7 +1224,10 @@ TEST_F(QnnGPUBackendTests, GroupQueryAttention_FullCacheWindow_FP32) {
 // GPU truncating local windows and sliding_window_cache need the extended GQA op (QNN API >= 2.42).
 #ifdef QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 // QNN GPU supports truncating local windows: the node is assigned and compared against the CPU EP.
-TEST_F(QnnGPUBackendTests, GroupQueryAttention_TruncatingWindow_FP32) {
+// Temporarily disabled: the QNN GPU backend produces incorrect output for a local_window_size
+// smaller than the KV cache capacity (cosine similarity ~0.49 vs the CPU EP reference). See
+// https://github.com/onnxruntime/onnxruntime-qnn/issues/1224; re-enable once fixed.
+TEST_F(QnnGPUBackendTests, DISABLED_GroupQueryAttention_TruncatingWindow_FP32) {
   GpuPackedGqaCase test_case{8, 4, 32, 1, 1024, 10.0f};
   test_case.local_window_size = 128;
   RunGpuPackedGQATest<float>(test_case);
@@ -1229,6 +1282,21 @@ TEST_F(QnnGPUBackendTests, GroupQueryAttention_Llama3_1_AR64_FP32) {
 TEST_F(QnnGPUBackendTests, GroupQueryAttention_Llama3_1_AR64_FP16) {
   RunGpuPackedGQATest<Ort::Float16_t>({32, 8, 64, 64, 1024, 0.125f});
 }
+
+// head_sink needs the extended GQA op (QNN API >= 2.42, QAIRT 2.53).
+#ifdef QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
+TEST_F(QnnGPUBackendTests, GroupQueryAttention_GPT_OSS_AR1_HeadSink_FP16) {
+  GpuPackedGqaCase test_case{64, 8, 64, 1, 4096, 0.125f};
+  test_case.use_head_sink = true;
+  RunGpuPackedGQATest<Ort::Float16_t>(test_case);
+}
+
+TEST_F(QnnGPUBackendTests, GroupQueryAttention_GPT_OSS_AR128_HeadSink_FP16) {
+  GpuPackedGqaCase test_case{64, 8, 64, 128, 4096, 0.125f};
+  test_case.use_head_sink = true;
+  RunGpuPackedGQATest<Ort::Float16_t>(test_case);
+}
+#endif  // QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 
 #if defined(_WIN32)
 

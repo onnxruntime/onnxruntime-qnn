@@ -42,6 +42,11 @@
 #include "core/providers/qnn/runtime/qnn/qnn_windows_file_mapper.h"
 #endif
 
+// Windows COM headers define interface as a macro; OpPackage uses it as a member name.
+#if defined(_WIN32) && defined(interface)
+#undef interface
+#endif
+
 // Flag to determine if Backend should do node validation for each opNode added
 #define DO_GRAPH_NODE_VALIDATIONS 1
 
@@ -507,6 +512,14 @@ Ort::Status QnnBackendManager::SetGlobalConfig() {
 #ifdef QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
   QnnGlobalConfig_t machine_type_config = QNN_GLOBAL_CONFIG_INIT;
   if (configure_host_mode_) {
+    // QNN forbids setting global config after backend creation. A retained HOST
+    // backend for this same loaded library already applied the only HTP global
+    // setting; each compilation still creates its own device and context.
+    if (host_backend_anchor_ && host_backend_anchor_->backend_initialized_ &&
+        host_backend_anchor_->configure_host_mode_ &&
+        host_backend_anchor_->backend_lib_handle_ == backend_lib_handle_) {
+      return Ort::Status();
+    }
     machine_type_config.option = QNN_GLOBAL_CONFIG_OPTION_MACHINE_TYPE;
     machine_type_config.machineType = QNN_GLOBAL_CONFIG_OPTION_MACHINE_TYPE_HOST;
     configs.push_back(&machine_type_config);
@@ -3085,10 +3098,10 @@ Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t
   // 1) Shared memory allocation is being freed in another thread while we are processing `memory_address`.
   //    This implies incorrect usage as the memory is being freed while it is still in use. Let's assume this won't
   //    happen.
-  // 2) The shared memory allocation clean up function is being run from another thread while the
-  //    QnnContextHandleRecord or QnnBackendManager objects are being destroyed.
-  //    Usage of weak_ptrs from the clean up function should ensure that those objects are only accessed while they are
-  //    in scope.
+  // 2) The memory's clean up function is being run from another thread while the QnnContextHandleRecord or
+  //    QnnBackendManager objects are being destroyed. The clean up function only touches the shared
+  //    QnnMemHandleRegistration, which is deregistered exactly once, so QNN deregistration still completes before the
+  //    memory is unmapped or freed.
 
   const auto context_handle_record_it = context_map_.find(context_handle);
   RETURN_IF_NOT(context_handle_record_it != context_map_.end(), "QNN context not found.");
@@ -3097,59 +3110,86 @@ Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t
   auto& context_mem_handle_manager = context_handle_record->mem_handles;
 
   bool did_register{};
-  RETURN_IF_ERROR(context_mem_handle_manager->GetOrRegister(memory_address,
-                                                            qnn_tensor,
-                                                            mem_handle,
-                                                            did_register,
-                                                            *logger_ptr_));
+  return context_mem_handle_manager->GetOrRegister(memory_address,
+                                                   qnn_tensor,
+                                                   mem_handle,
+                                                   did_register,
+                                                   *logger_ptr_);
+}
 
-  if (did_register) {
-    // The cleanup lambda is the same for both HTP and DX12: unregister the QNN mem handle when the allocation is freed.
-    auto unregister_mem_handle =
-        [memory_address,
-         weak_backend_manager = weak_from_this(),
-         weak_context_handle_record = std::weak_ptr{context_handle_record}](
-            void* /* allocation_base_address  */) {
-          // Lock QnnBackendManager shared_ptr to ensure that QNN interface is still valid.
-          auto backend_manager = weak_backend_manager.lock();
-          if (!backend_manager) {
-            return;
-          }
+Ort::Status QnnBackendManager::LoadOpPackage() {
+  // assume op_packages passed in represented in
+  // op_packages|<OpTpye>:<PackagePath>:<InterfaceSymbolName>:<OptionalTarget>,<OpTpye2>:<PackagePath2>:<InterfaceSymbolName2>:<OptionalTarget2>
+  for (const auto& op_package : op_packages_) {
+    RETURN_IF(nullptr == qnn_interface_.backendRegisterOpPackage, "backendRegisterOpPackageFnHandle is nullptr.");
 
-          // Lock QnnContextHandleRecord shared_ptr to ensure that QNN context handle is still valid.
-          auto context_handle_record = weak_context_handle_record.lock();
-          if (!context_handle_record) {
-            return;
-          }
+    Qnn_ErrorHandle_t result = qnn_interface_.backendRegisterOpPackage(
+        backend_handle_,
+        op_package.path.c_str(),
+        op_package.interface.c_str(),
+        op_package.target.c_str());
 
-          auto& context_mem_handle_manager = context_handle_record->mem_handles;
-
-          auto unregister_status = context_mem_handle_manager->Unregister(memory_address);
-          if (!unregister_status.IsOK()) {
-            std::ostringstream oss;
-            oss << "Failed to unregister mem handle for address: "
-                << memory_address
-                << ", error: "
-                << unregister_status.GetErrorMessage();
-            ORT_CXX_LOG(OrtLoggingManager::GetDefaultLogger(), ORT_LOGGING_LEVEL_ERROR, oss.str().c_str());
-          }
-        };
-
-#ifdef _WIN32
-    if (QnnExternalResourceImporterImpl::FindImportMemory(memory_address)) {
-      RETURN_IF_ERROR(QnnExternalResourceImporterImpl::AddImportMemoryCleanUp(
-          memory_address, QnnExternalResourceImporterImpl::ImportResourceCleanUpFn{std::move(unregister_mem_handle)}));
-    } else if (IsDx12SharedMemoryAllocator(qnn_allocator_type_)) {
-      RETURN_IF_ERROR(Dx12SharedMemoryAllocator::AddAllocationCleanUp(
-          memory_address, Dx12SharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)}));
-    } else
-#endif  // _WIN32
-      if (IsHtpSharedMemoryAllocator(qnn_allocator_type_)) {
-        RETURN_IF_ERROR(HtpSharedMemoryAllocator::AddAllocationCleanUp(
-            memory_address, HtpSharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)}));
-      } else {
-        return MAKE_EP_FAIL("Cannot add allocation clean up function for unsupported backend.");
+    if (result != QNN_SUCCESS) {
+      switch (result) {
+        case QNN_BACKEND_ERROR_INVALID_ARGUMENT:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Invalid argument, please check if op package path or interface provider is NULL.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_NOT_FOUND:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          ("Could not open op package path. op_pack_path: " + op_package.path).c_str());
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_IF_PROVIDER_NOT_FOUND:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Could not find interfaceProvider symbol in op package library.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_REGISTRATION_FAILED:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "Op package registration failed.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_UNSUPPORTED_VERSION:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Op package has interface version not supported by this backend.");
+          break;
+        case QNN_BACKEND_ERROR_NOT_SUPPORTED:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "Op package registration is not supported.");
+          break;
+        case QNN_BACKEND_ERROR_INVALID_HANDLE:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "backend is not a valid handle.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_DUPLICATE:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "OpPackageName+OpName must be unique. Op package content information can be be obtained with"
+                          "QnnOpPackage interface. Indicates that an Op with the same package name and op name was"
+                          "already registered.");
+          break;
+        case QNN_COMMON_ERROR_SYSTEM_COMMUNICATION:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "SSR occurrence (successful recovery).");
+          break;
+        case QNN_COMMON_ERROR_SYSTEM_COMMUNICATION_FATAL:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "SSR occurrence (unsuccessful recovery).");
+          break;
+        default:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Unknown error occurred while initializing logging in the QNN backend.");
+          break;
       }
+    }
+    RETURN_IF(QNN_SUCCESS != result,
+              ("Failed to register op package to backend. Error: " + QnnErrorHandleToString(result)).c_str());
+    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Successfully register the op package.");
+    std::string op_package_for_registration = op_package.interface;
+    std::string suffix = "InterfaceProvider";
+    if (op_package_for_registration.size() >= suffix.size() &&
+        op_package_for_registration.compare(op_package_for_registration.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      op_package_for_registration.erase(op_package_for_registration.size() - suffix.size());
+    }
+    registerUDO(op_package.op_type, op_package_for_registration);
   }
 
   return Ort::Status();

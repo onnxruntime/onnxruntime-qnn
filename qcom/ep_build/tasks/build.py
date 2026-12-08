@@ -16,11 +16,17 @@ from ..task import (
     RunExecutablesTask,
     RunExecutablesWithVenvTask,
     RunInTempDirectoryTask,
+    Task,
     UpdateJsonFileTask,
+    WriteTextTask,
 )
 from ..typing import BuildConfigT, TargetArchLinuxT, TargetArchWindowsT, TargetPyVersionT
 from ..util import BASH_EXECUTABLE, REPO_ROOT, git_head_sha
-from .docker import DOCKER_REPO_ROOT, MANYLINUX_2_34_AARCH64_TAG, DockerBuildAndTestTask
+from .docker import (
+    DOCKER_REPO_ROOT,
+    MANYLINUX_2_34_AARCH64_TAG,
+    DockerBuildAndTestTask,
+)
 from .windows import RunPowershellScriptsTask
 
 
@@ -44,33 +50,63 @@ class BuildEpDockerTask(CompositeTask):
         docker_tag: str = MANYLINUX_2_34_AARCH64_TAG,
         platform: str = "linux/aarch64",
         build_dir_suffix: str | None = None,
+        python: str | None = None,
+        venv_name: str = "venv.build",
+        clean_build_dir: bool = False,
     ) -> None:
         build_dir_name = f"linux-{target_arch}"
         if build_dir_suffix is not None:
             build_dir_name += f"-{build_dir_suffix}"
         dist_rel_dir = Path("build") / build_dir_name / config / "dist"
 
-        super().__init__(
-            group_name,
-            [
-                RemovePathsTask(
-                    "Deleting wheels to workaround ORT build bug",
-                    (REPO_ROOT / dist_rel_dir).glob("*.whl"),
-                ),
-                DockerBuildAndTestTask(
-                    "Building ONNX Runtime inside a container",
-                    [inner_task],
-                    target_py_version,
-                    docker_tag,
-                    volumes={REPO_ROOT: DOCKER_REPO_ROOT},
-                    venv_path=DOCKER_REPO_ROOT / "build" / "venv.build",
-                    qairt_sdk_root=qairt_sdk_root,
-                    ccache_root=ccache_root,
-                    build_archive=build_archive,
-                    platform=platform,
-                ),
-            ],
+        steps: list[Task] = []
+
+        cross_compile_stamp = "cross-compile"
+        stamp_path = REPO_ROOT / "build" / build_dir_name / ".compiler-stamp"
+
+        if clean_build_dir:
+            existing_stamp = stamp_path.read_text().strip() if stamp_path.exists() else ""
+            if existing_stamp != cross_compile_stamp:
+                # Only wipe when switching compiler (e.g. from a previous native aarch64 build).
+                # On a fresh CI runner or after the first cross-compile, the stamp matches and we
+                # skip the wipe, enabling incremental builds.
+                steps.append(
+                    RemovePathsTask(
+                        "Cleaning build directory (compiler changed; cross-compile requires a fresh build)",
+                        [REPO_ROOT / "build" / build_dir_name],
+                    )
+                )
+        else:
+            # Only delete stale wheels when we are NOT wiping the whole tree.
+            # When clean_build_dir is True the tree is already gone, so this is a no-op.
+            if target_py_version:
+                py_tag = f"cp{target_py_version.replace('.', '')}"
+                whl_glob = (REPO_ROOT / dist_rel_dir).glob(f"*-{py_tag}-*.whl")
+            else:
+                whl_glob = (REPO_ROOT / dist_rel_dir).glob("*.whl")
+            steps.append(RemovePathsTask("Deleting wheels to workaround ORT build bug", whl_glob))
+
+        steps.append(
+            DockerBuildAndTestTask(
+                "Building ONNX Runtime inside a container",
+                [inner_task],
+                target_py_version,
+                docker_tag,
+                volumes={REPO_ROOT: DOCKER_REPO_ROOT},
+                venv_path=DOCKER_REPO_ROOT / "build" / venv_name,
+                qairt_sdk_root=qairt_sdk_root,
+                ccache_root=ccache_root,
+                build_archive=build_archive,
+                platform=platform,
+                python=python,
+            )
         )
+
+        if clean_build_dir:
+            # Written only on success (CompositeTask stops on first failure).
+            steps.append(WriteTextTask(None, stamp_path, cross_compile_stamp))
+
+        super().__init__(group_name, steps)
 
 
 class BuildEpLinuxTask(BashScriptsWithVenvTask):

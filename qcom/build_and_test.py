@@ -44,7 +44,12 @@ from ep_build.tasks.build import (
     QdcTestsTask,
     RunAsanTask,
 )
-from ep_build.tasks.docker import MANYLINUX_2_34_AARCH64_TAG, UBUNTU_22_04_X86_64_TAG, DockerBuildTask
+from ep_build.tasks.docker import (
+    MANYLINUX_2_34_AARCH64_TAG,
+    MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+    UBUNTU_22_04_X86_64_TAG,
+    DockerBuildTask,
+)
 from ep_build.tasks.python import (
     CreateOrtVenvTask,
     CreateQdcVenvTask,
@@ -289,6 +294,53 @@ class TaskLibrary:
             )
         )
 
+    def __make_aarch64_manylinux_2_34_cross_task(
+        self,
+        plan: Plan,
+        step_id: str,
+        *,
+        qnn_internal_test_symbols: bool = False,
+        build_dir_suffix: str | None = None,
+    ) -> str:
+        """Shared body for the aarch64 manylinux cross-compile inner tasks."""
+        extra_args = [
+            "--qnn-arch-abi=aarch64-oe-linux-gcc11.2",
+            "--cross-compile",
+        ]
+
+        env = os.environ.copy()
+        if self.__docker_ccache_root is not None:
+            ccache_dir = self.__docker_ccache_root / "linux-aarch64-manylinux_2_34-cross"
+            env["CCACHE_DIR"] = str(ccache_dir)
+        else:
+            extra_args.append("--no-use-cache")
+
+        return plan.add_step(
+            BuildEpLinuxTask(
+                None,
+                self.__venv_path,
+                "linux",
+                "aarch64_manylinux_2_34",
+                self.__config,
+                self.__target_py_version,
+                self.__ort_prebuilt_root,
+                self.__qairt_sdk_root,
+                "build",
+                extra_args=extra_args,
+                env=env,
+                build_archive=self.__build_archive,
+                qnn_internal_test_symbols=qnn_internal_test_symbols,
+                build_dir_suffix=build_dir_suffix,
+            ),
+            step_id=step_id,
+        )
+
+    @implementation_detail
+    @depends(["create_venv"])
+    def _build_ort_linux_aarch64_manylinux_2_34_cross(self, plan: Plan) -> str:
+        """Cross-compile aarch64 from x86_64 container using LLVM toolchain."""
+        return self.__make_aarch64_manylinux_2_34_cross_task(plan, "_build_ort_linux_aarch64_manylinux_2_34_cross")
+
     @implementation_detail
     @depends(["create_venv"])
     def _build_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
@@ -321,6 +373,17 @@ class TaskLibrary:
                 qnn_internal_test_symbols=True,
                 build_dir_suffix="internal-symbols",
             )
+        )
+
+    @implementation_detail
+    @depends(["create_venv"])
+    def _build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross(self, plan: Plan) -> str:
+        """Cross-compile aarch64 internal-symbol build from x86_64 container using LLVM toolchain."""
+        return self.__make_aarch64_manylinux_2_34_cross_task(
+            plan,
+            "_build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross",
+            qnn_internal_test_symbols=True,
+            build_dir_suffix="internal-symbols",
         )
 
     @implementation_detail
@@ -696,8 +759,31 @@ class TaskLibrary:
                 raise NotImplementedError("Building for Android on this host is not supported.")
 
     @task
-    @depends(["docker_build_manylinux_2_34_aarch64"])
+    @depends(
+        [
+            (is_host_x86_64(), "docker_build_manylinux_2_34_cross"),
+            (not is_host_x86_64(), "docker_build_manylinux_2_34_aarch64"),
+        ]
+    )
     def build_ort_linux_aarch64_manylinux_2_34(self, plan: Plan) -> str:
+        if is_host_x86_64():
+            return plan.add_step(
+                BuildEpDockerTask(
+                    "Cross-compiling ONNX Runtime for Linux on AArch64 manylinux_2_34",
+                    "aarch64_manylinux_2_34",
+                    self.__config,
+                    self.__target_py_version,
+                    self.__qairt_sdk_root,
+                    self.__docker_ccache_root,
+                    self.__build_archive,
+                    inner_task="_build_ort_linux_aarch64_manylinux_2_34_cross",
+                    docker_tag=MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+                    platform="linux/amd64",
+                    python="python3",
+                    venv_name="venv.build.cross",
+                    clean_build_dir=True,
+                ),
+            )
         return plan.add_step(
             BuildEpDockerTask(
                 "Building ONNX Runtime for Linux on AArch64 manylinux_2_34",
@@ -711,8 +797,32 @@ class TaskLibrary:
         )
 
     @public_task("Build ONNX Runtime for Linux ARM64 with QNN EP internal unit-test symbols")
-    @depends(["docker_build_manylinux_2_34_aarch64"])
+    @depends(
+        [
+            (is_host_x86_64(), "docker_build_manylinux_2_34_cross"),
+            (not is_host_x86_64(), "docker_build_manylinux_2_34_aarch64"),
+        ]
+    )
     def build_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
+        if is_host_x86_64():
+            return plan.add_step(
+                BuildEpDockerTask(
+                    "Cross-compiling ONNX Runtime for Linux on AArch64 manylinux_2_34 with QNN EP internal unit-test symbols",
+                    "aarch64_manylinux_2_34",
+                    self.__config,
+                    self.__target_py_version,
+                    self.__qairt_sdk_root,
+                    self.__docker_ccache_root,
+                    self.__build_archive,
+                    inner_task="_build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross",
+                    docker_tag=MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+                    platform="linux/amd64",
+                    build_dir_suffix="internal-symbols",
+                    python="python3",
+                    venv_name="venv.build.cross",
+                    clean_build_dir=True,
+                ),
+            )
         return plan.add_step(
             BuildEpDockerTask(
                 "Building ONNX Runtime for Linux on AArch64 manylinux_2_34 with QNN EP internal unit-test symbols",
@@ -1100,6 +1210,23 @@ class TaskLibrary:
                     "ORT_NIGHTLY_BUILD": os.environ.get("ORT_NIGHTLY_BUILD", "0"),
                     "ORT_VERSION_SUFFIX": os.environ.get("ORT_VERSION_SUFFIX", ""),
                 },
+            )
+        )
+
+    @task
+    def docker_build_manylinux_2_34_cross(self, plan: Plan) -> str:
+        return plan.add_step(
+            DockerBuildTask(
+                "Building manylinux_2_34 cross-compile Docker image",
+                REPO_ROOT / "qcom" / "scripts" / "linux" / "manylinux_2_34_cross" / "Dockerfile",
+                MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+                build_args={
+                    "BUILD_UID": str(os.getuid()),
+                    "BUILD_GID": str(os.getgid()),
+                    "ORT_NIGHTLY_BUILD": os.environ.get("ORT_NIGHTLY_BUILD", "0"),
+                    "ORT_VERSION_SUFFIX": os.environ.get("ORT_VERSION_SUFFIX", ""),
+                },
+                platform="linux/amd64",
             )
         )
 
@@ -1566,7 +1693,12 @@ class TaskLibrary:
     if is_host_linux() or is_host_mac():
 
         @task
-        @depends(["create_qdc_venv", "archive_ort_linux_aarch64_oe_gcc11_2"])
+        @depends(
+            [
+                "create_qdc_venv",
+                ((is_host_linux() and is_host_x86_64()) or is_host_mac(), "archive_ort_linux_aarch64_oe_gcc11_2"),
+            ]
+        )
         def test_ort_qdc_linux_aarch64_oe_gcc11_2(self, plan: Plan) -> str:
             return plan.add_step(
                 CompositeTask(
@@ -2057,7 +2189,7 @@ def build_and_test():
         plan.print_report()
         print()
         uv_bin = args.venv_path / ("Scripts/uv.exe" if is_host_windows() else "bin/uv")
-        if uv_bin.exists():
+        if uv_bin.exists() and os.environ.get("ORT_BUILD_PRUNE_PACKAGES", "1") == "1":
             subprocess.run([str(uv_bin), "cache", "prune", "--ci"], check=False)
         if caught:
             raise caught

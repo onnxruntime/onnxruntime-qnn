@@ -16,6 +16,7 @@ ONNX Runtime QNN EP can be used on Windows devices with Qualcomm Snapdragon SOC'
 - [Qualcomm AI Hub](#qualcomm-ai-hub)
 - [Configuration Options](#configuration-options)
 - [Flexible Context Binary (FCB) / multi-SoC EP context](#flexible-context-binary-fcb--multi-soc-ep-context)
+- [Zero-copy with app-owned host memory (HTP, Windows)](#zero-copy-with-app-owned-host-memory-htp-windows)
 - [Supported ONNX operators](#supported-onnx-operators)
 - [QTI AISW block operators](#qti-aisw-block-operators)
 - [Running a model with QNN EP's HTP backend (Python)](#running-a-model-with-qnn-eps-htp-backend-python)
@@ -644,6 +645,67 @@ del session
 ort.unregister_execution_provider_library(ep_registration_name)
 ```
 
+## Zero-copy with app-owned host memory (HTP, Windows)
+
+By default, QNN HTP copies graph inputs and outputs between ORT buffers and NPU-shared buffers on every run. To skip that copy for buffers the application already owns (for example, buffers from `malloc`), import them once through the ORT interop API using `ORT_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION`:
+
+```c++
+const OrtApi& api = Ort::GetApi();
+const OrtInteropApi& interop = Ort::GetInteropApi();
+// Each call returns an OrtStatus*; check it (for example with Ort::ThrowOnError) as shown for the first call.
+OrtExternalResourceImporter* importer = nullptr;
+Ort::ThrowOnError(interop.CreateExternalResourceImporterForDevice(qnn_npu_ep_device, &importer));
+
+void* buffer = _aligned_malloc(size_bytes /* multiple of the page size */, page_size);
+OrtExternalMemoryDescriptor desc{ORT_API_VERSION, ORT_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION,
+                                 buffer, size_bytes, /*offset_bytes*/ 0};
+OrtExternalMemoryHandle* mem = nullptr;
+Ort::ThrowOnError(interop.ImportMemory(importer, &desc, &mem));  // maps the buffer into the NPU address space once
+
+OrtExternalTensorDescriptor tensor_desc{ORT_API_VERSION, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                                        shape, rank, /*offset_bytes*/ 0};
+OrtValue* value = nullptr;
+Ort::ThrowOnError(interop.CreateTensorFromMemory(importer, mem, &tensor_desc, &value));
+// Bind `value` as a session input or output and call Run() as often as needed.
+
+// Teardown: release the OrtValue, then the import handle, then free the buffer.
+api.ReleaseValue(value);
+interop.ReleaseExternalMemoryHandle(mem);
+interop.ReleaseExternalResourceImporter(importer);
+_aligned_free(buffer);
+```
+
+- QNN EP registers the buffer with FastRPC (`remote_register_buf_attr2`) when it is imported. On the first run in each QNN context it registers a QNN memory handle for each tensor address. Later runs reuse those handles, so steady-state runs do no copying and no registration.
+- Releasing the import handle deregisters the QNN memory handles in every context still alive, and then removes the FastRPC mapping. If a session is destroyed first, its handles are released together with its QNN context.
+- The tensor's `OrtMemoryInfo` is `QnnHtpShared` (CPU, `HOST_ACCESSIBLE`). CPU EP nodes can read it directly, and `enable_htp_shared_memory_allocator` is not required. Sessions loaded from an EPContext model can bind imported memory too, whether or not the model was compiled with that option.
+- Releasing an import while a session using it is being destroyed on another thread is safe: each QNN memory handle is deregistered exactly once, by whichever finishes first, and always before the FastRPC mapping is removed. A context keeps no record of handles whose memory has been released beyond its next registration.
+- Requirements:
+  - Windows on Snapdragon with the HTP backend. Use an NPU `OrtEpDevice`. `CanImportMemory` reports which handle types the device type accepts (see the table below). FastRPC (`libcdsprpc`) is loaded on the first import, so a missing or too-old FastRPC library is reported by `ImportMemory`.
+  - The buffer address and size must be multiples of the OS page size (4 KiB on Windows on Snapdragon; query it with `GetSystemInfo`). Imports must not overlap each other.
+  - Memory that FastRPC already maps cannot be imported: memory from the `QnnHtpShared` allocator, or the app's own `rpcmem_alloc` buffers. Bind those directly.
+  - `OrtExternalMemoryDescriptor::offset_bytes` may be non-zero. The whole `[buffer, buffer + size_bytes)` range is mapped, and tensors start at `buffer + offset_bytes` plus the tensor's own `offset_bytes`.
+- Lifetime:
+  - The buffer must stay valid until its import handle is released.
+  - Do not release the handle while a `Run()` that uses it is in progress.
+  - Register the QNN EP library once per process, under a single registration name.
+  - Release every import handle before unregistering the QNN EP library (`UnregisterExecutionProviderLibrary`), because the handle's release code lives in that library. When the QNN EP factory is released, QNN EP logs an error and releases any imports still outstanding, so their FastRPC mappings do not leak. Those handles must not be used or released afterwards.
+- Binding the same address again:
+  - In each QNN context, the first tensor bound at an address fixes its registration (QNN memory handles are registered with that tensor's shape and data type). A later tensor at the same address reuses it if it is no larger, whatever its shape, data type or graph port. A larger tensor is rejected; bind it at a different address, or release and re-import the buffer.
+  - On HTP, a reused registration works for graph inputs and outputs of another shape or data type, or a smaller size.
+- Buffers that are not imported continue to use the copy path.
+
+Which memory an importer accepts depends on the `OrtEpDevice` it was created for. `CanImportMemory` returns false for any other combination, and `ImportMemory` fails with `ORT_INVALID_ARGUMENT`:
+
+| `OrtEpDevice` type | QNN backend | `D3D12_RESOURCE` | `HOST_ALLOCATION` |
+|---|---|---|---|
+| NPU | HTP | No | Yes |
+| GPU | GPU | Yes (registered as `QNN_MEM_TYPE_DX12`) | No |
+
+Limitations:
+- A D3D12 resource allocated on the GPU cannot be imported to the HTP backend, because HTP does not accept DX12 memory. To share a buffer between GPU and NPU, use memory the CPU can address and import it to the NPU as `HOST_ALLOCATION`.
+- Intermediate tensors at boundaries between QNN and CPU EP partitions are allocated by ORT, not by the application, so they cannot be imported. They are copied on each run.
+- Subsystem restart (SSR) has not been validated with imported memory. After SSR, QNN EP registers new QNN memory handles in the recovered context using the FastRPC mapping made at import time. If `Run()` fails after SSR, release the import handles and import the buffers again.
+
 ## Supported ONNX operators
 
 |Operator|Notes|
@@ -689,7 +751,9 @@ ort.unregister_execution_provider_library(ep_registration_name)
 |ai.onnx:GlobalMaxPool||
 |ai.onnx:Greater||
 |ai.onnx:GreaterOrEqual||
-|ai.onnx:GridSample||
+|ai.onnx:GridSample|mode: bilinear/linear, nearest (bicubic/cubic not supported); padding_mode: zeros, border, reflection; align_corners 0/1. Input and grid must have equal rank 4 or 5. HTP: rank 5 only for 8/16-bit quantized, float limited to rank 4.|
+|ai.onnx.contrib:GridSample|INT attributes: mode 0 (bilinear) or 1 (nearest); padding_mode 0 (zeros), 1 (border) or 2 (reflection); align_corners 0/1. String-typed attributes and mode 2 are rejected. Input is NCHW or NCDHW and the grid is channel-last; the builder inserts the layout transposes. Input and grid must have equal rank 4 or 5. HTP: rank 5 only for 8/16-bit quantized, float limited to rank 4. QDQ node groups are supported. The op must be registered with ORT for the model to load.|
+|com.microsoft:GridSample|Same attributes as ai.onnx:GridSample (string mode/padding_mode; bicubic not supported). Rank 4 only. The builder inserts the layout transposes. HTP: float and 8/16-bit quantized.|
 |ai.onnx:GRU|layout=0 (batch-first) only; fixed-length sequences; default activations (sigmoid/tanh); no clip; no initial hidden/cell state from ONNX|
 |ai.onnx:GroupNormalization||
 |ai.onnx:HardSigmoid||
@@ -1825,23 +1889,15 @@ To enable new operator support in EP, areas to visit:
 
 A **User-Defined Operation (UDO)** allows developers to extend the Qualcomm® Neural Network (QNN) runtimes with custom operators. UDO enables execution of operations that are not natively supported in the default QNN op set, while maintaining compatibility with model conversion, compilation, and runtime execution.
 
-For an end-to-end MyAdd UDO reference, including CPU, HTP, and on-device
-commands, see the [QNN UDO sample](../../qcom/samples/qnn_udo_myadd/README.md).
+For an end-to-end MyAdd UDO reference, including HTP simulator and on-device commands, see the [QNN UDO sample](../../qcom/samples/qnn_udo_myadd/README.md).
 
 ### Overview
 
-A UDO lets you define and register custom operations—describing their inputs, outputs, parameters, data types, and backend behavior—so they can run on:
-
-- CPU
-- HTP
-
-Once registered, UDOs integrate transparently into model conversion and runtime execution.
+ORT QNN EP Custom Op examples and tests target the HTP backend. The `:CPU` op-package target denotes the host registration library of an HTP package; it does not select the QNN CPU backend. A manual ORT CPU EP kernel can still be registered for accuracy comparisons. QNN CPU op packages remain supported at runtime; the supplied Custom Op examples and tests cover HTP.
 
 #### Limitations
 
-**HTP UDO is not supported on Windows.** `qnn-op-package-generator` and the Hexagon toolchain only target HTP on Linux; the `x86_64-windows-msvc` host platform supports the CPU backend only. On Windows, CPU UDO must be generated with the `--gen_cmakelists` flag (see Step 2), which produces a `CMakeLists.txt`-based build instead of the Linux Makefile flow.
-
-**The shipped UDO unit test runs on Linux x86_64 only.** The Linux x86_64 CI build uses Python 3.12, and `qnn-op-package-generator` supports Python 3.10 and 3.12 via version-tagged extensions in the QAIRT SDK. Windows is excluded because the Hexagon toolchain only targets HTP on Linux; Windows-side UDO support has separate CI coverage via `ParseOpPackages` parsing tests in `qnn_basic_test.cc`.
+Op-package generation and the Hexagon toolchain require a Linux x86_64 build host and a Python 3.10 or 3.12 generator interpreter. The generator interpreter is selected independently of the wheel's target Python version. Linux x86_64 simulator tests and Android aarch64 JIT/context execution on HTP V81 with QAIRT 2.52 were manually validated. Android Custom Op tests are not yet run in CI. Windows HTP Custom Op support is not claimed by these examples or tests: Windows package builds and HTP Custom Op execution remain unvalidated. Windows ARM64 AOT execution, including signed DSP skel EPContext loading, is deferred. Linux ARM64 device execution also remains unvalidated. The `onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` CMake option defaults to ON for Linux x86_64 and OFF for Android. With the wrapper, set `ORT_QNN_BUILD_UDO_OP_PACKAGES=ON` to enable Android packages or `OFF` to skip package generation and its tool downloads. An enabled Android fixture checks the built DSP architecture against the device before JIT tests. The graph-preparation fixture supports Linux x86_64 and Android aarch64; other targets skip those tests. Parsing tests reside in `component/qnn_custom_op_test.cc`. Cross-platform Hybrid AOT fixtures are deferred until context production and CI consumption are implemented together. Test fixture settings are in the sample README.
 
 ### UDO Workflow
 
@@ -1854,8 +1910,7 @@ The configuration defines:
 - Backend information
 
 Schema references are available in the QNN SDK. You can also
-see [MyAddOpPackageCpu.xml](../../onnxruntime/test/providers/qnn/udo/MyAddOpPackageCpu.xml) for CPU backend
-and [MyAddOpPackageHtp.xml](../../onnxruntime/test/providers/qnn/udo/MyAddOpPackageHtp.xml) for HTP backend.
+see [MyAddOpPackageHtp.xml](../../onnxruntime/test/providers/qnn/udo/MyAddOpPackageHtp.xml) for HTP backend.
 
 #### **Step 2: Generate the UDO Package**
 
@@ -1870,21 +1925,12 @@ The generator creates:
 - Interface provider
 - Backend-specific template code
 
-**Windows (CPU only):** the generator must be invoked from a `Developer PowerShell for VS 2022` shell with `python` and the `--gen_cmakelists` flag, which emits a `CMakeLists.txt` instead of a `Makefile`:
-
-```powershell
-python qnn-op-package-generator -p <path\to\op.xml> -o <output_dir> --gen_cmakelists
-```
-
-HTP UDO generation is not available on Windows (see Limitations).
-
 #### **Step 3: Implement Custom Operation**
 
 Fill in the generated skeleton:
 
 Your custom logic goes into `src/ops/*.cpp`.
-see [MyAddCPU.cpp](../../onnxruntime/test/providers/qnn/udo/MyAddCPU.cpp) for CPU backend
-and [MyAddHTP.cpp](../../onnxruntime/test/providers/qnn/udo/MyAddHTP.cpp) for HTP backend.
+see [MyAddHTP.cpp](../../onnxruntime/test/providers/qnn/udo/MyAddHTP.cpp) for HTP backend.
 
 #### **Step 4: Compile the UDO Package**
 
@@ -1893,7 +1939,7 @@ Compile against the QNN SDK and backend toolchains to produce:
 - `lib<OpPackage>.so` — Implementation library
 - Registration library used by QNN runtime
 
-Note: To enable UDO compilation on CPU, you must prepare clang++:
+Note: To compile the HTP host registration library, you must prepare clang++:
 ```
 wget https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz
 tar -xvf LLVM-21.1.8-Linux-X64.tar.xz
@@ -1907,14 +1953,6 @@ export HEXAGON_SDK_ROOT=$(realpath Hexagon_SDK/6.5.0.0)
 ```
 
 After Step 2 generated `<output_dir>/MyAddOpPackage/`, drop the implementation from Step 3 into `src/ops/MyAdd.cpp` and run `make` from inside the package directory.
-
-**CPU backend (`all_x86` target):**
-
-```bash
-export QNN_SDK_ROOT=<path-to-qnn-sdk>
-make -C <output_dir>/MyAddOpPackage all_x86
-# Output: <output_dir>/MyAddOpPackage/libs/x86_64-linux-clang/libMyAddOpPackage.so
-```
 
 **HTP backend (`htp_x86` target):**
 
@@ -1959,7 +1997,7 @@ export ORT_QNN_CUSTOM_OP_DOMAINS="udo_domain:MyAdd;other_domain:OpA,OpB"
 ./onnxruntime_plugin_ep_onnx_test -v -j 1 \
   --plugin_ep_libs "QNNExecutionProvider|libonnxruntime_providers_qnn.so" \
   --plugin_eps "QNNExecutionProvider" \
-  --plugin_ep_options "backend_path|libQnnCpu.so op_packages|<op_type>:<op_package_path>:<interface_symbol_name>[:<target>],<op_type2>:<op_package_path2>:<interface_symbol_name2>[:<target2>]" \
+  --plugin_ep_options "backend_type|htp offload_graph_io_quantization|0 op_packages|MyAdd:<htp_host_op_package_path>:MyAddOpPackageInterfaceProvider:CPU" \
   <model>
 ```
 

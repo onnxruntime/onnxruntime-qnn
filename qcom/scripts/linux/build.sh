@@ -51,6 +51,7 @@ enable_coverage=
 enable_qnn_internal_test_symbols=
 enable_asan=
 build_dir_suffix=
+cross_compile=
 for i in "$@"; do
   case $i in
     --build-archive)
@@ -91,6 +92,10 @@ for i in "$@"; do
       ;;
     --build-dir-suffix=*)
       build_dir_suffix="${i#*=}"
+      shift
+      ;;
+    --cross-compile)
+      cross_compile=1
       shift
       ;;
     --ort-home=*)
@@ -139,7 +144,17 @@ internal_symbols_cmake_value=OFF
 if [ -n "${enable_coverage}" ] || [ -n "${enable_qnn_internal_test_symbols}" ]; then
   internal_symbols_cmake_value=ON
 fi
-qnn_build_mode="coverage=${coverage_cmake_value};internal_symbols=${internal_symbols_cmake_value}"
+build_udo_packages=OFF
+if [[ "${target_platform}" == "linux" &&
+      ( "${target_arch}" == "x86_64" || "${target_arch}" == "x86_64_ubuntu_22_04" ) ]]; then
+  build_udo_packages=ON
+fi
+build_udo_packages="${ORT_QNN_BUILD_UDO_OP_PACKAGES:-${build_udo_packages}}"
+if [[ "${build_udo_packages}" != "ON" && "${build_udo_packages}" != "OFF" ]]; then
+  die "ORT_QNN_BUILD_UDO_OP_PACKAGES must be ON or OFF"
+fi
+udo_generator_python="$(command -v python)"
+qnn_build_mode="coverage=${coverage_cmake_value};internal_symbols=${internal_symbols_cmake_value};udo=${build_udo_packages}"
 
 build_root="${REPO_ROOT}/build"
 build_dir_name="${target_platform}-${target_arch}"
@@ -158,14 +173,14 @@ if [ -z "${qairt_sdk_root}" ]; then
 fi
 
 cmake_bindir="$(get_cmake_bindir)"
-llvm_contentdir="$(get_llvm_contentdir)"
-# Trigger Hexagon SDK download/extract; cmake discovers the path via ORT_BUILD_TOOLS_PATH.
-get_hexagon_sdk_contentdir > /dev/null
-# Surface the canonical tools dir to cmake so onnxruntime_unittests_udo.cmake can locate
-# LLVM / Hexagon SDK without relying on a CMAKE_*_BINARY_DIR-relative fallback (which can
-# resolve outside ${REPO_ROOT}/build/tools depending on where the cmake file is included).
+# Download package-only toolchains only for an enabled fixture build.
 export ORT_BUILD_TOOLS_PATH="$(get_tools_dir)"
-PATH="${cmake_bindir}:$(get_ninja_bindir):${llvm_contentdir}/bin:${PATH}"
+PATH="${cmake_bindir}:$(get_ninja_bindir):${PATH}"
+if [[ "${build_udo_packages}" == "ON" ]]; then
+  llvm_contentdir="$(get_llvm_contentdir)"
+  get_hexagon_sdk_contentdir > /dev/null
+  PATH="${llvm_contentdir}/bin:${PATH}"
+fi
 
 mkdir -p "${build_dir}/${config}"
 
@@ -179,6 +194,9 @@ common_args=(--cmake_generator "${cmake_generator}" \
              --parallel \
              --build_dir "${build_dir}" \
 )
+
+common_args+=(--cmake_extra_defines "onnxruntime_QNN_BUILD_UDO_OP_PACKAGES:BOOL=${build_udo_packages}"
+              "onnxruntime_QNN_UDO_GENERATOR_PYTHON:FILEPATH=${udo_generator_python}")
 
 if [ -n "${qnn_arch_abi}" ]; then
   common_args+=(--cmake_extra_defines "QNN_ARCH_ABI=${qnn_arch_abi}")
@@ -259,6 +277,25 @@ case "${target_platform}" in
           platform_args+=(--cmake_extra_defines
                           CMAKE_TOOLCHAIN_FILE:FILEPATH="${toolchain_cmake}"
                           ARM64:BOOL=TRUE)
+        # --cross-compile is the preferred trigger for this branch; the
+        # ORT_BUILD_LINUX_TOOLCHAIN_ROOT check is retained for compatibility
+        # with callers that set the env var directly without using build_and_test.py.
+        elif [ -n "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT:-}" ] || [ -n "${cross_compile}" ]; then
+          if [ -z "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT:-}" ] || [ ! -d "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT}" ]; then
+            export ORT_BUILD_LINUX_TOOLCHAIN_ROOT="$(get_linux_oe_gcc112_toolchain_root)"
+          fi
+          toolchain_cmake="${REPO_ROOT}/qcom/scripts/linux/linux-aarch64-gcc11.toolchain.cmake"
+          # Force cmake reconfiguration: the compiler and generator differ from any
+          # native aarch64 cache that may exist in the same build directory.
+          action_args+=("--update")
+          platform_args+=(--cmake_extra_defines
+                          CMAKE_TOOLCHAIN_FILE:FILEPATH="${toolchain_cmake}"
+                          CMAKE_MAKE_PROGRAM:FILEPATH="$(get_ninja_bindir)/ninja"
+                          ARM64:BOOL=TRUE)
+          # Signal to build.py which platform tag to stamp on the wheel.
+          if [ "${target_arch}" = "aarch64_manylinux_2_34" ] && [ -n "${cross_compile}" ]; then
+            export ORT_QNN_WHEEL_PLAT_NAME="manylinux_2_34_aarch64"
+          fi
         fi
         ;;
       test)
