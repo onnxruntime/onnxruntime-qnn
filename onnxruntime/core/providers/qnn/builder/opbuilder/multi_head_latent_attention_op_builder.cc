@@ -6,12 +6,11 @@
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
-#include "core/providers/qnn/builder/opbuilder/rnn_op_utils.h"
 
 namespace onnxruntime {
 namespace qnn {
 
-#ifdef QNN_HTP_GROUP_QUERY_ATTENTION_AVAILABLE
+#ifdef QNN_OP_MULTI_HEAD_LATENT_ATTENTION
 class MultiHeadLatentAttentionOpBuilder : public BaseOpBuilder {
  public:
   MultiHeadLatentAttentionOpBuilder() : BaseOpBuilder("MultiHeadLatentAttentionOpBuilder") {}
@@ -54,13 +53,15 @@ class MultiHeadLatentAttentionOpBuilder : public BaseOpBuilder {
                       output.shape[0] == q[0] && output.shape[1] == q[1] &&
                       static_cast<uint64_t>(output.shape[2]) == static_cast<uint64_t>(heads) * value_size,
                   "Invalid MLA shapes or value slice");
-    RETURN_IF_NOT((query.qnn_data_type == QNN_DATATYPE_FLOAT_16 || query.qnn_data_type == QNN_DATATYPE_FLOAT_32) &&
+    RETURN_IF_NOT(query.qnn_data_type == QNN_DATATYPE_FLOAT_16 &&
                       key.qnn_data_type == query.qnn_data_type && output.qnn_data_type == query.qnn_data_type,
-                  "MLA supports matching FP16 or FP32 query, key and output");
+                  "Native HTP MLA supports matching FP16 query, key and output");
     RETURN_IF_NOT(lengths.qnn_data_type == QNN_DATATYPE_INT_32 && lengths.shape == std::vector<uint32_t>{q[0]} &&
                       total.qnn_data_type == QNN_DATATYPE_INT_32 &&
                       (total.shape.empty() || total.shape == std::vector<uint32_t>{1}),
                   "Invalid MLA sequence length tensors");
+    // shortcut: reject constant total lengths until HTP can construct MLA with scalar initializers.
+    RETURN_IF(total.is_initializer, "Native HTP MLA requires total_sequence_length as a runtime input");
     for (size_t i = 0; i < 2; ++i) {
       const auto& cache = i == 0 ? inputs[2] : (outputs.size() > 1 ? outputs[1] : inputs[2]);
       if (!cache.Exists()) {
@@ -79,36 +80,29 @@ class MultiHeadLatentAttentionOpBuilder : public BaseOpBuilder {
                             std::vector<std::string>& names, bool do_op_validation) const override {
     ORT_UNUSED_PARAMETER(do_op_validation);
     const auto& inputs = node.Inputs();
-    for (const size_t index : {0u, 3u, 4u, 1u, 1u, 2u, 2u}) {
-      if (!inputs[index].Exists()) {
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      const auto& input = inputs[i];
+      if (i == 4) {
+        // Native MLA requires a scalar total length; HTP Reshape cannot produce rank 0.
+        if (!model.IsQnnTensorWrapperExist(input.name)) {
+          TensorInfo info{};
+          RETURN_IF_ERROR(model.GetTensorInfo(input, info));
+          info.shape.clear();
+          QnnTensorWrapper wrapper;
+          RETURN_IF_ERROR(model.MakeTensorWrapper(info, input.name, wrapper));
+          RETURN_IF_NOT(model.AddTensorWrapper(std::move(wrapper)), "Failed to add MLA sequence length scalar");
+        } else {
+          RETURN_IF_NOT(model.GetQnnTensorWrapper(input.name).GetTensorDims().empty(),
+                        "MLA total sequence length is shared with a non-scalar QNN tensor");
+        }
+        names.push_back(input.name);
+      } else if (input.Exists()) {
+        RETURN_IF_ERROR(ProcessInput(model, input, logger, names));
+      } else {
         const auto name = utils::UniqueNameGenerator().New(node, "_null");
         RETURN_IF_NOT(model.AddTensorWrapper(QnnTensorWrapper::MakeNull(name)), "Failed to add null MLA input");
         names.push_back(name);
-        continue;
       }
-      if (index == 4) {
-        // GQA requires a scalar; HTP Reshape cannot produce rank 0.
-        const auto& name = inputs[index].name;
-        if (!model.IsQnnTensorWrapperExist(name)) {
-          TensorInfo info{};
-          RETURN_IF_ERROR(model.GetTensorInfo(inputs[index], info));
-          info.shape.clear();
-          QnnTensorWrapper wrapper;
-          RETURN_IF_ERROR(model.MakeTensorWrapper(info, name, wrapper));
-          RETURN_IF_NOT(model.AddTensorWrapper(std::move(wrapper)), "Failed to add MLA sequence length scalar");
-        } else {
-          RETURN_IF_NOT(model.GetQnnTensorWrapper(name).GetTensorDims().empty(),
-                        "MLA total sequence length is shared with a non-scalar QNN tensor");
-        }
-        names.push_back(name);
-      } else {
-        RETURN_IF_ERROR(ProcessInput(model, inputs[index], logger, names));
-      }
-    }
-    for (size_t i = names.size(); i < 10; ++i) {
-      const auto name = utils::UniqueNameGenerator().New(node, "_null");
-      RETURN_IF_NOT(model.AddTensorWrapper(QnnTensorWrapper::MakeNull(name)), "Failed to add null MLA input");
-      names.push_back(name);
     }
     return Ort::Status();
   }
@@ -116,72 +110,43 @@ class MultiHeadLatentAttentionOpBuilder : public BaseOpBuilder {
   Ort::Status ProcessAttributesAndOutputs(QnnModelWrapper& model, const OrtNodeUnit& node,
                                           std::vector<std::string>&& inputs, const Ort::Logger& logger,
                                           bool validation) const override {
-    ORT_UNUSED_PARAMETER(logger);
     OrtNodeAttrHelper attrs(node);
-    const uint32_t heads = SafeInt<uint32_t>(attrs.Get("num_heads", int64_t{0}));
-    const uint32_t value_size = SafeInt<uint32_t>(attrs.Get("v_head_size", int64_t{0}));
-    const int32_t offset = SafeInt<int32_t>(attrs.Get("v_offset", int64_t{0}));
-    TensorInfo query{};
-    RETURN_IF_ERROR(model.GetTensorInfo(node.Inputs()[0], query));
-    const auto& q = query.shape;
-    const uint32_t width = q[2] / heads;
-    const auto full_output = utils::UniqueNameGenerator().New(node, "_full_output");
-    RETURN_IF_NOT(model.AddTensorWrapper(QnnTensorWrapper(full_output, QNN_TENSOR_TYPE_NATIVE,
-                                                          query.qnn_data_type, QnnQuantParamsWrapper{},
-                                                          std::vector<uint32_t>(q))),
-                  "Failed to add MLA attention output");
-    TensorInfo cache{};
+    std::vector<std::string> params;
+    RETURN_IF_ERROR(AddQnnScalar<uint32_t>(model, node.Index(), node.Name(), SafeInt<uint32_t>(attrs.Get("num_heads", int64_t{0})),
+                                           QNN_OP_MULTI_HEAD_LATENT_ATTENTION_PARAM_NUM_HEADS, params));
+    RETURN_IF_ERROR(AddQnnScalar(model, node.Index(), node.Name(), attrs.Get("scale", 0.0f),
+                                 QNN_OP_MULTI_HEAD_LATENT_ATTENTION_PARAM_SCALE, params));
+    RETURN_IF_ERROR(AddQnnScalar<uint32_t>(model, node.Index(), node.Name(), SafeInt<uint32_t>(attrs.Get("v_head_size", int64_t{0})),
+                                           QNN_OP_MULTI_HEAD_LATENT_ATTENTION_PARAM_V_HEAD_SIZE, params));
+    RETURN_IF_ERROR(AddQnnScalar<uint32_t>(model, node.Index(), node.Name(), SafeInt<uint32_t>(attrs.Get("v_offset", int64_t{0})),
+                                           QNN_OP_MULTI_HEAD_LATENT_ATTENTION_PARAM_V_OFFSET, params));
     const bool has_present = node.Outputs().size() > 1 && node.Outputs()[1].Exists();
     if (has_present) {
-      RETURN_IF_ERROR(model.GetTensorInfo(node.Outputs()[1], cache));
-    } else if (node.Inputs()[2].Exists()) {
+      return ProcessOutputs(model, node, std::move(inputs), std::move(params), logger, validation,
+                            QNN_OP_MULTI_HEAD_LATENT_ATTENTION);
+    }
+    QnnTensorWrapper output;
+    RETURN_IF_ERROR(model.MakeTensorWrapper(node.Outputs()[0], output));
+    RETURN_IF_NOT(model.AddTensorWrapper(std::move(output)), "Failed to add MLA output");
+    TensorInfo cache{};
+    if (node.Inputs()[2].Exists()) {
       RETURN_IF_ERROR(model.GetTensorInfo(node.Inputs()[2], cache));
     } else {
-      cache.shape = {q[0], 1, q[1], width};
-      cache.qnn_data_type = query.qnn_data_type;
+      TensorInfo key{};
+      RETURN_IF_ERROR(model.GetTensorInfo(node.Inputs()[1], key));
+      cache.shape = {key.shape[0], 1, key.shape[1], key.shape[2]};
+      cache.qnn_data_type = key.qnn_data_type;
     }
-    std::vector<std::string> outputs{full_output};
-    // shortcut: GQA computes full-width values and an extra cache, replace with native MLA when QNN exposes it.
-    for (size_t i = 0; i < 2; ++i) {
-      const auto name = i == 0 && has_present ? node.Outputs()[1].name
-                                              : utils::UniqueNameGenerator().New(node, "_cache");
-      const auto type = model.IsGraphOutput(name) ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
-      RETURN_IF_NOT(model.AddTensorWrapper(QnnTensorWrapper(name, type, cache.qnn_data_type,
-                                                            QnnQuantParamsWrapper{}, std::vector<uint32_t>(cache.shape))),
-                    "Failed to add MLA cache output");
-      outputs.push_back(name);
-    }
-    std::vector<std::string> params;
-    RETURN_IF_ERROR(AddQnnScalar(model, node.Index(), node.Name(), heads,
-                                 QNN_OP_GROUP_QUERY_ATTENTION_PARAM_NUM_HEADS, params));
-    RETURN_IF_ERROR(AddQnnScalar(model, node.Index(), node.Name(), uint32_t{1},
-                                 QNN_OP_GROUP_QUERY_ATTENTION_PARAM_KV_NUM_HEADS, params));
-    RETURN_IF_ERROR(AddQnnScalar(model, node.Index(), node.Name(), uint32_t{0},
-                                 QNN_OP_GROUP_QUERY_ATTENTION_PARAM_DO_ROTARY, params));
-    RETURN_IF_ERROR(AddQnnScalar(model, node.Index(), node.Name(), attrs.Get("scale", 0.0f),
-                                 QNN_OP_GROUP_QUERY_ATTENTION_PARAM_SCALE, params));
-    RETURN_IF_NOT(model.CreateQnnNode(utils::UniqueNameGenerator().New(node), QNN_OP_PACKAGE_NAME_QTI_AISW,
-                                      QNN_OP_GROUP_QUERY_ATTENTION, std::move(inputs), std::move(outputs),
-                                      std::move(params), validation),
-                  "Failed to add MLA attention node");
-    const auto reshaped = utils::UniqueNameGenerator().New(node, "_heads");
-    const auto sliced = utils::UniqueNameGenerator().New(node, "_values");
-    const std::vector<uint32_t> full_shape{q[0], q[1], heads, width};
-    const std::vector<uint32_t> value_shape{q[0], q[1], heads, value_size};
-    RETURN_IF_ERROR(model.AddReshapeNode(full_output, reshaped, q, full_shape, query.qnn_data_type,
-                                         QnnQuantParamsWrapper{}, validation, false));
-    const std::vector<std::vector<int32_t>> ranges{{0, SafeInt<int32_t>(q[0]), 1},
-                                                   {0, SafeInt<int32_t>(q[1]), 1},
-                                                   {0, SafeInt<int32_t>(heads), 1},
-                                                   {offset, SafeInt<int32_t>(static_cast<uint64_t>(offset) + value_size), 1}};
-    RETURN_IF_ERROR(rnn_utils::AddStridedSlice(model, node, reshaped, sliced, full_shape, value_shape, ranges,
-                                               0, 0, 0, 0, query.qnn_data_type, QnnQuantParamsWrapper{},
-                                               validation, false, false));
-    const auto& output_name = node.Outputs()[0].name;
-    TensorInfo output{};
-    RETURN_IF_ERROR(model.GetTensorInfo(node.Outputs()[0], output));
-    return model.AddReshapeNode(sliced, output_name, value_shape, output.shape, query.qnn_data_type,
-                                QnnQuantParamsWrapper{}, validation, false, model.IsGraphOutput(output_name));
+    // QNN produces the updated cache even when the ONNX graph does not request it.
+    const auto cache_name = utils::UniqueNameGenerator().New(node, "_present_kv");
+    RETURN_IF_NOT(model.AddTensorWrapper(QnnTensorWrapper(cache_name, QNN_TENSOR_TYPE_NATIVE, cache.qnn_data_type,
+                                                          QnnQuantParamsWrapper{}, std::move(cache.shape))),
+                  "Failed to add MLA cache output");
+    return model.CreateQnnNode(utils::UniqueNameGenerator().New(node), QNN_OP_PACKAGE_NAME_QTI_AISW,
+                               QNN_OP_MULTI_HEAD_LATENT_ATTENTION, std::move(inputs),
+                               {node.Outputs()[0].name, cache_name}, std::move(params), validation)
+               ? Ort::Status()
+               : MAKE_EP_FAIL("Failed to add native MLA node");
   }
 };
 

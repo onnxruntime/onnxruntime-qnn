@@ -3,7 +3,12 @@
 
 #if !defined(ORT_MINIMAL_BUILD)
 #include <algorithm>
+#include <filesystem>
 
+#include <gsl/util>
+
+#include "QnnOpDef.h"
+#include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "gtest/gtest.h"
 
@@ -13,7 +18,7 @@ namespace test {
 template <typename T>
 static GetTestModelFn BuildMlaTestCase(int32_t sequence, int32_t total, int32_t offset,
                                        bool has_past = true, bool has_present = true,
-                                       bool total_is_initializer = true) {
+                                       bool total_is_initializer = false) {
   return [=](ModelTestBuilder& builder) {
     constexpr int32_t heads = 2;
     constexpr int32_t width = 32;
@@ -100,33 +105,41 @@ TEST_F(QnnCPUBackendTests, MultiHeadLatentAttention_Fallback) {
 }
 
 #if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)) && \
-    (QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 38))
+    defined(QNN_OP_MULTI_HEAD_LATENT_ATTENTION)
 
-TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_Prefill_FP32) {
-  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_Prefill_FP32_Fallback) {
   RunMlaModelTest(BuildMlaTestCase<float>(4, 4, 16), ProviderOptions{{"backend_type", "htp"}}, 13,
-                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{1e-2f}});
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier{1e-2f}});
 }
 
-TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_ChunkedPrefill_FP32) {
+TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_ChunkedPrefill_FP16) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  RunMlaModelTest(BuildMlaTestCase<float>(4, 64, 16), ProviderOptions{{"backend_type", "htp"}}, 13,
+  RunMlaModelTest(BuildMlaTestCase<Ort::Float16_t>(4, 64, 16), ProviderOptions{{"backend_type", "htp"}}, 13,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{1e-2f}});
 }
 
-TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_Decode_FP32) {
+TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_Decode_FP32_Fallback) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   for (const int32_t offset : {0, 16}) {
     SCOPED_TRACE(offset);
     RunMlaModelTest(BuildMlaTestCase<float>(1, 64, offset), ProviderOptions{{"backend_type", "htp"}}, 13,
-                    EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{1e-2f}});
+                    EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier{1e-2f}});
   }
 }
 
 TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_Prefill_FP16) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  RunMlaModelTest(BuildMlaTestCase<Ort::Float16_t>(4, 4, 16), ProviderOptions{{"backend_type", "htp"}}, 13,
-                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{1e-2f}});
+  const auto graph_dir = std::filesystem::temp_directory_path() / "MultiHeadLatentAttention_Prefill_FP16";
+  std::filesystem::remove_all(graph_dir);
+  ASSERT_TRUE(std::filesystem::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { std::filesystem::remove_all(graph_dir); });
+  ProviderOptions options{{"backend_type", "htp"}, {"dump_json_qnn_graph", "1"}, {"json_qnn_graph_dir", graph_dir.string()}};
+  ASSERT_NO_FATAL_FAILURE(RunMlaModelTest(BuildMlaTestCase<Ort::Float16_t>(4, 4, 16), options, 13,
+                                          EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{1e-2f}}));
+  AssertOpInQnnGraph(graph_dir, QNN_OP_MULTI_HEAD_LATENT_ATTENTION, 1);
+  AssertOpInQnnGraph(graph_dir, QNN_OP_GROUP_QUERY_ATTENTION, 0);
+  AssertOpInQnnGraph(graph_dir, "StridedSlice", 0);
+  AssertOpInQnnGraph(graph_dir, "Reshape", 0);
 }
 
 TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_Decode_FP16) {
@@ -137,16 +150,23 @@ TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_Decode_FP16) {
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{1e-2f}});
 }
 
-TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_NoPast) {
+TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_NoPast_FP16) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  RunMlaModelTest(BuildMlaTestCase<float>(4, 4, 0, false), ProviderOptions{{"backend_type", "htp"}}, 13,
+  RunMlaModelTest(BuildMlaTestCase<Ort::Float16_t>(4, 4, 0, false), ProviderOptions{{"backend_type", "htp"}}, 13,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{1e-2f}});
 }
 
-TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_NoPresent) {
+TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_NoPresent_FP16) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  RunMlaModelTest(BuildMlaTestCase<float>(1, 64, 0, true, false), ProviderOptions{{"backend_type", "htp"}}, 13,
+  RunMlaModelTest(BuildMlaTestCase<Ort::Float16_t>(1, 64, 0, true, false), ProviderOptions{{"backend_type", "htp"}}, 13,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{1e-2f}});
+}
+
+TEST_F(QnnHTPBackendTests, MultiHeadLatentAttention_ConstantTotal_FP16_Fallback) {
+  RunMlaModelTest(BuildMlaTestCase<Ort::Float16_t>(4, 4, 16, /*has_past=*/true, /*has_present=*/true,
+                                                   /*total_is_initializer=*/true),
+                  ProviderOptions{{"backend_type", "htp"}}, 13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier{1e-2f}});
 }
 #endif
 
