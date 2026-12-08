@@ -68,7 +68,7 @@ struct RpcMemApi {
   rpcmem::AllocFnPtr alloc;
   rpcmem::FreeFnPtr free;
   rpcmem::ToFdFnPtr to_fd;
-  rpcmem::RegisterBufFnPtr register_buf;
+  rpcmem::RegisterBufFnPtr register_buf;  // Optional on non-Windows platforms.
 };
 
 // Loads and provides access to the RPCMEM API functions from a dynamically loaded library.
