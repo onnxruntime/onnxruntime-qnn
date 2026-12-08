@@ -7,6 +7,10 @@ This is a WinML-specific patch release built with QAIRT 2.53.40 and ORT 1.30.0. 
 
 For the mainline release of ORT QNN EP, please use [v2.9.0](https://github.com/onnxruntime/onnxruntime-qnn/releases/tag/v2.9.0) which was built with QAIRT 2.53.0 and ORT 1.30.0 and is available on **PyPI, NuGet and Maven**<br>
 
+## Op Translation Fixes
+
+- **Unit-dimension Transpose** — Reverts the Transpose-to-Reshape workaround introduced in [#1036](https://github.com/onnxruntime/onnxruntime-qnn/pull/1036), restoring Transpose operations to address inference performance regressions. ([#1239](https://github.com/onnxruntime/onnxruntime-qnn/pull/1239))
+
 **Full Changelog:** [rel-2.9.0...rel-2.9.40](https://github.com/onnxruntime/onnxruntime-qnn/compare/rel-2.9.0...rel-2.9.40)
 
 ---
