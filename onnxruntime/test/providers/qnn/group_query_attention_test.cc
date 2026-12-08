@@ -1158,6 +1158,7 @@ struct GpuPackedGqaCase {
   int32_t local_window_size{-1};
   int32_t sliding_window_cache{0};
   ExpectedEPNodeAssignment expected_ep_assignment{ExpectedEPNodeAssignment::All};
+  bool use_head_sink{false};
 };
 
 template <typename T>
@@ -1184,6 +1185,10 @@ static void RunGpuPackedGQATest(const GpuPackedGqaCase& test_case) {
                                true, static_cast<T>(-1.0f), static_cast<T>(1.0f));
   config.sin_cache_def.emplace(std::vector<int64_t>{test_case.total_seq_len, test_case.head_size / 2},
                                true, static_cast<T>(-1.0f), static_cast<T>(1.0f));
+  if (test_case.use_head_sink) {
+    config.head_sink_def.emplace(std::vector<int64_t>{test_case.num_heads},
+                                 true, static_cast<T>(-0.1f), static_cast<T>(0.1f));
+  }
   config.do_rotary = 1;
   config.kv_num_heads = test_case.kv_num_heads;
   config.num_heads = test_case.num_heads;
@@ -1277,6 +1282,21 @@ TEST_F(QnnGPUBackendTests, GroupQueryAttention_Llama3_1_AR64_FP32) {
 TEST_F(QnnGPUBackendTests, GroupQueryAttention_Llama3_1_AR64_FP16) {
   RunGpuPackedGQATest<Ort::Float16_t>({32, 8, 64, 64, 1024, 0.125f});
 }
+
+// head_sink needs the extended GQA op (QNN API >= 2.42, QAIRT 2.53).
+#ifdef QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
+TEST_F(QnnGPUBackendTests, GroupQueryAttention_GPT_OSS_AR1_HeadSink_FP16) {
+  GpuPackedGqaCase test_case{64, 8, 64, 1, 4096, 0.125f};
+  test_case.use_head_sink = true;
+  RunGpuPackedGQATest<Ort::Float16_t>(test_case);
+}
+
+TEST_F(QnnGPUBackendTests, GroupQueryAttention_GPT_OSS_AR128_HeadSink_FP16) {
+  GpuPackedGqaCase test_case{64, 8, 64, 128, 4096, 0.125f};
+  test_case.use_head_sink = true;
+  RunGpuPackedGQATest<Ort::Float16_t>(test_case);
+}
+#endif  // QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 
 #if defined(_WIN32)
 
