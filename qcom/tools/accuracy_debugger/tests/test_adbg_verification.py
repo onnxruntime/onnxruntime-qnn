@@ -138,3 +138,30 @@ def test_none_dict_raises(reference: dict | None, inference: dict | None) -> Non
 
 def test_empty_dicts_give_empty_result() -> None:
     assert verify({}, {}) == {}
+
+
+@pytest.mark.parametrize("bad_score", [1, True, "0.5", None, [0.5]])
+def test_non_float_score_gives_nan_and_warning(bad_score: object, caplog: pytest.LogCaptureFixture) -> None:
+    class _Bad(Comparator):
+        def __init__(self) -> None:
+            super().__init__("bad")
+
+        def _compare(self, reference: np.ndarray, inference: np.ndarray) -> float:
+            return bad_score  # type: ignore[return-value]
+
+    caplog.set_level(logging.WARNING, logger="verification")
+    result = verify({"t": np.ones(2)}, {"t": np.ones(2)}, comparators=[_Bad(), MSEComparator()])
+    assert math.isnan(result[("t", "t")]["bad"])
+    assert result[("t", "t")]["mse"] == 0.0
+    assert "the score must be a float" in caplog.text
+
+
+def test_numpy_float_score_is_accepted() -> None:
+    class _Np(Comparator):
+        def __init__(self) -> None:
+            super().__init__("np_score")
+
+        def _compare(self, reference: np.ndarray, inference: np.ndarray) -> float:
+            return np.float32(0.25)  # type: ignore[return-value]
+
+    assert verify({"t": np.ones(2)}, {"t": np.ones(2)}, comparators=[_Np()])[("t", "t")]["np_score"] == 0.25

@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from typing import Final
 
 from common import Algorithm
-from comparators import ComparatorName, get_comparator
+from comparators import ComparatorName, get_comparator, load_custom_comparators
 
 __all__ = ["PROG", "OrtQnnSnooperParser", "build_parser"]
 
@@ -127,6 +127,17 @@ class OrtQnnSnooperParser:
             "specify as follows: --comparator mse cosine",
         )
         self.optional.add_argument(
+            "--custom_comparator",
+            type=str,
+            nargs="+",
+            required=False,
+            default=None,
+            metavar="PLUGIN",
+            help="Python file with your own comparators, as FILE or FILE:CLASS. Without :CLASS, every Comparator "
+            "subclass in the file is used. These comparators are added to the ones of --comparator. Usage example: "
+            "--custom_comparator my_comparators.py",
+        )
+        self.optional.add_argument(
             "--working_directory",
             type=str,
             required=False,
@@ -234,6 +245,11 @@ class OrtQnnSnooperParser:
             raise argparse.ArgumentTypeError("--dump_qnn_ep_input_graph requires --enable_framework_op_trace.")
 
         args.comparator = [get_comparator(comparator) for comparator in dict.fromkeys(args.comparator)]
+        if args.custom_comparator:
+            try:
+                args.comparator.extend(load_custom_comparators(args.custom_comparator))
+            except ValueError as e:
+                raise argparse.ArgumentTypeError(f"--custom_comparator {e}") from e
 
         if args.dump_elementwise_stats is not None:
             try:

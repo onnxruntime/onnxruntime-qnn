@@ -10,15 +10,20 @@ numpy float32) goes through :func:`~.common.to_py_scalar` so its report text kee
 
 from __future__ import annotations
 
+import importlib.util
+import inspect
 import math
+import os
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from enum import Enum
-from types import MappingProxyType
+from pathlib import Path
+from types import MappingProxyType, ModuleType
 from typing import Any, Final
 
 import numpy as np
-from common import to_py_scalar
+from common import CSV_TO_JSON_FIELDS_MAP, to_py_scalar
 
 __all__ = [
     "COMPARATORS",
@@ -42,6 +47,7 @@ __all__ = [
     "TensorShapeError",
     "TopKComparator",
     "get_comparator",
+    "load_custom_comparators",
 ]
 
 _MIN_TOL: Final = 1e-10
@@ -515,3 +521,87 @@ def get_comparator(comparator: ComparatorName | str, **kwargs: Any) -> Comparato
     except ValueError as e:
         raise NotImplementedError(f"Comparator '{comparator}' is not supported.") from e
     return COMPARATOR_REGISTRY[name](**kwargs)
+
+
+def load_custom_comparators(specs: Sequence[str]) -> list[Comparator]:
+    """Loads user-written comparators from Python files.
+
+    A spec is ``FILE`` (every concrete :class:`Comparator` subclass defined in the file) or ``FILE:CLASS`` (that class
+    only). Each class is created without arguments. While a file is imported, the tool directory is on ``sys.path``, so
+    the file can do ``from comparators import Comparator``.
+
+    Args:
+        specs: Plugin specs, in order.
+
+    Returns:
+        The comparator instances, in order.
+
+    Raises:
+        ValueError: If a file or class cannot be loaded or created, or a comparator name is a built-in name, a name that
+            the report already uses, or the name of another plugin.
+    """
+    taken = {name.value for name in ComparatorName} | set(CSV_TO_JSON_FIELDS_MAP) | {"op_type", "dimensions"}
+    comparators: list[Comparator] = []
+    for index, spec in enumerate(specs):
+        drive, rest = os.path.splitdrive(spec)  # a drive letter such as C: is not the FILE:CLASS separator
+        path, _, class_name = rest.partition(":")
+        module = _import_plugin_file(drive + path, f"_custom_comparator_{index}", spec)
+        for cls in _select_plugin_classes(module, class_name, spec):
+            try:
+                comparator = cls()
+            except Exception as e:
+                raise ValueError(f"{spec!r}: cannot create {cls.__name__}() without arguments: {e}") from e
+            name = comparator.name
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"{spec!r}: {cls.__name__} must have a non-empty string name, got {name!r}.")
+            if name in taken:
+                raise ValueError(
+                    f"{spec!r}: the comparator name {name!r} is already used (built-in, report column or plugin)."
+                )
+            taken.add(name)
+            comparators.append(comparator)
+    return comparators
+
+
+def _import_plugin_file(path: str, module_name: str, spec: str) -> ModuleType:
+    """Imports a plugin file with the tool directory on ``sys.path``."""
+    if not os.path.isfile(path):
+        raise ValueError(f"{spec!r}: the file {path!r} does not exist.")
+    module_spec = importlib.util.spec_from_file_location(module_name, path)
+    if module_spec is None or module_spec.loader is None:
+        raise ValueError(f"{spec!r}: {path!r} is not a Python file.")
+    module = importlib.util.module_from_spec(module_spec)
+    tool_dir = str(Path(__file__).resolve().parent)
+    added = tool_dir not in sys.path
+    if added:
+        sys.path.insert(0, tool_dir)
+    sys.modules[module_name] = module
+    try:
+        module_spec.loader.exec_module(module)
+    except Exception as e:
+        sys.modules.pop(module_name, None)
+        raise ValueError(f"{spec!r}: cannot import the file: {type(e).__name__}: {e}") from e
+    finally:
+        if added:
+            sys.path.remove(tool_dir)
+    return module
+
+
+def _select_plugin_classes(module: ModuleType, class_name: str, spec: str) -> list[type[Comparator]]:
+    """Returns the class named ``class_name``, or every concrete Comparator subclass that the module defines."""
+    if class_name:
+        cls = getattr(module, class_name, None)
+        if not (inspect.isclass(cls) and issubclass(cls, Comparator)):
+            raise ValueError(f"{spec!r}: {class_name!r} is not a Comparator subclass in the file.")
+        return [cls]
+    found = [
+        obj
+        for obj in vars(module).values()
+        if inspect.isclass(obj)
+        and issubclass(obj, Comparator)
+        and obj.__module__ == module.__name__
+        and not inspect.isabstract(obj)
+    ]
+    if not found:
+        raise ValueError(f"{spec!r}: the file defines no Comparator subclass.")
+    return found

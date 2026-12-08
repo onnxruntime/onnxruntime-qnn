@@ -72,6 +72,7 @@ python accuracy_debugger.py --qdq_model QDQ_MODEL --input_list INPUT_LIST [optio
 | `--reference_model` | The QDQ model | FP32 or QDQ ONNX model to run on the ORT CPU EP as the reference. Oneshot only. |
 | `--golden_reference` | None | Directory of reference `.raw` files to use instead of a reference run (see [Golden reference](#golden-reference)). |
 | `--comparator` | `mse` | One or more [comparators](#comparators), separated by spaces, for example `--comparator mse cosine`. Repeated names are ignored. |
+| `--custom_comparator` | None | One or more Python files with your own comparators, as `FILE` or `FILE:CLASS`. |
 | `--set_intermediate_layers` | All layers | Comma-separated layer names or op types to debug, for example `conv1,Gemm,MatMul`. |
 | `--set_cpu_layers` | None | Layerwise only. Comma-separated layer names or op types to run on the ORT CPU EP instead of QNN HTP (mixed layerwise snooping). |
 | `--dump_elementwise_stats` | None | `"<layer name or op type>=<steps>;..."`. Logs each element whose difference is larger than `steps` (see [Elementwise statistics](#elementwise-statistics)). Needs a QDQ reference. |
@@ -93,8 +94,8 @@ usage: python accuracy_debugger.py [-h] --qdq_model QDQ_MODEL --input_list INPUT
                                    [--enable_framework_op_trace] [--dump_qnn_ep_input_graph]
                                    [--reference_model REFERENCE_MODEL] [--algorithm {oneshot,layerwise}]
                                    [--comparator {l1_norm,l2_norm,average,cosine,standard_deviation,mse,snr,kl_divergence,rtol_atol,l1_error,mse_rel,topk,adjusted_rtol_atol,mae} [{l1_norm,l2_norm,average,cosine,standard_deviation,mse,snr,kl_divergence,rtol_atol,l1_error,mse_rel,topk,adjusted_rtol_atol,mae} ...]]
-                                   [--working_directory WORKING_DIRECTORY] [--output_directory OUTPUT_DIRECTORY]
-                                   [--golden_reference GOLDEN_REFERENCE]
+                                   [--custom_comparator PLUGIN [PLUGIN ...]] [--working_directory WORKING_DIRECTORY]
+                                   [--output_directory OUTPUT_DIRECTORY] [--golden_reference GOLDEN_REFERENCE]
                                    [--set_intermediate_layers SET_INTERMEDIATE_LAYERS]
                                    [--set_cpu_layers SET_CPU_LAYERS] [--dump_elementwise_stats DUMP_ELEMENTWISE_STATS]
                                    [--log_level {ERROR,WARN,INFO,DEBUG,VERBOSE}]
@@ -125,6 +126,10 @@ Optional arguments:
   --comparator {l1_norm,l2_norm,average,cosine,standard_deviation,mse,snr,kl_divergence,rtol_atol,l1_error,mse_rel,topk,adjusted_rtol_atol,mae} [{l1_norm,l2_norm,average,cosine,standard_deviation,mse,snr,kl_divergence,rtol_atol,l1_error,mse_rel,topk,adjusted_rtol_atol,mae} ...]
                         Comparator to use to compare tensors. For multiple comparators, specify as follows:
                         --comparator mse cosine
+  --custom_comparator PLUGIN [PLUGIN ...]
+                        Python file with your own comparators, as FILE or FILE:CLASS. Without :CLASS, every Comparator
+                        subclass in the file is used. The comparators are added to the ones of --comparator. For
+                        example: --custom_comparator my_comparators.py
   --working_directory WORKING_DIRECTORY
                         Path to working directory. If not specified, a directory with name working_directory will be
                         created in the current directory.
@@ -243,6 +248,35 @@ flattened and rounded to 5 decimal places, except for `rtol_atol`.
 > legacy tool did. Its scores are only correct when the first dimension holds all the elements, as in a 1-D
 > tensor. For an activation such as `(1, 64, 56, 56)` they are wrong, and usually negative. Use
 > `adjusted_rtol_atol` for such tensors.
+
+### Custom comparators
+
+`--custom_comparator` scores with comparators that you write. Put them in a Python file:
+
+```python
+from comparators import Comparator
+
+
+class MaxAbsError(Comparator):
+    def __init__(self):
+        super().__init__("max_abs_error")
+
+    def _compare(self, reference, inference) -> float:
+        return float(abs(reference - inference).max())
+```
+
+Then add the file to the command line, for example `--comparator mse --custom_comparator my_comparators.py`.
+
+- The classes are created with no arguments. Hardcode parameters in the class, or subclass.
+- The name that you give to `super().__init__` is the column of the CSV and JSON reports and the name of the plot file.
+  The debugger rejects a name that is the name of a built-in comparator, of a report column (for example `op_type` or
+  `Exception`) or of another plugin.
+- `_compare` receives the reference and the inference tensor as flat `float32` arrays and must return a float. If it
+  returns anything else or raises an error, the score of that tensor is `NaN`, the debugger logs a warning and the run
+  goes on.
+- `from comparators import Comparator` works because the debugger puts its own directory on `sys.path` while it loads
+  your file. The directory of your file is not added.
+- If a file cannot be loaded, the debugger prints `error: --custom_comparator ...` and stops before anything runs.
 
 ## Limitations
 

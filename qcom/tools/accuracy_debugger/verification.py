@@ -61,7 +61,10 @@ def verify(
         scores: dict[str, Any] = {}
         for comparator in comparators:
             try:
-                scores[comparator.name] = comparator.compare([ref_flat], [inf_flat])[0]
+                score = comparator.compare([ref_flat], [inf_flat])[0]
+                if not isinstance(score, float | np.floating):
+                    raise TypeError(f"the score must be a float, got {type(score).__name__}")
+                scores[comparator.name] = score
             except Exception as e:
                 logger.warning(f"Tensor comparison failed with error '{e}'")
                 scores[comparator.name] = float("nan")

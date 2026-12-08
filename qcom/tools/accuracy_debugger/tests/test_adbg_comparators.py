@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import math
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -30,6 +32,7 @@ from comparators import (
     TensorShapeError,
     TopKComparator,
     get_comparator,
+    load_custom_comparators,
 )
 
 EXPECTED_CLASSES: dict[ComparatorName, type[Comparator]] = {
@@ -309,3 +312,76 @@ def test_topk_ties_are_deterministic() -> None:
     values = {TopKComparator(k=1).compare([ref], [inf])[0] for _ in range(5)}
     assert values == {100.0}
     assert TopKComparator(k=1).compare([ref], [ref.copy()])[0] == 0.0
+
+
+_PLUGIN = """
+from comparators import Comparator
+
+
+class MaxAbs(Comparator):
+    def __init__(self):
+        super().__init__("max_abs")
+
+    def _compare(self, reference, inference) -> float:
+        return float(abs(reference - inference).max())
+
+
+class Other(Comparator):
+    def __init__(self):
+        super().__init__("other")
+
+    def _compare(self, reference, inference) -> float:
+        return 0.0
+"""
+
+
+def _plugin(tmp_path: Path, source: str = _PLUGIN, name: str = "plugin.py") -> str:
+    path = tmp_path / name
+    path.write_text(source)
+    return str(path)
+
+
+def test_load_custom_comparators_takes_every_class_in_the_file(tmp_path: Path) -> None:
+    loaded = load_custom_comparators([_plugin(tmp_path)])
+    assert [c.name for c in loaded] == ["max_abs", "other"]
+    assert loaded[0].compare([np.array([1.0, 2.0])], [np.array([1.5, 0.0])]) == [2.0]
+
+
+def test_load_custom_comparators_file_class_takes_one_class(tmp_path: Path) -> None:
+    assert [c.name for c in load_custom_comparators([_plugin(tmp_path) + ":Other"])] == ["other"]
+
+
+def test_load_custom_comparators_leaves_sys_path_as_it_was(tmp_path: Path) -> None:
+    before = list(sys.path)
+    load_custom_comparators([_plugin(tmp_path)])
+    assert sys.path == before
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        (_PLUGIN.replace('"max_abs"', '"mse"'), "already used"),
+        (_PLUGIN.replace('"max_abs"', '"op_type"'), "already used"),
+        (_PLUGIN.replace('"other"', '"max_abs"'), "already used"),
+        (_PLUGIN.replace('"max_abs"', "3"), "non-empty string name"),
+        (_PLUGIN.replace("def __init__(self):", "def __init__(self, k):", 1), "without arguments"),
+        ("x = 1\n", "defines no Comparator subclass"),
+        ("raise RuntimeError('boom')\n", "cannot import the file: RuntimeError: boom"),
+    ],
+)
+def test_load_custom_comparators_rejects(tmp_path: Path, source: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        load_custom_comparators([_plugin(tmp_path, source)])
+
+
+def test_load_custom_comparators_rejects_the_same_name_in_two_files(tmp_path: Path) -> None:
+    first, second = _plugin(tmp_path, name="a.py"), _plugin(tmp_path, name="b.py")
+    with pytest.raises(ValueError, match="already used"):
+        load_custom_comparators([first + ":MaxAbs", second + ":MaxAbs"])
+
+
+def test_load_custom_comparators_missing_file_or_class(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="does not exist"):
+        load_custom_comparators([str(tmp_path / "missing.py")])
+    with pytest.raises(ValueError, match="'Nope' is not a Comparator subclass"):
+        load_custom_comparators([_plugin(tmp_path) + ":Nope"])

@@ -263,3 +263,34 @@ def test_dump_elementwise_stats_parsing(base_args: list[str], value: str, expect
 def test_dump_elementwise_stats_invalid(base_args: list[str], value: str) -> None:
     with pytest.raises(argparse.ArgumentTypeError, match="--dump_elementwise_stats value is not in valid format"):
         _parse([*base_args, "--dump_elementwise_stats", value])
+
+
+_PLUGIN = """
+from comparators import Comparator
+
+
+class MyMetric(Comparator):
+    def __init__(self):
+        super().__init__("my_metric")
+
+    def _compare(self, reference, inference) -> float:
+        return 1.0
+"""
+
+
+def test_custom_comparator_is_added_after_the_built_in_ones(base_args: list[str], tmp_path: Path) -> None:
+    plugin = tmp_path / "plugin.py"
+    plugin.write_text(_PLUGIN)
+    args = _parse([*base_args, "--comparator", "mse", "cosine", "--custom_comparator", str(plugin)])
+    assert [c.name for c in args.comparator] == ["mse", "cosine", "my_metric"]
+
+
+def test_custom_comparator_defaults_to_none(base_args: list[str]) -> None:
+    assert _parse(base_args).custom_comparator is None
+
+
+def test_custom_comparator_error_is_reported_as_an_argument_error(base_args: list[str], tmp_path: Path) -> None:
+    plugin = tmp_path / "plugin.py"
+    plugin.write_text(_PLUGIN.replace("my_metric", "mse"))
+    with pytest.raises(argparse.ArgumentTypeError, match="--custom_comparator .*already used"):
+        _parse([*base_args, "--custom_comparator", str(plugin)])
