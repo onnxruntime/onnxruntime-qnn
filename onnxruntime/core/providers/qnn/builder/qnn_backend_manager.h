@@ -333,6 +333,12 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
 
   const Qnn_BackendHandle_t& GetQnnValidatorBackendHandle() const { return validator_backend_handle_; }
 
+  // True when NO backend op validation should run -- neither the validator backend (HTP) nor the
+  // serializer backend (libQnnIr.so). Withholding qnn_validator_interface_ alone is not enough:
+  // ValidateQnnNode's else branch would then validate through GetQnnInterface(), which on this
+  // branch is the IR writer. See the SKIP_BACKEND_OP_VALIDATION comment in qnn_execution_provider.cc.
+  bool GetSkipBackendOpValidation() const { return skip_backend_op_validation_; }
+
   const Qnn_DeviceHandle_t& GetQnnDeviceHandle() const { return device_handle_; }
 
   // Resets the QNN log level to the given ORT log level or to the default log level if the argument is

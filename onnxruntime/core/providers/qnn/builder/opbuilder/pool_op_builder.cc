@@ -119,7 +119,6 @@ Ort::Status GetQnnPoolConfig(bool is_max_pool, size_t rank, QnnPoolConfig& confi
 // The nodes from 1st call of GetCapability do not get layout transformer applied, it's still NCHW
 // The nodes from 2nd call of GetCapability get layout transformer applied, it's NHWC
 // Need to do op validation in 1st call of GetCapability
-// TODO: Check if node domain == kMSInternalNHWCDomain to determine if the layout has been transformed.
 Ort::Status PoolOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
                                          const OrtNodeUnit& node_unit,
                                          const Ort::Logger& logger) const {
@@ -293,6 +292,7 @@ Ort::Status PoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[0], input_info));
 
   const bool requires_rank3_reshape = (onnx_input_shape.size() == 3);
+  const bool is_nhwc = node_unit.Domain() == kMSInternalNHWCDomain;
   std::vector<uint32_t> qnn_input_shape = onnx_input_shape;
   std::vector<uint32_t> onnx_output_shape;
   RETURN_IF_NOT(qnn_model_wrapper.GetOnnxShape(node_unit.Outputs()[0].shape, onnx_output_shape), "Cannot get shape");
@@ -300,8 +300,13 @@ Ort::Status PoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
   std::vector<uint32_t> qnn_output_shape = onnx_output_shape;
   std::vector<uint32_t> intermediate_output_shape_4d;
   if (requires_rank3_reshape) {
-    qnn_input_shape = {onnx_input_shape[0], 1, onnx_input_shape[1], onnx_input_shape[2]};
-    qnn_output_shape = {onnx_output_shape[0], 1, onnx_output_shape[1], onnx_output_shape[2]};
+    // NHWC: [N, L, C] -> [N, 1, L, C]. NCHW: [N, C, L] -> [N, C, 1, L].
+    qnn_input_shape = is_nhwc
+                          ? std::vector<uint32_t>{onnx_input_shape[0], 1, onnx_input_shape[1], onnx_input_shape[2]}
+                          : std::vector<uint32_t>{onnx_input_shape[0], onnx_input_shape[1], 1, onnx_input_shape[2]};
+    qnn_output_shape = is_nhwc
+                           ? std::vector<uint32_t>{onnx_output_shape[0], 1, onnx_output_shape[1], onnx_output_shape[2]}
+                           : std::vector<uint32_t>{onnx_output_shape[0], onnx_output_shape[1], 1, onnx_output_shape[2]};
     intermediate_output_shape_4d = qnn_output_shape;
   }
 
@@ -326,8 +331,11 @@ Ort::Status PoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
   QnnPoolConfig qnn_pool_config;
   RETURN_IF_ERROR(GetQnnPoolConfig(is_max_pool, rank, qnn_pool_config));
 
+  // Spatial dims are at indices [1 .. rank-2] for NHWC, [2 .. rank-1] for NCHW.
+  const size_t spatial_offset = is_nhwc ? 1 : 2;
   QnnPoolParams qnn_pool_params;
-  qnn_pool_params.filter_size.assign(qnn_input_shape.begin() + 1, qnn_input_shape.begin() + rank - 1);
+  qnn_pool_params.filter_size.assign(qnn_input_shape.begin() + spatial_offset,
+                                     qnn_input_shape.begin() + spatial_offset + (rank - 2));
   qnn_pool_params.stride = qnn_pool_params.filter_size;
   qnn_pool_params.pad_amount.assign((rank - 2) * 2, 0);
 
@@ -340,7 +348,8 @@ Ort::Status PoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
                                           qnn_pool_params.stride,
                                           dilations,
                                           qnn_pool_params.pad_amount,
-                                          qnn_pool_params.rounding_mode));
+                                          qnn_pool_params.rounding_mode,
+                                          spatial_offset));
   }
 
   qnn_pool_params.count_pad_for_edges =

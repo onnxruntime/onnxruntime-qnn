@@ -308,6 +308,10 @@ Ort::Status QnnModelWrapper::ValidateQnnNode(const std::string& node_name,
 }
 
 Ort::Status QnnModelWrapper::ValidateQnnNode(QnnOpConfigWrapper& op_config, std::string& error_msg) const {
+  if (qnn_backend_manager_.GetSkipBackendOpValidation()) {
+    return Ort::Status();
+  }
+
   bool ok;
   if (qnn_backend_manager_.GetQnnValidatorBackendHandle() != nullptr) {
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, "Op validation using validator backend (e.g. HTP).");

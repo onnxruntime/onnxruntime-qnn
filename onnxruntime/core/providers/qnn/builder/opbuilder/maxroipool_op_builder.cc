@@ -89,11 +89,14 @@ Ort::Status ReadRoisAsFloat(QnnModelWrapper& qnn_model_wrapper,
 //   hstart = y1 + floor(i*roi_h/ph), hend = y1 + ceil((i+1)*roi_h/ph)   (and similarly for w)
 // where corners are roundf(coord * spatial_scale) and roi_h = y2-y1+1, roi_w = x2-x1+1.
 //
-// The feature map arrives in NHWC layout. Each bin is realized exactly as
-//   StridedSlice X[:, hstart:hend, wstart:wend, :] -> ReduceMax over {H,W} keepdims -> [1,1,1,C]
+// The feature map normally arrives in NHWC layout after the layout transformer runs; under
+// disable_transformations it stays NCHW instead, and the decomposition below branches on
+// node_unit.Domain() == kMSInternalNHWCDomain to index H/W/C correctly either way. Each bin is
+// realized exactly as
+//   StridedSlice X[..., hstart:hend, wstart:wend, ...] -> ReduceMax over {H,W} keepdims -> (1x1x1xC)
 // (empty bins emit a static zero tensor, matching ONNX). Per ROI the ph*pw bin results are
-// concatenated and reshaped to [1, ph, pw, C]; the per-ROI tensors are concatenated along the
-// batch axis to form the [num_rois, ph, pw, C] NHWC output.
+// concatenated and reshaped to a (1, ph, pw, C)-layout tile; the per-ROI tensors are concatenated
+// along the batch axis to form the final (num_rois, ph, pw, C)-layout output.
 //
 // The rois must be a constant initializer so the bin geometry can be computed at build time.
 class MaxRoiPoolOpBuilder : public BaseOpBuilder {
@@ -197,21 +200,27 @@ Ort::Status MaxRoiPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qn
   const std::string& x_name = input_names[0];
   const auto& inputs = node_unit.Inputs();
 
-  // X tensor info (NHWC: [N, H, W, C]).
+  const bool is_nhwc = node_unit.Domain() == kMSInternalNHWCDomain;
+  // Maps (n, h, w, c) logical sizes to the tensor's actual dim order: NHWC as-is, NCHW reordered.
+  auto nhwc_or_nchw = [is_nhwc](uint32_t n, uint32_t h, uint32_t w, uint32_t c) -> std::vector<uint32_t> {
+    return is_nhwc ? std::vector<uint32_t>{n, h, w, c} : std::vector<uint32_t>{n, c, h, w};
+  };
+
+  // X tensor info (NHWC: [N, H, W, C]; NCHW: [N, C, H, W]).
   TensorInfo x_info = {};
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[0], x_info));
   RETURN_IF_NOT(x_info.shape.size() == 4, "MaxRoiPool expects a 4D feature map.");
-  const uint32_t in_h = x_info.shape[1];
-  const uint32_t in_w = x_info.shape[2];
-  const uint32_t channels = x_info.shape[3];
+  const uint32_t in_h = is_nhwc ? x_info.shape[1] : x_info.shape[2];
+  const uint32_t in_w = is_nhwc ? x_info.shape[2] : x_info.shape[3];
+  const uint32_t channels = is_nhwc ? x_info.shape[3] : x_info.shape[1];
 
-  // Output tensor info (NHWC: [num_rois, ph, pw, C]).
+  // Output tensor info (NHWC: [num_rois, ph, pw, C]; NCHW: [num_rois, C, ph, pw]).
   TensorInfo out_info = {};
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(node_unit.Outputs()[0], out_info));
   const std::string& output_name = node_unit.Outputs()[0].name;
   const uint32_t num_rois = out_info.shape[0];
-  const uint32_t pooled_h = out_info.shape[1];
-  const uint32_t pooled_w = out_info.shape[2];
+  const uint32_t pooled_h = is_nhwc ? out_info.shape[1] : out_info.shape[2];
+  const uint32_t pooled_w = is_nhwc ? out_info.shape[2] : out_info.shape[3];
 
   const Qnn_DataType_t dtype = out_info.qnn_data_type;
   const float spatial_scale = node_helper.Get("spatial_scale", 1.0f);
@@ -226,7 +235,7 @@ Ort::Status MaxRoiPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qn
 
   // Reusable zero tensor for empty bins (ONNX fills them with 0.0). Created lazily.
   std::string zero_bin_name;
-  auto ensure_zero_bin = [&qnn_model_wrapper, &out_info, dtype, channels,
+  auto ensure_zero_bin = [&qnn_model_wrapper, &out_info, dtype, channels, &nhwc_or_nchw,
                           &zero_bin_name, &local_name]() -> Ort::Status {
     if (!zero_bin_name.empty()) {
       return Ort::Status();
@@ -261,17 +270,17 @@ Ort::Status MaxRoiPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qn
       }
     }
     QnnTensorWrapper zero_tensor(zero_bin_name, QNN_TENSOR_TYPE_STATIC, dtype,
-                                 out_info.quant_param.Copy(), std::vector<uint32_t>{1u, 1u, 1u, channels},
+                                 out_info.quant_param.Copy(), nhwc_or_nchw(1u, 1u, 1u, channels),
                                  std::move(zero_bytes));
     RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(zero_tensor)),
                   "Failed to add MaxRoiPool zero-bin tensor.");
     return Ort::Status();
   };
 
-  // Emit a StridedSlice + ReduceMax for one bin region and return its [1,1,1,C] output name.
-  // batch_idx selects the image in the (NHWC) feature map; tag is a unique label for naming.
-  auto emit_bin = [&qnn_model_wrapper, &node_unit, &x_info, &out_info, dtype, channels,
-                   &x_name, do_op_validation, &local_name, &ensure_zero_bin, &zero_bin_name](
+  // Emit a StridedSlice + ReduceMax for one bin region and return its (1x1x1xC, layout-ordered)
+  // output name. batch_idx selects the image in the feature map; tag is a unique label for naming.
+  auto emit_bin = [&qnn_model_wrapper, &node_unit, &x_info, &out_info, dtype, channels, is_nhwc,
+                   &nhwc_or_nchw, &x_name, do_op_validation, &local_name, &ensure_zero_bin, &zero_bin_name](
                       uint32_t batch_idx, const std::string& tag,
                       uint32_t hstart, uint32_t hend, uint32_t wstart, uint32_t wend,
                       /*out*/ std::string& bin_out_name) -> Ort::Status {
@@ -288,18 +297,23 @@ Ort::Status MaxRoiPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qn
     const std::string slice_out = local_name("_slice" + suffix);
     const uint32_t bh = hend - hstart;
     const uint32_t bw = wend - wstart;
-    std::vector<uint32_t> slice_shape{1u, bh, bw, channels};
+    std::vector<uint32_t> slice_shape = nhwc_or_nchw(1u, bh, bw, channels);
     QnnTensorWrapper slice_tensor(slice_out, QNN_TENSOR_TYPE_NATIVE, x_info.qnn_data_type,
                                   x_info.quant_param.Copy(), std::vector<uint32_t>(slice_shape));
     RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(slice_tensor)),
                   "Failed to add MaxRoiPool slice tensor.");
 
     std::vector<uint32_t> ranges_dims{4u, 3u};
-    std::vector<uint32_t> ranges_data{
-        batch_idx, batch_idx + 1u, 1u,
-        hstart, hend, 1u,
-        wstart, wend, 1u,
-        0u, channels, 1u};
+    // Range triples must follow the tensor's actual dim order: NHWC [batch,h,w,c], NCHW [batch,c,h,w].
+    std::vector<uint32_t> ranges_data =
+        is_nhwc ? std::vector<uint32_t>{batch_idx, batch_idx + 1u, 1u,
+                                        hstart, hend, 1u,
+                                        wstart, wend, 1u,
+                                        0u, channels, 1u}
+                : std::vector<uint32_t>{batch_idx, batch_idx + 1u, 1u,
+                                        0u, channels, 1u,
+                                        hstart, hend, 1u,
+                                        wstart, wend, 1u};
     QnnParamWrapper ranges_param(node_unit.Index(), slice_out, QNN_OP_STRIDED_SLICE_PARAM_RANGES,
                                  std::move(ranges_dims), std::move(ranges_data), /*is_signed*/ true);
     std::vector<std::string> slice_params{ranges_param.GetParamTensorName()};
@@ -311,13 +325,14 @@ Ort::Status MaxRoiPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qn
                                                   do_op_validation),
                   "Failed to add MaxRoiPool StridedSlice node.");
 
-    // ReduceMax over H,W (axes 1,2) keepdims -> [1,1,1,C].
+    // ReduceMax over H,W keepdims -> (1x1x1xC, layout-ordered). H,W are at indices [1,2] for NHWC,
+    // [2,3] for NCHW.
     bin_out_name = local_name("_rmax" + suffix);
     QnnTensorWrapper rmax_tensor(bin_out_name, QNN_TENSOR_TYPE_NATIVE, dtype,
-                                 out_info.quant_param.Copy(), std::vector<uint32_t>{1u, 1u, 1u, channels});
+                                 out_info.quant_param.Copy(), nhwc_or_nchw(1u, 1u, 1u, channels));
     RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(rmax_tensor)),
                   "Failed to add MaxRoiPool ReduceMax tensor.");
-    std::vector<uint32_t> axes_data{1u, 2u};
+    std::vector<uint32_t> axes_data = is_nhwc ? std::vector<uint32_t>{1u, 2u} : std::vector<uint32_t>{2u, 3u};
     QnnParamWrapper axes_param = createQnnParamWrapper<uint32_t>(
         node_unit.Index(), bin_out_name, QNN_OP_REDUCE_MAX_PARAM_AXES,
         std::vector<uint32_t>{2u}, std::move(axes_data));
@@ -406,41 +421,43 @@ Ort::Status MaxRoiPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qn
       }
     }
 
-    // Concat the ph*pw bin tensors along axis 1 -> [1, ph*pw, 1, C], then reshape -> [1, ph, pw, C].
+    // Concat the ph*pw bin tensors into a size-(ph*pw) run along the first spatial placeholder axis
+    // (NHWC axis 1 -> [1, ph*pw, 1, C]; NCHW axis 2 -> [1, C, ph*pw, 1]), then reshape to the tile.
     std::string roi_concat;
-    RETURN_IF_ERROR(emit_concat(bin_names, /*axis*/ 1u,
-                                std::vector<uint32_t>{1u, 1u, 1u, channels},
-                                std::vector<uint32_t>{1u, pooled_h * pooled_w, 1u, channels},
+    const uint32_t bin_concat_axis = is_nhwc ? 1u : 2u;
+    RETURN_IF_ERROR(emit_concat(bin_names, bin_concat_axis,
+                                nhwc_or_nchw(1u, 1u, 1u, channels),
+                                nhwc_or_nchw(1u, pooled_h * pooled_w, 1u, channels),
                                 "_roi_concat_r" + std::to_string(r), roi_concat));
 
     std::string roi_tile = local_name("_roi_tile_r" + std::to_string(r));
     RETURN_IF_ERROR(qnn_model_wrapper.AddReshapeNode(
         roi_concat, roi_tile,
-        std::vector<uint32_t>{1u, pooled_h * pooled_w, 1u, channels},
-        std::vector<uint32_t>{1u, pooled_h, pooled_w, channels},
+        nhwc_or_nchw(1u, pooled_h * pooled_w, 1u, channels),
+        nhwc_or_nchw(1u, pooled_h, pooled_w, channels),
         dtype, out_info.quant_param.Copy(), out_info.quant_param.Copy(),
         do_op_validation, /*is_for_input*/ false, /*is_for_output*/ false));
     roi_tile_names.push_back(std::move(roi_tile));
   }
 
-  // Final output: concat per-ROI tiles along the batch axis -> [num_rois, ph, pw, C].
+  // Final output: concat per-ROI tiles along the batch axis -> layout-ordered [num_rois, ...].
   const bool is_graph_output = qnn_model_wrapper.IsGraphOutput(output_name);
   const Qnn_TensorType_t out_type = is_graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
 
   if (roi_tile_names.size() == 1) {
-    // Single ROI: the tile is already [1, ph, pw, C]; reshape it into the graph output tensor
+    // Single ROI: the tile is already the (1, ...) shape; reshape it into the graph output tensor
     // (QNN Concat requires >= 2 inputs).
     RETURN_IF_ERROR(qnn_model_wrapper.AddReshapeNode(
         roi_tile_names[0], output_name,
-        std::vector<uint32_t>{1u, pooled_h, pooled_w, channels},
-        std::vector<uint32_t>{num_rois, pooled_h, pooled_w, channels},
+        nhwc_or_nchw(1u, pooled_h, pooled_w, channels),
+        nhwc_or_nchw(num_rois, pooled_h, pooled_w, channels),
         dtype, out_info.quant_param.Copy(), out_info.quant_param.Copy(),
         do_op_validation, /*is_for_input*/ false, /*is_for_output*/ is_graph_output));
     return Ort::Status();
   }
 
   QnnTensorWrapper out_tensor(output_name, out_type, dtype, out_info.quant_param.Copy(),
-                              std::vector<uint32_t>{num_rois, pooled_h, pooled_w, channels});
+                              nhwc_or_nchw(num_rois, pooled_h, pooled_w, channels));
   RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(out_tensor)),
                 "Failed to add MaxRoiPool output tensor.");
   std::vector<std::string> out_concat_params;

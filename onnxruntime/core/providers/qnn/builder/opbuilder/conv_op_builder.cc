@@ -220,8 +220,9 @@ Ort::Status ConvOpBuilder::GetInputChannelNumber(QnnModelWrapper& qnn_model_wrap
   input_channel_number = 0;
   std::vector<uint32_t> input_shape;
   RETURN_IF_NOT(qnn_model_wrapper.GetOnnxShape(input_0.shape, input_shape), "Cannot get shape");
-  // Conv input 0 is NHWC layout now, get the channel data from the last dim.
-  input_channel_number = input_shape.back();
+  // Conv input 0 is NHWC layout only once the layout transform has run (kMSInternalNHWCDomain);
+  // otherwise it is still in the original NCHW layout, so channel is at index 1.
+  input_channel_number = (node_unit.Domain() == kMSInternalNHWCDomain) ? input_shape.back() : input_shape[1];
 
   return Ort::Status();
 }
@@ -520,28 +521,39 @@ Ort::Status ConvOpBuilder::ProcessConv2D3DInputs(QnnModelWrapper& qnn_model_wrap
     input_names.push_back(input1_name);
   } else {
     //
-    // Input 1: weight. This input must be transposed manually by QNN EP.
-    //
-    std::string actual_name = input_info.is_initializer ? input1_name : utils::UniqueNameGenerator().New(input1_name, "_transpose");
-    input_names.push_back(actual_name);
+    // Input 1: weight. This input must be transposed manually by QNN EP —
+    // but only once ORT's layout transform has actually run: the node only lands
+    // in kMSInternalNHWCDomain (activation NHWC) in that case, and QNN's native
+    // Conv2d weight format (HWCN) only applies then. With disable_transformations
+    // (NCHW route), the node stays in the regular domain and this eager transpose
+    // must be skipped for constant weights too — same as for non-constant weights —
+    // or the weight ends up HWCN while the backend/QGT expect it still OIHW,
+    // producing a spurious QNN_OP_PACKAGE_ERROR_VALIDATION_FAILURE channel-count
+    // mismatch (weight vs. bias) inside QGT's composeGraph. QGT's TransformLayout
+    // pass is responsible for the NCHW->HWCN weight conversion downstream instead.
+    const bool is_nhwc = node_unit.Domain() == kMSInternalNHWCDomain;
+    const bool transpose_initializer = input_info.is_initializer && is_nhwc;
+
+    std::string actual_name = transpose_initializer ? input1_name : utils::UniqueNameGenerator().New(input1_name, "_transpose");
 
     std::vector<uint32_t> actual_shape;
-    actual_shape.resize(input_info.shape.size());
-
-    // Change shape to HWCN, it could be initializer or normal input
-    if (conv_type == OnnxConvType::kConv) {
-      RETURN_IF_ERROR(utils::NchwShapeToHwcn<uint32_t>(input_info.shape, actual_shape));
-    } else if (conv_type == OnnxConvType::kConvTranspose) {
-      RETURN_IF_ERROR(utils::CnhwShapeToHwcn<uint32_t>(input_info.shape, actual_shape));
-    } else {
-      return MAKE_EP_FAIL(("QNN EP: Unexpected convolution op type: " + node_unit.OpType()).c_str());
-    }
-
-    bool is_3d = (input_info.shape.size() == 5);
-    RETURN_IF(is_3d && use_lpbq_path, "LPBQ is only supported for Conv2d (rank-4 weights)");
-
     std::vector<uint8_t> unpacked_tensor;
-    if (input_info.is_initializer) {
+
+    if (transpose_initializer) {
+      actual_shape.resize(input_info.shape.size());
+
+      // Change shape to HWCN.
+      if (conv_type == OnnxConvType::kConv) {
+        RETURN_IF_ERROR(utils::NchwShapeToHwcn<uint32_t>(input_info.shape, actual_shape));
+      } else if (conv_type == OnnxConvType::kConvTranspose) {
+        RETURN_IF_ERROR(utils::CnhwShapeToHwcn<uint32_t>(input_info.shape, actual_shape));
+      } else {
+        return MAKE_EP_FAIL(("QNN EP: Unexpected convolution op type: " + node_unit.OpType()).c_str());
+      }
+
+      bool is_3d = (input_info.shape.size() == 5);
+      RETURN_IF(is_3d && use_lpbq_path, "LPBQ is only supported for Conv2d (rank-4 weights)");
+
       // Get transposed initializer bytes.
       if (conv_type == OnnxConvType::kConv) {
         RETURN_IF_ERROR(utils::TransposeFromNchwToHwcn(qnn_model_wrapper, input_info.initializer_tensor, unpacked_tensor, is_3d));
@@ -564,44 +576,28 @@ Ort::Status ConvOpBuilder::ProcessConv2D3DInputs(QnnModelWrapper& qnn_model_wrap
         RETURN_IF_ERROR(input_info.quant_param.HandleTranspose<size_t>(perm_inv));
       }
     } else {
-      // Add transpose node above weight input.
-      RETURN_IF(input_info.quant_param.IsPerChannel() || use_lpbq_path,
-                "Non-constant Conv inputs only support per-tensor quantization");
-      bool is_graph_input = qnn_model_wrapper.IsGraphInput(input1_name);
-      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("Add HWCN Transpose node after input: " + input1_name).c_str());
+      // Weight is left untransposed by the EP — either it's non-constant, or
+      // disable_transformations is set and QGT owns the NCHW->HWCN conversion
+      // downstream. Pass it through in its original layout; MakeTensorWrapper
+      // unpacks raw (untransposed) initializer bytes internally when applicable.
+      //
+      // Per-channel (axis-scale-offset) quantization is safe to pass through untransposed for a
+      // constant weight: QGT's TransformLayout + SquashConstantTransposePass (which fold its
+      // inserted Transpose into the static weight data when it later does the OIHW->HWCN
+      // conversion) also remap the per-channel quant axis through the inverse of that transpose
+      // (squashConstantTranspose(), confirmed by source inspection) -- so axis=0 (OIHW output
+      // channel) here ends up correctly remapped downstream. It is NOT safe for a genuinely
+      // non-constant weight (no constant-folding pass will ever run to fix its axis), so that case
+      // still requires per-tensor quantization, same as before this change.
+      RETURN_IF(!input_info.is_initializer && (input_info.quant_param.IsPerChannel() || use_lpbq_path),
+                "Non-constant weight inputs left untransposed by the EP only support per-tensor quantization");
+      actual_name = input1_name;
+      actual_shape = input_info.shape;
 
       if (!qnn_model_wrapper.IsQnnTensorWrapperExist(input1_name)) {
         QnnTensorWrapper weight_tensor_wrapper;
         RETURN_IF_ERROR(qnn_model_wrapper.MakeTensorWrapper(inputs[1], weight_tensor_wrapper));
         RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(weight_tensor_wrapper)), "Failed to add weight tensor.");
-      }
-
-      if (conv_type == OnnxConvType::kConv) {
-        RETURN_IF_ERROR(qnn_model_wrapper.AddNchwToHwcnTranspose(node_unit.Index(),
-                                                                 input1_name,
-                                                                 actual_name,
-                                                                 input_info.shape,
-                                                                 actual_shape,
-                                                                 input_info.qnn_data_type,
-                                                                 input_info.quant_param,
-                                                                 do_op_validation,
-                                                                 is_graph_input,
-                                                                 false,
-                                                                 is_3d));
-      } else if (conv_type == OnnxConvType::kConvTranspose) {
-        RETURN_IF_ERROR(qnn_model_wrapper.AddCnhwToHwcnTranspose(node_unit.Index(),
-                                                                 input1_name,
-                                                                 actual_name,
-                                                                 input_info.shape,
-                                                                 actual_shape,
-                                                                 input_info.qnn_data_type,
-                                                                 input_info.quant_param,
-                                                                 do_op_validation,
-                                                                 is_graph_input,
-                                                                 false,
-                                                                 is_3d));
-      } else {
-        return MAKE_EP_FAIL(("QNN EP: Unexpected convolution op type: " + node_unit.OpType()).c_str());
       }
     }
 
@@ -610,6 +606,7 @@ Ort::Status ConvOpBuilder::ProcessConv2D3DInputs(QnnModelWrapper& qnn_model_wrap
                                          std::move(input_info.quant_param),
                                          std::move(actual_shape), std::move(unpacked_tensor));
     RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(input_tensorwrapper)), "Failed to add tensor.");
+    input_names.push_back(actual_name);
 
     // Workaround that inserts a QNN Convert op before input[1] (converts from quantized uint16 to signed symmetric int16)
     // to avoid a QNN validation failure.
@@ -1110,7 +1107,7 @@ Ort::Status ConvOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
   }
 
   const uint32_t group = node_helper.Get("group", static_cast<uint32_t>(1));
-  const uint32_t num_output_channels = output_shape.back();
+  const uint32_t num_output_channels = (node_unit.Domain() == kMSInternalNHWCDomain) ? output_shape.back() : output_shape[1];
   uint32_t num_input_channels = 0;
   RETURN_IF_ERROR(GetInputChannelNumber(qnn_model_wrapper, node_unit, num_input_channels));
 

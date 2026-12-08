@@ -481,7 +481,8 @@ Ort::Status ResolvePoolAttributes(const OrtNodeAttrHelper& node_helper,
                                   std::vector<uint32_t>& stride,
                                   std::vector<uint32_t>& dilations,
                                   std::vector<uint32_t>& pad_amount,
-                                  int32_t& rounding_mode) {
+                                  int32_t& rounding_mode,
+                                  size_t spatial_offset) {
   const size_t rank = input_shape.size();
   const size_t spatial_rank = rank - 2;
 
@@ -506,9 +507,9 @@ Ort::Status ResolvePoolAttributes(const OrtNodeAttrHelper& node_helper,
   if (auto_pad != "NOTSET") {
     for (size_t axis = 0; axis < spatial_rank; ++axis) {
       if (auto_pad == "SAME_UPPER" || auto_pad == "SAME_LOWER") {
-        const uint32_t total_pads = (output_shape[axis + 1] - 1) * stride[axis] +
+        const uint32_t total_pads = (output_shape[axis + spatial_offset] - 1) * stride[axis] +
                                     (filter_size[axis] - 1) * dilations[axis] + 1 -
-                                    input_shape[axis + 1];
+                                    input_shape[axis + spatial_offset];
         if (auto_pad == "SAME_LOWER") {
           pad_amount[axis + spatial_rank] = total_pads / 2;
           pad_amount[axis] = total_pads - pad_amount[axis + spatial_rank];

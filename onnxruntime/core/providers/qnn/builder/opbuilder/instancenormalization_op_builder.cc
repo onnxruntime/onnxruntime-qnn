@@ -93,9 +93,14 @@ Ort::Status InstanceNormalizationOpBuilder::ProcessInputs(QnnModelWrapper& qnn_m
   TensorInfo input0_info = {};
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[0], input0_info));
 
-  // QNN InstanceNorm supports rank <= 4. Flatten rank-5 inputs ([N, D, H, W, C])
-  // to rank-4 ([N, D*H, W, C]): statistics run over the same per-(N, C) elements,
-  // so this is exact. Merge D*H to keep W intact.
+  // NHWC when ORT's layout transformer ran ahead of us, NCHW when it did not. On this branch it
+  // never does (QnnEp::GetPreferredDataLayoutImpl returns NCHW), but keep both forms so the file
+  // stays correct either way -- this is a per-node runtime check, not a build-time switch.
+  const bool is_nhwc = node_unit.Domain() == kMSInternalNHWCDomain;
+
+  // QNN InstanceNorm supports rank <= 4. Flatten rank-5 inputs ([N, D, H, W, C] NHWC,
+  // [N, C, D, H, W] NCHW) to rank-4 ([N, D*H, W, C] / [N, C, D*H, W]): statistics run over the
+  // same per-(N, C) elements, so this is exact. Merge D*H to keep W intact.
   if (input0_info.shape.size() == 5) {
     const std::string& orig_input0_name = inputs[0].name;
     const std::string op_input0_name = input0_info.is_initializer ? orig_input0_name
@@ -107,13 +112,20 @@ Ort::Status InstanceNormalizationOpBuilder::ProcessInputs(QnnModelWrapper& qnn_m
       RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(input0_info.initializer_tensor, initializer_data));
     }
 
-    const uint64_t merged_spatial = static_cast<uint64_t>(input0_info.shape[1]) * input0_info.shape[2];
+    const uint64_t merged_spatial = is_nhwc
+                                        ? static_cast<uint64_t>(input0_info.shape[1]) * input0_info.shape[2]
+                                        : static_cast<uint64_t>(input0_info.shape[2]) * input0_info.shape[3];
     RETURN_IF(merged_spatial > UINT32_MAX, "InstanceNormalization rank-5 D*H product exceeds uint32 range");
-    std::vector<uint32_t> op_shape = {
+    std::vector<uint32_t> op_shape = is_nhwc ? std::vector<uint32_t>{
         input0_info.shape[0],                   // N
         static_cast<uint32_t>(merged_spatial),  // D*H
         input0_info.shape[3],                   // W
         input0_info.shape[4]                    // C
+    } : std::vector<uint32_t>{
+        input0_info.shape[0],                   // N
+        input0_info.shape[1],                   // C
+        static_cast<uint32_t>(merged_spatial),  // D*H
+        input0_info.shape[4]                    // W
     };
 
     if (!input0_info.is_initializer) {
@@ -158,11 +170,16 @@ Ort::Status InstanceNormalizationOpBuilder::ProcessInputs(QnnModelWrapper& qnn_m
       RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(input0_info.initializer_tensor, initializer_data));
     }
 
-    std::vector<uint32_t> op_shape = {
+    std::vector<uint32_t> op_shape = is_nhwc ? std::vector<uint32_t>{
         input0_info.shape[0],  // N
         1,                     // Height == 1
         input0_info.shape[1],  // Width
         input0_info.shape[2]   // Channels
+    } : std::vector<uint32_t>{
+        input0_info.shape[0],  // N
+        input0_info.shape[1],  // Channels
+        1,                     // Height == 1
+        input0_info.shape[2]   // Width
     };
 
     if (!input0_info.is_initializer) {
@@ -277,22 +294,37 @@ Ort::Status InstanceNormalizationOpBuilder::ProcessAttributesAndOutputs(QnnModel
   const std::string& orig_output_name = outputs[0].name;
   std::string op_output_name = utils::UniqueNameGenerator().New(orig_output_name, "_reshape");
 
+  // Must mirror the layout choice ProcessInputs made -- see the is_nhwc comment there.
+  const bool is_nhwc = node_unit.Domain() == kMSInternalNHWCDomain;
+
   std::vector<uint32_t> op_output_shape;
   if (output_info.shape.size() == 5) {
-    const uint64_t merged_spatial = static_cast<uint64_t>(output_info.shape[1]) * output_info.shape[2];
+    const uint64_t merged_spatial = is_nhwc
+                                        ? static_cast<uint64_t>(output_info.shape[1]) * output_info.shape[2]
+                                        : static_cast<uint64_t>(output_info.shape[2]) * output_info.shape[3];
     RETURN_IF(merged_spatial > UINT32_MAX, "InstanceNormalization rank-5 D*H product exceeds uint32 range");
-    op_output_shape = {
+    op_output_shape = is_nhwc ? std::vector<uint32_t>{
         output_info.shape[0],                   // N
         static_cast<uint32_t>(merged_spatial),  // D*H
         output_info.shape[3],                   // W
         output_info.shape[4]                    // C
+    } : std::vector<uint32_t>{
+        output_info.shape[0],                   // N
+        output_info.shape[1],                   // C
+        static_cast<uint32_t>(merged_spatial),  // D*H
+        output_info.shape[4]                    // W
     };
   } else {
-    op_output_shape = {
+    op_output_shape = is_nhwc ? std::vector<uint32_t>{
         output_info.shape[0],  // N
         1,                     // H == 1
         output_info.shape[1],  // W
         output_info.shape[2]   // C
+    } : std::vector<uint32_t>{
+        output_info.shape[0],  // N
+        output_info.shape[1],  // C
+        1,                     // H == 1
+        output_info.shape[2]   // W
     };
   }
 

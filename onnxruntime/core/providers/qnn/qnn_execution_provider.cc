@@ -1556,15 +1556,22 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                 false,
                                                 logger_);
 
-  // When dumping to DLC on a device-less host, the target backend validates op configs against an
-  // arch-agnostic op table and over-rejects arch-specific (v73+) ops. This option skips that
-  // validation, falling back to the serializer's generic checks. Default false keeps validation on.
-  static const std::string SKIP_BACKEND_OP_VALIDATION = "skip_backend_op_validation";
-  auto skip_backend_op_validation = ParseBoolOption(ort_api,
-                                                    session_options,
-                                                    FormatEPConfigKey(SKIP_BACKEND_OP_VALIDATION),
-                                                    false,
-                                                    logger_);
+  // Convergence branch: backend op validation is OFF, unconditionally -- not an option.
+  //
+  // Required by the NCHW decision in GetPreferredDataLayoutImpl. Every backend op validator reachable
+  // from here indexes tensor dimensions spatial-last, so an NCHW graph fails them wholesale. This is
+  // not limited to the target backend: with the HTP validator withheld, QnnModelWrapper::ValidateQnnNode
+  // falls through to the *serializer* backend, i.e. libQnnIr.so's own
+  // QnnBackend_validateOpConfig -> ReferenceValidator -> Conv2dValidator, whose check
+  // `filter_dim[2] == in0_dim[3] / group` reads NCHW's W as the input channel count and rejects
+  // essentially every real convolution. So the member must mean "skip ALL backend op validation",
+  // and ValidateQnnNode early-outs on it (see qnn_model_wrapper.cc).
+  //
+  // Accepted consequence: GetCapability loses its per-op support filter, so the EP claims ops the
+  // backend would have rejected and genuine op-support failures surface later -- in IrOptimizer or
+  // the serializer -- rather than as a clean partition rejection. Builder-level shape/type checks
+  // still run, and those are layout-aware (see the is_nhwc branches in the op builders).
+  const bool skip_backend_op_validation = true;
 
   // For context binary generation with weight sharing enabled, use the QnnBackendManager from the shared context if it exists
   // so that all graphs from later sessions will be compiled into the same QNN context. Keep the result from a single lookup:
@@ -3479,13 +3486,43 @@ void ORT_API_CALL QnnEp::ReleaseNodeComputeInfosImpl(OrtEp* this_ptr,
   }
 }
 
+// Convergence branch: NCHW, unconditionally.
+//
+// Layout transformation is deliberately NOT ORT's job in this flow. The graph the QNN EP hands to
+// the IR backend stays in source (NCHW) layout, and IrOptimizer's TransformLayout pass -- which
+// qairt-converter runs as part of the PostLayout G2G stage -- is the single owner of the
+// NCHW -> QNN spatial-last conversion. The two owners are mutually exclusive by construction:
+// IrOptimizer::optimize() applies setUnannotatedTensorLayout(SpatialLast) precisely when
+// TransformLayout is enabled, i.e. enabling the pass *declares* the incoming graph NCHW. Letting
+// ORT transform as well would transpose twice and fail the IR writer's validators.
+//
+// Returning NCHW here is sufficient and complete, because ORT gates the entire layout-transform
+// machinery on this one value -- see onnxruntime/core/framework/graph_partitioner.cc:342-343:
+//
+//     if (params.mode != GraphPartitioner::Mode::kAssignOnly && params.transform_layout.get() &&
+//         current_ep.GetPreferredLayout() == DataLayout::NHWC) {
+//
+// With NCHW, TransformLayoutForEP() is never called, so ShouldConvertNodeLayoutToNhwc() -- and
+// therefore ShouldConvertDataLayoutForOpImpl below -- is unreachable. graph_partitioner.cc:223
+// keys off NHWC too, so this also bypasses the "ONNX opset not supported by the layout
+// transformer" gate that would otherwise hand the EP nothing on older-opset models.
+//
+// No session option selects between NHWC and NCHW: the flow is chosen by which code is built.
 OrtStatus* ORT_API_CALL QnnEp::GetPreferredDataLayoutImpl(_In_ OrtEp* this_ptr,
                                                           _Out_ OrtEpDataLayout* preferred_data_layout) noexcept {
   ORT_UNUSED_PARAMETER(this_ptr);
-  *preferred_data_layout = OrtEpDataLayout::OrtEpDataLayout_NHWC;
+  *preferred_data_layout = OrtEpDataLayout::OrtEpDataLayout_NCHW;
   return nullptr;
 }
 
+// Dead code on this branch -- retained verbatim, with no functional change.
+//
+// This hook is only ever reached through TransformLayoutForEP(), which GetPreferredDataLayoutImpl
+// above keeps ORT from calling at all (see the graph_partitioner.cc:342-343 quote). It is left in
+// place so that the NHWC per-op policy is not lost: it is the authoritative record of which ops
+// the EP wants force-converted or force-excluded, and it becomes live again the moment the
+// preferred layout goes back to NHWC. Do not delete it, and do not "fix" it for NCHW -- the NCHW
+// handling lives in the op builders (see the is_nhwc / spatial_offset branches there).
 OrtStatus* ORT_API_CALL QnnEp::ShouldConvertDataLayoutForOpImpl(_In_ OrtEp* this_ptr,
                                                                 _In_z_ const char* domain,
                                                                 _In_z_ const char* op_type,

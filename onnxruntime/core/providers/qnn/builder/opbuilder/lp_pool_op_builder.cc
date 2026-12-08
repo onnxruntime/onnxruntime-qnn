@@ -27,9 +27,11 @@ namespace qnn {
 // scale tensor compensates so the final result equals sqrt(Σx²) / Σ|x| matching ONNX LpPool
 // semantics, including for ceil-mode boundary windows where count_real may be 0.
 //
-// Rank-3 inputs are bracketed by Reshape (NCL <-> NC1L) and use the 2D pool path. LpPool is
-// registered as layout-sensitive in QnnEp::ShouldConvertDataLayoutForOpImpl, so the op builder
-// receives NHWC tensors after the layout transformer runs.
+// Rank-3 inputs are bracketed by Reshape (NCL <-> NC1L / NLC <-> N1LC) and use the 2D pool path.
+// LpPool is registered as layout-sensitive in QnnEp::ShouldConvertDataLayoutForOpImpl, so the op
+// builder normally receives NHWC tensors after the layout transformer runs; under
+// disable_transformations the layout transformer never runs and tensors stay NCHW, handled via the
+// is_nhwc/spatial_offset branch in ProcessAttributesAndOutputs.
 class LpPoolOpBuilder : public BaseOpBuilder {
  public:
   LpPoolOpBuilder() : BaseOpBuilder("LpPoolOpBuilder") {}
@@ -149,15 +151,22 @@ Ort::Status LpPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
 
   const int64_t p_value = node_helper.Get("p", static_cast<int64_t>(2));
   const bool requires_rank3_reshape = (onnx_input_shape.size() == 3);
+  const bool is_nhwc = node_unit.Domain() == kMSInternalNHWCDomain;
+  // Spatial dims are at indices [1 .. rank-2] for NHWC, [2 .. rank-1] for NCHW.
+  const size_t spatial_offset = is_nhwc ? 1 : 2;
 
-  // Working shapes: rank-3 inputs are reshaped to rank-4 NHWC (N, 1, L, C); other ranks are unchanged.
-  // The layout transformer hands us NHWC tensors (kMSInternalNHWCDomain), so for NHWC rank-3
-  // [N, L, C] the spatial L lands at W (index 2) with H=1 (index 1) and C stays at index 3.
+  // Working shapes: rank-3 inputs are reshaped to rank-4; other ranks are unchanged.
+  // NHWC rank-3 [N, L, C] -> [N, 1, L, C] (spatial L lands at W=index 2, H=1 at index 1, C at index 3).
+  // NCHW rank-3 [N, C, L] -> [N, C, 1, L] (spatial L lands at W=index 3, H=1 at index 2).
   std::vector<uint32_t> qnn_input_shape = onnx_input_shape;
   std::vector<uint32_t> qnn_output_shape = onnx_output_shape;
   if (requires_rank3_reshape) {
-    qnn_input_shape = {onnx_input_shape[0], 1, onnx_input_shape[1], onnx_input_shape[2]};
-    qnn_output_shape = {onnx_output_shape[0], 1, onnx_output_shape[1], onnx_output_shape[2]};
+    qnn_input_shape = is_nhwc
+                          ? std::vector<uint32_t>{onnx_input_shape[0], 1, onnx_input_shape[1], onnx_input_shape[2]}
+                          : std::vector<uint32_t>{onnx_input_shape[0], onnx_input_shape[1], 1, onnx_input_shape[2]};
+    qnn_output_shape = is_nhwc
+                           ? std::vector<uint32_t>{onnx_output_shape[0], 1, onnx_output_shape[1], onnx_output_shape[2]}
+                           : std::vector<uint32_t>{onnx_output_shape[0], onnx_output_shape[1], 1, onnx_output_shape[2]};
 
     const std::string reshaped_input_name = utils::UniqueNameGenerator().New(input_names[0], "_reshape");
     QnnTensorWrapper reshaped_input_tensor(reshaped_input_name,
@@ -192,7 +201,8 @@ Ort::Status LpPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
                                         stride,
                                         dilations,
                                         pad_amount,
-                                        rounding_mode));
+                                        rounding_mode,
+                                        spatial_offset));
   RETURN_IF_NOT(filter_size.size() == spatial_rank,
                 "QNN LpPool: kernel_shape rank mismatch with input spatial rank.");
   RETURN_IF_NOT(pad_amount.size() == spatial_rank * 2,
@@ -202,7 +212,7 @@ Ort::Status LpPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
   // 2. Validate kernel does not exceed padded input on any spatial axis.
   // ------------------------------------------------------------------------------------------------
   for (size_t axis = 0; axis < spatial_rank; ++axis) {
-    const uint32_t in_dim = qnn_input_shape[axis + 1];
+    const uint32_t in_dim = qnn_input_shape[axis + spatial_offset];
     const uint32_t pad_total = pad_amount[axis] + pad_amount[axis + spatial_rank];
     RETURN_IF(filter_size[axis] > in_dim + pad_total,
               "QNN LpPool: kernel exceeds padded input on a spatial axis.");
@@ -223,8 +233,8 @@ Ort::Status LpPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
   // ------------------------------------------------------------------------------------------------
   std::vector<std::vector<int64_t>> per_axis_counts(spatial_rank);
   for (size_t a = 0; a < spatial_rank; ++a) {
-    const int64_t in_dim = static_cast<int64_t>(qnn_input_shape[a + 1]);
-    const int64_t out_dim = static_cast<int64_t>(qnn_output_shape[a + 1]);
+    const int64_t in_dim = static_cast<int64_t>(qnn_input_shape[a + spatial_offset]);
+    const int64_t out_dim = static_cast<int64_t>(qnn_output_shape[a + spatial_offset]);
     const int64_t k = static_cast<int64_t>(filter_size[a]);
     const int64_t s = static_cast<int64_t>(stride[a]);
     const int64_t pb = static_cast<int64_t>(pad_amount[2 * a]);
@@ -368,18 +378,18 @@ Ort::Status LpPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
 
   // ------------------------------------------------------------------------------------------------
   // 7. Build per-position static scale tensor and emit final Multiply.
-  //    Shape broadcasts over batch and channel: rank-4 NHWC -> [1, outH, outW, 1];
-  //    rank-5 NDHWC -> [1, outD, outH, outW, 1].
+  //    Shape broadcasts over batch and channel: rank-4 NHWC -> [1, outH, outW, 1], NCHW ->
+  //    [1, 1, outH, outW]; rank-5 NDHWC -> [1, outD, outH, outW, 1], NCDHW -> [1, 1, outD, outH, outW].
   //    Values: sqrt(count_real[oh, ow, ...]) for p=2; count_real[oh, ow, ...] for p=1.
   //    Together with AvgPool's count_real-based denominator this recovers the ONNX LpPool result.
   // ------------------------------------------------------------------------------------------------
   const std::string scale_name = utils::UniqueNameGenerator().New(node_unit.Name(), "_scale");
   {
-    // Output spatial extents (NHWC indices [1 .. rank-2]).
+    // Output spatial extents (NHWC indices [1 .. rank-2], NCHW indices [2 .. rank-1]).
     std::vector<uint32_t> spatial_extents(spatial_rank);
     size_t total_positions = 1;
     for (size_t a = 0; a < spatial_rank; ++a) {
-      spatial_extents[a] = qnn_output_shape[a + 1];
+      spatial_extents[a] = qnn_output_shape[a + spatial_offset];
       total_positions *= spatial_extents[a];
     }
 
@@ -422,7 +432,7 @@ Ort::Status LpPoolOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
 
     // Broadcast-compatible shape: 1 on batch and channel axes, spatial extents in between.
     std::vector<uint32_t> scale_shape(rank, 1);
-    for (size_t a = 0; a < spatial_rank; ++a) scale_shape[a + 1] = spatial_extents[a];
+    for (size_t a = 0; a < spatial_rank; ++a) scale_shape[a + spatial_offset] = spatial_extents[a];
 
     QnnTensorWrapper scale_tensor(scale_name,
                                   QNN_TENSOR_TYPE_STATIC,

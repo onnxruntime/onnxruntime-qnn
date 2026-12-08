@@ -161,8 +161,10 @@ static bool IsOnnxAttrModeSupported(const std::unordered_map<std::string, uint32
 // intermediate Resize node; those combinations (and other ranks) are rejected in IsOpSupported
 // and fall back to CPU.
 //
-// Note: This function runs after layout transformation, so the layout is NHWC: [N, H, W, C].
-// Spatial dims are indices 1 and 2.
+// Note: When ORT's layout transformer has run ahead of us the layout is NHWC: [N, H, W, C],
+// spatial dims at indices 1 and 2. On this branch it never runs (QnnEp::GetPreferredDataLayoutImpl
+// returns NCHW), so the layout stays NCHW: [N, C, H, W], spatial dims at indices 2 and 3.
+// spatial_begin/spatial_end below account for both cases.
 //
 // The trailing StridedSlice is created via ProcessOutputs so that it receives the same
 // output quant param override / dtype downgrade / int64 cast handling as every other
@@ -182,13 +184,16 @@ Ort::Status ResizeOpBuilder::ProcessTfHalfPixelForNN(QnnModelWrapper& qnn_model_
                 "QNN EP: Cannot get shape for Resize output");
 
   const size_t input_rank = output_shape.size();
+  const bool is_nhwc = node_unit.Domain() == kMSInternalNHWCDomain;
+  const size_t spatial_begin = is_nhwc ? 1 : 2;
+  const size_t spatial_end = is_nhwc ? input_rank - 1 : input_rank;
 
   const std::string resize_out_name = utils::NodeUnitBaseName(node_unit) + "_tfhp_resize_out";
   const std::string resize_node_name = utils::UniqueNameGenerator().New(node_unit, "_tfhp_resize");
 
-  // Compute 2x output shape: double only the spatial dims (indices 1 .. rank-2 in NHWC).
+  // Compute 2x output shape: double only the spatial dims.
   std::vector<uint32_t> double_output_shape = output_shape;
-  for (size_t i = 1; i < input_rank - 1; ++i) {
+  for (size_t i = spatial_begin; i < spatial_end; ++i) {
     double_output_shape[i] = output_shape[i] * 2;
   }
 
@@ -248,14 +253,14 @@ Ort::Status ResizeOpBuilder::ProcessTfHalfPixelForNN(QnnModelWrapper& qnn_model_
                 "QNN EP: Failed to create Resize node for tf_half_pixel_for_nn.");
 
   // --- Step 2: StridedSlice to pick odd indices on spatial dims ---
-  // NHWC layout: N=take all, H=odd indices, W=odd indices, C=take all
+  // N=take all, spatial dims=odd indices, C=take all (index order depends on is_nhwc, see above)
   // ranges format per dim: [start, end, stride]
   std::vector<uint32_t> ranges_dims{static_cast<uint32_t>(input_rank), 3u};
   std::vector<uint32_t> ranges_data;
   ranges_data.reserve(input_rank * 3);
 
   for (size_t i = 0; i < input_rank; ++i) {
-    const bool is_spatial = (i >= 1 && i < input_rank - 1);  // H, W in NHWC
+    const bool is_spatial = (i >= spatial_begin && i < spatial_end);
     if (is_spatial) {
       ranges_data.push_back(1u);                                             // start = 1 (first odd index)
       ranges_data.push_back(static_cast<uint32_t>(double_output_shape[i]));  // end = 2 * output_size
