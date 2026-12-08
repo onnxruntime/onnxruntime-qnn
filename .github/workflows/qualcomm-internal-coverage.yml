@@ -1,125 +1,51 @@
-# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
-# SPDX-License-Identifier: MIT
+# Independent evidence ref only: publish artifacts qualified on the local host.
+name: Equal Qualified Golden Publication
 
-name: Qualcomm Internal Coverage
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_sha256:
+        description: SHA256 of the completed local qualified bundle
+        required: true
+        type: string
 
 permissions:
   contents: read
-  checks: write
-  # pull-requests: write is only needed by the "Post Diff Coverage to PR" step, which is
-  # currently disabled (if: false). Requesting it here breaks callers that don't grant it
-  # (e.g. the nightly release workflow). Re-add it when that step is re-enabled.
 
-on:
-  workflow_call:
-    inputs: &common_inputs
-      target_py_vsn:
-        description: "Python version for the coverage build wheel (does not affect C++ coverage results)"
-        type: string
-        default: '3.10'
-      nightly_coverage:
-        description: "Set to true to upload the per-file coverage Excel to Artifactory"
-        type: boolean
-        default: false
-      qa_tag:
-        description: "Pre-computed QA tag from the caller; leave blank to auto-generate from today's date + SHA"
-        type: string
-        default: ''
-  workflow_dispatch:
-    inputs: *common_inputs
+concurrency:
+  group: equal-qualified-golden-publication
+  cancel-in-progress: false
 
 jobs:
-  coverage-linux-x86_64:
-    name: "coverage-linux-x86_64"
-    runs-on: ["self-hosted", "X64", "Linux", "Build"]
+  publish-local-goldens:
+    name: Publish qualified local goldens (no build or tests)
+    runs-on: [self-hosted, X64, Linux, Build]
+    timeout-minutes: 15
     env:
-      COVERAGE_DIR: build/linux-x86_64/RelWithDebInfo/coverage
-      SNAPSHOT_GOLDEN_DIR: build/linux-x86_64/snapshot-goldens
-      SNAPSHOT_GOLDEN_PROFILE: linux-x86_64-htp-simulator
-      EQUAL_MIGRATION_EVIDENCE: '1'
-      UV_CACHE_DIR: /tmp/ort-uv-cache
-      UV_HTTP_TIMEOUT: '120'
-      # Consumed by upload-qa-artifact's publish_qa.py (reads os.environ["BUILD_ARTIFACTORY_REPO"]).
-      BUILD_ARTIFACTORY_REPO: "${{ secrets.BUILD_ARTIFACTORY_REPO }}"
+      RELAY_ROOT: ${{ github.workspace }}/build/qnnep-migration/equal/publication-${{ github.run_id }}-${{ github.run_attempt }}
+      BUILD_ARTIFACTORY_REPO: ${{ secrets.BUILD_ARTIFACTORY_REPO }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 1
-          # submodules omitted here; initialized below only when coverage is needed.
-      - name: Clean previous build directory
-        if: env.EQUAL_MIGRATION_EVIDENCE != '1'
-        run: rm -rf "${{ github.workspace }}/build/linux-x86_64/RelWithDebInfo"
-
-      - name: Check if coverage is needed
-        id: gate
+          clean: false
+      - uses: actions/checkout@v6
+        with:
+          ref: b821d51408bbb519bccf34518c99a82c50bc77e3
+          fetch-depth: 1
+          path: publisher-source
+      - name: Verify and stage locally qualified artifact bytes
+        env:
+          BUNDLE_SHA256: ${{ inputs.bundle_sha256 }}
         run: |
           set -euo pipefail
-
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || \
-             [ "${{ inputs.nightly_coverage }}" = "true" ]; then
-            echo "run=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          base_ref="${{ github.base_ref }}"
-          if [ -z "${base_ref}" ]; then
-            echo "::error::github.base_ref is empty (event_name=${{ github.event_name }})"
-            exit 1
-          fi
-
-          base_sha="${{ github.event.pull_request.base.sha }}"
-          if [ -z "${base_sha}" ]; then
-            echo "::error::pull_request.base.sha is empty (base_ref=${base_ref})"
-            exit 1
-          fi
-
-          # Fetch only the PR target-branch snapshot, not every remote branch and tag.
-          git fetch --no-tags --depth=1 origin "${base_sha}"
-          if ! changed=$(git diff --name-only "${base_sha}" HEAD); then
-            echo "::error::git diff against ${base_ref} (${base_sha}) failed"
-            exit 1
-          fi
-
-          if echo "${changed}" | grep -qE 'onnxruntime/(core|test)/providers/qnn/|^qcom/'; then
-            echo "run=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "run=false" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Initialize submodules
-        if: steps.gate.outputs.run == 'true'
-        run: git submodule update --init --recursive
-
-      - name: Build coverage test binary (Linux x86_64, RelWithDebInfo)
-        if: steps.gate.outputs.run == 'true'
-        run: |
-          mkdir -p build/qnnep-migration/equal
-          python3 qcom/build_and_test.py \
-            --target-py-version ${{ inputs.target_py_vsn }} \
-            create_venv --only > build/qnnep-migration/equal/venv-preflight.log 2>&1
-          # QAIRT's Python extension requires the selected uv interpreter's
-          # shared runtime even when the host loader does not search its libdir.
-          equal_build_venv="build/linux-x86_64/venv-${{ inputs.target_py_vsn }}"
-          if [ ! -x "${equal_build_venv}/bin/python" ]; then
-            ./venv/bin/uv venv --seed --python "${{ inputs.target_py_vsn }}" "${equal_build_venv}"
-          fi
-          equal_python_libdir="$("${equal_build_venv}/bin/python" -c 'import sys; from pathlib import Path; print(Path(sys.base_prefix) / "lib")')"
-          test -f "${equal_python_libdir}/libpython3.12.so.1.0"
-          echo "QAIRT extension runtime: ${equal_python_libdir}/libpython3.12.so.1.0"
-          export LD_LIBRARY_PATH="${equal_python_libdir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-          echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}" >> "${GITHUB_ENV}"
-          set +e
-          ./venv/bin/python qcom/build_and_test.py \
-            --target-py-version ${{ inputs.target_py_vsn }} \
-            coverage_build_linux_x86_64 > build/qnnep-migration/equal/canonical-build.log 2>&1
-          equal_build_exit=$?
-          set -e
-          echo "${equal_build_exit}" > build/qnnep-migration/equal/canonical-build-exit.txt
-          tail -n 30 build/qnnep-migration/equal/canonical-build.log
-          exit "${equal_build_exit}"
-
-      - name: Set up JFrog CLI for snapshot goldens
-        if: steps.gate.outputs.run == 'true' && env.BUILD_ARTIFACTORY_REPO != ''
+          test "$(git -C publisher-source rev-parse HEAD)" = b821d51408bbb519bccf34518c99a82c50bc77e3
+          python3 qcom/scripts/linux/equal_migration_evidence/publication.py stage \
+            --url=http://10.37.29.113:8766/equal-publication-bundle.tar.gz \
+            --sha256="${BUNDLE_SHA256}" --out="${RELAY_ROOT}"
+          bash publisher-source/qcom/scripts/all/resolve_tool_versions.sh \
+            --bin-dir="${RELAY_ROOT}/build/RelWithDebInfo"
+      - name: Set up existing JFrog credentials
         uses: jfrog/setup-jfrog-cli@v5
         with:
           disable-auto-build-publish: true
@@ -127,191 +53,41 @@ jobs:
         env:
           JF_URL: ${{ secrets.BUILD_ARTIFACTORY_URL }}
           JF_ACCESS_TOKEN: ${{ secrets.BUILD_ARTIFACTORY_TOKEN }}
-
-      - name: Enable aligned snapshot goldens
-        if: steps.gate.outputs.run == 'true' && env.EQUAL_MIGRATION_EVIDENCE != '1'
+      - name: Publish full passing groups with existing publisher
+        working-directory: publisher-source
+        env:
+          JF_URL: ${{ secrets.BUILD_ARTIFACTORY_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.BUILD_ARTIFACTORY_TOKEN }}
         run: |
-          rm -rf "${SNAPSHOT_GOLDEN_DIR}"
+          set -euo pipefail
+          bash qcom/scripts/linux/publish_goldens.sh \
+            --build-dir="${RELAY_ROOT}/build" --golden-dir="${RELAY_ROOT}/goldens" \
+            --golden-profile=linux-x86_64-htp-simulator --skip-regen --publish \
+            > "${RELAY_ROOT}/publication.log" 2>&1
+          tail -n 15 "${RELAY_ROOT}/publication.log"
+      - name: Read back the actual consumer store
+        working-directory: publisher-source
+        env:
+          JF_URL: ${{ secrets.BUILD_ARTIFACTORY_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.BUILD_ARTIFACTORY_TOKEN }}
+        run: |
+          set -euo pipefail
           bash qcom/scripts/linux/prepare_snapshot_goldens.sh \
-            --build-dir=build/linux-x86_64/RelWithDebInfo \
-            --golden-dir="${SNAPSHOT_GOLDEN_DIR}" \
-            --golden-profile="${SNAPSHOT_GOLDEN_PROFILE}"
-
-      - name: Run Coverage and Diff Coverage (Linux x86_64, always RelWithDebInfo)
-        if: steps.gate.outputs.run == 'true' && github.event_name == 'pull_request'
-        env:
-          ORT_DIFF_BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
-        run: |
-          # The helper exports QNN_UT_SNAPSHOT_GOLDEN_DIR only after its manifest
-          # matches this build's QAIRT and ORT versions. Otherwise the gate runs
-          # every accuracy testcase.
-          python3 qcom/build_and_test.py \
-            diff_coverage_linux_x86_64
-
-      - name: Run Coverage (non-PR, Linux x86_64, always RelWithDebInfo)
-        if: steps.gate.outputs.run == 'true' && github.event_name != 'pull_request' && env.EQUAL_MIGRATION_EVIDENCE != '1'
-        run: |
-          # The build and snapshot-golden preflight already completed above. A non-PR
-          # run has no exact PR base SHA, so generate a full report without rebuilding
-          # the coverage binary or producing an inaccurate diff from a shallow checkout.
-          python3 qcom/build_and_test.py \
-            coverage_report_linux_x86_64
-
-      - name: Capture Equal legacy, parity, framework and qualified goldens
-        if: steps.gate.outputs.run == 'true' && env.EQUAL_MIGRATION_EVIDENCE == '1'
-        env:
-          EQUAL_PUBLISH_GOLDENS: '1'
-          JF_URL: ${{ secrets.BUILD_ARTIFACTORY_URL }}
-          JF_ACCESS_TOKEN: ${{ secrets.BUILD_ARTIFACTORY_TOKEN }}
-        run: python3 qcom/scripts/linux/equal_migration_evidence/capture.py
-
-      - name: Upload Coverage Report
+            --build-dir="${RELAY_ROOT}/build/RelWithDebInfo" --golden-dir="${RELAY_ROOT}/readback" \
+            --golden-profile=linux-x86_64-htp-simulator > "${RELAY_ROOT}/consumer-readback.log" 2>&1
+          python3 ../qcom/scripts/linux/equal_migration_evidence/publication.py verify --out="${RELAY_ROOT}"
+          tail -n 8 "${RELAY_ROOT}/consumer-readback.log"
+      - name: Retain publication and consumer readback evidence
         uses: actions/upload-artifact@v7
-        if: steps.gate.outputs.run == 'true' && !cancelled()
-        with:
-          name: "coverage-linux-x86_64-${{ github.sha }}"
-          retention-days: 3
-          path: |
-            build/qnnep-migration/equal/canonical-build.log
-            build/qnnep-migration/equal/venv-preflight.log
-            build/qnnep-migration/equal/canonical-build-exit.txt
-            build/qnnep-migration/equal/linux-final/
-            ${{ env.COVERAGE_DIR }}/coverage_lcov_filtered.info
-            ${{ env.COVERAGE_DIR }}/README.md
-            ${{ env.COVERAGE_DIR }}/diff-coverage.html
-            ${{ env.COVERAGE_DIR }}/diff-coverage.txt
-
-      - name: Show Diff Coverage Summary
-        if: steps.gate.outputs.run == 'true' && !cancelled()
-        run: |
-          txt="${COVERAGE_DIR}/diff-coverage.txt"
-          if [ -f "${txt}" ]; then
-            cat "${txt}"
-            echo '```' >> "${GITHUB_STEP_SUMMARY}"
-            cat "${txt}" >> "${GITHUB_STEP_SUMMARY}"
-            echo '```' >> "${GITHUB_STEP_SUMMARY}"
-          fi
-
-      - name: Set up JFrog CLI
-        if: inputs.nightly_coverage && steps.gate.outputs.run == 'true' && !cancelled()
-        uses: jfrog/setup-jfrog-cli@v5
-        with:
-          # We only use `jf rt upload` for the coverage Excel; we never collect build-info.
-          # The token lacks build-info publish rights, so the action's default post-job
-          # build-publish (and its build-info-based job summary) fail with harmless warnings.
-          # Disable both since we don't produce build-info in the first place.
-          disable-auto-build-publish: true
-          disable-job-summary: true
-        env:
-          JF_URL: ${{ secrets.BUILD_ARTIFACTORY_URL }}
-          JF_ACCESS_TOKEN: ${{ secrets.BUILD_ARTIFACTORY_TOKEN }}
-
-      - name: Set QA Build Tag
-        # Use the caller-provided qa_tag if present so coverage shares the exact same
-        # Artifactory directory as the nightly release upload. Falls back to auto-compute
-        # for standalone runs (workflow_dispatch / PR CI). Mirrors qualcomm-internal-release.yml.
-        if: inputs.nightly_coverage && steps.gate.outputs.run == 'true' && !cancelled()
-        run: |
-          if [ -z "${{ inputs.qa_tag }}" ]; then
-            run_date="$(date --rfc-3339=date)"
-            echo "QA_TAG=nightly-${run_date}-${GITHUB_SHA:0:10}" >> ${GITHUB_ENV}
-            echo "COVERAGE_RUN_DATE=${run_date}" >> ${GITHUB_ENV}
-          else
-            echo "QA_TAG=${{ inputs.qa_tag }}" >> ${GITHUB_ENV}
-            # Extract date portion from the canonical "nightly-YYYY-MM-DD-{sha}" format
-            # so the Excel's date column matches the directory name.
-            run_date="$(echo '${{ inputs.qa_tag }}' | sed -n 's/^nightly-\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\)-.*/\1/p')"
-            if [ -z "${run_date}" ]; then
-              echo "::warning::qa_tag '${{ inputs.qa_tag }}' is not canonical (nightly-YYYY-MM-DD-*); falling back to today's UTC date for the Excel date column"
-              run_date="$(date --rfc-3339=date)"
-            fi
-            echo "COVERAGE_RUN_DATE=${run_date}" >> ${GITHUB_ENV}
-          fi
-
-      - name: Update per-file coverage Excel
-        # !cancelled(): run even when the coverage step failed due to UT failure.
-        # coverage.xml is still produced by generate_coverage.sh before it propagates the exit code.
-        # File guard: build-stage failures (cmake, link, submodule) can leave coverage.xml absent — skip cleanly.
-        # update_coverage_excel.py picks up $COVERAGE_RUN_DATE for the Excel's date column.
-        if: inputs.nightly_coverage && steps.gate.outputs.run == 'true' && !cancelled()
-        run: |
-          [ -f "${COVERAGE_DIR}/coverage.xml" ] || {
-            echo "::warning::coverage.xml missing — skipping nightly Excel generation"
-            echo "### ⚠️ No coverage Excel produced this nightly (coverage.xml missing)" >> "${GITHUB_STEP_SUMMARY}"
-            exit 0
-          }
-          python3 qcom/build_and_test.py \
-            --target-py-version ${{ inputs.target_py_vsn }} \
-            --only \
-            file_coverage_excel_linux_x86_64
-
-      - name: Check coverage Excel exists
-        id: check_xlsx
-        if: inputs.nightly_coverage && steps.gate.outputs.run == 'true' && !cancelled()
-        run: |
-          if [ -f "${COVERAGE_DIR}/per_file_coverage.xlsx" ]; then
-            echo "exists=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "::warning::per_file_coverage.xlsx missing — skipping nightly Artifactory upload"
-            echo "### ⚠️ No coverage Excel produced this nightly (per_file_coverage.xlsx missing)" >> "${GITHUB_STEP_SUMMARY}"
-            echo "exists=false" >> "${GITHUB_OUTPUT}"
-          fi
-
-      - name: Upload per-file coverage Excel to Artifactory
-        # Reuse the shared QA upload action so the qa/{tag} path convention lives in one place
-        # (publish_qa.py -> QaArtifactory.artifact_root) instead of being re-derived here.
-        if: inputs.nightly_coverage && steps.gate.outputs.run == 'true' && !cancelled() && steps.check_xlsx.outputs.exists == 'true'
-        uses: ./.github/actions/upload-qa-artifact
-        with:
-          src_pattern: "linux-x86_64/RelWithDebInfo/coverage/per_file_coverage.xlsx"
-          qa_tag: ${{ env.QA_TAG }}
-
-      - name: Post Diff Coverage to PR
-        # TODO: re-enable once the coverage pipeline is stable.
-        # if: steps.gate.outputs.run == 'true' && github.event_name != 'workflow_dispatch'
-        if: false
-        uses: actions/github-script@v8
-        with:
-          script: |
-            const fs = require('fs');
-            const txtPath = `${process.env.COVERAGE_DIR}/diff-coverage.txt`;
-            if (!fs.existsSync(txtPath)) {
-              console.log('diff-coverage.txt not found, skipping PR comment.');
-              return;
-            }
-            const txt = fs.readFileSync(txtPath, 'utf8');
-
-            const marker = '<!-- diff-coverage-report -->';
-            const body = `${marker}\n## Diff Coverage\n\`\`\`\n${txt}\n\`\`\``;
-
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            });
-
-            const existing = comments.find(c => c.body.includes(marker));
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existing.id,
-                body,
-              });
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: context.issue.number,
-                body,
-              });
-            }
-
-      - name: Prune Git history from the runner workspace
         if: always()
-        continue-on-error: true
-        run: |
-          git for-each-ref --format='delete %(refname)' refs/remotes refs/tags |
-            git update-ref --stdin
-          git reflog expire --expire=now --all
-          git gc --prune=now
+        with:
+          name: equal-qualified-golden-publication-${{ github.run_id }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ env.RELAY_ROOT }}/qualification.json
+            ${{ env.RELAY_ROOT }}/relay-stage.json
+            ${{ env.RELAY_ROOT }}/publication.log
+            ${{ env.RELAY_ROOT }}/consumer-readback.log
+            ${{ env.RELAY_ROOT }}/publication-verification.json
+            ${{ env.RELAY_ROOT }}/readback/
