@@ -54,6 +54,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -75,7 +76,8 @@ inline void AssertSessionSnapshotJson(
     int opset_version,
     const std::string& golden_basename,
     std::string golden_subdir = "",
-    const char* caller_file = __builtin_FILE()) {
+    const char* caller_file = __builtin_FILE(),
+    const std::function<void(const nlohmann::json&)>& graph_verifier = {}) {
   if (golden_subdir.empty()) {
     golden_subdir = DeriveGoldenSubdirFromFile(caller_file);
     ASSERT_FALSE(golden_subdir.empty())
@@ -148,6 +150,11 @@ inline void AssertSessionSnapshotJson(
 
   nlohmann::json graph = nlohmann::json::parse(raw_json);
   NormalizeQnnJSONGraph(graph);
+  // Verify explicit graph contracts before a missing/update golden can skip.
+  if (graph_verifier) {
+    graph_verifier(graph);
+    if (::testing::Test::HasFatalFailure()) return;
+  }
 
   const std::string current = graph.dump(2) + "\n";  // Match AssertSnapshotJson formatting.
   CompareOrWriteGolden(current, golden_basename, golden_subdir, "Session-snapshot");
