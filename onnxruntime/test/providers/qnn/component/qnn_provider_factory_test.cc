@@ -199,12 +199,6 @@ class FactoryStubContext {
       return self == nullptr ? nullptr : &self->stub_editor_api;
     };
 
-    // QnnEp probes the v28 EPContext experimental API during construction.
-    // This fake runtime has no experimental APIs, so report them unavailable
-    // rather than leaving the lookup entry null.
-    stub_ort_api.GetExperimentalFunction = [](const char*) noexcept -> OrtExperimentalFnPtr {
-      return nullptr;
-    };
     stub_ort_api.CreateStatus = [](OrtErrorCode code, const char* msg) noexcept -> OrtStatus* {
       auto* rec = new StatusRecord{code, msg ? msg : ""};
       return reinterpret_cast<OrtStatus*>(rec);
@@ -343,6 +337,12 @@ class FactoryStubContext {
   }
 
   void InstallOrtEpApiStubs() {
+#if ORT_API_HAS_EPCONTEXT_ENCRYPTION
+    stub_ep_api.SessionOptionsGetEpContextConfig =
+        [](const OrtSessionOptions*, OrtEpContextConfig**) noexcept -> OrtStatus* {
+      return current_->stub_ort_api.CreateStatus(ORT_NOT_IMPLEMENTED, "EPContext config unavailable in stub runtime");
+    };
+#endif
     stub_ep_api.GetEnvConfigEntries = [](OrtKeyValuePairs** out) noexcept -> OrtStatus* {
       *out = reinterpret_cast<OrtKeyValuePairs*>(kFakeToken);
       return nullptr;

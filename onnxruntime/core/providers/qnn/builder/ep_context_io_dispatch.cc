@@ -18,13 +18,13 @@ EpContextIoDispatch::EpContextIoDispatch(const OrtSessionOptions& session_option
   // compile-time ORT_API_VERSION. Skip APIs absent from an older runtime's OrtApi struct.
   if (!runtime_capabilities.SupportsEpContextEncryption()) {
     ORT_CXX_LOG_PTR(logger, ORT_LOGGING_LEVEL_WARNING,
-                    "ORT runtime API version is below 28 (v1.28). EPContext encryption "
-                    "callbacks are unavailable; upgrade to onnxruntime >= 1.28 to enable.");
+                    "ORT runtime API version is below 31 (v1.31). Stable EPContext encryption "
+                    "callbacks are unavailable; upgrade to onnxruntime >= 1.31 to enable.");
     return;
   }
 
   try {
-    config_ = Ort::Experimental::EpContextConfig(Ort::ConstSessionOptions(&session_options));
+    config_ = Ort::EpContextConfig(Ort::ConstSessionOptions(&session_options));
   } catch (const Ort::Exception& e) {
     // Can't distinguish "app didn't ask" from "runtime/build API skew" here, so only warn.
     ORT_CXX_LOG_PTR(logger, ORT_LOGGING_LEVEL_WARNING,
@@ -105,7 +105,7 @@ Ort::Status EpContextIoDispatch::Write(const std::string& name,
   return Ort::Status();
 }
 
-#else  // ORT_API_HAS_EPCONTEXT_ENCRYPTION — stub for pre-v28 ORT
+#else  // ORT_API_HAS_EPCONTEXT_ENCRYPTION — stub for pre-v31 ORT
 
 EpContextIoDispatch::EpContextIoDispatch() noexcept {}
 

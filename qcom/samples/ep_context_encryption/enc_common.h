@@ -19,11 +19,6 @@
 
 #include "onnxruntime_cxx_api.h"
 
-#if ORT_API_VERSION >= 28
-#include "onnxruntime_experimental_c_api.h"
-#include "onnxruntime_experimental_cxx_api.h"
-#endif
-
 namespace encapp {
 
 // Default XOR key. Both apps must agree; overridable on the command line.
@@ -32,7 +27,7 @@ constexpr uint8_t kDefaultKey = 0x5A;
 // The registration name the QNN EP is published under.
 inline const char* QnnEpName() { return "QNNExecutionProvider"; }
 
-// Checks that onnxruntime.dll actually supports ORT_API_VERSION (1.28+),
+// Checks that onnxruntime.dll actually supports ORT_API_VERSION (1.31+),
 // before any Ort C++ call that would dereference a null API pointer on an
 // older runtime. Call this first thing in main().
 inline bool EnsureRuntimeApiAvailable() {
@@ -46,10 +41,10 @@ inline bool EnsureRuntimeApiAvailable() {
   if (base->GetApi(ORT_API_VERSION) == nullptr) {
     const char* ver = (base->GetVersionString != nullptr) ? base->GetVersionString() : "<unknown>";
     std::fprintf(stderr,
-                 "[error] This build requires ORT API version %d (ONNX Runtime 1.28+), but the "
+                 "[error] This build requires ORT API version %d (ONNX Runtime 1.31+), but the "
                  "loaded onnxruntime.dll only reports version \"%s\" and does not provide it.\n"
-                 "        The EPContext encryption callbacks are a 1.28 feature. Replace "
-                 "onnxruntime.dll (and onnxruntime_providers_shared.dll) with a 1.28+ build.\n",
+                 "        The stable EPContext encryption callbacks require 1.31+. Replace "
+                 "onnxruntime.dll (and onnxruntime_providers_shared.dll) with a 1.31+ build.\n",
                  static_cast<int>(ORT_API_VERSION), ver);
     return false;
   }

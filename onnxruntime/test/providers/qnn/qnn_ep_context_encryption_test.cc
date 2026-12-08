@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 //
-// EPContext binary encryption tests (ORT API v28+). Split out of
+// EPContext binary encryption tests (ORT API v31+). Split out of
 // qnn_ep_context_test.cc so this feature's test surface has its own file.
 
 #include <cstdlib>
@@ -13,11 +13,6 @@
 #include <string>
 
 #include "onnxruntime_cxx_api.h"
-
-#if ORT_API_VERSION >= 28
-#include "onnxruntime_experimental_c_api.h"
-#include "onnxruntime_experimental_cxx_api.h"
-#endif
 
 #include "onnxruntime_ep_device_ep_metadata_keys.h"
 #include "onnxruntime_session_options_config_keys.h"
@@ -35,7 +30,7 @@ extern std::unique_ptr<Ort::Env> ort_env;
 namespace onnxruntime {
 namespace test {
 
-#if ORT_API_VERSION >= 28
+#if ORT_API_VERSION >= 31
 
 // Shared XOR encrypt/decrypt state + OrtWriteNamedBufferFunc/OrtReadNamedBufferFunc callbacks
 // for the round-trip tests below. `cipher_path` must outlive the callbacks (tests hold it as a
@@ -366,9 +361,8 @@ TEST_F(QnnHTPBackendTests, Encryption_NewReadWriteCallback_RoundTrip) {
       compile_options.SetEpContextBinaryInformation(ORT_TSTR("./"), ORT_TSTR("roundTrip.onnx"));
       compile_options.SetGraphOptimizationLevel(ORT_ENABLE_BASIC);
 
-      auto* set_fn = Ort::Experimental::Get_OrtCompileApi_ModelCompilationOptions_SetEpContextDataWriteFunc_SinceV28_Fn(
-          &Ort::GetApi());
-      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataWriteFunc_SinceV28 resolver not bound";
+      auto* set_fn = Ort::GetCompileApi().ModelCompilationOptions_SetEpContextDataWriteFunc;
+      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataWriteFunc API not available";
       auto* st = set_fn(compile_options, XorCipherIo::WriteCb, &ws);
       if (st != nullptr) Ort::GetApi().ReleaseStatus(st);
 
@@ -408,9 +402,8 @@ TEST_F(QnnHTPBackendTests, Encryption_NewReadWriteCallback_RoundTrip) {
                          kQnnExecutionProvider, provider_options);
 
     try {
-      auto* set_fn = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(
-          &Ort::GetApi());
-      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataReadFunc_SinceV28 resolver not bound";
+      auto* set_fn = Ort::GetApi().SessionOptionsSetEpContextDataReadFunc;
+      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataReadFunc API not available";
       auto* st = set_fn(session_options, XorCipherIo::ReadCb, &rs);
       if (st != nullptr) {
         Ort::GetApi().ReleaseStatus(st);
@@ -576,8 +569,7 @@ TEST_F(QnnHTPBackendTests, DISABLED_Encryption_VtcmSharing_MultiSession_EndToEnd
       compile_options.SetOutputModelPath(ORT_TSTR("./vtcm_multi.onnx"));
       compile_options.SetEpContextBinaryInformation(ORT_TSTR("./"), ORT_TSTR("vtcm_multi.onnx"));
       compile_options.SetGraphOptimizationLevel(ORT_ENABLE_BASIC);
-      if (auto* set_fn = Ort::Experimental::Get_OrtCompileApi_ModelCompilationOptions_SetEpContextDataWriteFunc_SinceV28_Fn(
-              &Ort::GetApi())) {
+      if (auto* set_fn = Ort::GetCompileApi().ModelCompilationOptions_SetEpContextDataWriteFunc) {
         auto* st = set_fn(compile_options, XorCipherIo::WriteCb, &ws);
         if (st != nullptr) Ort::GetApi().ReleaseStatus(st);
       }
@@ -612,8 +604,7 @@ TEST_F(QnnHTPBackendTests, DISABLED_Encryption_VtcmSharing_MultiSession_EndToEnd
                        kQnnExecutionProvider, s1_provider_options);
   s1_session_options.AddConfigEntry("ep.qnnexecutionprovider.htp_share_resource_optimization", "1");
   {
-    if (auto* set_fn = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(
-            &Ort::GetApi())) {
+    if (auto* set_fn = Ort::GetApi().SessionOptionsSetEpContextDataReadFunc) {
       auto* st = set_fn(s1_session_options, XorCipherIo::ReadCb, &rs);
       if (st != nullptr) Ort::GetApi().ReleaseStatus(st);
     }
@@ -643,8 +634,7 @@ TEST_F(QnnHTPBackendTests, DISABLED_Encryption_VtcmSharing_MultiSession_EndToEnd
     session_options.AddConfigEntry("ep.qnnexecutionprovider.htp_share_resource_optimization", "1");
     session_options.AddConfigEntry(kOrtSessionOptionStopShareEpContexts, "1");
     {
-      if (auto* set_fn = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(
-              &Ort::GetApi())) {
+      if (auto* set_fn = Ort::GetApi().SessionOptionsSetEpContextDataReadFunc) {
         auto* st = set_fn(session_options, XorCipherIo::ReadCb, &rs);
         if (st != nullptr) Ort::GetApi().ReleaseStatus(st);
       }
@@ -718,8 +708,7 @@ TEST_F(QnnHTPBackendTests, Encryption_ReadCallback_ReturnsError_SessionCtorSurfa
     compile_options.SetEpContextBinaryInformation(ORT_TSTR("./"), ORT_TSTR("read_cb_err.onnx"));
     compile_options.SetGraphOptimizationLevel(ORT_ENABLE_BASIC);
 
-    auto* set_fn = Ort::Experimental::Get_OrtCompileApi_ModelCompilationOptions_SetEpContextDataWriteFunc_SinceV28_Fn(
-        &Ort::GetApi());
+    auto* set_fn = Ort::GetCompileApi().ModelCompilationOptions_SetEpContextDataWriteFunc;
     ASSERT_NE(set_fn, nullptr);
     auto* st = set_fn(compile_options, XorCipherIo::WriteCb, &ws);
     if (st != nullptr) Ort::GetApi().ReleaseStatus(st);
@@ -749,8 +738,7 @@ TEST_F(QnnHTPBackendTests, Encryption_ReadCallback_ReturnsError_SessionCtorSurfa
     return Ort::GetApi().CreateStatus(ORT_FAIL, kErrorSentinel);
   };
 
-  auto* set_fn = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(
-      &Ort::GetApi());
+  auto* set_fn = Ort::GetApi().SessionOptionsSetEpContextDataReadFunc;
   ASSERT_NE(set_fn, nullptr);
   auto* st = set_fn(session_options, err_read_cb, &call_count);
   if (st != nullptr) {
@@ -892,9 +880,8 @@ TEST_F(QnnHTPBackendTests, Encryption_WithShareEpContexts_RoundTrip) {
       compile_options.SetEpContextBinaryInformation(ORT_TSTR("./"), ORT_TSTR("shareEpCtx.onnx"));
       compile_options.SetGraphOptimizationLevel(ORT_ENABLE_BASIC);
 
-      auto* set_fn = Ort::Experimental::Get_OrtCompileApi_ModelCompilationOptions_SetEpContextDataWriteFunc_SinceV28_Fn(
-          &Ort::GetApi());
-      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataWriteFunc_SinceV28 resolver not bound";
+      auto* set_fn = Ort::GetCompileApi().ModelCompilationOptions_SetEpContextDataWriteFunc;
+      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataWriteFunc API not available";
       auto* st = set_fn(compile_options, XorCipherIo::WriteCb, &ws);
       if (st != nullptr) Ort::GetApi().ReleaseStatus(st);
 
@@ -931,9 +918,8 @@ TEST_F(QnnHTPBackendTests, Encryption_WithShareEpContexts_RoundTrip) {
     session_options.AddConfigEntry(kOrtSessionOptionStopShareEpContexts, "1");
 
     try {
-      auto* set_fn = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(
-          &Ort::GetApi());
-      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataReadFunc_SinceV28 resolver not bound";
+      auto* set_fn = Ort::GetApi().SessionOptionsSetEpContextDataReadFunc;
+      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataReadFunc API not available";
       auto* st = set_fn(session_options, XorCipherIo::ReadCb, &rs);
       if (st != nullptr) {
         Ort::GetApi().ReleaseStatus(st);
@@ -1064,9 +1050,8 @@ TEST_F(QnnGPUBackendTests, Encryption_NewReadWriteCallback_RoundTrip_Gpu) {
       compile_options.SetEpContextBinaryInformation(ORT_TSTR("./"), ORT_TSTR("roundTripGpu.onnx"));
       compile_options.SetGraphOptimizationLevel(ORT_ENABLE_BASIC);
 
-      auto* set_fn = Ort::Experimental::Get_OrtCompileApi_ModelCompilationOptions_SetEpContextDataWriteFunc_SinceV28_Fn(
-          &Ort::GetApi());
-      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataWriteFunc_SinceV28 resolver not bound";
+      auto* set_fn = Ort::GetCompileApi().ModelCompilationOptions_SetEpContextDataWriteFunc;
+      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataWriteFunc API not available";
       auto* st = set_fn(compile_options, XorCipherIo::WriteCb, &ws);
       if (st != nullptr) Ort::GetApi().ReleaseStatus(st);
 
@@ -1098,9 +1083,8 @@ TEST_F(QnnGPUBackendTests, Encryption_NewReadWriteCallback_RoundTrip_Gpu) {
     RegisterQnnEpLibrary(registered_ep_device, session_options,
                          kQnnExecutionProvider, provider_options);
     try {
-      auto* set_fn = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(
-          &Ort::GetApi());
-      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataReadFunc_SinceV28 resolver not bound";
+      auto* set_fn = Ort::GetApi().SessionOptionsSetEpContextDataReadFunc;
+      ASSERT_NE(set_fn, nullptr) << "SetEpContextDataReadFunc API not available";
       auto* st = set_fn(session_options, XorCipherIo::ReadCb, &rs);
       if (st != nullptr) {
         Ort::GetApi().ReleaseStatus(st);
@@ -1130,7 +1114,7 @@ TEST_F(QnnGPUBackendTests, Encryption_NewReadWriteCallback_RoundTrip_Gpu) {
 
 #endif  // defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
 
-#endif  // ORT_API_VERSION >= 28
+#endif  // ORT_API_VERSION >= 31
 
 }  // namespace test
 }  // namespace onnxruntime

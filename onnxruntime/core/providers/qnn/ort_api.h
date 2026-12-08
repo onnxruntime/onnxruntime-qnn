@@ -30,20 +30,19 @@
 #include "onnxruntime_c_api.h"
 #include "onnxruntime_cxx_api.h"
 
-// EPContext encryption callbacks were added at ORT API v28.
-#if ORT_API_VERSION >= 28
+// Stable EPContext encryption APIs were added at ORT API v31.
+#if ORT_API_VERSION >= 31
 #define ORT_API_HAS_EPCONTEXT_ENCRYPTION 1
 #else
 #define ORT_API_HAS_EPCONTEXT_ENCRYPTION 0
 #endif
 
-#if ORT_API_HAS_EPCONTEXT_ENCRYPTION
+#if ORT_API_VERSION >= 28 && ORT_API_VERSION < 31
 #include "onnxruntime_experimental_c_api.h"
-#include "onnxruntime_experimental_cxx_api.h"
-#else
-// Forward-declare v28 typedefs so QNN EP signatures that mention them still compile
-// against pre-v28 ORT headers. Bodies gated on ORT_API_HAS_EPCONTEXT_ENCRYPTION supply
-// the real definitions; the pointers are only ever dereferenced on the v28+ path.
+#endif
+
+#if ORT_API_VERSION < 28
+// Forward-declare callback types for builds against pre-v28 ORT headers.
 extern "C" {
 struct OrtEpContextConfig;
 typedef struct OrtEpContextConfig OrtEpContextConfig;
@@ -53,7 +52,7 @@ typedef OrtStatus*(ORT_API_CALL* OrtReadNamedBufferFunc)(void* state, const char
                                                          OrtAllocator* allocator,
                                                          void** buffer, size_t* data_size);
 }
-#endif  // ORT_API_HAS_EPCONTEXT_ENCRYPTION
+#endif  // ORT_API_VERSION < 28
 
 #include "onnxruntime_run_options_config_keys.h"
 #include "onnxruntime_session_options_config_keys.h"

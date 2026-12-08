@@ -50,6 +50,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateMatMulNBitsOpBuilder("MatMulNBits", *this);
   CreateMaxRoiPoolOpBuilder("MaxRoiPool", *this);
   CreateMeanOpBuilder("Mean", *this);
+  CreateMultiHeadLatentAttentionOpBuilder("MultiHeadLatentAttention", *this);
   CreateModOpBuilder("Mod", *this);
   CreateNonMaxSuppressionOpBuilder("NonMaxSuppression", *this);
   CreateNonZeroOpBuilder("NonZero", *this);

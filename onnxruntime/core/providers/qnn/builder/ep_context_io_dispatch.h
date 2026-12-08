@@ -35,7 +35,7 @@ class EpContextBuffer {
 // Constructed once per session by QnnEp; not thread-safe (callers must serialize concurrent
 // Read/Write calls).
 //
-// On pre-v28 ORT, or when the runtime is older than v28, this is a no-op stub;
+// On pre-v31 ORT, or when the runtime is older than v31, this is a no-op stub;
 // HasReadCallback()/HasWriteCallback() always return false. Callers can use this class
 // unconditionally without macro guards.
 //
@@ -52,9 +52,9 @@ class EpContextIoDispatch {
   // Resolves the callbacks from `session_options`. Never throws.
   //
   // `runtime_capabilities` is negotiated with the loaded runtime by QnnEpFactory. The EPContext
-  // encryption APIs require ORT API v28; calling them against an older runtime reads past the
+  // stable encryption APIs require ORT API v31; calling them against an older runtime reads past the
   // end of that runtime's OrtApi struct instead of cleanly throwing. This constructor asks the
-  // shared named capability before touching Ort::Experimental::EpContextConfig, so feature code
+  // shared named capability before touching Ort::EpContextConfig, so feature code
   // does not duplicate a raw API-version guard. There is intentionally no default value: a
   // session-bound caller must supply the factory's negotiated capabilities.
   //
@@ -82,7 +82,7 @@ class EpContextIoDispatch {
 
  private:
 #if ORT_API_HAS_EPCONTEXT_ENCRYPTION
-  Ort::Experimental::EpContextConfig config_;
+  Ort::EpContextConfig config_;
   OrtReadNamedBufferFunc read_fn_ = nullptr;
   void* read_state_ = nullptr;
   OrtWriteNamedBufferFunc write_fn_ = nullptr;

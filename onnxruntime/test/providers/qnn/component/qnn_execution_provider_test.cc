@@ -336,6 +336,33 @@ TEST_F(QnnUnit_ExecutionProviderTest, DefaultCtor_Succeeds) {
   ASSERT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
 }
 
+#if ORT_API_HAS_EPCONTEXT_ENCRYPTION
+TEST_F(QnnUnit_ExecutionProviderTest, EpContextCallbacks_RequireStableApiAndNativeBackend) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  factory->runtime_capabilities = OrtApiRuntimeCapabilities{30};
+  auto old_ep = MakeEp(*factory, ctx);
+  EXPECT_EQ(old_ep->GetEpContextDataCallbackSupport, nullptr);
+
+  factory->runtime_capabilities = OrtApiRuntimeCapabilities{31};
+  auto ep = MakeEp(*factory, ctx);
+  ASSERT_NE(ep->GetEpContextDataCallbackSupport, nullptr);
+  uint32_t flags = 0;
+  EXPECT_EQ(ep->GetEpContextDataCallbackSupport(ep.get(), &flags), nullptr);
+  EXPECT_EQ(flags, OrtEpContextDataCallbackSupportFlags_READ | OrtEpContextDataCallbackSupportFlags_WRITE);
+
+  ctx.session_config[EPKey("backend_type")] = "genie";
+  auto genie_ep = MakeEp(*factory, ctx);
+  EXPECT_EQ(genie_ep->GetEpContextDataCallbackSupport, nullptr);
+
+  ctx.session_config[EPKey("backend_type")] = "htp";
+  ctx.session_config[EPKey("dump_qnn_ir_dlc")] = "1";
+  ctx.session_config[EPKey("soc_model")] = "60";
+  auto serializer_ep = MakeEp(*factory, ctx);
+  EXPECT_EQ(serializer_ep->GetEpContextDataCallbackSupport, nullptr);
+}
+#endif
+
 TEST_F(QnnUnit_ExecutionProviderTest, CreateAllocator_NullMemoryInfo_ReturnsNullAllocator) {
   EpStubContext ctx;
   auto factory = MakeFactory(ctx);

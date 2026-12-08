@@ -12,7 +12,7 @@ namespace onnxruntime {
 // question rather than duplicating version guards.
 class OrtApiRuntimeCapabilities {
  public:
-  static constexpr uint32_t kEpContextEncryptionMinApiVersion = 28;
+  static constexpr uint32_t kEpContextEncryptionMinApiVersion = 31;
 
   constexpr explicit OrtApiRuntimeCapabilities(uint32_t effective_api_version) noexcept
       : effective_api_version_{effective_api_version} {}

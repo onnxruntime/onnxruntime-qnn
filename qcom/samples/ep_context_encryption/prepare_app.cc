@@ -4,7 +4,7 @@
 // prepare_app — "Prepare" stage of the compiled-model-encryption example.
 //
 // Compiles an ONNX model with the QNN EP (embed_mode=0) and registers a write
-// callback (ORT 1.28 EPContext API) that encrypts the external _qnn.bin
+// callback (ORT 1.31 stable EPContext API) that encrypts the external _qnn.bin
 // instead of letting ORT write it as plaintext.
 //
 // This is an EXAMPLE: WriteCb below just XORs the bytes, to keep the callback
@@ -39,7 +39,7 @@
 
 #include "enc_common.h"
 
-#if ORT_API_VERSION >= 28
+#if ORT_API_VERSION >= 31
 
 namespace {
 
@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
   const char* htp_arch = (argc == 8) ? argv[7] : nullptr;
 
   // Fail fast if the loaded runtime doesn't support ORT_API_VERSION — must run
-  // before Ort::GetApi(), which would otherwise dereference null on <1.28.
+  // before Ort::GetApi(), which would otherwise dereference null on an older runtime.
   if (!encapp::EnsureRuntimeApiAvailable()) return 1;
 
   const OrtApi& c_api = Ort::GetApi();
@@ -178,18 +178,9 @@ int main(int argc, char** argv) {
     compile_options.SetOutputModelPath(output_ctx_p);
     compile_options.SetGraphOptimizationLevel(ORT_ENABLE_BASIC);
 
-    // Resolve and register the write callback (ORT 1.28 experimental API).
-    auto* set_fn =
-        Ort::Experimental::Get_OrtCompileApi_ModelCompilationOptions_SetEpContextDataWriteFunc_SinceV28_Fn(&c_api);
-    if (set_fn == nullptr) {
-      std::fprintf(stderr,
-                   "[error] SetEpContextDataWriteFunc_SinceV28 not available — "
-                   "ORT runtime is older than 1.28.\n");
-      ws.out.close();
-      env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
-      return 1;
-    }
-    if (auto* st = set_fn(compile_options, WriteCb, &ws)) {
+    // Register the external EPContext write callback.
+    if (auto* st = Ort::GetCompileApi().ModelCompilationOptions_SetEpContextDataWriteFunc(
+            compile_options, WriteCb, &ws)) {
       c_api.ReleaseStatus(st);
       std::fprintf(stderr, "[error] SetEpContextDataWriteFunc returned non-OK\n");
       ws.out.close();
@@ -233,14 +224,14 @@ int main(int argc, char** argv) {
   }
 }
 
-#else  // ORT_API_VERSION < 28
+#else  // ORT_API_VERSION < 31
 
 int main(int, char**) {
   std::fprintf(stderr,
-               "[error] prepare_app requires ORT_API_VERSION >= 28 (ONNX Runtime 1.28+); "
+               "[error] prepare_app requires ORT_API_VERSION >= 31 (ONNX Runtime 1.31+); "
                "this build was compiled against API version %d.\n",
                static_cast<int>(ORT_API_VERSION));
   return 1;
 }
 
-#endif  // ORT_API_VERSION >= 28
+#endif  // ORT_API_VERSION >= 31

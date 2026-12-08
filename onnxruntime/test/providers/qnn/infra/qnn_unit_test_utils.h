@@ -62,7 +62,7 @@ struct OrtApiStubContext {
   OrtModelEditorApi stub_editor_api{};
 
   OrtApiStubContext() {
-    stub_ort_api.GetExperimentalFunction = [](const char*) noexcept -> OrtExperimentalFnPtr {
+    stub_ort_api.GetEpApi = []() noexcept -> const OrtEpApi* {
       return nullptr;
     };
     stub_ort_api.Graph_GetNumInitializers = [](const OrtGraph*, size_t* num) noexcept -> OrtStatus* {

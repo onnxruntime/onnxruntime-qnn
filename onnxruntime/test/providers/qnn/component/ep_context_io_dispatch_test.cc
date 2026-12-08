@@ -3,11 +3,8 @@
 //
 // Component-level unit tests for EpContextIoDispatch (ep_context_io_dispatch.cc).
 //
-// Covers the runtime-capability guard added to fix an access violation that
-// occurred when a QNN EP built against ORT 1.29+ headers was loaded by an older
-// (<1.28) ORT runtime: the experimental EPContext encryption APIs don't exist in
-// that runtime's OrtApi struct, so touching Ort::Experimental::EpContextConfig
-// reads past the end of the struct instead of cleanly throwing.
+// Covers the runtime-capability guard that prevents stable EPContext APIs
+// from being accessed on runtimes older than ORT 1.31.
 
 #include "gtest/gtest.h"
 
@@ -34,22 +31,17 @@ namespace onnxruntime {
 namespace test {
 
 namespace {
-// Minimal OrtApi stub: GetExperimentalFunction always reports "unavailable",
-// standing in for a runtime that doesn't have the v28 experimental vtable.
-// If EpContextIoDispatch's effective_api_version guard is skipped and it
-// calls into Ort::Experimental::EpContextConfig anyway, this stub throws
-// ORT_NOT_IMPLEMENTED (via GetExperimentalFunction returning nullptr) rather
-// than crashing, so the guard itself is exercised through the call counter
-// below, not through a real ABI mismatch.
-struct ExperimentalFnStubEnv {
+// An unavailable EP API throws through the C++ wrapper. Count lookups to
+// distinguish the capability guard from the constructor's error handling.
+struct EpApiStubEnv {
   OrtApi stub_ort_api{};
-  int get_experimental_function_calls = 0;
+  int get_ep_api_calls = 0;
 
-  ExperimentalFnStubEnv() {
-    static thread_local ExperimentalFnStubEnv* current = nullptr;
+  EpApiStubEnv() {
+    static thread_local EpApiStubEnv* current = nullptr;
     current = this;
-    stub_ort_api.GetExperimentalFunction = [](const char*) noexcept -> OrtExperimentalFnPtr {
-      if (current != nullptr) ++current->get_experimental_function_calls;
+    stub_ort_api.GetEpApi = []() noexcept -> const OrtEpApi* {
+      if (current != nullptr) ++current->get_ep_api_calls;
       return nullptr;
     };
   }
@@ -57,21 +49,21 @@ struct ExperimentalFnStubEnv {
 }  // namespace
 
 // A runtime without the named EPContext-encryption capability must short-circuit
-// before ever touching the experimental API, even with a non-null session_options.
-TEST(QnnUnit_EpContextIoDispatchTest, EpContextEncryptionUnsupported_NeverTouchesExperimentalApi) {
+// before ever touching the stable EP API, even with a non-null session_options.
+TEST(QnnUnit_EpContextIoDispatchTest, EpContextEncryptionUnsupported_NeverTouchesEpApi) {
   OrtSessionOptions* session_options = nullptr;
   ASSERT_EQ(Ort::GetApi().CreateSessionOptions(&session_options), nullptr);
   ASSERT_NE(session_options, nullptr);
 
   {
-    ExperimentalFnStubEnv env;
+    EpApiStubEnv env;
     OrtGlobalApiOverride api_override(&env.stub_ort_api);
     const OrtApiRuntimeCapabilities runtime_capabilities{
         OrtApiRuntimeCapabilities::kEpContextEncryptionMinApiVersion - 1};
 
     qnn::EpContextIoDispatch dispatch(*session_options, runtime_capabilities);
 
-    EXPECT_EQ(env.get_experimental_function_calls, 0);
+    EXPECT_EQ(env.get_ep_api_calls, 0);
     EXPECT_FALSE(dispatch.HasReadCallback());
     EXPECT_FALSE(dispatch.HasWriteCallback());
   }
@@ -98,31 +90,31 @@ TEST(QnnUnit_EpContextIoDispatchTest, DisabledDispatch_ReadAndWrite_ReturnFailur
   EXPECT_FALSE(dispatch.Write("context.bin", nullptr, 0, logger).IsOK());
 }
 
+#if ORT_API_HAS_EPCONTEXT_ENCRYPTION
+
 // The named EPContext-encryption capability proceeds to resolve callbacks
-// (and, with no experimental API registered by this stub, fails via the
+// (and, with no EP API registered by this stub, fails via the
 // existing try/catch rather than the version guard).
-TEST(QnnUnit_EpContextIoDispatchTest, EpContextEncryptionSupported_AttemptsExperimentalApi) {
+TEST(QnnUnit_EpContextIoDispatchTest, EpContextEncryptionSupported_AttemptsEpApi) {
   OrtSessionOptions* session_options = nullptr;
   ASSERT_EQ(Ort::GetApi().CreateSessionOptions(&session_options), nullptr);
   ASSERT_NE(session_options, nullptr);
 
   {
-    ExperimentalFnStubEnv env;
+    EpApiStubEnv env;
     OrtGlobalApiOverride api_override(&env.stub_ort_api);
     const OrtApiRuntimeCapabilities runtime_capabilities{
         OrtApiRuntimeCapabilities::kEpContextEncryptionMinApiVersion};
 
     qnn::EpContextIoDispatch dispatch(*session_options, runtime_capabilities);
 
-    EXPECT_GT(env.get_experimental_function_calls, 0);
+    EXPECT_GT(env.get_ep_api_calls, 0);
     EXPECT_FALSE(dispatch.HasReadCallback());
     EXPECT_FALSE(dispatch.HasWriteCallback());
   }
 
   Ort::GetApi().ReleaseSessionOptions(session_options);
 }
-
-#if ORT_API_HAS_EPCONTEXT_ENCRYPTION
 
 // Keep private access local while exercising the production VTCM caller.
 struct CallbackListMethodTag {
@@ -199,8 +191,8 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
       return nullptr;
     };
     InstallFakeGraphApiStubs(api_);
-    auto setter = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(&api_);
-    ASSERT_NE(setter, nullptr) << "Callback tests require the v28 runtime API";
+    auto setter = api_.SessionOptionsSetEpContextDataReadFunc;
+    ASSERT_NE(setter, nullptr) << "Callback tests require the v31 runtime API";
     Ort::ThrowOnError(setter(options_, Read, this));
     api_override_ = std::make_unique<OrtGlobalApiOverride>(&api_);
     dispatch_ = std::make_unique<qnn::EpContextIoDispatch>(*options_, OrtApiRuntimeCapabilities{ORT_API_VERSION});

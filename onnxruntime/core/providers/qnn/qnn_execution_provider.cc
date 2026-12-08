@@ -1733,6 +1733,18 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                             runtime_capabilities,
                                                             &logger_);
 
+#if ORT_API_HAS_EPCONTEXT_ENCRYPTION
+  // Only native QNN context binaries are routed through application callbacks.
+  if (runtime_capabilities.SupportsEpContextEncryption() &&
+      InferBackendTypeFromPath(backend_path).has_value() &&
+      qnn_backend_manager_->GetQnnSerializerConfig() == nullptr) {
+    GetEpContextDataCallbackSupport = [](const OrtEp*, uint32_t* supported_flags) noexcept -> OrtStatus* {
+      *supported_flags = OrtEpContextDataCallbackSupportFlags_READ | OrtEpContextDataCallbackSupportFlags_WRITE;
+      return nullptr;
+    };
+  }
+#endif
+
   // A callback session may initialize a manager later reused by native sessions.
   // Preserve the setup option; the manager decides mapping per load.
   if (enable_file_mapped_weights_ && io_dispatch_->HasReadCallback()) {

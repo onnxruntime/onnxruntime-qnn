@@ -5,6 +5,11 @@
 The QNN Execution Provider can be built as an ABI-compatible plugin library that works with pre-built ONNX Runtime releases. This approach provides better compatibility and allows you to use the QNN EP with official ONNX Runtime distributions.
 
 See more information on the QNN execution provider [here](./QNN-ExecutionProvider.md).
+
+The source build currently pins ORT core to the immutable 1.33.0 development commit
+`382e8a5747713a9d3bf3558b0f7bad2d4f6fe75d` in `cmake/deps.txt` to provide the
+`com.microsoft:MultiHeadLatentAttention` schema and CPU kernel. ORT 1.33.0 has no release
+tag yet. A prebuilt core must also register that schema to load models containing MLA.
 - **Note**: QNN EP version < 2.0 is **NOT** included in this page, please refer to [build page](https://onnxruntime.ai/docs/build/eps.html#qnn) for QNN EP version < 2.0.
 
 ## Prerequisites

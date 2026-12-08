@@ -342,7 +342,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
   mutable std::atomic<uint64_t> genie_kv_cache_rewind_{1};
 
   // Owns the App-provided EPContext read/write callbacks.
-  // On pre-v28 ORT it degrades to a no-op stub with HasReadCallback() / HasWriteCallback() returning false.
+  // On pre-v31 ORT it degrades to a no-op stub with HasReadCallback() / HasWriteCallback() returning false.
   std::unique_ptr<qnn::EpContextIoDispatch> io_dispatch_;
 };
 

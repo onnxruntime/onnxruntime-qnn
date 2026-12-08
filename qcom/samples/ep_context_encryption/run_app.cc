@@ -4,7 +4,7 @@
 // run_app — "Run" stage of the compiled-model-encryption example.
 //
 // Loads a compiled EPContext model (from prepare_app) and registers a read
-// callback (ORT 1.28 EPContext API) that decrypts the cipher file and hands
+// callback (ORT 1.31 stable EPContext API) that decrypts the cipher file and hands
 // the plaintext back to the QNN EP, which runs inference. ARM64 only.
 //
 // This is an EXAMPLE: ReadCb below just XORs the bytes, to keep the callback
@@ -35,7 +35,7 @@
 
 #include "enc_common.h"
 
-#if ORT_API_VERSION >= 28
+#if ORT_API_VERSION >= 31
 
 namespace {
 
@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
   }
 
   // Fail fast if the loaded runtime doesn't support ORT_API_VERSION — must run
-  // before Ort::GetApi(), which would otherwise dereference null on <1.28.
+  // before Ort::GetApi(), which would otherwise dereference null on an older runtime.
   if (!encapp::EnsureRuntimeApiAvailable()) return 1;
 
   const OrtApi& c_api = Ort::GetApi();
@@ -166,16 +166,7 @@ int main(int argc, char** argv) {
       rs.key = key;
       rs.cipher_path = cipher_path;
 
-      auto* set_fn =
-          Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(&c_api);
-      if (set_fn == nullptr) {
-        std::fprintf(stderr,
-                     "[error] SetEpContextDataReadFunc_SinceV28 not available — "
-                     "ORT runtime is older than 1.28.\n");
-        env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
-        return 1;
-      }
-      if (auto* st = set_fn(session_options, ReadCb, &rs)) {
+      if (auto* st = c_api.SessionOptionsSetEpContextDataReadFunc(session_options, ReadCb, &rs)) {
         c_api.ReleaseStatus(st);
         std::fprintf(stderr, "[error] SetEpContextDataReadFunc returned non-OK\n");
         env.UnregisterExecutionProviderLibrary(encapp::QnnEpName());
@@ -298,14 +289,14 @@ int main(int argc, char** argv) {
   }
 }
 
-#else  // ORT_API_VERSION < 28
+#else  // ORT_API_VERSION < 31
 
 int main(int, char**) {
   std::fprintf(stderr,
-               "[error] run_app requires ORT_API_VERSION >= 28 (ONNX Runtime 1.28+); "
+               "[error] run_app requires ORT_API_VERSION >= 31 (ONNX Runtime 1.31+); "
                "this build was compiled against API version %d.\n",
                static_cast<int>(ORT_API_VERSION));
   return 1;
 }
 
-#endif  // ORT_API_VERSION >= 28
+#endif  // ORT_API_VERSION >= 31

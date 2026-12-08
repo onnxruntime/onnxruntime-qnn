@@ -759,6 +759,7 @@ ort.unregister_execution_provider_library(ep_registration_name)
 |com.microsoft:Gelu||
 |com.microsoft:GatherBlockQuantized|GPU backend only; weights/scales must have rank > 1; indices may be scalar or have rank < 4; bits=4; block_size must be a power-of-2 ≥ 16; quantize_axis must resolve to the trailing axis (`-1` is supported); symmetric quantization only (no zero points); requires QAIRT SDK ≥ 2.48|
 |com.microsoft:GroupQueryAttention|GPU and HTP backends (FP16/FP32); GPU requires QAIRT SDK ≥ 2.48; rotary_interleaved=0; no k_quant_type/v_quant_type; HTP requires QAIRT SDK ≥ 2.49. When the backend is set to HTP, GQA falls back to CPU by default. Enable HTP GQA with an explicit HTP pin using [Op Affinity](#op-affinity). HTP `attention_bias` and sliding-window attention require QAIRT SDK ≥ 2.53 (QNN API ≥ 2.42). On HTP, GQA may run slower than on CPU and may exhibit accuracy deviations on certain models.|
+|com.microsoft:MultiHeadLatentAttention|HTP, FP16/FP32, QAIRT SDK ≥ 2.49. Requires an ORT core registering the MLA schema (1.33.0 development builds). Lowered to GroupQueryAttention with one KV head and a per-head value slice; preserves the single-cache ONNX interface but computes full-width values and an additional internal value-cache output. BF16 falls back to CPU.|
 |com.microsoft:MatMulNBits||
 |com.microsoft:QuantizeLinear|Provides 16-bit integer quantization support|
 |com.microsoft:RMSNormalization||
@@ -1288,11 +1289,11 @@ g_ort->AddSessionConfigEntry(session_options, kOrtSessionOptionEpContextEmbedMod
 options.add_session_config_entry("ep.context_embed_mode", "1")
 ```
 
-## Compiled Model Encryption (ORT API v28+)
+## Compiled Model Encryption (ORT API v31+)
 
 By default the QNN context binary is written to / read from disk in plaintext (as an external
 file when `ep.context_embed_mode` is `"0"`, or embedded in the EPContext model when `"1"`). ORT
-API v28 adds a write/read callback pair so an application can encrypt the binary before it is
+API v31 provides a stable write/read callback pair so an application can encrypt the binary before it is
 persisted and decrypt it before QNN consumes it, without either version of ONNX Runtime having
 any built-in cipher. This maps to the ORT core feature added in
 [microsoft/onnxruntime#28624](https://github.com/microsoft/onnxruntime/pull/28624) — see its
@@ -1304,7 +1305,8 @@ for the full API rationale.
 ONNX model itself, and there is no separate context-binary file for these callbacks to intercept.
 To protect the model in that mode, use ONNX Runtime's model protection mechanisms instead (for
 example, `SetOutputModelWriteFunc`) to encrypt the generated ONNX model. **The rest of this
-section assumes `ep.context_embed_mode` is `"0"`.**
+section assumes `ep.context_embed_mode` is `"0"`.** Callback support is advertised for native
+QNN CPU, GPU, and HTP context binaries; Genie and IR serialization do not advertise support.
 
 **Encrypt (write callback)** — set on `Ort::ModelCompilationOptions` during compile. ORT hands
 the plaintext context bytes to the callback instead of writing them to disk. The example below
@@ -1328,13 +1330,7 @@ OrtStatus* WriteCb(void* state, const char* name, const void* buffer, size_t n) 
 
 Ort::ModelCompilationOptions compile_options(env, session_options);
 compile_options.SetEpContextEmbedMode(false);
-auto write_fn = Ort::Experimental::Get_OrtCompileApi_ModelCompilationOptions_SetEpContextDataWriteFunc_SinceV28_Fn(
-    &Ort::GetApi());
-if (write_fn == nullptr) {
-  // ORT core predates API v28; this feature is unavailable.
-  return;
-}
-Ort::ThrowOnError(write_fn(compile_options, WriteCb, /*state=*/nullptr));
+compile_options.SetEpContextDataWriteFunc(WriteCb, /*state=*/nullptr);
 Ort::CompileModel(env, compile_options);
 ```
 
@@ -1370,13 +1366,7 @@ OrtStatus* ReadCb(void* state, const char* name, OrtAllocator* allocator,
 }
 
 Ort::SessionOptions inference_session_options;
-auto read_fn = Ort::Experimental::Get_OrtApi_SessionOptions_SetEpContextDataReadFunc_SinceV28_Fn(
-    &Ort::GetApi());
-if (read_fn == nullptr) {
-  // ORT core predates API v28; this feature is unavailable.
-  return;
-}
-Ort::ThrowOnError(read_fn(inference_session_options, ReadCb, /*state=*/nullptr));
+inference_session_options.SetEpContextDataReadFunc(ReadCb, /*state=*/nullptr);
 Ort::Session session(env, ctx_model_path, inference_session_options);
 ```
 
