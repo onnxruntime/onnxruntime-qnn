@@ -268,7 +268,7 @@ if os.environ.get("EQUAL_PUBLISH_GOLDENS") == "1":
     if run(prepare, ART / "golden-readback.log") or not (readback / "manifest.json").is_file():
         raise RuntimeError("Published golden readback is absent or disabled")
     published_manifest = json.loads((readback / "manifest.json").read_text())
-    if (published_manifest.get("git_sha") != HEAD or
+    if (published_manifest.get("git_sha") != HEAD[:10] or
             "LogicalCompare" not in published_manifest.get("passing_groups", [])):
         raise RuntimeError("Published golden source/group identity mismatch")
     dump(ART / "published-golden-manifest.json", published_manifest)
