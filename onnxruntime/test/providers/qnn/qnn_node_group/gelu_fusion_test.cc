@@ -1035,8 +1035,12 @@ TEST_F(QnnHTPBackendTests, GeluFusionPattern4_QDQ_U8) {
   AssertOpInQnnGraph(json_qnn_graph_dir, "Gelu");
 }
 
-// Negative test: GELU Pattern with internal QDQ nodes should NOT fuse
-// Helper function to build QDQ GELU Pattern with internal QDQ (around Erf)
+// Positive test: GELU Pattern 1 where every op (Div, Erf, Add, Mul, Mul) is individually
+// wrapped in its own QDQ pair -- i.e. a uniformly-quantized pattern, as produced by a
+// fully-quantized model export. This used to be rejected outright (any QDQGroup Erf caused
+// GeluFusion to bail), leaving Erf (and its wrapping DQ/Q, which has no standalone QNN
+// builder) stuck on CPU EP. It is now expected to fuse into a single quantized QNN Gelu op.
+// Helper function to build QDQ GELU Pattern with QDQ wrapping every op (around Erf, Add, Muls)
 template <typename QuantType>
 GetTestQDQModelFn<QuantType> BuildQDQGeluPatternWithInternalQDQ(const TestInputDef<float>& input_def) {
   return [input_def](ModelTestBuilder& builder,
@@ -1114,9 +1118,9 @@ GetTestQDQModelFn<QuantType> BuildQDQGeluPatternWithInternalQDQ(const TestInputD
   };
 }
 
-TEST_F(QnnHTPBackendTests, GeluFusionPattern_QDQ_InternalQDQ_ShouldNotFuse) {
+TEST_F(QnnHTPBackendTests, GeluFusionPattern1_QDQ_FullyQuantized_ShouldFuse) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  const std::filesystem::path json_qnn_graph_dir = "GeluFusionPattern_QDQ_InternalQDQ";
+  const std::filesystem::path json_qnn_graph_dir = "GeluFusionPattern1_QDQ_FullyQuantized";
   std::filesystem::remove_all(json_qnn_graph_dir);
   ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
   auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
@@ -1126,10 +1130,89 @@ TEST_F(QnnHTPBackendTests, GeluFusionPattern_QDQ_InternalQDQ_ShouldNotFuse) {
   provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
   auto input_def = TestInputDef<float>({1, 2, 3, 4}, false, -10.0f, 10.0f);
 
-  // This pattern has internal QDQ nodes around Erf, so fusion should be rejected.
-  // Expected: Individual nodes are assigned to QNN EP, but NOT fused as a GELU.
+  // Every op (Div, Erf, Add, Mul, Mul) is individually QDQ-wrapped, matching a fully-quantized
+  // model export. This should fuse into a single quantized Gelu op rather than falling back.
   TestQDQModelAccuracy(BuildGeluPattern1TestCase(input_def, false),
                        BuildQDQGeluPatternWithInternalQDQ<uint8_t>(input_def),
+                       provider_options,
+                       /*opset_version=*/13,
+                       /*expected_ep_assignment=*/ExpectedEPNodeAssignment::All);
+
+  AssertOpInQnnGraph(json_qnn_graph_dir, "Gelu");
+}
+
+// Negative test: GELU Pattern with a genuinely MIXED topology (some ops QDQGroup, some
+// SingleNode) should NOT fuse. Div remains a plain float SingleNode (its own output is not
+// re-quantized), while Erf/Add/Mul are each individually QDQ-wrapped. GeluFusion is not
+// designed to reason about a chain that switches between quantized and float domains
+// mid-pattern, so this must be rejected by IsUniformNodeUnitGrouping.
+template <typename QuantType>
+GetTestQDQModelFn<QuantType> BuildQDQGeluPatternWithMixedQdqGrouping(const TestInputDef<float>& input_def) {
+  return [input_def](ModelTestBuilder& builder,
+                     std::vector<QuantParams<QuantType>>& output_qparams) -> void {
+    constexpr float sqrt_2 = 1.4142135381698608f;
+    constexpr float half = 0.5f;
+    constexpr float one = 1.0f;
+
+    builder.graph_->set_name("qdq_gelu_mixed_grouping_graph");
+
+    // input
+    MakeTestInput(builder, "input", input_def);
+    const QuantParams<QuantType> input_qparams = GetTestInputQuantParams<QuantType>(input_def);
+    const std::string input_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_in", "input", input_qparams.scale, input_qparams.zero_point);
+
+    builder.MakeScalarInitializer<float>("one", one);
+    builder.MakeScalarInitializer<float>("half", half);
+    builder.MakeScalarInitializer<float>("sqrt2", sqrt_2);
+    const std::string one_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_one", "one", input_qparams.scale, input_qparams.zero_point);
+    const std::string half_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_half", "half", input_qparams.scale, input_qparams.zero_point);
+
+    // Div stays a plain float SingleNode: its output "div_out" is NOT re-quantized before Erf.
+    builder.AddNode("Div_sqrt2", "Div", {input_qdq, "sqrt2"}, {"div_out"}, kOnnxDomain);
+
+    // Erf's input/output ARE individually QDQ-wrapped -- Erf becomes QDQGroup.
+    const std::string erf_in_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_erf_in", "div_out", input_qparams.scale, input_qparams.zero_point);
+    builder.AddNode("Erf", "Erf", {erf_in_qdq}, {"erf_out"}, kOnnxDomain);
+    const std::string erf_out_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_erf_out", "erf_out", input_qparams.scale, input_qparams.zero_point);
+
+    builder.AddNode("Add_one", "Add", {erf_out_qdq, one_qdq}, {"add_out"}, kOnnxDomain);
+    const std::string add_out_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_add_out", "add_out", input_qparams.scale, input_qparams.zero_point);
+
+    builder.AddNode("Mul_half", "Mul", {input_qdq, half_qdq}, {"mul_half_out"}, kOnnxDomain);
+    const std::string mul_half_out_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_mul_half_out", "mul_half_out",
+                                  input_qparams.scale, input_qparams.zero_point);
+
+    builder.AddNode("Mul_out", "Mul", {add_out_qdq, mul_half_out_qdq}, {"Y"}, kOnnxDomain);
+
+    AddQDQNodePairWithOutputAsGraphOutput<QuantType>(builder, "qdq_out", "Y",
+                                                     output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+}
+
+TEST_F(QnnHTPBackendTests, GeluFusionPattern_QDQ_MixedGrouping_ShouldNotFuse) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  const std::filesystem::path json_qnn_graph_dir = "GeluFusionPattern_QDQ_MixedGrouping";
+  std::filesystem::remove_all(json_qnn_graph_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
+  auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
+
+  ProviderOptions provider_options = GetProviderOptions();
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
+  auto input_def = TestInputDef<float>({1, 2, 3, 4}, false, -10.0f, 10.0f);
+
+  // Div is a plain float SingleNode while Erf/Add/Mul are QDQGroup -- a genuinely mixed
+  // topology that GeluFusion is not designed to reason about.
+  // Expected: Individual nodes are assigned to QNN EP, but NOT fused as a GELU.
+  TestQDQModelAccuracy(BuildGeluPattern1TestCase(input_def, false),
+                       BuildQDQGeluPatternWithMixedQdqGrouping<uint8_t>(input_def),
                        provider_options,
                        /*opset_version=*/13,
                        /*expected_ep_assignment=*/ExpectedEPNodeAssignment::Some);
@@ -1222,6 +1305,90 @@ TEST_F(QnnHTPBackendTests, GeluFusionPattern_QDQ_WrongSkipConnection_ShouldNotFu
 
   // Verify that NO fused GELU op was created (count = 0)
   AssertOpInQnnGraph(json_qnn_graph_dir, "Gelu", 0);
+}
+
+// Positive test: GELU Pattern 4 where EVERY arithmetic op (Div, Erf, Add, Mul, Mul) is
+// individually wrapped in its own QDQ pair, as happens in a fully-quantized model export
+// (e.g. a quantized ViT). This is the pattern seen in real quantized models where GELU's Erf
+// ends up as a standalone QDQGroup with no QNN builder; without this fusion, Erf (and its
+// wrapping DQ/Q) falls back to CPU EP. Since every op is uniformly QDQGroup (not a mix of
+// QDQGroup and SingleNode), this should fuse into a single quantized QNN Gelu op.
+template <typename QuantType>
+GetTestQDQModelFn<QuantType> BuildQDQGeluPatternFullyQuantized(const TestInputDef<float>& input_def) {
+  return [input_def](ModelTestBuilder& builder,
+                     std::vector<QuantParams<QuantType>>& output_qparams) -> void {
+    constexpr float sqrt_2 = 1.4142135381698608f;
+    constexpr float half = 0.5f;
+    constexpr float one = 1.0f;
+
+    builder.graph_->set_name("qdq_gelu_fully_quantized_graph");
+
+    // input
+    MakeTestInput(builder, "input", input_def);
+    const QuantParams<QuantType> input_qparams = GetTestInputQuantParams<QuantType>(input_def);
+    const std::string input_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_in", "input", input_qparams.scale, input_qparams.zero_point);
+
+    builder.MakeScalarInitializer<float>("one", one);
+    builder.MakeScalarInitializer<float>("half", half);
+    builder.MakeScalarInitializer<float>("sqrt2", sqrt_2);
+    const std::string one_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_one", "one", input_qparams.scale, input_qparams.zero_point);
+    const std::string half_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_half", "half", input_qparams.scale, input_qparams.zero_point);
+    const std::string sqrt2_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_sqrt2", "sqrt2", input_qparams.scale, input_qparams.zero_point);
+
+    // Div(input, sqrt2) -> QDQ -> div_out_qdq
+    builder.AddNode("Div_sqrt2", "Div", {input_qdq, sqrt2_qdq}, {"div_out"}, kOnnxDomain);
+    const std::string div_out_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_div_out", "div_out", input_qparams.scale, input_qparams.zero_point);
+
+    // Erf(div_out) -> QDQ -> erf_out_qdq
+    builder.AddNode("Erf", "Erf", {div_out_qdq}, {"erf_out"}, kOnnxDomain);
+    const std::string erf_out_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_erf_out", "erf_out", input_qparams.scale, input_qparams.zero_point);
+
+    // Add(erf_out, 1.0) -> QDQ -> add_out_qdq
+    builder.AddNode("Add_one", "Add", {erf_out_qdq, one_qdq}, {"add_out"}, kOnnxDomain);
+    const std::string add_out_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_add_out", "add_out", input_qparams.scale, input_qparams.zero_point);
+
+    // Mul(add_out, 0.5) -> QDQ -> mul_half_out_qdq  (Pattern 4: 0.5 applied first, no root yet)
+    builder.AddNode("Mul_half", "Mul", {add_out_qdq, half_qdq}, {"mul_half_out"}, kOnnxDomain);
+    const std::string mul_half_out_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_mul_half_out", "mul_half_out",
+                                  input_qparams.scale, input_qparams.zero_point);
+
+    // Mul(input, mul_half_out) -> Y  (Pattern 4: root skip connection on the final Mul)
+    builder.AddNode("Mul_out", "Mul", {input_qdq, mul_half_out_qdq}, {"Y"}, kOnnxDomain);
+
+    AddQDQNodePairWithOutputAsGraphOutput<QuantType>(builder, "qdq_out", "Y",
+                                                     output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+}
+
+TEST_F(QnnHTPBackendTests, GeluFusionPattern4_QDQ_FullyQuantized_ShouldFuse) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  const std::filesystem::path json_qnn_graph_dir = "GeluFusionPattern4_QDQ_FullyQuantized";
+  std::filesystem::remove_all(json_qnn_graph_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
+  auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
+
+  ProviderOptions provider_options = GetProviderOptions();
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
+  auto input_def = TestInputDef<float>({1, 2, 3, 4}, false, -10.0f, 10.0f);
+
+  // Every op (Div, Erf, Add, Mul, Mul) is individually QDQ-wrapped, matching a fully-quantized
+  // model export. This should fuse into a single quantized Gelu op rather than falling back.
+  TestQDQModelAccuracy(BuildGeluPattern4TestCase(input_def, false),
+                       BuildQDQGeluPatternFullyQuantized<uint8_t>(input_def),
+                       provider_options,
+                       /*opset_version=*/13,
+                       /*expected_ep_assignment=*/ExpectedEPNodeAssignment::All);
+
+  AssertOpInQnnGraph(json_qnn_graph_dir, "Gelu");
 }
 
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)

@@ -125,6 +125,22 @@ bool WarnAndFailOnStandaloneQdq(const OrtNodeUnit* node_unit,
   return true;
 }
 
+// Returns true if every node unit in the matched pattern shares the same UnitType
+// (all SingleNode, or all QDQGroup). A per-op-quantized GELU (every arithmetic op
+// individually wrapped in its own QDQGroup, as produced by a fully-quantized model
+// export) is a valid, uniform pattern we can collapse into one quantized QNN Gelu op.
+// A *mixed* pattern (some ops QDQGroup, some SingleNode) is not something this fusion
+// was designed to reason about and is rejected out of caution.
+bool IsUniformNodeUnitGrouping(gsl::span<const OrtNodeUnit* const> node_units) {
+  if (node_units.empty()) {
+    return true;
+  }
+  const OrtNodeUnit::Type first_type = node_units[0]->UnitType();
+  return std::all_of(node_units.begin(), node_units.end(), [first_type](const OrtNodeUnit* nu) {
+    return nu->UnitType() == first_type;
+  });
+}
+
 bool TryMatchErfAddPattern1(
     const OrtNodeUnit* div_node_unit,
     const OrtNodeUnit& erf_node_unit,
@@ -374,13 +390,13 @@ std::unique_ptr<IQnnNodeGroup> GeluFusion::TryFusion(
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
-  // Looking for an Erf node (can be SingleNode or QDQGroup).
+  // Looking for an Erf node (can be SingleNode or QDQGroup). A QDQGroup Erf arises when every
+  // arithmetic op in the GELU math is individually quantized (e.g. a fully-quantized ViT export).
+  // As long as the *entire* matched pattern is uniformly QDQGroup (checked below, after pattern
+  // matching), we collapse it into a single quantized QNN Gelu op instead of leaving each
+  // QDQGroup op (and the Erf's wrapping DQ/Q, which has no standalone QNN builder) to fall back
+  // to CPU EP.
   if (erf_node_unit.OpType() != kOpErf) {
-    return nullptr;
-  }
-
-  // Reject fusion if QDQ nodes are found inside the GELU topology to possibly avoid accuracy variation.
-  if (erf_node_unit.UnitType() == OrtNodeUnit::Type::QDQGroup) {
     return nullptr;
   }
 
@@ -469,7 +485,17 @@ std::unique_ptr<IQnnNodeGroup> GeluFusion::TryFusion(
     return nullptr;
   }
 
-  // Build-time GELU should remain float-in/float-out so surrounding DQ/Q nodes can be lowered separately.
+  // Reject a mixed pattern (some ops QDQGroup, some SingleNode). Only a uniformly SingleNode
+  // (pure float) or uniformly QDQGroup (every op individually quantized) pattern is recognized.
+  if (!IsUniformNodeUnitGrouping(gsl::make_span(pattern_match.node_units))) {
+    ORT_CXX_LOG(logger,
+                ORT_LOGGING_LEVEL_WARNING,
+                ("[GeluFusion] Mixed SingleNode/QDQGroup GELU topology detected for target Erf='" +
+                 erf_node_unit.Name() + "'. Rejecting fusion.")
+                    .c_str());
+    return nullptr;
+  }
+
   if (div_inputs.empty()) {
     return nullptr;
   }
