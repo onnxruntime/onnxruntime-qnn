@@ -94,8 +94,17 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         run: |
           mkdir -p build/qnnep-migration/equal
-          set +e
           python3 qcom/build_and_test.py \
+            --target-py-version ${{ inputs.target_py_vsn }} \
+            create_venv --only > build/qnnep-migration/equal/venv-preflight.log 2>&1
+          # QAIRT's Python extension requires the selected uv interpreter's
+          # shared runtime even when the host loader does not search its libdir.
+          equal_python_libdir="$(./venv/bin/python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          test -f "${equal_python_libdir}/libpython3.12.so.1.0"
+          export LD_LIBRARY_PATH="${equal_python_libdir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}" >> "${GITHUB_ENV}"
+          set +e
+          ./venv/bin/python qcom/build_and_test.py \
             --target-py-version ${{ inputs.target_py_vsn }} \
             coverage_build_linux_x86_64 > build/qnnep-migration/equal/canonical-build.log 2>&1
           equal_build_exit=$?
@@ -159,6 +168,7 @@ jobs:
           retention-days: 3
           path: |
             build/qnnep-migration/equal/canonical-build.log
+            build/qnnep-migration/equal/venv-preflight.log
             build/qnnep-migration/equal/canonical-build-exit.txt
             build/qnnep-migration/equal/linux-final/
             ${{ env.COVERAGE_DIR }}/coverage_lcov_filtered.info
