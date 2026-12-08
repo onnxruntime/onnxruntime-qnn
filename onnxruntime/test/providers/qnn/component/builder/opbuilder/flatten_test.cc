@@ -111,6 +111,7 @@ void CheckOutputQuantization(float output_scale, uint8_t output_zp, bool per_cha
 
 }  // namespace
 
+// Shared Reshape builder enhancements; allowzero is specific to Reshape.
 TEST(QnnUnit_Reshape_OpBuilderTest, AllowZero_ConstantNonzeroShape_Accepted) {
   CheckAllowZero({1, 3, 4, 4}, {1, 48}, true, true, "");
 }

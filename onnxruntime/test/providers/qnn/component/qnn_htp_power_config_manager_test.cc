@@ -169,9 +169,13 @@ TEST(QnnUnit_HtpPowerConfigManagerTest, SetState_BalancedRun_TimeoutRelaxesHtp) 
 TEST(QnnUnit_HtpPowerStateGuardTest, NullManager_PrePostAndDestructorAreNoOps) {
   const auto logger = MakeNullLogger();
   qnn::power::HtpPerfConfig_t config = MakeBurstConfig();
-  qnn::HtpPowerStateGuard guard(nullptr, true, GraphState::RUN_START, GraphState::RUN_DONE, config, logger);
-  EXPECT_TRUE(guard.SetPreRunHtpPerfStatus().IsOK());
-  EXPECT_TRUE(guard.SetPostRunHtpPerf().IsOK());
+  for (bool call_post : {false, true}) {
+    qnn::HtpPowerStateGuard guard(nullptr, true, GraphState::RUN_START, GraphState::RUN_DONE, config, logger);
+    EXPECT_TRUE(guard.SetPreRunHtpPerfStatus().IsOK());
+    if (call_post) {
+      EXPECT_TRUE(guard.SetPostRunHtpPerf().IsOK());
+    }
+  }
 }
 
 TEST(QnnUnit_HtpPowerStateGuardTest, InvalidPowerId_DoesNotVoteOrLeakInFlightState) {
@@ -181,10 +185,12 @@ TEST(QnnUnit_HtpPowerStateGuardTest, InvalidPowerId_DoesNotVoteOrLeakInFlightSta
   fx.manager.SetState(GraphState::RUN_START, config, fx.logger);
   fx.manager.SetState(GraphState::RUN_DONE, config, fx.logger);
   const auto before = StubHtpPerfInterface::set_power_config_calls;
-  {
+  for (bool call_post : {false, true}) {
     qnn::HtpPowerStateGuard guard(&fx.manager, false, GraphState::RUN_START, GraphState::RUN_DONE, config, fx.logger);
     EXPECT_TRUE(guard.SetPreRunHtpPerfStatus().IsOK());
-    EXPECT_TRUE(guard.SetPostRunHtpPerf().IsOK());
+    if (call_post) {
+      EXPECT_TRUE(guard.SetPostRunHtpPerf().IsOK());
+    }
   }
   EXPECT_EQ(StubHtpPerfInterface::set_power_config_calls, before);
   EXPECT_GT(FireTimeoutRelaxCalls(fx.manager, fx.logger), 0);
