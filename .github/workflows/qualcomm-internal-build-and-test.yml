@@ -148,8 +148,8 @@ jobs:
       qnn_internal_test_symbols: true
       run_tests: true
       test_wheel: false
-      # Run validation locally while preserving the canonical test archive publication.
-      build_test_same_runner: true
+      # Validate the archived build in a separate, independently rerunnable test job.
+      build_test_same_runner: false
       upload_test_archive: true
       upload_wheel: true
 

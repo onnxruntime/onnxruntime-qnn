@@ -1210,6 +1210,38 @@ class TaskLibrary:
         )
 
     @task
+    def extract_ort_linux_x86_64_ubuntu_22_04_internal_symbols(self, plan: Plan) -> str:
+        target_platform = "linux-x86_64_ubuntu_22_04-internal-symbols"
+        config_prefix = "" if self.__config == "Release" else f"{self.__config}-"
+        return plan.add_step(
+            CompositeTask(
+                None,
+                [
+                    ExtractArchiveTask(
+                        "Extracting Linux x86_64 internal-symbol test archive",
+                        REPO_ROOT / "build" / f"onnxruntime-tests-{config_prefix}{target_platform}.tar.bz2",
+                        REPO_ROOT,
+                    ),
+                    RunExecutablesTask(
+                        "Extracting global testdata archive",
+                        [
+                            [
+                                str(self.__python_executable),
+                                str(REPO_ROOT / "qcom" / "scripts" / "all" / "extract_testdata.py"),
+                                "--target-platform",
+                                target_platform,
+                                "--config",
+                                self.__config,
+                                "--archive",
+                                str(REPO_ROOT / "build" / "onnxruntime-testdata.tar.bz2"),
+                            ]
+                        ],
+                    ),
+                ],
+            )
+        )
+
+    @task
     def extract_ort_windows_arm64(self, plan: Plan) -> str:
         return self._extract_windows_arm64_tests(plan)
 

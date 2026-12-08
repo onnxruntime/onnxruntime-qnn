@@ -35,6 +35,8 @@ _TARGET_PLATFORMS = (
 _TOP_LEVEL_EXT_RE = re.compile(r"\.(dll|exe|cat|so|so\.[0-9.]+)$")
 _TOP_LEVEL_EXACT_NAMES = {
     "CTestTestfile.cmake",
+    "CMakeCache.txt",
+    "qairt-sdk.yaml",
     "run_tests.ps1",
     "run_tests.sh",
     "ctest",
@@ -119,6 +121,8 @@ class PerArchAcceptRules:
         The caller strips build/<plat>/Release/ prefix for subdir paths."""
         s = rel.as_posix()
         if _QCOM_SCRIPTS_RE.match(s):
+            return True
+        if s == "_deps/ort_core-src/VERSION_NUMBER":
             return True
         if _QUANTIZATION_RE.match(s):
             return True

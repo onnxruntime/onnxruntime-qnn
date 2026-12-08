@@ -1,0 +1,60 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: MIT
+name: Internal-symbol test inputs
+description: Publish temporary cross-runner test inputs and clean Linux producer outputs after publication.
+inputs:
+  target_os:
+    required: true
+    description: Target operating system.
+  target_arch:
+    required: true
+    description: Target architecture.
+  build_dir_arch:
+    required: true
+    description: Isolated internal-symbol build directory suffix.
+  build_config:
+    required: true
+    description: Build configuration.
+  target_py_vsn:
+    required: true
+    description: Python version for archive preparation.
+  publish:
+    required: true
+    description: Whether the successful build needs cross-runner test inputs.
+runs:
+  using: composite
+  steps:
+    - name: Pack Windows ARM64 internal-symbol test inputs
+      if: ${{ inputs.publish == 'true' && inputs.target_os == 'windows' && inputs.target_arch == 'arm64' }}
+      shell: cmd
+      run: >
+        python.exe qcom/build_and_test.py
+        --target-py-version ${{ inputs.target_py_vsn }}
+        --config ${{ inputs.build_config }}
+        archive_ort_windows_arm64_internal_symbols --only
+    - name: Upload internal-symbol test inputs
+      if: ${{ inputs.publish == 'true' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: qnn-internal-${{ inputs.target_os }}-${{ inputs.target_arch }}-test-inputs
+        overwrite: true
+        retention-days: 7
+        path: ${{ github.workspace }}/build/onnxruntime-tests-${{ inputs.build_config != 'Release' && format('{0}-', inputs.build_config) || '' }}${{ inputs.target_os }}-${{ inputs.build_dir_arch }}.${{ inputs.target_os == 'linux' && 'tar.bz2' || 'zip' }}
+        if-no-files-found: error
+    - name: Clean Linux producer outputs
+      if: ${{ always() && inputs.target_os == 'linux' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        BUILD_DIR_ARCH: ${{ inputs.build_dir_arch }}
+        BUILD_CONFIG: ${{ inputs.build_config }}
+      run: |
+        case "${BUILD_DIR_ARCH}" in
+          x86_64_ubuntu_22_04-internal-symbols|aarch64_manylinux_2_34-internal-symbols) ;;
+          *) echo "Refusing to clean unexpected build directory: ${BUILD_DIR_ARCH}" >&2; exit 1 ;;
+        esac
+        prefix=""
+        [ "${BUILD_CONFIG}" = Release ] || prefix="${BUILD_CONFIG}-"
+        rm -rf -- "${GITHUB_WORKSPACE}/build/linux-${BUILD_DIR_ARCH}"
+        rm -f -- "${GITHUB_WORKSPACE}/build/onnxruntime-tests-${prefix}linux-${BUILD_DIR_ARCH}.tar.bz2" \
+          "${GITHUB_WORKSPACE}/build/onnxruntime-testdata.tar.bz2"
