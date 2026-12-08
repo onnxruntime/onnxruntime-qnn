@@ -48,6 +48,10 @@ ONNX Runtime QNN EP has been built and tested with the following SDK version com
 
 > **Note**: ONNX Runtime QNN EP 2.9.0 was built and tested with ORT 1.30.0 but it is compatible with ORT >= 1.24.1
 
+This is a WinML-specific patch release built with QAIRT 2.53.40 and ORT 1.30.0. This version is **not available on PyPI, NuGet or Maven** and is only distributed through **WinML channels**.<br>
+
+For the mainline release of ORT QNN EP, please use [v2.9.0](https://github.com/onnxruntime/onnxruntime-qnn/releases/tag/v2.9.0) which was built with QAIRT 2.53.0 and ORT 1.30.0 and is available on **PyPI, NuGet and Maven**<br>
+
 ## Build (Windows)
 For build instructions, please see the [BUILD page](./build.md).
 
