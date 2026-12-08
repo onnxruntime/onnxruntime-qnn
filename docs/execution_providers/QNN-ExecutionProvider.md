@@ -490,7 +490,7 @@ accuracy loss in MatMul operations. Compare accuracy and inference latency for y
 
 |`"force_symmetric_uint16_on_matmul"`|Description|
 |---|---|
-|`"0"`|Default. For MatMul with two dynamic uint16 inputs, convert an asymmetric right-hand input to uint8, which can reduce accuracy.|
+|`"0"`|Default. For supported MatMul nodes with two dynamic uint16 inputs, convert an asymmetric right-hand input to uint8, which can reduce accuracy.|
 |`"1"`|Convert the dynamic asymmetric right-hand input to symmetric uint16. This can improve accuracy but may increase inference latency. Older or unresolved HTP architectures ignore the option and use uint8.|
 
 Only `"0"` and `"1"` are accepted; any other explicit value logs a warning and falls back to `"0"`.

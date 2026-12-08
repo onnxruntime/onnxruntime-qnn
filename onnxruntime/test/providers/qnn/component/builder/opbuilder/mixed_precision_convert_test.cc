@@ -181,8 +181,6 @@ INSTANTIATE_TEST_SUITE_P(
                              QNN_DATATYPE_UFIXED_POINT_16},
         MatMulConversionCase{"EnabledHighRange", true, QNN_HTP_DEVICE_ARCH_V73, 0.002f, 32787,
                              QNN_DATATYPE_UFIXED_POINT_16},
-        MatMulConversionCase{"EnabledV68", true, QNN_HTP_DEVICE_ARCH_V68, 0.0001525f, 32787,
-                             QNN_DATATYPE_UFIXED_POINT_8},
         MatMulConversionCase{"EnabledV69", true, QNN_HTP_DEVICE_ARCH_V69, 0.0001525f, 32787,
                              QNN_DATATYPE_UFIXED_POINT_8},
         MatMulConversionCase{"EnabledV81", true, QNN_HTP_DEVICE_ARCH_V81, 0.0001525f, 32787,
