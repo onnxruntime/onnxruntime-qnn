@@ -181,3 +181,22 @@ Coverage still collects its report before returning failure.
 The Accuracy inventory accepts all `QnnAcc_*` suites. Cases without an exact
 Snapshot pair are unmapped and always run; accepting independent suites does
 not broaden the exact pairing or trusted-match conditions required for skips.
+
+## Archive-backed Linux validation
+
+Linux internal-symbol builds publish their canonical per-architecture archive
+through the shared `internal-symbol-test-inputs` action after Artifactory uploads.
+A separate test job downloads and extracts that archive plus shared testdata,
+prepares aligned goldens, and runs the same baseline and testcase routing flow.
+Its failed test job can be rerun using retained Actions inputs without rebuilding.
+The archive includes the configured QAIRT metadata, CMake cache, and ORT runtime
+version needed to resolve versions on the test runner.
+
+Producer outputs are cleaned on the build runner after publication. Extracted
+test outputs and goldens are cleaned on the test runner after result uploads.
+Windows uploads use the archive already created by the build task; the shared
+action does not repack it. Windows validation and production artifact settings
+are preserved.
+
+Routing evidence now records `producer.job = test` for Linux. Cross-platform
+consumers must validate that actual job identity when adopting this workflow.

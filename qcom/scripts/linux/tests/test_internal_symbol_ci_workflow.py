@@ -12,12 +12,12 @@ WORKFLOW_PATH = REPO_ROOT / ".github/workflows/qualcomm-internal-build-and-test.
 SINGLE_OS_WORKFLOW_PATH = REPO_ROOT / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml"
 
 
-def test_linux_x86_internal_symbol_validation_runs_on_the_build_runner() -> None:
+def test_linux_x86_internal_symbol_validation_runs_on_a_test_runner() -> None:
     workflow = yaml.safe_load(WORKFLOW_PATH.read_text())
     workflow_inputs = workflow["jobs"]["build-and-test-linux-x86_64-ubuntu-22-04"]["with"]
 
     assert workflow_inputs["qnn_internal_test_symbols"] is True
-    assert workflow_inputs["build_test_same_runner"] is True
+    assert workflow_inputs["build_test_same_runner"] is False
     assert workflow_inputs["upload_test_archive"] is True
     assert workflow_inputs["upload_wheel"] is True
 
