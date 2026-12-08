@@ -36,6 +36,9 @@ jobs:
       COVERAGE_DIR: build/linux-x86_64/RelWithDebInfo/coverage
       SNAPSHOT_GOLDEN_DIR: build/linux-x86_64/snapshot-goldens
       SNAPSHOT_GOLDEN_PROFILE: linux-x86_64-htp-simulator
+      EQUAL_MIGRATION_EVIDENCE: '1'
+      UV_CACHE_DIR: /tmp/ort-uv-cache
+      UV_HTTP_TIMEOUT: '120'
       # Consumed by upload-qa-artifact's publish_qa.py (reads os.environ["BUILD_ARTIFACTORY_REPO"]).
       BUILD_ARTIFACTORY_REPO: "${{ secrets.BUILD_ARTIFACTORY_REPO }}"
     steps:
@@ -44,6 +47,7 @@ jobs:
           fetch-depth: 1
           # submodules omitted here; initialized below only when coverage is needed.
       - name: Clean previous build directory
+        if: env.EQUAL_MIGRATION_EVIDENCE != '1'
         run: rm -rf "${{ github.workspace }}/build/linux-x86_64/RelWithDebInfo"
 
       - name: Check if coverage is needed
@@ -89,9 +93,16 @@ jobs:
       - name: Build coverage test binary (Linux x86_64, RelWithDebInfo)
         if: steps.gate.outputs.run == 'true'
         run: |
+          mkdir -p build/qnnep-migration/equal
+          set +e
           python3 qcom/build_and_test.py \
             --target-py-version ${{ inputs.target_py_vsn }} \
-            coverage_build_linux_x86_64
+            coverage_build_linux_x86_64 > build/qnnep-migration/equal/canonical-build.log 2>&1
+          equal_build_exit=$?
+          set -e
+          echo "${equal_build_exit}" > build/qnnep-migration/equal/canonical-build-exit.txt
+          tail -n 30 build/qnnep-migration/equal/canonical-build.log
+          exit "${equal_build_exit}"
 
       - name: Set up JFrog CLI for snapshot goldens
         if: steps.gate.outputs.run == 'true' && env.BUILD_ARTIFACTORY_REPO != ''
@@ -104,7 +115,7 @@ jobs:
           JF_ACCESS_TOKEN: ${{ secrets.BUILD_ARTIFACTORY_TOKEN }}
 
       - name: Enable aligned snapshot goldens
-        if: steps.gate.outputs.run == 'true'
+        if: steps.gate.outputs.run == 'true' && env.EQUAL_MIGRATION_EVIDENCE != '1'
         run: |
           rm -rf "${SNAPSHOT_GOLDEN_DIR}"
           bash qcom/scripts/linux/prepare_snapshot_goldens.sh \
@@ -124,13 +135,19 @@ jobs:
             diff_coverage_linux_x86_64
 
       - name: Run Coverage (non-PR, Linux x86_64, always RelWithDebInfo)
-        if: steps.gate.outputs.run == 'true' && github.event_name != 'pull_request'
+        if: steps.gate.outputs.run == 'true' && github.event_name != 'pull_request' && env.EQUAL_MIGRATION_EVIDENCE != '1'
         run: |
           # The build and snapshot-golden preflight already completed above. A non-PR
           # run has no exact PR base SHA, so generate a full report without rebuilding
           # the coverage binary or producing an inaccurate diff from a shallow checkout.
           python3 qcom/build_and_test.py \
             coverage_report_linux_x86_64
+
+      - name: Capture Equal legacy, parity, framework and qualified goldens
+        if: steps.gate.outputs.run == 'true' && env.EQUAL_MIGRATION_EVIDENCE == '1'
+        env:
+          EQUAL_PUBLISH_GOLDENS: '1'
+        run: python3 qcom/scripts/linux/equal_migration_evidence/capture.py
 
       - name: Upload Coverage Report
         uses: actions/upload-artifact@v7
@@ -139,6 +156,9 @@ jobs:
           name: "coverage-linux-x86_64-${{ github.sha }}"
           retention-days: 3
           path: |
+            build/qnnep-migration/equal/canonical-build.log
+            build/qnnep-migration/equal/canonical-build-exit.txt
+            build/qnnep-migration/equal/linux-final/
             ${{ env.COVERAGE_DIR }}/coverage_lcov_filtered.info
             ${{ env.COVERAGE_DIR }}/README.md
             ${{ env.COVERAGE_DIR }}/diff-coverage.html

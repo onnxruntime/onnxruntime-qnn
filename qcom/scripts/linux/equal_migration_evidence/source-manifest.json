@@ -1,0 +1,40 @@
+{
+  "source_sha": "b821d51408bbb519bccf34518c99a82c50bc77e3",
+  "pr_head_sha": "b821d51408bbb519bccf34518c99a82c50bc77e3",
+  "original_base_sha": "476a4225fad0aa4d5d5515ef53ac069b4b1a064d",
+  "files": [
+    {
+      "path": "onnxruntime/test/providers/qnn/accuracy/builder/opbuilder/logical_compare_test.cc",
+      "sha256": "d3babb6bccf908492e4101af5d6556dfe7e162828adcca34ce8bac0ae1887901"
+    },
+    {
+      "path": "onnxruntime/test/providers/qnn/component/builder/opbuilder/logical_compare_test.cc",
+      "sha256": "4cabd846eac54e6ca24fbcb08f38154ff435bfca48ac5acfc6b002691c608ddd"
+    },
+    {
+      "path": "onnxruntime/test/providers/qnn/infra/logical_compare_test_models.h",
+      "sha256": "1f26603b0de06ba7b228c21250b787dbbcb619dceae15c603d57b7812dc94168"
+    },
+    {
+      "path": "onnxruntime/test/providers/qnn/infra/specs/builder/opbuilder/logical_compare_specs.h",
+      "sha256": "8c94c3a1d0c5e0664e14654c4d67f9d5836b67f98fb3e804bc8f7a3c5c393b99"
+    },
+    {
+      "path": "onnxruntime/test/providers/qnn/logical_compare_test.cc",
+      "sha256": "ee8b3653764f0fb387d46cf7fcaa0d825d2e47ccdef54156d3698ae82acb1bc2"
+    },
+    {
+      "path": "onnxruntime/test/providers/qnn/session_snapshot/builder/opbuilder/logical_compare_test.cc",
+      "sha256": "e8a24e62de0cba1792955c6774ca87d1ecf67a62bad387bc15dc7f1089be3522"
+    },
+    {
+      "path": "onnxruntime/test/providers/qnn/session_snapshot/session_snapshot.h",
+      "sha256": "fec7ca0fcc43f2d4a38ef4a098a3ff7ce63d569873e3018c854bc033b3f3a51e"
+    },
+    {
+      "path": "onnxruntime/test/providers/qnn/snapshot/builder/opbuilder/logical_compare_test.cc",
+      "sha256": "43385ce219c2921a2a8133274f3d125aeb8a440a90dd77036d51e655ad221453"
+    }
+  ],
+  "source_identity": "d54f84a64da204f66997e577e0e6504c63aa219ec93051c76f034ceb031f9390"
+}
