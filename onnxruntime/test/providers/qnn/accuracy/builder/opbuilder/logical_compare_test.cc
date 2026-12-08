@@ -70,8 +70,9 @@ void RunEqualTruthValues(const LogicalCompareSpec& spec, bool cast_output) {
 
 class QnnAcc_LogicalCompare_AccuracyTest : public QnnHTPBackendTests,
                                            public ::testing::WithParamInterface<LogicalCompareSpec> {};
-class QnnAcc_LogicalCompare_AccuracyCastTest : public QnnHTPBackendTests {};
-class QnnAcc_LogicalCompare_TruthValuesTest : public QnnHTPBackendTests {};
+// Shared Accuracy routing and golden qualification recognize Accuracy_<variant>Test.
+class QnnAcc_LogicalCompare_Accuracy_CastTest : public QnnHTPBackendTests {};
+class QnnAcc_LogicalCompare_Accuracy_TruthValuesTest : public QnnHTPBackendTests {};
 
 TEST_P(QnnAcc_LogicalCompare_AccuracyTest, Case) {
   const auto& spec = GetParam();
@@ -84,18 +85,18 @@ INSTANTIATE_TEST_SUITE_P(
     , QnnAcc_LogicalCompare_AccuracyTest, ::testing::ValuesIn(kLogicalCompareSpecs),
     [](const ::testing::TestParamInfo<LogicalCompareSpec>& i) { return std::string(i.param.name); });
 
-TEST_F(QnnAcc_LogicalCompare_AccuracyCastTest, EqualToCast4D) {
+TEST_F(QnnAcc_LogicalCompare_Accuracy_CastTest, EqualToCast4D) {
   // Preserve the legacy tolerance in this parity identity. Exact truth values
   // belong to the separately named enhancement below.
   RunQnnModelTest(BuildQDQEqualToCastTestCase(), LogicalCompareOptions(), kEqualToCastSpec.opset,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1)});
 }
 
-TEST_F(QnnAcc_LogicalCompare_TruthValuesTest, LogicalOpEqual4D_TruthValues) {
+TEST_F(QnnAcc_LogicalCompare_Accuracy_TruthValuesTest, LogicalOpEqual4D_TruthValues) {
   RunEqualTruthValues(kLogicalCompareSpecs[0], false);
 }
 
-TEST_F(QnnAcc_LogicalCompare_TruthValuesTest, EqualToCast4D_TruthValues) {
+TEST_F(QnnAcc_LogicalCompare_Accuracy_TruthValuesTest, EqualToCast4D_TruthValues) {
   RunEqualTruthValues(kEqualToCastSpec, true);
 }
 
