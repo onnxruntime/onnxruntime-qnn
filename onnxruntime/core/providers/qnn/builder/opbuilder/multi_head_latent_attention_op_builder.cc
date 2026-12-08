@@ -77,6 +77,7 @@ class MultiHeadLatentAttentionOpBuilder : public BaseOpBuilder {
 
   Ort::Status ProcessInputs(QnnModelWrapper& model, const OrtNodeUnit& node, const Ort::Logger& logger,
                             std::vector<std::string>& names, bool do_op_validation) const override {
+    ORT_UNUSED_PARAMETER(do_op_validation);
     const auto& inputs = node.Inputs();
     for (const size_t index : {0u, 3u, 4u, 1u, 1u, 2u, 2u}) {
       if (!inputs[index].Exists()) {
@@ -86,14 +87,20 @@ class MultiHeadLatentAttentionOpBuilder : public BaseOpBuilder {
         continue;
       }
       if (index == 4) {
-        // Use a distinct scalar view so a shared length input retains its shape for other builders.
-        const auto name = utils::UniqueNameGenerator().New(node, "_total_scalar");
-        TensorInfo info{};
-        RETURN_IF_ERROR(model.GetTensorInfo(inputs[index], info));
-        RETURN_IF_ERROR(ProcessInput(model, inputs[index], logger, names));
-        RETURN_IF_ERROR(model.AddReshapeNode(names.back(), name, info.shape, {}, info.qnn_data_type,
-                                             info.quant_param, do_op_validation));
-        names.back() = name;
+        // GQA requires a scalar; HTP Reshape cannot produce rank 0.
+        const auto& name = inputs[index].name;
+        if (!model.IsQnnTensorWrapperExist(name)) {
+          TensorInfo info{};
+          RETURN_IF_ERROR(model.GetTensorInfo(inputs[index], info));
+          info.shape.clear();
+          QnnTensorWrapper wrapper;
+          RETURN_IF_ERROR(model.MakeTensorWrapper(info, name, wrapper));
+          RETURN_IF_NOT(model.AddTensorWrapper(std::move(wrapper)), "Failed to add MLA sequence length scalar");
+        } else {
+          RETURN_IF_NOT(model.GetQnnTensorWrapper(name).GetTensorDims().empty(),
+                        "MLA total sequence length is shared with a non-scalar QNN tensor");
+        }
+        names.push_back(name);
       } else {
         RETURN_IF_ERROR(ProcessInput(model, inputs[index], logger, names));
       }
