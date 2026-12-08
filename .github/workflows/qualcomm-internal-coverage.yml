@@ -147,6 +147,8 @@ jobs:
         if: steps.gate.outputs.run == 'true' && env.EQUAL_MIGRATION_EVIDENCE == '1'
         env:
           EQUAL_PUBLISH_GOLDENS: '1'
+          JF_URL: ${{ secrets.BUILD_ARTIFACTORY_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.BUILD_ARTIFACTORY_TOKEN }}
         run: python3 qcom/scripts/linux/equal_migration_evidence/capture.py
 
       - name: Upload Coverage Report
