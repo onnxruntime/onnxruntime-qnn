@@ -15,6 +15,7 @@ ONNX Runtime QNN EP can be used on Windows devices with Qualcomm Snapdragon SOC'
 - [Pre-built Packages](#pre-built-packages)
 - [Qualcomm AI Hub](#qualcomm-ai-hub)
 - [Configuration Options](#configuration-options)
+- [Advanced Options](#advanced-options)
 - [Flexible Context Binary (FCB) / multi-SoC EP context](#flexible-context-binary-fcb--multi-soc-ep-context)
 - [Zero-copy with app-owned host memory (HTP, Windows)](#zero-copy-with-app-owned-host-memory-htp-windows)
 - [Supported ONNX operators](#supported-onnx-operators)
@@ -481,6 +482,20 @@ For example, consider 4 contexts, each containing 1 QNN graph with 100 MB I/O. I
 - **Level `1` or `2`:** the value is a single group-level property shared by all contexts, so set it to the peak directly → `100` for the same example.
 
 **Warning**: this value is a *hint* for memory estimation, not an enforced limit. QNN does not stop you from using more I/O at runtime than you configured, but exceeding it may cause undefined behavior (e.g. a `memRegister` failure due to running out of space). Set it to a value your actual runtime I/O will not exceed. When using this option purely to work around a context load failure (rather than from a known buffer budget), the safe value is model-dependent and has not been validated across all models; a value verified safe for one model is not guaranteed safe for another. Verify empirically for your model before relying on a specific value in production.
+
+### Advanced Options
+
+Keep the defaults for typical use; change them only after evaluating the effect on your model's accuracy and performance.
+
+**`force_symmetric_uint16_on_matmul` requires HTP v73 or newer.** Leave it disabled unless you suspect significant
+accuracy loss in MatMul operations. Compare accuracy and inference latency for your model before enabling it.
+
+|`"force_symmetric_uint16_on_matmul"`|Description|
+|---|---|
+|`"0"`|Default. For supported MatMul nodes with two dynamic uint16 inputs, convert an asymmetric right-hand input to uint8, which can reduce accuracy.|
+|`"1"`|Convert the dynamic asymmetric right-hand input to symmetric uint16. This can improve accuracy but may increase inference latency. Older or unresolved HTP architectures ignore the option and use uint8.|
+
+Only `"0"` and `"1"` are accepted; any other explicit value logs a warning and falls back to `"0"`.
 
 ### Flexible Context Binary (FCB) / multi-SoC EP context
 
