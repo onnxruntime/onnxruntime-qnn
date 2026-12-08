@@ -88,11 +88,27 @@ if [ "$aot_only" -eq 1 ]; then
   exit 0
 fi
 
+# Build a complete replacement beside the published root. Consumers must never
+# see newly generated files certified by an identity from a previous invocation.
+context_root=${context_root%/}
+mkdir -p "$(dirname -- "$context_root")"
+staging=$(mktemp -d "${context_root}.tmp.XXXXXX")
+cleanup() {
+  # Restore the previous complete set if publishing the replacement failed.
+  if [ -d "$staging/previous" ] && [ ! -e "$context_root" ]; then
+    mv -- "$staging/previous" "$context_root" || return
+  fi
+  rm -rf -- "$staging"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$staging/outputs"
+
 run_test '*UDO_Op_MyAdd*' "$build/custom_op_jit.results.xml"
 for arch in $arches; do
   # Context generation and validation belong to the test stage. Keep outputs
   # outside the packaged assets so they can also be supplied to an AOT consumer.
-  export ORT_QNN_UDO_CONTEXT_DIR="$context_root/$arch"
+  export ORT_QNN_UDO_CONTEXT_DIR="$staging/outputs/$arch"
   mkdir -p "$ORT_QNN_UDO_CONTEXT_DIR"
   if [ -n "${device_target:-}" ]; then
     export ORT_QNN_UDO_CONTEXT_TARGET="$device_target"
@@ -103,4 +119,10 @@ for arch in $arches; do
   run_test 'QnnHTPUdoTests.UDO_AOT_LoadContext' "$build/custom_op_aot_reload_v$arch.results.xml"
   printf '%s\n' "$ORT_QNN_UDO_CONTEXT_TARGET" > "$ORT_QNN_UDO_CONTEXT_DIR/target.txt"
 done
-cp "$package/sdk-identity.json" "$context_root/sdk-identity.json"
+cp "$package/sdk-identity.json" "$staging/outputs/sdk-identity.json"
+# Publish only targets validated during this invocation, including Android's
+# single target. Do not retain contexts produced by another SDK or test run.
+if [ -e "$context_root" ]; then
+  mv -- "$context_root" "$staging/previous"
+fi
+mv -- "$staging/outputs" "$context_root"

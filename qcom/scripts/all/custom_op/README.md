@@ -21,7 +21,12 @@ only the DSP execution package when loading the context.
 Context models, external binaries and target metadata are test outputs under
 `custom_op_contexts/<arch>/` beside the executable. Set
 `ORT_QNN_UDO_CONTEXT_DIR` to select another output root. The generated directory
-also records the package's SDK identity. Generated contexts are not included
+also records the package's SDK identity. Each generating invocation uses a
+fresh staging directory and replaces the published target set only after all
+scheduled generation/reload tests pass. Failed tests preserve the previous
+outputs and identity; a successful Android run publishes only its device target.
+Use a separate output root for each concurrently running producer.
+Generated contexts are not included
 in build archives. Test reports remain beside the executable. Failed, skipped,
 missing and zero-executed tests fail the runner.
 

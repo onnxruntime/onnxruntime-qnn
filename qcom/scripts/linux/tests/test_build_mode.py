@@ -55,10 +55,9 @@ def build_repo(tmp_path: Path) -> Path:
     sdk.mkdir()
     (sdk / "sdk.yaml").write_text("version: 2.52.0\nbuild_id: 261104115025\n")
     (all_scripts / "prepare_custom_op.py").write_text(
-        "import sys\nfrom pathlib import Path\nPath('custom-op-prepare.txt').write_text(' '.join(sys.argv[1:]))\n"
-    )
-    (all_scripts / "prepare_custom_op_linux_aarch64.py").write_text(
-        "import sys\nfrom pathlib import Path\nPath('custom-op-arm-prepare.txt').write_text(' '.join(sys.argv[1:]))\n"
+        "import sys\nfrom pathlib import Path\n"
+        "name = 'custom-op-arm-prepare.txt' if '--producer-package' in sys.argv else 'custom-op-prepare.txt'\n"
+        "Path(name).write_text(' '.join(sys.argv[1:]))\n"
     )
     (all_scripts / "archive_tests.py").write_text(
         """import argparse

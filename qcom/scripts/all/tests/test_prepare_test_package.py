@@ -31,7 +31,7 @@ def test_qa_repack_preserves_fixture_and_materializes_libraries(tmp_path, comple
     if complete:
         for name in (
             "run_custom_op_tests.sh",
-            "sdk-version.txt",
+            "sdk-identity.json",
             "targets.json",
             "README.md",
             "targets/73.txt",

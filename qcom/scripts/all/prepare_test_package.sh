@@ -223,7 +223,7 @@ for ARCHIVE in "${ARCHIVES[@]}"; do
             cp -a "$BINARY_DIR/custom_op" "$ARCH_DIR/custom_op"
             if [[ "$ARCH" == linux-* &&
                   ( ! -s "$ARCH_DIR/custom_op/run_custom_op_tests.sh" ||
-                    ! -s "$ARCH_DIR/custom_op/sdk-version.txt" ||
+                    ! -s "$ARCH_DIR/custom_op/sdk-identity.json" ||
                     ! -s "$ARCH_DIR/custom_op/targets.json" ||
                     ! -s "$ARCH_DIR/custom_op/README.md" ||
                     ! -d "$ARCH_DIR/custom_op/op_packages/htp" ||

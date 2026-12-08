@@ -411,9 +411,9 @@ if [ -n "${make_test_archive}" ]; then
         "${ORT_QNN_BUILD_UDO_OP_PACKAGES:-ON}" != "OFF" ]]; then
     udo_host_build="${ORT_QNN_UDO_HOST_BUILD:-${build_root}/linux-x86_64/${config}}"
     udo_runtime_abi="${qnn_arch_abi:-aarch64-oe-linux-gcc11.2}"
-    python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op_linux_aarch64.py" \
+    python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op.py" \
       --producer-package "${udo_host_build}/custom_op" \
-      --destination "${build_dir}/${config}/custom_op" \
+      --build "${build_dir}/${config}" \
       --qairt-sdk "${qairt_sdk_root}" \
       --runtime-abi "${udo_runtime_abi}"
   fi
