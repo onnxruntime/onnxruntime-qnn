@@ -50,6 +50,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tier: ${{ steps.tier.outputs.tier }}
+      # True when ASAN and coverage jobs run; false for push/merge_group events that rely
+      # on the nightly instead. Consumers must treat these as strict complements: when
+      # run_asan_coverage is true, skip redundant x86 Linux tests; when false, run them.
+      run_asan_coverage: ${{ steps.tier.outputs.run_asan_coverage }}
     steps:
       - name: Select CI tier
         id: tier
@@ -60,11 +64,20 @@ jobs:
             # The closed event's shared concurrency group cancels any in-progress
             # run for this PR branch before this run reaches any jobs.
             echo "tier=none" >> "${GITHUB_OUTPUT}"
+            echo "run_asan_coverage=false" >> "${GITHUB_OUTPUT}"
           elif [ "${{ github.event_name }}" = "pull_request" ] && \
              [ "${{ github.event.pull_request.head.repo.fork }}" = "true" ]; then
             echo "tier=sanity" >> "${GITHUB_OUTPUT}"
+            echo "run_asan_coverage=false" >> "${GITHUB_OUTPUT}"
           else
             echo "tier=full" >> "${GITHUB_OUTPUT}"
+            if { [ "${{ github.event_name }}" = "pull_request" ] && \
+                 [ "${{ github.event.pull_request.draft }}" = "false" ]; } || \
+               [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "run_asan_coverage=true" >> "${GITHUB_OUTPUT}"
+            else
+              echo "run_asan_coverage=false" >> "${GITHUB_OUTPUT}"
+            fi
           fi
 
   sanity:
@@ -89,16 +102,19 @@ jobs:
       # The approved fork path runs from a temporary branch whose head is the
       # immutable reviewed commit, so the normal full matrix validates that SHA.
       do_all: true
+      # Skip x86 Linux tests when ASAN/coverage are running — they cover the same suite.
+      # Derived as the strict complement of run_asan_coverage; keep these in sync.
+      run_x86_linux_tests: ${{ needs.select-ci-tier.outputs.run_asan_coverage != 'true' }}
 
   coverage:
     needs: select-ci-tier
-    if: ${{ needs.select-ci-tier.outputs.tier == 'full' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false)) }}
+    if: ${{ needs.select-ci-tier.outputs.tier == 'full' && needs.select-ci-tier.outputs.run_asan_coverage == 'true' }}
     uses: ./.github/workflows/qualcomm-internal-coverage.yml
     secrets: inherit
 
   asan:
     needs: select-ci-tier
-    if: ${{ needs.select-ci-tier.outputs.tier == 'full' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false)) }}
+    if: ${{ needs.select-ci-tier.outputs.tier == 'full' && needs.select-ci-tier.outputs.run_asan_coverage == 'true' }}
     uses: ./.github/workflows/qualcomm-internal-asan.yml
     secrets: inherit
 
