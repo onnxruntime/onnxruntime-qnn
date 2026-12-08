@@ -282,7 +282,7 @@ For `onnxruntime_perf_test`, to use HTP shared-memory zero-copy, enable `enable_
 
 |`"op_packages"`|Description|
 |---|---|
-|Op package config (string)|Register custom op packages. Format: `<OpType>:<PackagePath>:<InterfaceSymbolName>[:<Target>]`. Multiple packages can be separated by commas.|
+|Op package config (string)|Register custom op packages. Format: `<OpType>:<PackagePath>:<InterfaceSymbolName>[:<Target>]`. Multiple packages can be separated by commas. See [1-to-1 ONNX mapping](#use-a-custom-package-for-an-existing-onnx-operator) for operators with an existing ORT schema.|
 
 |`"dump_json_qnn_graph"`|Description|
 |---|---|
@@ -1826,6 +1826,54 @@ ORT QNN EP Custom Op examples and tests target the HTP backend. The `:CPU` op-pa
 #### Limitations
 
 Op-package generation and the Hexagon toolchain require a Linux x86_64 build host and a Python 3.10 or 3.12 generator interpreter. The generator interpreter is selected independently of the wheel's target Python version. Linux x86_64 simulator tests and Android aarch64 JIT/context execution on HTP V81 with QAIRT 2.52 were manually validated. Android Custom Op tests are not yet run in CI. Windows HTP Custom Op support is not claimed by these examples or tests: Windows package builds and HTP Custom Op execution remain unvalidated. Windows ARM64 AOT execution, including signed DSP skel EPContext loading, is deferred. Linux ARM64 device execution also remains unvalidated. The `onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` CMake option defaults to ON for Linux x86_64 and OFF for Android. With the wrapper, set `ORT_QNN_BUILD_UDO_OP_PACKAGES=ON` to enable Android packages or `OFF` to skip package generation and its tool downloads. An enabled Android fixture checks the built DSP architecture against the device before JIT tests. The graph-preparation fixture supports Linux x86_64 and Android aarch64; other targets skip those tests. Parsing tests reside in `component/qnn_custom_op_test.cc`. Cross-platform Hybrid AOT fixtures are deferred until context production and CI consumption are implemented together. Test fixture settings are in the sample README.
+
+### Use a custom package for an existing ONNX operator
+
+An operator whose schema is already available in ORT can use a QNN custom package with a
+1-to-1 ONNX signature. Keep the model's original domain, op type, and opset. Register the
+package through `op_packages`; ORT uses the existing schema for model validation and shape
+inference. `ORT_QNN_CUSTOM_OP_DOMAINS` is only needed for new custom ONNX domains.
+
+The package must support the node's inputs, outputs, tensor types/shapes, and attributes:
+
+- The QNN operation name must match the ONNX `op_type`. Matching uses the op type, rather
+  than a node name, domain, or opset.
+- Inputs and outputs retain node order; absent optional inputs/outputs are omitted.
+  The generic UDO path replaces the native op builder, so the package must handle the
+  ONNX signature without relying on that builder's operation-specific transformations.
+- Attributes become named QNN parameters, including schema defaults materialized by ORT.
+  `INT`/`INTS` attributes become QNN `INT_32` parameters. Attribute order is not guaranteed.
+- QNN EP tries QDQ fusion first. If package validation rejects it, QNN EP tries the
+  unfused operator, retaining the surrounding DQ/Q nodes. Both paths require validation.
+
+For example, assume an HTP package named `AttentionOpPackage` implements
+`GroupQueryAttention` with the ONNX signature. A model containing
+`com.microsoft::GroupQueryAttention` can keep its existing contrib schema:
+
+```python
+import onnxruntime as ort
+import onnxruntime_qnn as qnn_ep
+
+ort.register_execution_provider_library("QNNExecutionProvider", qnn_ep.get_library_path())
+devices = [d for d in ort.get_ep_devices() if d.ep_name == "QNNExecutionProvider"]
+ep_options = {
+    "backend_path": qnn_ep.get_qnn_htp_path(),
+    "op_packages": (
+        "GroupQueryAttention:/path/to/libQnnAttentionOpPackage.so:"
+        "AttentionOpPackageInterfaceProvider:HTP"
+    ),
+}
+options = ort.SessionOptions()
+options.add_provider_for_devices(devices, ep_options)
+session = ort.InferenceSession("model.onnx", sess_options=options)
+```
+
+Use the package's exported interface symbol; QNN EP derives the QNN package name by
+removing its `InterfaceProvider` suffix. For an HTP package with separate host and Hexagon
+builds, offline x86 preparation uses the host library with target `CPU`, while device
+execution uses the Hexagon library with target `HTP`; `backend_path` still selects HTP.
+Register the appropriate package when preparing the graph and when loading its compiled
+context for inference.
 
 ### UDO Workflow
 
