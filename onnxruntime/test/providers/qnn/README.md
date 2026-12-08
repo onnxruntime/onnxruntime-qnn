@@ -14,7 +14,7 @@ test/providers/qnn/
 │                       #   — legacy integration tier; being migrated into the tiers below
 ├── infra/              # Cross-tier mocks, stub backends, golden utilities and operator specs;
 │                       #   independent of any tier directory
-├── test_support/       # Shared test data/helpers and builder-grouped operator assertions;
+├── test_support/       # Shared test data/helpers, operator assertions and relocated specs;
 │                       #   reused by the applicable tiers
 ├── component/          # Function/component-level white-box tests — require a QNN EP
 │                       #   internal-symbol test build; some use libQnnHtp.so for op validation (no session)
@@ -57,9 +57,9 @@ practical. Op-builder tests mirror `core/providers/qnn/builder/opbuilder/` under
   `<onnx-op>_graph_assertions.h`. A shared builder can have
   separate support files for each of its ONNX ops. Mirror nested source directories
   in the test and support paths when applicable.
-- **Operator specs retain the current shared location:**
-  `infra/specs/builder/opbuilder/<onnx-op>_specs.h`. Moving specs to a different
-  directory is a separate layout PR, not part of an operator migration.
+- **Operator spec relocation is separate from migration:** existing specs remain
+  in `infra/specs/builder/opbuilder/<onnx-op>_specs.h` until a separate layout PR
+  moves them to `test_support/builder/opbuilder/<builder>/<onnx-op>_specs.h`.
 - **Shared infrastructure follows its responsibility:** keep framework owners and
   reusable data, quantization and graph helpers shared rather than duplicating them
   in every operator directory.
@@ -81,8 +81,8 @@ onnxruntime/test/providers/qnn/
 ├── component/builder/opbuilder/reshape_op_test.cc
 ├── snapshot/builder/opbuilder/reshape_op_test.cc
 ├── accuracy/builder/opbuilder/reshape_op_test.cc
-├── infra/specs/builder/opbuilder/flatten_specs.h
 └── test_support/builder/opbuilder/reshape/
+    ├── flatten_specs.h
     └── flatten_graph_assertions.h
 ```
 

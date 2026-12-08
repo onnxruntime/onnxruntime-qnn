@@ -16,7 +16,7 @@
 
 #include "gtest/gtest.h"
 
-#include "test/providers/qnn/infra/specs/builder/opbuilder/flatten_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_specs.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_graph_assertions.h"
 
