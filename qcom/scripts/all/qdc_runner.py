@@ -106,8 +106,7 @@ QDC_TESTS = [
         TestDevice("3922779", "Kaanapali SM8850"),
     ]),
     TestConfig("Windows on Snapdragon", Platform.WINDOWS, [
-        # We have a Hamoa CI machine so we don't enable it in QDC.
-        # TestDevice("3625029", "Hamoa SC8380XP"),
+        TestDevice("3625029", "Hamoa SC8380XP"),
         TestDevice("3922782", "Glymur SC8480XP"),
     ]),
 ]
