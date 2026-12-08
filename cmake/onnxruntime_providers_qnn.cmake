@@ -76,11 +76,9 @@
 
   add_dependencies(onnxruntime_providers_qnn ort_core_target)
 
-  set(qnn_provider_version_script "${ONNXRUNTIME_ROOT}/core/providers/qnn/version_script.lds")
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND QNN_SDK_VERSION VERSION_EQUAL "2.53.0")
     target_sources(onnxruntime_providers_qnn PRIVATE "${qnn_saver_compat_source}")
     target_compile_definitions(onnxruntime_providers_qnn PRIVATE QNN_SAVER_COMPAT=1)
-    set(qnn_provider_version_script "${ONNXRUNTIME_ROOT}/core/providers/qnn/version_script_saver.lds")
   endif()
 
   # ----------------------------------------------------------------------------
@@ -152,7 +150,7 @@
       )
     else()
       target_link_options(onnxruntime_providers_qnn PRIVATE
-                          "LINKER:--version-script=${qnn_provider_version_script}"
+                          "LINKER:--version-script=${ONNXRUNTIME_ROOT}/core/providers/qnn/version_script.lds"
                           "LINKER:--gc-sections"
                           "LINKER:-rpath=\$ORIGIN"
       )
