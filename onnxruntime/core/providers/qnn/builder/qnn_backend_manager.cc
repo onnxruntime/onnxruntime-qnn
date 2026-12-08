@@ -143,8 +143,6 @@ class QnnSaverConfig : public QnnSerializerConfig {
   bool SupportsArbitraryGraphConfigs() const override {
     return true;
   }
-
-  bool IsSaver() const override { return true; }
 };
 
 QnnSerializerConfig::~QnnSerializerConfig() = default;
@@ -425,20 +423,6 @@ Ort::Status QnnBackendManager::LoadQnnSerializerBackend() {
   if (!skip_backend_op_validation_) {
     qnn_validator_interface_ = backend_interface_provider->QNN_INTERFACE_VER_NAME;
   }
-
-#ifdef QNN_SAVER_COMPAT
-  if (qnn_serializer_config_->IsSaver()) {
-    Dl_info provider_info{};
-    // This local function identifies the provider even in internal-symbol test builds.
-    RETURN_IF(0 == ::dladdr(reinterpret_cast<const void*>(&DlError), &provider_info),
-              "Unable to locate the QNN provider for QnnSaver.");
-    void* provider_handle = ::dlopen(provider_info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_GLOBAL);
-    RETURN_IF(nullptr == provider_handle,
-              ("Unable to make QNN provider symbols visible for QnnSaver: " + std::string(DlError())).c_str());
-    RETURN_IF(0 != ::dlclose(provider_handle),
-              ("Failed to release QNN provider reference for QnnSaver: " + std::string(DlError())).c_str());
-  }
-#endif
 
   // Load the serializer backend and set it as the activate backend.
   QnnInterface_t* serializer_interface_provider{nullptr};
@@ -1072,9 +1056,7 @@ Ort::Status QnnBackendManager::ReleaseValidatorDevice() {
     return Ort::Status();
   }
 
-  if (validator_device_handle_ != nullptr) {
-    RETURN_IF_ERROR(ReleaseDeviceCommon(qnn_validator_interface_, validator_device_handle_));
-  }
+  RETURN_IF_ERROR(ReleaseDeviceCommon(qnn_validator_interface_, validator_device_handle_));
 
   validator_device_created_ = false;
   return Ort::Status();

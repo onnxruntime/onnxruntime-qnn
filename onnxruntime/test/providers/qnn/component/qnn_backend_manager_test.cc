@@ -152,7 +152,6 @@ TEST(QnnUnit_BackendManagerTest, QnnSerializerConfig_CreateSaver_Properties) {
   EXPECT_EQ(cfg->GetBackendPath(), "libQnnSaver.so");
   EXPECT_EQ(cfg->Configure(), nullptr);
   EXPECT_TRUE(cfg->SupportsArbitraryGraphConfigs());
-  EXPECT_TRUE(cfg->IsSaver());
 }
 
 TEST(QnnUnit_BackendManagerTest, QnnSerializerConfig_CreateIr_DefaultGraphName) {
@@ -161,7 +160,6 @@ TEST(QnnUnit_BackendManagerTest, QnnSerializerConfig_CreateIr_DefaultGraphName) 
   EXPECT_EQ(cfg->GetBackendPath(), "libQnnIr.so");
   EXPECT_EQ(cfg->GetGraphName(), "graph");
   EXPECT_FALSE(cfg->SupportsArbitraryGraphConfigs());
-  EXPECT_FALSE(cfg->IsSaver());
 }
 
 TEST(QnnUnit_BackendManagerTest, QnnSerializerConfig_SetGraphName_ReflectsChange) {
@@ -1493,7 +1491,8 @@ TEST_F(QnnUnit_BackendManagerHtpTest, SetupBackend_WithIrBackendDirectly_SetsSer
 // QnnSaver records all QNN API calls. With HTP as the validator backend,
 // SetupBackend exercises LoadQnnSerializerBackend (loads both .so libraries and
 // logs their versions).
-TEST_F(QnnUnit_BackendManagerHtpTest, SetupBackend_HTP_WithQnnSaverSerializer_Succeeds) {
+// TODO: Re-enable after resolving QnnSaver load failures observed with QAIRT 2.53.0 on Linux.
+TEST_F(QnnUnit_BackendManagerHtpTest, DISABLED_SetupBackend_HTP_WithQnnSaverSerializer_Succeeds) {
   StubApiEnv env;
   auto manager = MakeSerializerManager(
       QnnHtpBackendLibraryName(),

@@ -8,9 +8,6 @@
        "${ONNXRUNTIME_ROOT}/core/providers/qnn/*.h"
        "${ONNXRUNTIME_ROOT}/core/providers/qnn/*.cc"
   )
-  # Only the affected Linux SDK needs these PAL compatibility functions.
-  set(qnn_saver_compat_source "${ONNXRUNTIME_ROOT}/core/providers/qnn/qnn_saver_compat.cc")
-  list(REMOVE_ITEM onnxruntime_providers_qnn_ep_srcs "${qnn_saver_compat_source}")
 
   function(extract_qnn_sdk_version_from_yaml QNN_SDK_YAML_FILE QNN_VERSION_OUTPUT)
     file(READ "${QNN_SDK_YAML_FILE}" QNN_SDK_YAML_CONTENT)
@@ -75,11 +72,6 @@
   endif()
 
   add_dependencies(onnxruntime_providers_qnn ort_core_target)
-
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND QNN_SDK_VERSION VERSION_EQUAL "2.53.0")
-    target_sources(onnxruntime_providers_qnn PRIVATE "${qnn_saver_compat_source}")
-    target_compile_definitions(onnxruntime_providers_qnn PRIVATE QNN_SAVER_COMPAT=1)
-  endif()
 
   # ----------------------------------------------------------------------------
   # Generated header: QNN_EP_MIN_ORT_API_VERSION

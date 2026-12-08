@@ -112,8 +112,6 @@ class QnnSerializerConfig {
    */
   virtual bool SupportsArbitraryGraphConfigs() const = 0;
 
-  virtual bool IsSaver() const { return false; }
-
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnSerializerConfig);
 
  protected:
