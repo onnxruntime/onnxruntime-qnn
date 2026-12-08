@@ -58,7 +58,15 @@ changed = subprocess.check_output(["git", "diff", "--name-only", CONFIG["pr_head
 assert all(path in allowed or path.startswith("qcom/scripts/linux/equal_migration_evidence/") for path in changed)
 for entry in CONFIG["files"]:
     assert sha(ROOT / entry["path"]) == entry["sha256"], entry["path"]
-assert not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, text=True).strip()
+# No compilation occurs on this replay runner. Pre-existing initialized submodules
+# can differ from checkout's gitlinks; retain that status while requiring every
+# superproject tracked source and orchestration file to be clean.
+tracked_status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, text=True)
+dump("checkout-status.json", {"all_tracked_status": tracked_status,
+                              "submodule_worktrees_used_for_build": False})
+clean_status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"],
+                                       cwd=ROOT, text=True)
+assert not clean_status.strip(), clean_status
 assert platform.machine().lower() in ({"aarch64", "arm64"} if args.arch.startswith("aarch64") else {"x86_64", "amd64"})
 archive = ROOT / "build" / ("onnxruntime-tests-linux-" + args.arch + "-internal-symbols.tar.bz2")
 unpacked = ART / "unpacked"
