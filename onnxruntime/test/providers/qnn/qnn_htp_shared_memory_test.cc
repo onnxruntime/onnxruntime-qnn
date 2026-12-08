@@ -1654,7 +1654,7 @@ TEST_F(QnnHTPBackendTests, host_allocation_import_registration_reused_across_sha
   ProviderOptions options = MakeHtpOptions(/*enable_shared_memory*/ false);
   LogCapture capture;
   Ort::SessionOptions so;
-  AttachLogCapture(so, capture);
+  AttachQnnTestLogCapture(so, capture);
   RegisteredEpDeviceUniquePtr registered_ep_device;
   RegisterQnnHtpSharedMemoryEp(registered_ep_device, so, options);
   ASSERT_NE(registered_ep_device, nullptr);
@@ -1824,7 +1824,7 @@ void RunMulWithImportedHostMemory(const ImportedHostMemoryRunOptions& opts) {
 
   LogCapture capture;
   Ort::SessionOptions so;
-  AttachLogCapture(so, capture);
+  AttachQnnTestLogCapture(so, capture);
 
   RegisteredEpDeviceUniquePtr registered_ep_device;
   RegisterQnnHtpSharedMemoryEp(registered_ep_device, so, options);
@@ -1868,7 +1868,7 @@ void RunMulWithImportedHostMemory(const ImportedHostMemoryRunOptions& opts) {
 
   auto scoped_dump = gsl::finally([&]() {
     if (::testing::Test::HasFailure()) {
-      std::lock_guard<std::mutex> g{capture.mtx};
+      std::lock_guard<std::mutex> g{capture.mutex};
       for (const auto& m : capture.messages) {
         if (m.find("Qnn_Tensor_t") != std::string::npos || m.find("mem handle") != std::string::npos) {
           std::cerr << "  " << m << "\n";
@@ -1940,7 +1940,7 @@ void RunMulWithImportedHostMemoryThroughMockSsr(bool release_handles_before_sess
   options["backend_path"] = "QnnMockSSR.dll";
   LogCapture capture;
   Ort::SessionOptions so;
-  AttachLogCapture(so, capture);
+  AttachQnnTestLogCapture(so, capture);
   RegisteredEpDeviceUniquePtr registered_ep_device;
   RegisterQnnNpuEp(registered_ep_device, so, options);
   ASSERT_NE(registered_ep_device, nullptr);
@@ -1993,7 +1993,7 @@ void RunMulWithImportedHostMemoryThroughMockSsr(bool release_handles_before_sess
 
   auto scoped_dump = gsl::finally([&]() {
     if (::testing::Test::HasFailure()) {
-      std::lock_guard<std::mutex> g{capture.mtx};
+      std::lock_guard<std::mutex> g{capture.mutex};
       for (const auto& m : capture.messages) {
         if (m.find("SSR") != std::string::npos || m.find("mem handle") != std::string::npos ||
             m.find("Qnn_Tensor_t") != std::string::npos) {
@@ -2083,7 +2083,7 @@ void RunQnnThenCpuOnImportedHostMemory(bool enable_shared_memory_allocator) {
   ProviderOptions options = MakeHtpOptions(enable_shared_memory_allocator);
   LogCapture capture;
   Ort::SessionOptions qnn_so;
-  AttachLogCapture(qnn_so, capture);
+  AttachQnnTestLogCapture(qnn_so, capture);
   RegisteredEpDeviceUniquePtr registered_ep_device;
   RegisterQnnHtpSharedMemoryEp(registered_ep_device, qnn_so, options);
   ASSERT_NE(registered_ep_device, nullptr);
@@ -2159,7 +2159,7 @@ void RunPartitionedModelOnImportedHostMemory(bool enable_shared_memory_allocator
 
   LogCapture capture;
   Ort::SessionOptions so;
-  AttachLogCapture(so, capture);
+  AttachQnnTestLogCapture(so, capture);
   so.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");
   RegisteredEpDeviceUniquePtr registered_ep_device;
   RegisterQnnHtpSharedMemoryEp(registered_ep_device, so, options);
@@ -2240,7 +2240,7 @@ TEST_F(QnnHTPBackendTests, host_allocation_import_buffer_rebound_to_other_port) 
   ProviderOptions options = MakeHtpOptions(/*enable_shared_memory*/ false);
   LogCapture capture;
   Ort::SessionOptions so;
-  AttachLogCapture(so, capture);
+  AttachQnnTestLogCapture(so, capture);
   RegisteredEpDeviceUniquePtr registered_ep_device;
   RegisterQnnHtpSharedMemoryEp(registered_ep_device, so, options);
   ASSERT_NE(registered_ep_device, nullptr);
@@ -2281,7 +2281,7 @@ TEST_F(QnnHTPBackendTests, host_allocation_not_imported_uses_clientbuf) {
   ProviderOptions options = MakeHtpOptions(/*enable_shared_memory*/ false);
   LogCapture capture;
   Ort::SessionOptions so;
-  AttachLogCapture(so, capture);
+  AttachQnnTestLogCapture(so, capture);
   RegisteredEpDeviceUniquePtr registered_ep_device;
   RegisterQnnHtpSharedMemoryEp(registered_ep_device, so, options);
   Ort::Session session{*ort_env, ORT_MODEL_FOLDER "mul_1.onnx", so};
