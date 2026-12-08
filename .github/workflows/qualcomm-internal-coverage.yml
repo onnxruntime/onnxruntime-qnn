@@ -99,8 +99,13 @@ jobs:
             create_venv --only > build/qnnep-migration/equal/venv-preflight.log 2>&1
           # QAIRT's Python extension requires the selected uv interpreter's
           # shared runtime even when the host loader does not search its libdir.
-          equal_python_libdir="$(./venv/bin/python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          equal_build_venv="build/linux-x86_64/venv-${{ inputs.target_py_vsn }}"
+          if [ ! -x "${equal_build_venv}/bin/python" ]; then
+            ./venv/bin/uv venv --seed --python "${{ inputs.target_py_vsn }}" "${equal_build_venv}"
+          fi
+          equal_python_libdir="$("${equal_build_venv}/bin/python" -c 'import sys; from pathlib import Path; print(Path(sys.base_prefix) / "lib")')"
           test -f "${equal_python_libdir}/libpython3.12.so.1.0"
+          echo "QAIRT extension runtime: ${equal_python_libdir}/libpython3.12.so.1.0"
           export LD_LIBRARY_PATH="${equal_python_libdir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
           echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}" >> "${GITHUB_ENV}"
           set +e
