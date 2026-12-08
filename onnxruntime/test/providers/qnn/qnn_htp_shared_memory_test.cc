@@ -2137,6 +2137,102 @@ TEST_F(QnnHTPBackendTests, host_allocation_import_consumed_by_cpu_ep) {
   RunQnnThenCpuOnImportedHostMemory(/*enable_shared_memory_allocator*/ true);
 }
 
+// Imported graph I/O on a QNN -> CPU -> QNN partitioned model: Mul and Add run on QNN, Trilu falls back to CPU EP. The
+// imported X and Y bind as MEMHANDLE, while the boundary tensors ORT allocates between the partitions keep CPU memory
+// and bind as clientBuf (htp_shared_memory_partition_automatic_allocations_use_cpu), with or without the shared-memory
+// allocator option.
+void RunPartitionedModelOnImportedHostMemory(bool enable_shared_memory_allocator) {
+  ProviderOptions options = MakeHtpOptions(enable_shared_memory_allocator);
+  options["enable_htp_fp16_precision"] = "1";
+
+  const std::array<int64_t, 2> shape = {3, 3};
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(model, [shape](ModelTestBuilder& builder) {
+    MakeTestInput<float>(builder, "X", TestInputDef<float>({shape[0], shape[1]}, false, std::vector<float>(9, 0.0f)));
+    MakeTestInput<float>(builder, "scale", TestInputDef<float>({1}, true, std::vector<float>{2}));
+    MakeTestInput<float>(builder, "bias", TestInputDef<float>({1}, true, std::vector<float>{1}));
+    builder.AddNode("qnn_mul", "Mul", {"X", "scale"}, {"qnn_intermediate"}, kOnnxDomain);
+    builder.AddNode("cpu_trilu", "Trilu", {"qnn_intermediate"}, {"cpu_intermediate"}, kOnnxDomain);
+    builder.AddNode("qnn_add", "Add", {"cpu_intermediate", "bias"}, {"Y"}, kOnnxDomain);
+    builder.MakeOutput("Y");
+  });
+
+  LogCapture capture;
+  Ort::SessionOptions so;
+  AttachLogCapture(so, capture);
+  so.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");
+  RegisteredEpDeviceUniquePtr registered_ep_device;
+  RegisterQnnHtpSharedMemoryEp(registered_ep_device, so, options);
+  ASSERT_NE(registered_ep_device, nullptr);
+
+  HostImport import{registered_ep_device.get()};
+  ASSERT_TRUE(import.CanImport());
+  Ort::Value bound_x{nullptr};
+  Ort::Value bound_y{nullptr};
+  float* x = import.ImportFloatTensor(shape, bound_x);
+  float* y = import.ImportFloatTensor(shape, bound_y);
+  ASSERT_TRUE(x != nullptr && y != nullptr) << import.LastError();
+
+  Ort::Session session{*ort_env, model->model_data.data(), model->model_data.size(), so};
+
+  // Two QNN partitions around one CPU node, so the run crosses QNN -> CPU -> QNN.
+  size_t qnn_partition_count = 0;
+  size_t cpu_node_count = 0;
+  for (const auto& subgraph : session.GetEpGraphAssignmentInfo()) {
+    const auto ep_name = subgraph.GetEpName();
+    if (ep_name == kQnnExecutionProvider) {
+      ++qnn_partition_count;
+    }
+    for (const auto& node : subgraph.GetNodes()) {
+      if (node.GetName() == "cpu_trilu") {
+        ASSERT_EQ(ep_name, kCpuExecutionProvider);
+        ++cpu_node_count;
+      } else {
+        ASSERT_EQ(ep_name, kQnnExecutionProvider) << node.GetName();
+      }
+    }
+  }
+  ASSERT_EQ(qnn_partition_count, 2u);
+  ASSERT_EQ(cpu_node_count, 1u);
+
+  Ort::IoBinding binding(session);
+  binding.BindInput("X", bound_x);
+  binding.BindOutput("Y", bound_y);
+  constexpr int kRuns = 3;
+  for (int run = 0; run < kRuns; ++run) {
+    for (int i = 0; i < 9; ++i) {
+      x[i] = static_cast<float>(i + 1 + run);
+    }
+    session.Run(Ort::RunOptions{}, binding);
+    for (int row = 0; row < 3; ++row) {
+      for (int col = 0; col < 3; ++col) {
+        const int i = row * 3 + col;
+        const float expected = (col >= row ? x[i] * 2.0f : 0.0f) + 1.0f;  // Trilu keeps the upper triangle
+        EXPECT_NEAR(y[i], expected, 0.1f) << " run " << run << " index " << i;
+      }
+    }
+  }
+
+  // Per run, the first partition binds X (MEMHANDLE) and its output to Trilu (clientBuf), and the second binds Trilu's
+  // output (clientBuf) and Y (MEMHANDLE). With the allocator option on, each partition warns once about its clientBuf
+  // boundary tensor; with it off, plain CPU memory is the expected path and nothing warns.
+  EXPECT_EQ(capture.CountContaining(kLogSubstrMemHandle), static_cast<size_t>(2 * kRuns));
+  EXPECT_EQ(capture.CountContaining(kLogSubstrClientBuf), static_cast<size_t>(2 * kRuns));
+  EXPECT_EQ(capture.CountContaining(kLogSubstrFallbackWarning), enable_shared_memory_allocator ? 2u : 0u);
+  // At most one registration per import; later runs reuse it. (Registration logs go to the backend manager's logger,
+  // which may not be the session logger, so this only guards against re-registration.)
+  EXPECT_LE(capture.CountContaining(kLogSubstrImportedRegistration), 2u);
+
+  binding.ClearBoundInputs();
+  binding.ClearBoundOutputs();
+}
+
+TEST_F(QnnHTPBackendTests, host_allocation_import_partitioned_model_with_cpu_fallback) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  RunPartitionedModelOnImportedHostMemory(/*enable_shared_memory_allocator*/ false);
+  RunPartitionedModelOnImportedHostMemory(/*enable_shared_memory_allocator*/ true);
+}
+
 // Reuse of one registration across graph ports: in one QNN context, run 0 binds X at buffer A and Y at buffer B, and
 // run 1 swaps them, so each buffer's registration (made for one port) is executed with the other port.
 TEST_F(QnnHTPBackendTests, host_allocation_import_buffer_rebound_to_other_port) {
