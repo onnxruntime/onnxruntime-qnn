@@ -962,6 +962,20 @@ bool IsQDQPairSupported(const OrtGraph* graph, const OrtApi& ort_api, const OrtN
   return true;
 }
 
+// DFT currently has no quantized lowering. Preserve surrounding quantization in
+// its node unit so its builder can decline the group, including mismatched input
+// and output encodings and groups with quantization on only one side.
+class OrtDftNodeGroupSelector : public OrtNodeGroupSelector {
+ public:
+  bool Check(const OrtGraph* graph, const OrtApi& ort_api, const OrtNode* node,
+             const OrtNode* redundant_clip_node, const std::vector<const OrtNode*>& dq_nodes,
+             const std::vector<const OrtNode*>& q_nodes) const override {
+    return (!dq_nodes.empty() || !q_nodes.empty()) && dq_nodes.size() <= 1 &&
+           CheckQDQNodes(graph, ort_api, node, redundant_clip_node, dq_nodes, q_nodes,
+                         static_cast<int>(dq_nodes.size()), true);
+  }
+};
+
 }  // namespace
 
 bool OrtNodeGroupSelector::CheckQDQNodes(const OrtGraph* /*graph*/, const OrtApi& ort_api, const OrtNode* node,
@@ -2106,6 +2120,8 @@ OrtSelectorManager::OrtSelectorManager() {
 
 void OrtSelectorManager::CreateSelectors() {
   // Register selectors for different op types
+
+  ort_selectors_.RegisterSelector({{"DFT", {}}}, std::make_unique<OrtDftNodeGroupSelector>());
 
   OrtOpVersionsAndSelector::OpVersionsMap random_normal_like_ops = {
       {"RandomNormalLike", {}}};
