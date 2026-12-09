@@ -15,6 +15,7 @@
 
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_quant_params_wrapper.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_inference.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/op_affinity/qnn_op_affinity_map.h"
 #include "core/providers/qnn/ort_api.h"
@@ -224,6 +225,15 @@ class QnnModelWrapper {
     }
 
     return is_constant_initializer;
+  }
+
+  // Shares the graph's inference results with builders/fusions; not owned, may be null.
+  void SetShapeInferenceContext(const shape::InferenceContext* context) { shape_inference_context_ = context; }
+
+  // Inference-aware logical query (exact/symbolic/count dims kept separate from capacity).
+  // Strict GetOnnxShape/GetTensorInfo callers are unchanged. Null when nothing was proven.
+  const shape::TensorFact* GetLogicalTensorFact(const std::string& tensor_name) const {
+    return shape_inference_context_ != nullptr ? shape_inference_context_->GetFact(tensor_name) : nullptr;
   }
 
   // static bool GetOnnxShape(const NodeArg& node_arg, std::vector<uint32_t>& shape);
@@ -633,6 +643,7 @@ class QnnModelWrapper {
 
   // A flag for model wrapper users (e.g., op builders, node group fusions) to know whether pre- or post-layout transform.
   bool is_post_layout_transform_ = false;
+  const shape::InferenceContext* shape_inference_context_ = nullptr;
 
   // Non-owning. Non-null only while a fusion candidate is being evaluated.
   FusionValidationGuard* active_fusion_validation_guard_ = nullptr;

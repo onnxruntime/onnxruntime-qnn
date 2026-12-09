@@ -33,6 +33,8 @@ static const std::string MAX_SIZE = "max_size";
 // Persisted into the EPContext node so the cached-context load path can resolve graph I/O by name.
 static const std::string IO_NAME_OVERRIDES = "io_name_overrides";
 static const std::string IS_MULTI_SOC_EP_CONTEXT = "is_multi_soc_ep_context";
+// Versioned owned shape contract (S, logical/physical bindings, runtime rules) for this partition.
+static const std::string SHAPE_CONTRACT = "qnn_shape_contract";
 
 // EP_CONTEXT_TYPES
 static const std::string EP_CONTEXT_TYPE_BIN = "bin";
