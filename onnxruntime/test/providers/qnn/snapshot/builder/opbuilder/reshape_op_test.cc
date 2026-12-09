@@ -13,9 +13,9 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/flatten_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_specs.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/flatten/flatten_graph_assertions.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
@@ -87,7 +87,8 @@ TEST_P(QnnSnapshot_Flatten_OpBuilderTest, Case) {
       EXPECT_EQ(scale_offset.offset, -static_cast<int32_t>(entry.second.zero_point));
     }
   }
-  AssertSnapshotJson(*wrapper, s.name);
+  // Keep Flatten golden identities independent of the shared builder filename.
+  AssertSnapshotJson(*wrapper, s.name, "snapshot/builder/opbuilder/flatten");
 }
 
 INSTANTIATE_TEST_SUITE_P(
