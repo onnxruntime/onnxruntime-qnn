@@ -6,7 +6,7 @@
 #include <string>
 #include "gtest/gtest.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/mean/mean_graph_assertions.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/mean/mean_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/mean/mean_specs.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 
 namespace onnxruntime {
