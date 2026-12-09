@@ -97,4 +97,108 @@ runs tests during archiving.
 QA repacking preserves CustomOp libraries and metadata beside the matching
 executable and loader libraries. `custom_op_policy.txt` records ON/OFF; OFF
 archives exclude stale CustomOp assets and remain usable for ordinary tests.
-Windows hybrid AOT and signing are outside this milestone.
+Windows hybrid AOT and signing are covered by the opt-in spike below.
+
+Windows ARM64 packages require `msvcp140.dll`, `msvcp140_1.dll` and
+`vcruntime140.dll`. Windows x64 additionally requires `vcruntime140_1.dll`;
+repacking preserves that DLL on ARM64 when the target redist supplies it.
+
+## Opt-in Windows ARM64 spike
+
+Windows HTP Custom Op support remains conditional. This spike tests only AOT
+consumption on native Windows ARM64 with HTP V73 or V81. Windows JIT, graph
+preparation, x64, ARM64EC, and ARM64X are outside its scope. Both V73 and V81
+device runs must pass before the spike establishes the planned Windows coverage.
+
+Windows Custom Op validation is a manual QA acceptance test. Its artifact
+preparation and device runs are independent of required per-PR CI: the build
+owner obtains matching Linux and Windows outputs, stages the complete Windows
+package, and delivers it to QA. The standalone runner executes when a device
+is available. Linux host generation and packaging regression checks can run
+without a Windows device. Windows Custom Op CI handoff and QDC integration
+are deferred.
+
+Windows producer profiles use `73:60:8` and `81:88:8`, independently of
+Android/Linux profiles (whose V81 SoC is `87`). Linux archives package Windows
+target metadata under `custom_op/windows/targets/`
+using `custom_op_windows_targets.json`. The Linux test runner generates and
+validates contexts separately under `custom_op_windows_contexts/`. Windows
+staging consumes those test outputs, retains their target metadata and hashes,
+and shares only the architecture-matched
+DSP package from the Linux producer. QA does not regenerate contexts or edit
+manifests.
+
+QNN may report Dynamic SDM (`2147483647`) on Windows. The runner records both
+the reported target and the concrete context target. It requires exact HTP
+architecture/VTCM and compares concrete reported SoC IDs exactly. Dynamic SDM
+does not establish the physical SoC identity; successful HTP-only context
+loading and numerical inference remain required. Unknown or different concrete
+SoC IDs fail. Previous Dynamic SDM context runs do not validate these new
+concrete Windows producer profiles; rerun both Windows devices.
+
+Use the same QAIRT SDK pin for the Linux and Windows builds. The Linux producer
+builds both the x86_64 host package and the target DSP packages with Hexagon
+tools. Archive the Linux tests, then run the packaged tests with Windows target
+metadata to generate and validate the contexts. An Android build and Android
+NDK are not required for this spike:
+
+```sh
+export ORT_QNN_BUILD_UDO_OP_PACKAGES=ON
+python qcom/build_and_test.py build_ort_linux_x86_64
+python qcom/build_and_test.py archive_ort_linux_x86_64
+ORT_QNN_UDO_TARGETS_DIR="$PWD/build/linux-x86_64/Release/custom_op/windows/targets" \
+ORT_QNN_UDO_CONTEXT_DIR="$PWD/build/linux-x86_64/Release/custom_op_windows_contexts" \
+sh build/linux-x86_64/Release/custom_op/run_custom_op_tests.sh
+```
+
+On a Windows build host, use
+`python qcom/build_and_test.py build_ort_windows_arm64` with the same SDK pin.
+Transfer the Linux build's `custom_op/`, `custom_op_windows_contexts/`, and SDK
+identity stamp, plus the Windows build and SDK identity stamp, to the staging host.
+Windows builds made before identity recording was added must be rebuilt.
+Preserve the build-directory layout. The staging tool accepts either Ninja's `Release/` binary directory or
+Visual Studio's `Release/Release/` directory. It verifies the context and package
+and Windows build fingerprints against the QAIRT SDK. Matching directory names
+are insufficient. Include required MSVC runtime DLLs from the normal Windows
+test archive in the Windows binary directory before staging.
+
+```sh
+python qcom/scripts/all/custom_op/prepare_custom_op_windows.py \
+  --linux-build build/linux-x86_64/Release \
+  --windows-build build/windows-arm64/Release/Release \
+  --contexts build/linux-x86_64/Release/custom_op_windows_contexts \
+  --qairt-sdk /path/to/qairt/2.52.0.261104
+```
+
+The resulting Windows `custom_op/` directory includes DSP Custom Op packages,
+contexts for V73/V81, same-SDK Windows runtime dependencies, a snapshot of the
+Windows executables and DLLs, and an input hash manifest. The runner validates
+and copies this snapshot; it does not read binaries from the live build directory. Archive the staged Windows build with
+`python qcom/build_and_test.py archive_ort_windows_arm64`, or transfer the binary
+directory and its `custom_op/` together to the device. Include the MSVC runtime
+DLLs required by the normal Windows test archive.
+
+Install the team's QAIRT signing tool on the Windows device first. Run the
+matching architecture with native ARM64 PowerShell 7:
+
+```powershell
+pwsh -NoProfile -File custom_op/run_custom_op_tests.ps1 `
+  -HtpArch 73 -SignTool C:/tools/QAIRT-signing-tool/sign_script.ps1
+```
+
+Repeat on a V81 device with `-HtpArch 81`. The runner signs an isolated copy of
+the user package and runtime skel, requires the signing catalog and descriptor,
+queries the actual device target, and loads the Linux-generated pure EPContext
+in a fresh process. Registration is exactly
+`MyAdd:libQnnMyAddOpPackage.so:MyAddOpPackageInterfaceProvider:HTP`, with no Linux
+host library and no `ORT_QNN_CUSTOM_OP_DOMAINS`. CPU fallback is disabled, and
+MyAdd outputs are checked against the existing quantization tolerance. A second
+fresh process must reject a missing DSP package without crashing.
+
+Signing logs, target/load/error XML reports and logs, the input hashes, and a
+`spike-result.json` success record are retained in a new `spike-results-*`
+directory. A failed command, skipped or missing test, modified input, or target
+mismatch fails the run. Catalog presence alone does not establish that signing
+works; successful on-device inference is the required evidence. Preserve both
+V73 and V81 results as manual QA acceptance evidence for Windows coverage.
+Future Windows Custom Op CI integration requires a separate decision.

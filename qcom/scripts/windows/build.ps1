@@ -107,6 +107,14 @@ $OrtBuildIdentity = & python.exe "$RepoRoot/qcom/scripts/all/ort_build_identity.
     "--sdk=$OrtPrebuiltRoot" "--assets=$OrtTestAssetsRoot"
 if ($LASTEXITCODE -ne 0) { throw "Failed to resolve ORT build inputs." }
 $OrtIdentityFile = Join-Path $BuildDir "ort-build-identity-$Config.txt"
+$SdkIdentityTool = "$RepoRoot\qcom\scripts\all\qairt_sdk_identity.py"
+$SdkIdentityFile = Join-Path $BuildDir "qairt-sdk-identity-$Config.json"
+
+# Reconfigure when an SDK build changes in place, even with the same path.
+if ($Mode -eq "build") {
+    python.exe $SdkIdentityTool --sdk "$QairtSdkRoot" --check-build (Join-Path $BuildDir $Config)
+    if ($LASTEXITCODE -ne 0) { $Update = $true }
+}
 
 if ($Mode -eq "generate_sln") {
     $CMakeGenerator = (Get-InstalledVsGenerator).Generator
@@ -354,6 +362,8 @@ else {
         if (Test-Path -LiteralPath $OrtIdentityFile) {
             Remove-Item -LiteralPath $OrtIdentityFile
         }
+        # Failed or configure-only runs must not certify a completed build.
+        Remove-Item $SdkIdentityFile -ErrorAction SilentlyContinue
         try {
             $FetchDepsArgs = @()
             if ($OrtPrebuiltRoot) {
@@ -393,6 +403,10 @@ else {
 
                 if ($CMakeGenerator -in @("Visual Studio 17 2022", "Visual Studio 18 2026")) {
                     $BuildOutputDir = (Join-Path $BuildOutputDir $Config)
+                }
+
+                Assert-Success -ErrorMessage "Failed to record QAIRT SDK build identity" {
+                    python.exe $SdkIdentityTool --sdk "$QairtSdkRoot" --output "$SdkIdentityFile"
                 }
 
                 if ($BuildNuget) {

@@ -568,6 +568,87 @@ TEST_F(QnnHTPUdoAotTests, UDO_AOT_LoadContext) {
                             {{kOrtSessionOptionsDisableCPUEPFallback, "1"}}, ContextPath());
 }
 
+// Windows QNN may report Dynamic SDM instead of a concrete hardware SoC ID.
+// Architecture/VTCM checks and successful HTP context loading remain mandatory.
+static bool UdoWindowsSocMatches(uint32_t reported, const std::string& context_soc) {
+  return reported == QNN_SOC_MODEL_DYNAMIC_SDM || std::to_string(reported) == context_soc;
+}
+
+TEST(QnnUdoWindowsTarget, UDO_AOT_SocModel) {
+  EXPECT_TRUE(UdoWindowsSocMatches(60, "60"));
+  EXPECT_TRUE(UdoWindowsSocMatches(88, "88"));
+  EXPECT_TRUE(UdoWindowsSocMatches(QNN_SOC_MODEL_DYNAMIC_SDM, "60"));
+  EXPECT_TRUE(UdoWindowsSocMatches(QNN_SOC_MODEL_DYNAMIC_SDM, "88"));
+  EXPECT_FALSE(UdoWindowsSocMatches(87, "88"));
+  EXPECT_FALSE(UdoWindowsSocMatches(60, "88"));
+  EXPECT_FALSE(UdoWindowsSocMatches(QNN_SOC_MODEL_UNKNOWN, "88"));
+}
+
+// The WoS spike consumes a Linux-produced pure EPContext. It never loads the
+// Linux host registration library or prepares a graph on Windows.
+class QnnHTPUdoWindowsSpikeTests : public QnnHTPBackendTests {
+ protected:
+  void SetUp() override {
+#if defined(_WIN32) && (defined(_M_ARM64) || defined(__aarch64__)) && !defined(_M_ARM64EC)
+    directory_ = ParseEnvironmentVariableWithDefault<std::string>("ORT_QNN_UDO_CONTEXT_DIR", "");
+    if (directory_.empty()) GTEST_SKIP() << "Run custom_op/run_custom_op_tests.ps1 for the opt-in WoS spike";
+    QnnHTPBackendTests::SetUp();
+    if (HasFatalFailure() || IsSkipped()) return;
+    const auto options = Options("libQnnMyAddOpPackage.so");
+    const auto& attributes = GetPlatformAttributes();
+    ASSERT_TRUE(attributes.htp_arch == 73 || attributes.htp_arch == 81)
+        << "The WoS spike targets HTP V73 and V81";
+    ASSERT_EQ(std::to_string(attributes.htp_arch), options.at("htp_arch"));
+    ASSERT_TRUE(UdoWindowsSocMatches(attributes.soc_model, options.at("soc_model")))
+        << "Reported SoC " << attributes.soc_model << " differs from context SoC " << options.at("soc_model");
+    ASSERT_EQ(std::to_string(attributes.vtcm_size_mb), options.at("vtcm_mb"));
+    ASSERT_NO_FATAL_FAILURE(CheckUdoContextArtifacts(ContextPath()));
+    ASSERT_TRUE(std::filesystem::is_regular_file(ExecutableDirectory() / "libQnnMyAddOpPackage.so"));
+#else
+    if (::testing::internal::AlwaysTrue()) {
+      GTEST_SKIP() << "The WoS spike requires native Windows ARM64; x64 and ARM64EC/X are unsupported";
+    }
+#endif
+  }
+
+  std::filesystem::path ContextPath() const { return directory_ / "myadd_ctx.onnx"; }
+  static ProviderOptions Options(const std::string& skel) {
+    return WithUdoContextTarget({{"backend_type", "htp"},
+                                 {"offload_graph_io_quantization", "0"},
+                                 {"op_packages", "MyAdd:" + skel + ":MyAddOpPackageInterfaceProvider:HTP"}});
+  }
+
+ private:
+  std::filesystem::path directory_;
+};
+
+TEST_F(QnnHTPUdoWindowsSpikeTests, UDO_AOT_LoadContext) {
+  ScopedUdoDomain env(nullptr);
+  ModelTestBuilder builder;
+  MakeUdoModel(builder);
+  RunUdoWithoutCpuReference(builder, Options("libQnnMyAddOpPackage.so"), ExpectedEPNodeAssignment::All,
+                            {{kOrtSessionOptionsDisableCPUEPFallback, "1"}}, ContextPath());
+}
+
+TEST_F(QnnHTPUdoWindowsSpikeTests, UDO_AOT_InvalidSkelPath) {
+  ScopedUdoDomain env(nullptr);
+  const auto missing = "nonexistent_custom_op.so";
+  ASSERT_FALSE(std::filesystem::exists(ExecutableDirectory() / missing));
+  Ort::SessionOptions session_options;
+  session_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  RegisteredEpDeviceUniquePtr registered_ep;
+  ASSERT_NO_FATAL_FAILURE(RegisterQnnEpLibrary(registered_ep, session_options, "QNNExecutionProvider", Options(missing)));
+  // The invalid package must prevent session creation, rather than silently
+  // using a CPU fallback or crashing the process.
+  try {
+    Ort::Session session(*GetOrtEnv(), ContextPath().c_str(), session_options);
+    FAIL() << "A missing Custom Op DSP package must prevent context loading";
+  } catch (const Ort::Exception& error) {
+    EXPECT_NE(std::string(error.what()), "");
+    std::cout << "Expected missing Custom Op DSP package error: " << error.what() << '\n';
+  }
+}
+
 TEST(QnnUdoArtifactLookup, UDO_Op_MyAdd_ArtifactLookup) {
   constexpr uint32_t lookup_arch = 81;
   EXPECT_TRUE(std::filesystem::is_directory(ExecutableDirectory()));
