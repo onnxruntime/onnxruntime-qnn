@@ -82,3 +82,95 @@ def test_zip_symlink_cannot_escape_package(tmp_path, entry, target):
         z.writestr(info, target)
     with zipfile.ZipFile(archive) as z, pytest.raises(ValueError, match="escapes the package"):
         PackageManager._PackageManager__restore_zip_symlinks(z, tmp_path / "package")
+
+
+@pytest.mark.parametrize("escape", ["ancestor", "target", "chained-target"])
+def test_zip_symlink_rejects_resolved_escape_without_mutation(tmp_path, escape):
+    root = tmp_path / "package"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    sentinel = outside / "sentinel"
+    sentinel.write_text("preserve outside")
+    sentinel.chmod(0o600)
+    (root / "redirect").symlink_to(outside, target_is_directory=True)
+    entry, target = "alias", "redirect/sentinel"
+    if escape == "ancestor":
+        entry, target = "redirect/alias", "sentinel"
+    elif escape == "chained-target":
+        (root / "chain").symlink_to("redirect", target_is_directory=True)
+        target = "chain/sentinel"
+    alias = root / entry
+    alias.write_text("preserve original alias")
+    archive = tmp_path / "links.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        info = zipfile.ZipInfo(entry)
+        info.create_system = 3
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        z.writestr(info, target)
+    with zipfile.ZipFile(archive) as z, pytest.raises(ValueError, match="escapes the package"):
+        PackageManager._PackageManager__restore_zip_symlinks(z, root)
+    assert alias.read_text() == "preserve original alias"
+    assert not alias.is_symlink()
+    assert sentinel.read_text() == "preserve outside"
+    assert stat.S_IMODE(sentinel.stat().st_mode) == 0o600
+    assert os.readlink(root / "redirect") == str(outside)
+    if escape == "chained-target":
+        assert os.readlink(root / "chain") == "redirect"
+    assert {path.name for path in outside.iterdir()} == (
+        {"sentinel", "alias"} if escape == "ancestor" else {"sentinel"}
+    )
+    assert {path.name for path in root.iterdir()} == (
+        {"redirect"}
+        if escape == "ancestor"
+        else {"redirect", "alias", "chain"}
+        if escape == "chained-target"
+        else {"redirect", "alias"}
+    )
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows-branch"])
+@pytest.mark.parametrize("with_link", [False, True], ids=["regular-files", "symlink-entry"])
+def test_generic_zip_install_and_cache_reuse(tmp_path, monkeypatch, windows, with_link):
+    """Exercise public installation; the Windows branch runs with a simulated host."""
+    archive = tmp_path / "tools.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("bin/tool", "tool contents")
+        z.writestr("share/data.txt", "data contents")
+        if with_link:
+            info = zipfile.ZipInfo("bin/alias")
+            info.create_system = 3
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            z.writestr(info, "tool")
+    config = tmp_path / "packages.yml"
+    config.write_text("generic-tool:\n  version: '1'\n  url: fixture.zip\n  sha256: fixture-checksum\n")
+    calls = []
+
+    def fetch(*args):
+        calls.append(args)
+        return archive
+
+    monkeypatch.setattr(package_manager, "PACKAGE_CONFIG", config)
+    monkeypatch.setattr(package_manager, "FileCache", lambda: SimpleNamespace(fetch=fetch))
+    monkeypatch.setattr(package_manager, "AUTOPRUNE", False)
+    monkeypatch.setattr(package_manager, "is_host_windows", lambda: windows)
+    package = PackageManager("generic-tool", tmp_path / "tools")
+    package.install()
+    root = package.get_root_dir()
+    assert (root / "bin/tool").read_text() == "tool contents"
+    assert (root / "share/data.txt").read_text() == "data contents"
+    assert stat.S_IMODE((root / "bin/tool").stat().st_mode) == 0o755
+    if with_link:
+        alias = root / "bin/alias"
+        assert alias.is_symlink() == (not windows)
+        if windows:
+            # Preserve the existing Windows extractall behavior for Unix links.
+            assert alias.read_text() == "tool"
+        else:
+            assert os.readlink(alias) == "tool"
+            assert alias.read_text() == "tool contents"
+    else:
+        assert not (root / "bin/alias").exists()
+    package.install()
+    assert len(calls) == 1
+    assert list((tmp_path / "tools").iterdir()) == [root]
