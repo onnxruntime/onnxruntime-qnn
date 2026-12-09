@@ -94,6 +94,9 @@ class PerArchAcceptRules:
       - subpath (under Release/<subdir>/...): full pattern matching
     """
 
+    def __init__(self, *, include_custom_op: bool = True):
+        self.include_custom_op = include_custom_op
+
     def accept_top_level(self, name: str) -> bool:
         if _TOP_LEVEL_EXT_RE.search(name):
             return True
@@ -123,7 +126,7 @@ class PerArchAcceptRules:
         if _QCOM_SCRIPTS_RE.match(s):
             return True
         if _CUSTOM_OP_RE.match(s):
-            return True
+            return self.include_custom_op
         if _QUANTIZATION_RE.match(s):
             return True
         if _PROVIDERS_QNN_RE.match(s):
@@ -228,13 +231,15 @@ def _select_release_entries(release_dir: Path, rules: PerArchAcceptRules, repo_r
                 yield p, p.relative_to(repo_root)
 
 
-def archive_linux(target_platform: str, config: str = "Release", repo_root: Path = REPO_ROOT) -> None:
+def archive_linux(
+    target_platform: str, config: str = "Release", repo_root: Path = REPO_ROOT, *, include_custom_op: bool = True
+) -> None:
     build_root = repo_root / "build"
     archive_path = build_root / f"onnxruntime-tests-{target_platform}.tar.bz2"
     if config != "Release":
         archive_path = build_root / f"onnxruntime-tests-{config}-{target_platform}.tar.bz2"
     release_dir = build_root / target_platform / config
-    rules = PerArchAcceptRules()
+    rules = PerArchAcceptRules(include_custom_op=include_custom_op)
 
     archive_path.unlink(missing_ok=True)
     logging.info(f"Creating per-arch archive at {archive_path}")
@@ -250,13 +255,15 @@ def archive_windows(
     config: str = "Release",
     repo_root: Path = REPO_ROOT,
     vc_redist_dir: Path | None = None,
+    *,
+    include_custom_op: bool = True,
 ) -> None:
     build_root = repo_root / "build"
     archive_path = build_root / f"onnxruntime-tests-{target_platform}.zip"
     if config != "Release":
         archive_path = build_root / f"onnxruntime-tests-{config}-{target_platform}.zip"
     release_dir = build_root / target_platform / config
-    rules = PerArchAcceptRules()
+    rules = PerArchAcceptRules(include_custom_op=include_custom_op)
 
     # Multi-config generators (VS) nest config again: build/<plat>/Release/Release/
     if (release_dir / config).is_dir():
@@ -293,12 +300,19 @@ def archive_windows(
         _add_msvc_redist(zf, vc_redist_dir, target_platform, Path("build") / target_platform / config)
 
 
-def archive_android(target_platform: str, config: str, qairt_sdk_root: Path, repo_root: Path = REPO_ROOT) -> None:
+def archive_android(
+    target_platform: str,
+    config: str,
+    qairt_sdk_root: Path,
+    repo_root: Path = REPO_ROOT,
+    *,
+    include_custom_op: bool = True,
+) -> None:
     """Like archive_linux but also includes QNN aarch64-android + hexagon libs from QAIRT SDK."""
     build_root = repo_root / "build"
     archive_path = build_root / f"onnxruntime-tests-{target_platform}.zip"
     release_dir = build_root / target_platform / config
-    rules = PerArchAcceptRules()
+    rules = PerArchAcceptRules(include_custom_op=include_custom_op)
 
     archive_path.unlink(missing_ok=True)
     logging.info(f"Creating per-arch archive at {archive_path}")
@@ -326,6 +340,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--qairt-sdk-root", type=Path, required=True)
     parser.add_argument(
+        "--exclude-custom-op", action="store_true", help="Omit staged CustomOp fixtures from the archive."
+    )
+    parser.add_argument(
         "--vc-redist-dir",
         type=Path,
         default=None,
@@ -337,10 +354,17 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.target_platform.startswith("android-"):
-        archive_android(args.target_platform, args.config, args.qairt_sdk_root)
+        archive_android(
+            args.target_platform, args.config, args.qairt_sdk_root, include_custom_op=not args.exclude_custom_op
+        )
     elif args.target_platform.startswith("linux-"):
-        archive_linux(args.target_platform, args.config)
+        archive_linux(args.target_platform, args.config, include_custom_op=not args.exclude_custom_op)
     elif args.target_platform.startswith("windows-"):
-        archive_windows(args.target_platform, args.config, vc_redist_dir=args.vc_redist_dir)
+        archive_windows(
+            args.target_platform,
+            args.config,
+            vc_redist_dir=args.vc_redist_dir,
+            include_custom_op=not args.exclude_custom_op,
+        )
     else:
         raise ValueError(f"Unknown platform {args.target_platform}.")

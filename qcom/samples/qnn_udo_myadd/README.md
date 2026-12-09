@@ -153,7 +153,8 @@ Linux ARM64 is an AOT-only consumer: generate contexts in the Linux x86 test
 stage and transfer the matching test outputs to the ARM64 test stage. Its
 archive contains DSP packages and runtime libraries, without generated
 contexts. See the packaged `custom_op/README.md` for the two-stage test flow
-and QDC selection. Windows hybrid AOT and signing are outside M2.
+and QDC selection. Windows hybrid AOT and signing are outside M2 and covered separately by the
+[opt-in Windows ARM64 spike](../../scripts/all/custom_op/README.md#opt-in-windows-arm64-spike).
 
 For Android archive production, enable the Android packages:
 

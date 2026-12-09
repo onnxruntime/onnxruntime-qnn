@@ -638,3 +638,14 @@ def test_fresh_x86_build_schedules_custom_op_aot_without_archiving(build_repo, m
     ]
     assert not (build / "custom_op/contexts").exists()
     assert (build / "custom_op_contexts/81/myadd_ctx.onnx").is_file()
+
+
+def test_native_archive_packages_windows_metadata_without_generating_contexts(build_repo):
+    result = run_build(build_repo, "normal")
+    assert result.returncode == 0, result.stderr
+    result = run_build(build_repo, "normal", task_mode="archive")
+    assert result.returncode == 0, result.stderr
+    call = (build_repo / "custom-op-prepare.txt").read_text()
+    assert "--profile windows" in call
+    assert "custom_op_windows_targets.json" in call
+    assert "--host-build" not in call
