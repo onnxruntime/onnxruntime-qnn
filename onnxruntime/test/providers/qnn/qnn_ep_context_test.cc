@@ -3,10 +3,12 @@
 
 #include <stdlib.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <filesystem>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -3429,44 +3431,59 @@ TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
 #else
   TestModel test_model;
   CreateTestModel([](ModelTestBuilder& builder) {
-    MakeTestInput(builder, "condition", TestInputDef<bool>({1}, false, {false}));
-    MakeTestInput(builder, "x", TestInputDef<float>({4}, false, {1.0f, 2.0f, 3.0f, 4.0f}));
-    MakeTestInput(builder, "y", TestInputDef<float>({4}, false, {5.0f, 6.0f, 7.0f, 8.0f}));
+    MakeTestInput(builder, "condition", TestInputDef<bool>({1, 1, 1, 1}, false, {false}));
+    MakeTestInput(builder, "x", TestInputDef<float>({1, 1, 66, 66}, false, std::vector<float>(4356, 1.0f)));
+    MakeTestInput(builder, "weights", TestInputDef<float>({1, 1, 3, 3}, true, std::vector<float>(9, 1.0f)));
+    MakeTestInput(builder, "y", TestInputDef<float>({1, 1, 64, 64}, false, std::vector<float>(4096, 3.0f)));
+    MakeTestInput(builder, "z", TestInputDef<float>({1, 1, 64, 64}, false, std::vector<float>(4096, 2.0f)));
     const auto x = AddQDQNodePair<uint8_t>(builder, "x", "x", 1.0f, 0);
+    const auto weights = AddQDQNodePair<uint8_t>(builder, "weights", "weights", 1.0f, 0);
     const auto y = AddQDQNodePair<uint8_t>(builder, "y", "y", 1.0f, 0);
-    builder.AddNode("where", "Where", {"condition", x, y}, {"selected"});
+    const auto z = AddQDQNodePair<uint8_t>(builder, "z", "z", 1.0f, 0);
+    builder.AddNode("conv", "Conv", {x, weights}, {"conv_out"});
+    const auto conv = AddQDQNodePair<uint8_t>(builder, "conv_out", "conv_out", 1.0f, 0);
+    builder.AddNode("mul", "Mul", {y, z}, {"mul_out"});
+    const auto mul = AddQDQNodePair<uint8_t>(builder, "mul_out", "mul_out", 1.0f, 0);
+    builder.AddNode("where", "Where", {"condition", conv, mul}, {"selected"});
     AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "out", "selected", 1.0f, 0);
   },
                   18, ORT_LOGGING_LEVEL_ERROR, test_model);
   const auto model_data = test_model.Serialize();
 
   bool condition = false;
-  std::array<float, 4> x = {1.0f, 2.0f, 3.0f, 4.0f};
-  std::array<float, 4> y = {5.0f, 6.0f, 7.0f, 8.0f};
-  const int64_t condition_shape[] = {1};
-  const int64_t data_shape[] = {4};
+  std::vector<float> x(4356, 1.0f);
+  std::vector<float> y(4096, 3.0f);
+  std::vector<float> z(4096, 2.0f);
+  const int64_t condition_shape[] = {1, 1, 1, 1};
+  const int64_t x_shape[] = {1, 1, 66, 66};
+  const int64_t data_shape[] = {1, 1, 64, 64};
   auto memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-  std::array<Ort::Value, 3> inputs = {
-      Ort::Value::CreateTensor<bool>(memory_info, &condition, 1, condition_shape, 1),
-      Ort::Value::CreateTensor<float>(memory_info, x.data(), x.size(), data_shape, 1),
-      Ort::Value::CreateTensor<float>(memory_info, y.data(), y.size(), data_shape, 1)};
-  const char* input_names[] = {"condition", "x", "y"};
+  std::array<Ort::Value, 4> inputs = {
+      Ort::Value::CreateTensor<bool>(memory_info, &condition, 1, condition_shape, 4),
+      Ort::Value::CreateTensor<float>(memory_info, x.data(), x.size(), x_shape, 4),
+      Ort::Value::CreateTensor<float>(memory_info, y.data(), y.size(), data_shape, 4),
+      Ort::Value::CreateTensor<float>(memory_info, z.data(), z.size(), data_shape, 4)};
+  const char* input_names[] = {"condition", "x", "y", "z"};
   const char* output_names[] = {"out_dq_out"};
-  auto check_outputs = [&](Ort::Session& session) {
+  constexpr size_t kProfileRuns = 3;
+  auto check_outputs = [&](Ort::Session& session, size_t run_count = 1) {
     for (bool value : {false, true}) {
       SCOPED_TRACE(value);
       condition = value;
-      auto outputs = session.Run(Ort::RunOptions{}, input_names, inputs.data(), inputs.size(), output_names, 1);
-      ASSERT_EQ(outputs.size(), 1u);
-      ASSERT_EQ(outputs[0].GetTensorTypeAndShapeInfo().GetShape(), std::vector<int64_t>({4}));
-      const auto* actual = outputs[0].GetTensorData<float>();
-      const auto& expected = value ? x : y;
-      for (size_t i = 0; i < expected.size(); ++i) {
-        EXPECT_FLOAT_EQ(actual[i], expected[i]);
+      for (size_t run = 0; run < run_count; ++run) {
+        auto outputs = session.Run(Ort::RunOptions{}, input_names, inputs.data(), inputs.size(), output_names, 1);
+        ASSERT_EQ(outputs.size(), 1u);
+        ASSERT_EQ(outputs[0].GetTensorTypeAndShapeInfo().GetShape(), std::vector<int64_t>({1, 1, 64, 64}));
+        const auto* actual = outputs[0].GetTensorData<float>();
+        for (size_t i = 0; i < y.size(); ++i) {
+          EXPECT_FLOAT_EQ(actual[i], value ? 9.0f : 6.0f);
+        }
       }
     }
   };
 
+  // Indexed by predication setting, condition value, then Conv/Mul.
+  std::array<std::array<std::array<uint64_t, 2>, 2>, 2> profile_cycles{};
   for (const char* enabled : {"0", "1"}) {
     SCOPED_TRACE(enabled);
     std::atomic<bool> predication_logged{false};
@@ -3486,7 +3503,7 @@ TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
     ScopedOrtSession jit(std::move(registered_ep_device),
                          Ort::Session(*ort_env, model_data.data(), model_data.size(), so));
     EXPECT_EQ(predication_logged.load(), std::string_view(enabled) == "1");
-    check_outputs(jit.session());
+    ASSERT_NO_FATAL_FAILURE(check_outputs(jit.session()));
     predication_logged = false;
 
     Ort::AllocatorWithDefaultOptions allocator;
@@ -3504,12 +3521,68 @@ TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
     ASSERT_NE(output_model, nullptr);
     ASSERT_GT(output_model_size, 0u);
     EXPECT_EQ(predication_logged.load(), std::string_view(enabled) == "1");
-    CheckEpContextNodeCounts(output_model, output_model_size, 1, 0, 3);
+    CheckEpContextNodeCounts(output_model, output_model_size, 1, 0, 4);
 
     predication_logged = false;
-    Ort::Session cached(*ort_env, output_model, output_model_size, so);
-    check_outputs(cached);
+    const auto csv_path = std::filesystem::temp_directory_path() /
+                          ("qnn_predication_" + std::to_string(reinterpret_cast<uintptr_t>(&test_model)) + "_" + enabled + ".csv");
+    const auto cleanup_profile = gsl::finally([&]() {
+      std::error_code ec;
+      std::filesystem::remove(csv_path, ec);
+      std::filesystem::remove(csv_path.parent_path() / (csv_path.stem().string() + "_qnn.log"), ec);
+    });
+    auto cached_options = so.Clone();
+    // AOT predication is fixed during compilation, regardless of the loading option.
+    cached_options.AddConfigEntry("ep.qnnexecutionprovider.enable_htp_predication", "0");
+    cached_options.AddConfigEntry("ep.qnnexecutionprovider.profiling_level", "detailed");
+    cached_options.AddConfigEntry("ep.qnnexecutionprovider.profiling_file_path", csv_path.string().c_str());
+    {
+      Ort::Session cached(*ort_env, output_model, output_model_size, cached_options);
+      ASSERT_NO_FATAL_FAILURE(check_outputs(cached, kProfileRuns));
+    }
     EXPECT_FALSE(predication_logged.load());
+
+    std::ifstream profile(csv_path);
+    ASSERT_TRUE(profile.is_open()) << csv_path;
+    std::array<std::vector<uint64_t>, 2> samples;
+    for (std::string line; std::getline(profile, line);) {
+      std::istringstream row(line);
+      std::array<std::string, 7> fields;
+      for (auto& field : fields) {
+        std::getline(row, field, ',');
+      }
+      if (fields[1] != "NODE" || fields[3] != "CYCLES") {
+        continue;
+      }
+      for (size_t op = 0; op < samples.size(); ++op) {
+        const std::string name = op == 0 ? "conv" : "mul";
+        if (fields[6].rfind(name + ":", 0) == 0 || fields[6].rfind(name + "_token_", 0) == 0) {
+          samples[op].push_back(std::stoull(fields[2]));
+        }
+      }
+    }
+    for (size_t op = 0; op < samples.size(); ++op) {
+      ASSERT_EQ(samples[op].size(), 2 * kProfileRuns) << (op == 0 ? "Conv" : "Mul");
+      for (size_t value = 0; value < 2; ++value) {
+        std::array<uint64_t, kProfileRuns> cycles;
+        std::copy_n(samples[op].begin() + value * kProfileRuns, kProfileRuns, cycles.begin());
+        std::sort(cycles.begin(), cycles.end());
+        profile_cycles[std::string_view(enabled) == "1"][value][op] = cycles[kProfileRuns / 2];
+      }
+    }
+  }
+
+  // Skipped ops can report nonzero cycles; compare medians with a margin for profiling overhead.
+  constexpr double kMinimumCycleReduction = 5.0;
+  for (size_t op = 0; op < 2; ++op) {
+    SCOPED_TRACE(op == 0 ? "Conv" : "Mul");
+    const size_t selected = op == 0 ? 1 : 0;
+    const double skipped = static_cast<double>(profile_cycles[1][1 - selected][op]);
+    EXPECT_GT(profile_cycles[1][selected][op], 0u);
+    EXPECT_LT(skipped, static_cast<double>(profile_cycles[1][selected][op]) / kMinimumCycleReduction);
+    for (size_t value = 0; value < 2; ++value) {
+      EXPECT_LT(skipped, static_cast<double>(profile_cycles[0][value][op]) / kMinimumCycleReduction);
+    }
   }
 #endif
 }
