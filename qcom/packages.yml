@@ -211,7 +211,7 @@ python_314_windows_arm64:
 qairt:
   version: 2.53.40.261203
   url: https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/{version}/v{version}.zip
-  sha256: 1f5feea5954405a6808ecf15cdf35b0c9290809ee1cbba4dbc06eb9feebdcea2
+  sha256: 1e38c1a5e8548009d00a7759cdcd2c4f8e14adf5265bca8a33411a5617e7eaf5
   content_root: qairt/{version}
   bindir: bin
 qualcomm_device_cloud_sdk:
