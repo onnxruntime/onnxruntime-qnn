@@ -1,0 +1,134 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+
+#pragma once
+
+#if !defined(ORT_MINIMAL_BUILD)
+
+#include "test/providers/qnn/qnn_test_utils.h"
+#include "test/providers/qnn/infra/specs/builder/opbuilder/inverse_specs.h"
+#include "nlohmann/json.hpp"
+
+namespace onnxruntime {
+namespace test {
+
+// Legacy model/verification logic is shared unchanged. GTest properties retain
+// effective setup data without adding inference or changing helper defaults.
+// Runs a model with a Inverse operator on the QNN CPU backend. Checks the graph node assignment
+// and that inference outputs for QNN EP and CPU EP match.
+template <typename DataType>
+static void RunInverseTest(const std::vector<TestInputDef<DataType>>& input_defs,
+                           const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
+                           ExpectedEPNodeAssignment expected_ep_assignment,
+                           float fp32_abs_err = 1e-5,
+                           const std::string& backend_name = "cpu",
+                           int opset = 13) {
+  ProviderOptions provider_options;
+
+  provider_options["backend_type"] = backend_name;
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8350);
+
+  ::testing::Test::RecordProperty("input_data", nlohmann::json(input_defs[0].GetRawData()).dump());
+
+  RunQnnModelTest(BuildOpTestCase<DataType>("Inverse_node", "Inverse", input_defs, {}, attrs, kMSDomain),  // Inverse Op exist in kMSDomain
+                  provider_options,
+                  opset,
+                  EPVerificationParams{expected_ep_assignment, ElementwiseAbsoluteVerifier(fp32_abs_err)});
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
+// Returns a function that builds a model with a QDQ Inverse node.
+template <typename QuantType>
+GetTestQDQModelFn<QuantType> BuildQDQInverseTestCase(const std::vector<TestInputDef<float>>& input_defs,
+                                                     const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
+                                                     bool use_contrib_qdq = false) {
+  return [input_defs, attrs, use_contrib_qdq](ModelTestBuilder& builder,
+                                              std::vector<QuantParams<QuantType>>& output_qparams) {
+    builder.graph_->set_name("qdq_inverse_graph");
+
+    // Process input 0
+    MakeTestInput(builder, "X", input_defs[0]);
+    QuantParams<QuantType> input0_qparams = GetTestInputQuantParams<QuantType>(input_defs[0]);
+    ::testing::Test::RecordProperty("input_data", nlohmann::json(input_defs[0].GetRawData()).dump());
+    ::testing::Test::RecordProperty("input_scale", nlohmann::json(input0_qparams.scale).dump());
+    ::testing::Test::RecordProperty("input_zero_point", std::to_string(input0_qparams.zero_point));
+    ::testing::Test::RecordProperty("output_scale", nlohmann::json(output_qparams[0].scale).dump());
+    ::testing::Test::RecordProperty("output_zero_point", std::to_string(output_qparams[0].zero_point));
+    std::string input0_qdq = AddQDQNodePair<QuantType>(builder, "qdq_x", "X", input0_qparams.scale,
+                                                       input0_qparams.zero_point, use_contrib_qdq);
+
+    // Op -> Y
+    std::vector<ONNX_NAMESPACE::AttributeProto> attributes = attrs;
+    builder.AddNode("inverse",
+                    "Inverse",
+                    {input0_qdq},
+                    {"Y"},
+                    kMSDomain,
+                    attributes);
+
+    // Y -> Q -> DQ -> output
+    AddQDQNodePairWithOutputAsGraphOutput<QuantType>(builder,
+                                                     "qdq_out",
+                                                     "Y",
+                                                     output_qparams[0].scale,
+                                                     output_qparams[0].zero_point,
+                                                     use_contrib_qdq);
+  };
+}
+
+template <typename QuantType>
+static void RunQDQInverseOpTest(const TestInputDef<float>& input_defs,
+                                const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
+                                ExpectedEPNodeAssignment expected_ep_assignment,
+                                QDQTolerance tolerance = QDQTolerance(),  // Default 0.4%
+                                int opset = 18) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+  TestQDQModelAccuracy(BuildOpTestCase<float>("Inverse_node", "Inverse", {input_defs}, {}, attrs, kMSDomain),  // Inverse Op exist in kMSDomain
+                       BuildQDQInverseTestCase<QuantType>({input_defs}, attrs, true),
+                       provider_options,
+                       opset,
+                       expected_ep_assignment,
+                       tolerance);
+}
+
+#endif
+
+inline TestInputDef<float> MakeInverseInput(const InverseSpec& spec) {
+  RandomValueGenerator generator{std::optional<RandomValueGenerator::RandomSeedType>{2345}};
+  return TestInputDef<float>(spec.shape, false, generator.Uniform<float>(spec.shape, spec.min, spec.max));
+}
+
+inline QDQTolerance InverseQdqTolerance(const InverseSpec& spec) {
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
+  if (spec.shape.size() > 2) return QDQTolerance(0.008f);
+#else
+  QNN_TEST_UNUSED_PARAMETER(spec);
+#endif
+  return QDQTolerance();
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
+// Session Snapshot needs the same CPU-derived output range as Accuracy.
+// Do not substitute the input range or a convenient fixed quantization scale.
+inline void GetInverseOutputQuantParams(const TestInputDef<float>& input,
+                                        std::vector<QuantParams<uint8_t>>& params) {
+  std::unique_ptr<ModelAndBuilder> reference;
+  CreateModelInMemory(reference, BuildOpTestCase<float>("Inverse_node", "Inverse", {input}, {}, {}, kMSDomain), 18);
+  ASSERT_NE(reference, nullptr);
+  std::vector<Ort::Value> outputs;
+  InferenceModelCPU(reference->model_data, "inverse_snapshot_reference", reference->builder.feeds_, outputs);
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+  ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  params = {GetDataQuantParams<uint8_t>(gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()))};
+}
+#endif
+
+}  // namespace test
+}  // namespace onnxruntime
+
+#endif  // !defined(ORT_MINIMAL_BUILD)

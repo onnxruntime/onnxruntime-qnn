@@ -1,0 +1,55 @@
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: MIT
+
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
+
+#include "gtest/gtest.h"
+#include "core/providers/qnn/builder/op_builder_factory.h"
+#include "test/providers/qnn/infra/inverse_graph_test_utils.h"
+#include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#include "test/providers/qnn/infra/specs/builder/opbuilder/inverse_specs.h"
+#include "test/providers/qnn/snapshot/snapshot.h"
+
+namespace onnxruntime {
+namespace test {
+
+class QnnSnapshot_Inverse_OpBuilderTest : public ::testing::TestWithParam<InverseSpec> {};
+
+TEST_P(QnnSnapshot_Inverse_OpBuilderTest, Case) {
+  const auto& spec = GetParam();
+  g_mock_init_reg.clear();
+  OpBuilderTestContext ctx;
+  QnnRealHtpBackendManagerContext htp;
+  if (!htp.IsValid()) GTEST_SKIP() << "QNN HTP backend not available";
+  auto wrapper = MakeSnapshotWrapperHtpJson(ctx, htp, {"X"}, {"Y"});
+  ASSERT_NE(wrapper, nullptr);
+  auto node = MakeMockNodeUnit("Inverse", {MakeMockIODef("X", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.shape)},
+                               {MakeMockIODef("Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.shape)},
+                               "Inverse_node", "com.microsoft", 1);
+  const auto* builder = qnn::GetOpBuilder("Inverse");
+  ASSERT_NE(builder, nullptr);
+  const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  ASSERT_NO_FATAL_FAILURE(AssertInverseGraph(wrapper->GetQnnJSONGraph(), spec.shape, "X", "Y"));
+  const auto& tensors = wrapper->GetQnnJSONGraph().at("graph").at("tensors");
+  EXPECT_EQ(tensors.at("X").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
+  EXPECT_EQ(tensors.at("Y").at("type"), QNN_TENSOR_TYPE_APP_READ);
+  EXPECT_EQ(tensors.at("X").at("data_type"), QNN_DATATYPE_FLOAT_32);
+  EXPECT_EQ(tensors.at("Y").at("data_type"), QNN_DATATYPE_FLOAT_32);
+  AssertSnapshotJson(*wrapper, spec.name);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnSnapshot_Inverse_OpBuilderTest,
+    ::testing::ValuesIn([] {
+      auto specs = kInverseCpuShapeSpecs;
+      specs.insert(specs.end(), kInverseFp32Specs.begin(), kInverseFp32Specs.end());
+      return specs;
+    }()),
+    [](const ::testing::TestParamInfo<InverseSpec>& info) { return std::string(info.param.name); });
+
+}  // namespace test
+}  // namespace onnxruntime
+
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
