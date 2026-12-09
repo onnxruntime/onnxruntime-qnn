@@ -50,6 +50,7 @@ struct ModelSettings {
   bool use_native_matmul = false;
   bool force_symmetric_uint16_on_matmul = false;
   bool enable_htp_monolithic_lstm = false;
+  bool enable_htp_persistent_buffer = false;
   OpAffinityMap op_affinity;  // default-constructed = unconfigured; always safe to query.
 };
 
