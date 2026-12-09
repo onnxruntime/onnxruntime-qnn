@@ -297,7 +297,13 @@ RpcMemApi CreateApi(void* library_handle) {
   }
 
   if (!OrtGetSymbolFromLibrary(library_handle, "remote_register_buf_attr2", (void**)&api.register_buf).IsOK()) {
+#if defined(_WIN32)
     ORT_CXX_API_THROW("Failed to get symbol remote_register_buf_attr2.", ORT_RUNTIME_EXCEPTION);
+#else
+    // Android FastRPC libraries may only export the allocation API. Shared
+    // allocations do not need the registration API used by file-mapped weights.
+    api.register_buf = nullptr;
+#endif
   }
 
   return api;

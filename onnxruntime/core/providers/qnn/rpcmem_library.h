@@ -68,7 +68,7 @@ struct RpcMemApi {
   rpcmem::AllocFnPtr alloc;
   rpcmem::FreeFnPtr free;
   rpcmem::ToFdFnPtr to_fd;
-  rpcmem::RegisterBufFnPtr register_buf;
+  rpcmem::RegisterBufFnPtr register_buf;  // Optional on non-Windows platforms.
 };
 
 // FastRPC buffer registration protocol for CPU memory that FastRPC did not allocate. register_buf returns nothing:
