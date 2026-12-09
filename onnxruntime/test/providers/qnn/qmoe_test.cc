@@ -263,6 +263,22 @@ TEST_F(QnnGPUBackendTests, QMoE_NoBiases_TrailingInputsOmitted) {
   RunQMoETest(params);
 }
 
+// swiglu_limit omitted: plain (unclamped) SwiGLU, as exported for Qwen3-MoE.
+TEST_F(QnnGPUBackendTests, QMoE_NoSwigluLimit) {
+  QMoETestParams params;
+  params.swiglu_limit = std::nullopt;
+  RunQMoETest(params);
+}
+
+TEST_F(QnnGPUBackendTests, QMoE_Tokens8_NoSwigluLimit_NoBiases) {
+  QMoETestParams params;
+  params.num_tokens = 8;
+  params.swiglu_limit = std::nullopt;
+  params.fc1_bias = false;
+  params.fc2_bias = false;
+  RunQMoETest(params);
+}
+
 // QNN GPU supports at most the first 14 QMoE inputs. A node that provides any input beyond them
 // (router_weights, global scales, ...) must fall back instead of having that input silently dropped.
 TEST_F(QnnGPUBackendTests, QMoE_InputsBeyond14_NotSupported) {
@@ -288,7 +304,6 @@ TEST_F(QnnGPUBackendTests, QMoE_UnsupportedConfig_NotSupported) {
          p.activation_type = "gelu";
          p.swiglu_fusion = 0;
        }},
-      {"swiglu_limit absent", [](QMoETestParams& p) { p.swiglu_limit = std::nullopt; }},
       {"fc2_experts_bias absent", [](QMoETestParams& p) { p.fc2_bias = false; }},
       {"2D input", [](QMoETestParams& p) { p.input_2d = true; }},
       {"hidden_size=96", [](QMoETestParams& p) { p.hidden_size = 96; }},

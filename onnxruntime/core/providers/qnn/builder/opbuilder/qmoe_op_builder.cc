@@ -96,8 +96,6 @@ Ort::Status QMoEOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
   RETURN_IF_NOT(node_helper.Get("swiglu_fusion", static_cast<int64_t>(0)) ==
                     QNN_OP_Q_MO_E_SWIGLU_FUSION_FUSED_INTERLEAVED,
                 "QMoE: only swiglu_fusion == 1 (fused, interleaved) is supported");
-  // ONNX treats an absent swiglu_limit as "no clamp", which the QNN GPU kernel cannot express.
-  RETURN_IF_NOT(node_helper.HasAttr("swiglu_limit"), "QMoE: swiglu_limit must be set");
   RETURN_IF_NOT(node_helper.Get("use_sparse_mixer", static_cast<int64_t>(0)) == 0,
                 "QMoE: use_sparse_mixer is not supported");
 
@@ -248,6 +246,7 @@ Ort::Status QMoEOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
   RETURN_IF_ERROR(AddQnnScalar<uint32_t>(qnn_model_wrapper, node_index, node_name,
                                          QNN_OP_Q_MO_E_SWIGLU_FUSION_FUSED_INTERLEAVED,
                                          QNN_OP_Q_MO_E_PARAM_SWIGLU_FUSION, param_tensor_names));
+  // An absent swiglu_limit means "no clamp"; QNN treats swiglu_limit <= 0 the same way.
   RETURN_IF_ERROR(AddQnnScalar<float>(qnn_model_wrapper, node_index, node_name,
                                       node_helper.Get("swiglu_limit", 0.0f),
                                       QNN_OP_Q_MO_E_PARAM_SWIGLU_LIMIT, param_tensor_names));
