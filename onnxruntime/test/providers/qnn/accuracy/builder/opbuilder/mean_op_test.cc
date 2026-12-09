@@ -6,7 +6,7 @@
 
 #include <string>
 #include "gtest/gtest.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/mean_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/mean/mean_test_utils.h"
 
 namespace onnxruntime {
 namespace test {

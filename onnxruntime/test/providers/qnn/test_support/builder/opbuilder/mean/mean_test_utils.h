@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "test/providers/qnn/infra/specs/builder/opbuilder/mean_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/mean/mean_specs.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 
 namespace onnxruntime {

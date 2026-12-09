@@ -1,21 +1,21 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
-
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
+#pragma once
 
 #include <algorithm>
 #include <set>
 #include <string>
 #include <vector>
+
+#include "QnnTypes.h"
 #include "gtest/gtest.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/mean_test_utils.h"
-#include "test/providers/qnn/session_snapshot/session_snapshot.h"
+#include "nlohmann/json.hpp"
+#include "test/providers/qnn/test_support/builder/opbuilder/mean/mean_specs.h"
 
 namespace onnxruntime {
 namespace test {
-namespace {
 
-void CheckMeanGraph(const nlohmann::json& graph, const MeanSpec& spec) {
+inline void CheckMeanGraph(const nlohmann::json& graph, const MeanSpec& spec) {
   const auto& nodes = graph.at("graph").at("nodes");
   const auto& tensors = graph.at("graph").at("tensors");
   std::vector<const nlohmann::json*> adds;
@@ -66,29 +66,5 @@ void CheckMeanGraph(const nlohmann::json& graph, const MeanSpec& spec) {
   EXPECT_EQ(output.at("data_type").get<uint32_t>(), static_cast<uint32_t>(QNN_DATATYPE_FLOAT_32));
 }
 
-}  // namespace
-
-// Mean is not registered as a QDQ node group: keep the actual session's Q/DQ and
-// float Add/Divide lowering rather than manufacturing a quantized Mean mock.
-class QnnSnapshot_Mean_SessionTest : public QnnHTPBackendTests,
-                                     public ::testing::WithParamInterface<MeanSpec> {};
-
-TEST_P(QnnSnapshot_Mean_SessionTest, Case) {
-  const auto& spec = GetParam();
-  auto options = MeanProviderOptions(spec);
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
-  options["num_graph_prepare_threads"] = "1";
-#endif
-  AssertSessionSnapshotJson(
-      BuildMeanSessionModel(spec), options, spec.opset, spec.name, "", __FILE__,
-      [&spec](const nlohmann::json& graph) { CheckMeanGraph(graph, spec); });
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_Mean_SessionTest, ::testing::ValuesIn(kMeanSpecs),
-    [](const ::testing::TestParamInfo<MeanSpec>& i) { return std::string(i.param.name); });
-
 }  // namespace test
 }  // namespace onnxruntime
-
-#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
