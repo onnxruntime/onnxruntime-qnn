@@ -220,3 +220,38 @@ def test_context_rerun_publishes_only_validated_outputs(tmp_path, monkeypatch, a
             }
             assert (context_root / arch / "myadd_ctx.onnx").read_text() == "SDK B model"
     assert not list(tmp_path.glob("published outputs.tmp.*"))
+
+
+@pytest.mark.parametrize("kind", ["file", "relative-link", "absolute-link", "dangling-link"])
+@pytest.mark.parametrize("suffix", ["", "/", "//"])
+def test_producer_rejects_unsupported_root_without_mutation(tmp_path, kind, suffix):
+    package = tmp_path / "custom_op"
+    (package / "targets").mkdir(parents=True)
+    (package / "targets/73.txt").write_text("73:60:8")
+    script = package / "run_custom_op_tests.sh"
+    shutil.copyfile(TARGETS.parent / "custom_op/run_custom_op_tests.sh", script)
+    runner = tmp_path / "onnxruntime_provider_test"
+    runner.write_text("#!/bin/sh\nexit 99\n")
+    runner.chmod(0o755)
+    root = tmp_path / "published outputs"
+    target = tmp_path / "previous contexts"
+    target.mkdir()
+    (target / "keep.bin").write_bytes(b"previous context")
+    link_targets = {"relative-link": target.name, "absolute-link": str(target), "dangling-link": "missing"}
+    if kind == "file":
+        root.write_bytes(b"previous output file")
+    else:
+        root.symlink_to(link_targets[kind], target_is_directory=True)
+    previous = root.lstat()
+    env = os.environ | {"ORT_QNN_UDO_CONTEXT_DIR": str(root) + suffix}
+    result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 1, result.stderr
+    assert "context output root must be an actual directory" in result.stderr
+    assert root.lstat() == previous
+    if kind == "file":
+        assert root.read_bytes() == b"previous output file"
+    else:
+        assert os.readlink(root) == link_targets[kind]
+    assert (target / "keep.bin").read_bytes() == b"previous context"
+    assert not list(tmp_path.glob("published outputs.tmp.*"))
+    assert not list(tmp_path.glob("*.results.xml"))

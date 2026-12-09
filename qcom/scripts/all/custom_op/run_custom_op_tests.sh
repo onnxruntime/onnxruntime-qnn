@@ -90,7 +90,16 @@ fi
 
 # Build a complete replacement beside the published root. Consumers must never
 # see newly generated files certified by an identity from a previous invocation.
-context_root=${context_root%/}
+# Strip all trailing separators so -L checks the entry rather than its target.
+while [ "${context_root%/}" != "$context_root" ]; do
+  context_root=${context_root%/}
+done
+if [ -z "$context_root" ] || [ -L "$context_root" ] || {
+  [ -e "$context_root" ] && [ ! -d "$context_root" ];
+}; then
+  echo "Custom Op context output root must be an actual directory or a new directory path: $context_root" >&2
+  exit 1
+fi
 mkdir -p "$(dirname -- "$context_root")"
 staging=$(mktemp -d "${context_root}.tmp.XXXXXX")
 cleanup() {

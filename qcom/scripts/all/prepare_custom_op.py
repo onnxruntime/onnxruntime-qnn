@@ -11,21 +11,8 @@ import struct
 import tempfile
 from pathlib import Path
 
+from custom_op_targets import read_targets
 from qairt_sdk_identity import require_build_sdk
-
-
-def read_targets(path: Path) -> dict:
-    targets = json.loads(path.read_text())
-    if not targets:
-        raise ValueError("No Custom Op targets")
-    for arch, target in targets.items():
-        if (
-            set(target) != {"htp_arch", "soc_model", "vtcm_mb"}
-            or arch != str(target["htp_arch"])
-            or any(not isinstance(value, int) or value <= 0 for value in target.values())
-        ):
-            raise ValueError(f"Invalid Custom Op target: {arch}: {target}")
-    return targets
 
 
 def require_file(path: Path, machine: int | None = None) -> None:
@@ -43,13 +30,12 @@ def require_file(path: Path, machine: int | None = None) -> None:
             raise ValueError(f"Unexpected Custom Op artifact architecture: {path}")
 
 
-def write_metadata(destination: Path, targets_file: Path, identity: dict[str, str]) -> None:
+def write_metadata(destination: Path, targets: dict, identity: dict[str, str]) -> None:
     for name in ("run_custom_op_tests.sh", "README.md"):
         shutil.copy2(Path(__file__).parent / "custom_op" / name, destination / name)
-    shutil.copy2(targets_file, destination / "targets.json")
+    (destination / "targets.json").write_text(json.dumps(targets, indent=2) + "\n")
     (destination / "sdk-version.txt").unlink(missing_ok=True)
     (destination / "sdk-identity.json").write_text(json.dumps(identity, indent=2) + "\n")
-    targets = read_targets(targets_file)
     metadata = destination / "targets"
     if metadata.exists():
         shutil.rmtree(metadata)
@@ -72,7 +58,7 @@ def prepare(build: Path, targets_file: Path, qairt_sdk: Path) -> None:
     # Contexts are test outputs; archives contain only the built assets.
     if (destination / "contexts").exists():
         shutil.rmtree(destination / "contexts")
-    write_metadata(destination, targets_file, identity)
+    write_metadata(destination, targets, identity)
 
 
 def prepare_arm64(producer: Path, destination: Path, sdk: Path, runtime_abi: str = "aarch64-oe-linux-gcc11.2") -> None:
@@ -88,23 +74,23 @@ def prepare_arm64(producer: Path, destination: Path, sdk: Path, runtime_abi: str
         stage = Path(temporary)
         runtime = stage / "runtime"
         runtime.mkdir()
-        for name in ("libQnnHtp.so", "libQnnSystem.so"):
-            source = sdk / "lib" / runtime_abi / name
-            require_file(source, 183)
-            shutil.copy2(source, runtime / name)
+        runtime_libraries = [(sdk / "lib" / runtime_abi / name, 183) for name in ("libQnnHtp.so", "libQnnSystem.so")]
         for arch in targets:
             skel = producer / "op_packages/htp" / f"hexagon-v{arch}" / "libQnnMyAddOpPackage.so"
             require_file(skel, 164)
             package = stage / "op_packages/htp" / f"hexagon-v{arch}"
             package.mkdir(parents=True)
             shutil.copy2(skel, package / skel.name)
-            stub = sdk / "lib" / runtime_abi / f"libQnnHtpV{arch}Stub.so"
-            backend_skel = sdk / "lib" / f"hexagon-v{arch}" / "unsigned" / f"libQnnHtpV{arch}Skel.so"
-            require_file(stub, 183)
-            require_file(backend_skel, 164)
-            for source in (stub, backend_skel):
-                shutil.copy2(source, runtime / source.name)
-        write_metadata(stage, producer / "targets.json", identity)
+            runtime_libraries.extend(
+                [
+                    (sdk / "lib" / runtime_abi / f"libQnnHtpV{arch}Stub.so", 183),
+                    (sdk / "lib" / f"hexagon-v{arch}" / "unsigned" / f"libQnnHtpV{arch}Skel.so", 164),
+                ]
+            )
+        for source, machine in runtime_libraries:
+            require_file(source, machine)
+            shutil.copy2(source, runtime / source.name)
+        write_metadata(stage, targets, identity)
         if destination.exists():
             shutil.rmtree(destination)
         shutil.move(str(stage), destination)

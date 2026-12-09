@@ -25,9 +25,11 @@ also records the package's SDK identity. Each generating invocation uses a
 fresh staging directory and replaces the published target set only after all
 scheduled generation/reload tests pass. Failed tests preserve the previous
 outputs and identity; a successful Android run publishes only its device target.
+The producer output root must be an actual directory or a new directory path.
+Files and symbolic links are rejected before generation or publication. To use
+an existing directory through a link, pass its resolved directory path.
 Use a separate output root for each concurrently running producer.
-Generated contexts are not included
-in build archives. Test reports remain beside the executable. Failed, skipped,
+Generated contexts are not included in build archives. Test reports remain beside the executable. Failed, skipped,
 missing and zero-executed tests fail the runner.
 
 `qcom/scripts/all/custom_op_targets.json` owns the supported architecture set
