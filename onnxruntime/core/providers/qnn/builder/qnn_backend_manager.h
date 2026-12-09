@@ -758,7 +758,6 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   // NPU backend requires quantized model
   QnnBackendType qnn_backend_type_ = QnnBackendType::CPU;
   QnnAllocatorType qnn_allocator_type_ = QnnAllocatorType::NONE;
-  std::optional<bool> dx12_shared_memory_allocator_supported_ = std::nullopt;
   std::unique_ptr<QnnBackendProfilingManager> profiling_manager_;
   ContextPriority context_priority_;
   std::string sdk_build_version_ = "";
