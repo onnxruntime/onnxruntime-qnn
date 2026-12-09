@@ -303,7 +303,13 @@ if [ "${generate_goldens}" = true ]; then
 elif [ "${force_accuracy}" = true ]; then
     selection_mode="force_accuracy"
 fi
-if [ "${inventory_complete}" = true ] && qnn_export_and_select \
+accuracy_setup_exit=0
+if [ "${inventory_complete}" != true ] || ! qnn_check_accuracy_completeness \
+    "${bin_dir}" "${snapshot_json}" "${snapshot_list}" "${accuracy_list}" "${snapshot_exit}" "${selection_mode}"; then
+    accuracy_setup_exit=1
+    selection_complete=false
+fi
+if [ "${accuracy_setup_exit}" -eq 0 ] && qnn_export_and_select \
     "${bin_dir}" "${snapshot_json}" "${snapshot_list}" "${accuracy_list}" \
     "${results_dir}/selection.json" "${accuracy_filter_file}" "${snapshot_exit}" "${selection_mode}" \
     "${results_dir}/accuracy_gate_summary.txt"; then
@@ -335,6 +341,11 @@ fi
 # Final verdict
 # ---------------------------------------------------------------------------
 qnn_write_junit_reports "${bin_dir}" "${snapshot_json}" "${accuracy_json}" "${results_dir}/selection.json"
+
+if [ "${accuracy_setup_exit}" -ne 0 ]; then
+    log_err "Accuracy setup failed: unverified Snapshot cases lack executable Accuracy partners or inventory is unavailable."
+    exit 1
+fi
 
 if [ ${accuracy_exit} -eq 0 ]; then
     if [ "${generate_goldens}" = true ]; then

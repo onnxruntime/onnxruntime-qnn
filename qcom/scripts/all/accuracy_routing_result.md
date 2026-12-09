@@ -168,3 +168,14 @@ archives JSON together with XML. Snapshot drift remains visible without becoming
 an additional CI failure gate; the runner retains its existing exit-code rules.
 Only successfully generated fresh XML paths are exposed as step outputs. Report
 conversion failures warn and preserve the original test verdict.
+
+## Missing Accuracy partners
+
+Both Linux entry points validate reverse completeness against the registered,
+scoped testcase inventory. A Snapshot that is not a trusted golden match must
+have an executable Accuracy partner with the same testcase name and variant.
+Missing partners (including an empty Accuracy inventory) are setup failures;
+passing unrelated Accuracy cases or running zero cases cannot clear them.
+Coverage still collects its report before returning failure. Trusted Snapshot
+matches need no partner for this invocation; Accuracy cases without Snapshots
+continue to run normally.

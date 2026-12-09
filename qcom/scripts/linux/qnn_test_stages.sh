@@ -84,3 +84,14 @@ qnn_write_junit_reports() {
         fi
     done
 }
+
+qnn_check_accuracy_completeness() {
+    local bin_dir="$1" snapshot_json="$2" snapshot_list="$3" accuracy_list="$4" snapshot_exit="$5" mode="$6"
+    source "${REPO_ROOT}/qcom/scripts/all/resolve_tool_versions.sh"
+    "${PYTHON_BIN:-python3}" "${REPO_ROOT}/qcom/scripts/all/select_accuracy_from_routing.py" \
+        --check-accuracy-completeness --snapshot-list="${snapshot_list}" --accuracy-list="${accuracy_list}" \
+        --snapshot-json="${snapshot_json}" --snapshot-exit="${snapshot_exit}" --mode="${mode}" \
+        --manifest="${QNN_UT_SNAPSHOT_GOLDEN_DIR:-${bin_dir}/no-golden-store}/manifest.json" \
+        --qairt-version="$(resolve_qairt_version "${bin_dir}" || true)" \
+        --ort-version="$(resolve_ort_version "${bin_dir}" || true)"
+}

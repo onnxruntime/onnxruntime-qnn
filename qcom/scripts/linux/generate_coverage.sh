@@ -293,11 +293,6 @@ rm -f "${snapshot_json}" "${accuracy_json}" \
 # to stderr (log_* write to fd 2) so they never contaminate the captured filter.
 compute_accuracy_filter() {
     local fallback="QnnAcc_*"
-    if [ ! -f "${snapshot_json}" ]; then
-        log_warn "Accuracy gate: snapshot JSON ${snapshot_json} absent — running all accuracy tests."
-        echo "${fallback}"
-        return 0
-    fi
     if ! qnn_run_provider "${build_dir}/${config}/onnxruntime_provider_test" "${build_dir}/${config}" \
            --gtest_filter="${QNN_SNAPSHOT_SCOPE}" --gtest_list_tests > "${snapshot_list_file}" 2>/dev/null ||
        ! qnn_run_provider "${build_dir}/${config}/onnxruntime_provider_test" "${build_dir}/${config}" \
@@ -328,6 +323,7 @@ compute_accuracy_filter() {
 comp_exit=0
 snapshot_exit=0
 accuracy_exit=0
+accuracy_setup_exit=0
 
 if [ -n "${test_filter}" ]; then
     # Legacy single-phase override.
@@ -350,6 +346,11 @@ else
         if [ "${skip_snapshot}" != true ]; then
             accuracy_filter="$(compute_accuracy_filter)"
             log_info "--- Accuracy gate selected filter: ${accuracy_filter} ---"
+            mode="compare"
+            [ "${force_accuracy}" != true ] || mode="force_accuracy"
+            qnn_check_accuracy_completeness "${build_dir}/${config}" "${snapshot_json}" \
+                "${snapshot_list_file}" "${accuracy_list_file}" "${snapshot_exit}" "${mode}" || accuracy_setup_exit=1
+
         fi
         if [ "${accuracy_filter}" = "QnnAcc_ZZZ_NoCasesSelected.None" ]; then
             log_info "All Accuracy cases have trusted matching evidence; skipping Accuracy execution."
@@ -365,7 +366,7 @@ if [ -f "${verdict_file}" ]; then
     mode="compare"
     [ "${force_accuracy}" != true ] || mode="force_accuracy"
     validation_exit=0
-    [ "${comp_exit}" -eq 0 ] && [ "${accuracy_exit}" -eq 0 ] && [ "${snapshot_fatal_exit}" -eq 0 ] || validation_exit=1
+    [ "${comp_exit}" -eq 0 ] && [ "${accuracy_exit}" -eq 0 ] && [ "${snapshot_fatal_exit}" -eq 0 ] && [ "${accuracy_setup_exit}" -eq 0 ] || validation_exit=1
     qnn_export_verdict "${build_dir}/${config}" "${snapshot_json}" "${snapshot_list_file}" \
         "${accuracy_list_file}" "${verdict_file}" "${snapshot_exit}" "${mode}" "${validation_exit}" true ||
         log_warn "Could not finalize coverage routing verdict; coverage collection continues."
@@ -493,6 +494,9 @@ fi
 
 if [ "${comp_exit}" -ne 0 ] && [ "${accuracy_exit}" -ne 0 ]; then
     die "Component (exit ${comp_exit}) and accuracy (exit ${accuracy_exit}) phases failed. Coverage report was still generated at ${output_dir}."
+fi
+if [ "${accuracy_setup_exit}" -ne 0 ]; then
+    die "Accuracy setup failed: unverified Snapshot cases lack executable Accuracy partners or inventory is unavailable. Coverage report was still generated at ${output_dir}."
 fi
 if [ "${comp_exit}" -ne 0 ]; then
     die "Component test phase failed (exit ${comp_exit}). Coverage report was still generated at ${output_dir}."

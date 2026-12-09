@@ -54,6 +54,14 @@ inventory = {{
  'QnnSnapshot_Clip_SessionTest': ['Both'],
  '{ACCURACY}': ['Match', 'Drift', 'Both', 'Unpaired'],
 }}
+missing = os.environ.get('MISSING_ACCURACY', '')
+if missing == 'empty': inventory.pop('{ACCURACY}')
+elif missing == 'group':
+ inventory.pop('{ACCURACY}')
+ inventory['QnnAcc_Tile_AccuracyTest'] = ['Unrelated']
+elif missing == 'case': inventory['{ACCURACY}'].remove('Drift')
+elif missing == 'variant': inventory['QnnAcc_Clip_Accuracy_QDQTest'] = inventory.pop('{ACCURACY}')
+elif missing == 'matched': inventory['{ACCURACY}'].remove('Match')
 args = sys.argv[1:]
 flt = next((a.split('=',1)[1] for a in args if a.startswith('--gtest_filter=')), '*')
 positive, _, negative = flt.partition('-')
@@ -389,3 +397,31 @@ def test_failed_selection_does_not_reuse_a_previous_verdict(provider):
     assert not (results / "accuracy_filter.txt").exists()
     events = [json.loads(line) for line in log.read_text().splitlines()]
     assert sum(name.startswith(ACCURACY) for name in events) == 4
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX Linux provider fixture")
+@pytest.mark.parametrize("caller", ["runner", "coverage"])
+@pytest.mark.parametrize(
+    "missing,expected_exit", [("empty", 1), ("group", 1), ("case", 1), ("variant", 1), ("matched", 0)]
+)
+def test_unverified_snapshots_require_exact_accuracy_partners(provider, caller, missing, expected_exit):
+    build, env, log = provider
+    env = env | {"MISSING_ACCURACY": missing, "FAKE_MODE": "mixed"}
+    if caller == "runner":
+        command = ["bash", str(RUNNER), f"--build-dir={build}"]
+    else:
+        command = [
+            "bash",
+            str(COVERAGE),
+            f"--build-dir={build.parent}",
+            "--config=Release",
+            f"--output-dir={build / 'coverage'}",
+        ]
+    result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    if expected_exit:
+        assert "Missing executable Accuracy partners" in result.stdout + result.stderr
+        assert "Accuracy setup failed" in result.stdout + result.stderr
+    if caller == "coverage":
+        assert "coverage-capture" in log.read_text()
+        assert (build / "coverage/coverage.xml").exists()
