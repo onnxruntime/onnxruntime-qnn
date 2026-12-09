@@ -1107,6 +1107,7 @@ TEST(QairtArchitectureTests, UnsupportedProviderOptionsFailExplicitly) {
            {"enable_htp_prepare_only", "1"},
            {"enable_htp_prepare_and_load", "1"},
            {"enable_htp_spill_fill_buffer", "1"},
+           {"force_symmetric_uint16_on_matmul", "1"},
            {"htp_performance_mode", "burst"}}) {
     SCOPED_TRACE(option.first);
     ProviderOptions options{{"backend_type", "htp"}, {option.first, option.second}};
@@ -1122,6 +1123,12 @@ TEST(QairtArchitectureTests, UnsupportedProviderOptionsFailExplicitly) {
       ADD_FAILURE() << "Unsupported option unexpectedly created a session";
     } catch (const Ort::Exception& e) {
       EXPECT_NE(std::string(e.what()).find("QAIRT"), std::string::npos) << e.what();
+      if (std::string(option.first) == "force_symmetric_uint16_on_matmul") {
+        // ORT wraps provider creation errors as ORT_FAIL and retains the EP status in the message.
+        EXPECT_EQ(e.GetOrtErrorCode(), ORT_FAIL);
+        EXPECT_NE(std::string(e.what()).find("EP_FAIL"), std::string::npos) << e.what();
+        EXPECT_NE(std::string(e.what()).find(option.first), std::string::npos) << e.what();
+      }
     }
   }
 }

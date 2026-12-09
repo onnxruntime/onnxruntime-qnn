@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "HTP/QnnHtpDeviceConfigShared.h"
-#include "nlohmann/json.hpp"
+#include "nlohmann/json_fwd.hpp"
 
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_quant_params_wrapper.h"
@@ -27,6 +27,9 @@ class BF16ConversionGuard;
 class IBackendManager;
 class IGraphEmitter;
 class OpTraceCollector;
+namespace utils {
+class QnnJSONGraph;
+}
 
 // Stores information about an ONNX input or output tensor.
 // Filled out by QnnModelWrapper::GetTensorInfo()
@@ -44,6 +47,7 @@ struct ModelSettings {
   bool htp_bf16_enable = false;
   bool enable_block_quant_weight_optimization = false;
   bool use_native_matmul = false;
+  bool force_symmetric_uint16_on_matmul = false;
   bool enable_htp_monolithic_lstm = false;
   OpAffinityMap op_affinity;  // default-constructed = unconfigured; always safe to query.
 };
@@ -230,9 +234,7 @@ class QnnModelWrapper {
     return graph_inputs_.indices.find(tensor_name) != graph_inputs_.indices.end();
   }
 
-  const nlohmann::json& GetQnnJSONGraph() {
-    return json_qnn_graph_.Finalize();
-  }
+  const nlohmann::json& GetQnnJSONGraph();
 
   Qnn_TensorType_t GetTensorType(const std::string& tensor_name) const {
     if (IsConstantInput(tensor_name)) {
@@ -607,7 +609,7 @@ class QnnModelWrapper {
   const GraphInputOutputInfo& graph_inputs_;
   const GraphInputOutputInfo& graph_outputs_;
   ModelSettings model_settings_ = {};
-  utils::QnnJSONGraph json_qnn_graph_;
+  std::unique_ptr<utils::QnnJSONGraph> json_qnn_graph_;
   const ApiPtrs api_ptrs_;
 
   std::unordered_map<std::string, std::string>* tensor_name_overrides_ = nullptr;

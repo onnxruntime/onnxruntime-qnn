@@ -304,6 +304,27 @@ struct GetPerThreadHtpPowerConfigsTag {
 template struct QnnEpPrivateMember<GetPerThreadHtpPowerConfigsTag,
                                    &QnnEp::GetPerThreadHtpPowerConfigs>;
 
+struct GetModelSettingsTag {
+  using type = qnn::ModelSettings QnnEp::*;
+  friend type GetQnnEpPrivateMember(GetModelSettingsTag);
+};
+
+template struct QnnEpPrivateMember<GetModelSettingsTag, &QnnEp::model_settings_>;
+
+const qnn::ModelSettings& GetModelSettingsForTest(const QnnEp& ep) {
+  return ep.*GetQnnEpPrivateMember(GetModelSettingsTag{});
+}
+
+struct GetHtpPowerConfigIdTag {
+  using type = bool (QnnEp::*)(uint32_t&);
+  friend type GetQnnEpPrivateMember(GetHtpPowerConfigIdTag);
+};
+template struct QnnEpPrivateMember<GetHtpPowerConfigIdTag, &QnnEp::GetHtpPowerConfigId>;
+
+bool GetHtpPowerConfigIdForTest(QnnEp& ep, uint32_t& id) {
+  return (ep.*GetQnnEpPrivateMember(GetHtpPowerConfigIdTag{}))(id);
+}
+
 void GetPerThreadHtpPowerConfigsForTest(
     QnnEp& ep, qnn::PerThreadHtpPowerConfigs_t& configs,
     const OrtRunOptions* run_options) {
@@ -361,6 +382,26 @@ TEST_F(QnnUnit_ExecutionProviderTest, DefaultCtor_Succeeds) {
   EpStubContext ctx;
   auto factory = MakeFactory(ctx);
   ASSERT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, BeforeBackendSetup_NoPowerIdAndOutputUntouched) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  uint32_t id = 123;
+  EXPECT_FALSE(GetHtpPowerConfigIdForTest(*ep, id));
+  EXPECT_EQ(id, 123u);
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, BeforeBackendSetup_RunCallbacksAreNoOps) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  ASSERT_NE(ep->OnRunStart, nullptr);
+  ASSERT_NE(ep->OnRunEnd, nullptr);
+  UseGlobalEpStubs use(ctx);
+  EXPECT_EQ(ep->OnRunStart(ep.get(), reinterpret_cast<const OrtRunOptions*>(kFakeToken)), nullptr);
+  EXPECT_EQ(ep->OnRunEnd(ep.get(), reinterpret_cast<const OrtRunOptions*>(kFakeToken), false), nullptr);
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, CreateAllocator_NullMemoryInfo_ReturnsNullAllocator) {
@@ -1542,6 +1583,33 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_UseNativeMatMulInvalidValue_LogsVerbo
   EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
   ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
                "Invalid value for ep.qnnexecutionprovider.use_native_matmul");
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_ForceSymmetricUint16OnMatMul_ParsesValues) {
+  for (const char* value : {static_cast<const char*>(nullptr), "0", "1", "2"}) {
+    SCOPED_TRACE(value ? value : "default");
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_WARNING;
+    if (value) {
+      ctx.session_config[EPKey("force_symmetric_uint16_on_matmul")] = value;
+    }
+    auto factory = MakeFactory(ctx);
+    auto ep = MakeEp(*factory, ctx);
+    EXPECT_EQ(GetModelSettingsForTest(*ep).force_symmetric_uint16_on_matmul,
+              value && std::string(value) == "1");
+    size_t invalid_value_logs = 0;
+    for (const auto& record : ctx.log_records) {
+      if (record.message.find("Invalid value for ep.qnnexecutionprovider.force_symmetric_uint16_on_matmul") !=
+          std::string::npos) {
+        ++invalid_value_logs;
+        EXPECT_EQ(record.severity, ORT_LOGGING_LEVEL_WARNING);
+        EXPECT_NE(record.message.find("(" + std::string(value ? value : "") + ")"), std::string::npos);
+        EXPECT_NE(record.message.find("Only 0 or 1 allowed. Using default value 0."), std::string::npos);
+      }
+    }
+    const bool invalid_value = value && std::string(value) != "0" && std::string(value) != "1";
+    EXPECT_EQ(invalid_value_logs, invalid_value ? 1u : 0u);
+  }
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpNumCoresNegative_Succeeds) {

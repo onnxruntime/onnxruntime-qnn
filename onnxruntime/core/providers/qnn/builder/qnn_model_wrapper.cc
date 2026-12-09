@@ -16,6 +16,7 @@
 #include "core/providers/qnn/runtime/interfaces/backend_manager_interface.h"
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
 #include "core/providers/qnn/runtime/interfaces/graph_emitter_interface.h"
+#include "core/providers/qnn/builder/qnn_json_graph.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "core/providers/qnn/ort_api.h"
@@ -39,6 +40,7 @@ QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
       graph_inputs_(graph_inputs),
       graph_outputs_(graph_outputs),
       model_settings_(model_settings),
+      json_qnn_graph_(std::make_unique<utils::QnnJSONGraph>()),
       api_ptrs_(api_ptrs),
       tensor_name_overrides_(tensor_name_overrides),
       op_trace_collector_(op_trace_collector),
@@ -51,6 +53,10 @@ QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
 }
 
 QnnModelWrapper::~QnnModelWrapper() = default;
+
+const nlohmann::json& QnnModelWrapper::GetQnnJSONGraph() {
+  return json_qnn_graph_->Finalize();
+}
 
 QnnHtpDevice_Arch_t QnnModelWrapper::GetHtpArch() const {
   return backend_manager_->GetHtpArch();
@@ -313,8 +319,10 @@ Ort::Status QnnModelWrapper::ValidateQnnNode(const std::string& node_name,
 }
 
 Ort::Status QnnModelWrapper::ValidateQnnNode(QnnOpConfigWrapper& op_config, std::string& error_msg) const {
-  ORT_UNUSED_PARAMETER(error_msg);
-  return graph_emitter_->ValidateOp(op_config.GetQnnOpConfig());
+  if (!op_config.QnnGraphOpValidation(*graph_emitter_, error_msg)) {
+    return MAKE_EP_FAIL(error_msg.c_str());
+  }
+  return Ort::Status();
 }
 
 bool QnnModelWrapper::CreateBF16CastTensor(const std::string& tensor_name,
@@ -790,7 +798,7 @@ bool QnnModelWrapper::ComposeQnnGraph(bool build_json_qnn_graph) {
     }
 
     if (build_json_qnn_graph) {
-      json_qnn_graph_.AddOp(op_config_wrapper);
+      json_qnn_graph_->AddOp(op_config_wrapper);
     }
   }
 

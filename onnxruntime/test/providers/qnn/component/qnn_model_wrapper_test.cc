@@ -1577,6 +1577,11 @@ TEST(QnnUnit_ModelWrapperTest, ValidateQnnNode_HtpBackend_InvalidOpType_Fails) {
                                          std::move(outputs),
                                          {});
   EXPECT_FALSE(status.IsOK());
+  EXPECT_EQ(status.GetErrorCode(), ORT_EP_FAIL);
+  const std::string error_message = status.GetErrorMessage();
+  EXPECT_NE(error_message.find("bad_node"), std::string::npos);
+  EXPECT_NE(error_message.find("NonExistentOp_QnnUT"), std::string::npos);
+  EXPECT_NE(error_message.find("backendValidateOpConfig"), std::string::npos);
 }
 
 // ── IsExternalOverrideTarget, IsPerChannelQuantized (no-quant path) ──

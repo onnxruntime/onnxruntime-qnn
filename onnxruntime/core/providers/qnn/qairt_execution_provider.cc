@@ -66,6 +66,10 @@ OrtStatus* QnnEp::ValidateQairtProviderOptions() try {
   // These options have no QAIRT implementation yet. Check explicit requests here,
   // rather than letting shared option parsing imply that the SDK applied them.
   const bool is_htp = qairt_backend_manager_->GetBackendType() == qnn::QnnBackendType::HTP;
+  if (is_htp && model_settings_.force_symmetric_uint16_on_matmul) {
+    return ort_api.CreateStatus(ORT_EP_FAIL,
+                                "QAIRT force_symmetric_uint16_on_matmul requires HTP architecture detection, which is not implemented.");
+  }
   for (const auto& option : {std::pair<const char*, const char*>{"htp_arch", "0"},
                              {"soc_model", "0"},
                              {"device_id", "0"},

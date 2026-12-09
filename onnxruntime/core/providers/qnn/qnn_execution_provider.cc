@@ -410,7 +410,9 @@ static bool ParseBoolOption(const OrtApi& ort_api,
   } else {
     ORT_CXX_LOG(logger,
                 ORT_LOGGING_LEVEL_VERBOSE,
-                ("Invalid value for " + key + " (" + value_str + "). Only 0 or 1 allowed.").c_str());
+                ("Invalid value for " + key + " (" + value_str + "). Only 0 or 1 allowed. Using default value " +
+                 (default_value ? "1" : "0") + ".")
+                    .c_str());
   }
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("User specified " + key + ": " + (result ? "1" : "0")).c_str());
 
@@ -1341,6 +1343,25 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                       FormatEPConfigKey("use_native_matmul"),
                                                       false,
                                                       logger_);
+
+  const auto symmetric_uint16_key = FormatEPConfigKey("force_symmetric_uint16_on_matmul");
+  std::string symmetric_uint16_value;
+  GetSessionConfigEntryOrDefault(ort_api,
+                                 session_options_,
+                                 symmetric_uint16_key,
+                                 "0",
+                                 symmetric_uint16_value);
+  model_settings_.force_symmetric_uint16_on_matmul = symmetric_uint16_value == "1";
+  if (symmetric_uint16_value != "0" && symmetric_uint16_value != "1") {
+    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_WARNING,
+                ("Invalid value for " + symmetric_uint16_key + " (" + symmetric_uint16_value +
+                 "). Only 0 or 1 allowed. Using default value 0.")
+                    .c_str());
+  }
+  ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE,
+              ("User specified " + symmetric_uint16_key + ": " +
+               (model_settings_.force_symmetric_uint16_on_matmul ? "1" : "0"))
+                  .c_str());
 
   if (disable_cpu_ep_fallback_ && model_settings_.offload_graph_io_quantization) {
     ORT_CXX_LOG(logger_,
@@ -3380,11 +3401,6 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
                                            _Out_writes_all_(count) OrtNodeComputeInfo** node_compute_infos,
                                            _Out_writes_(count) OrtNode** ep_context_nodes) noexcept {
   QnnEp* ep = static_cast<QnnEp*>(this_ptr);
-#ifdef USE_QAIRT_API
-  if (ep->qairt_backend_manager_) {
-    return ep->CompileQairtModels(graphs, fused_nodes, count, node_compute_infos, ep_context_nodes);
-  }
-#endif
 
   // Early fail without actual compile and make session initialization immediately terminate.
   if (ep->has_unsupported_nodes_wo_cpu_fallback_) {
@@ -3401,6 +3417,12 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
     return ep->ort_api.CreateStatus(ORT_EP_FAIL,
                                     "User disabled CPU EP fallback but not all nodes are supported by QNN-EP.");
   }
+
+#ifdef USE_QAIRT_API
+  if (ep->qairt_backend_manager_) {
+    return ep->CompileQairtModels(graphs, fused_nodes, count, node_compute_infos, ep_context_nodes);
+  }
+#endif
 
   if (qnn::IsOrtGraphHasCtxNode(graphs, count, ep->ort_api)) {
     if (ep->prepare_and_load_) {

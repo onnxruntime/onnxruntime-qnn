@@ -23,7 +23,6 @@
 
 #include <gsl/gsl>
 
-#include "nlohmann/json.hpp"
 #include "QnnInterface.h"
 #include "QnnTypes.h"
 
@@ -99,35 +98,6 @@ size_t GetElementSizeByType(const Qnn_DataType_t& data_type);
 size_t GetElementSizeByType(ONNXTensorElementDataType elem_type);
 
 std::string_view GetElementNameByType(ONNXTensorElementDataType elem_type);
-
-// Class that allows building a JSON representation of a QNN graph.
-// The JSON graph is built in a format that can be loaded with Qualcomm's QNN Netron visualizer.
-class QnnJSONGraph {
- public:
-  QnnJSONGraph();
-
-  /**
-   * Add QNN operator to JSON graph.
-   *
-   * /param op_conf_wrapper QNN operator to add.
-   */
-  void AddOp(const QnnOpConfigWrapper& op_conf_wrapper);
-
-  /**
-   * Finalizes JSON graph (i.e., adds top-level graph metadata) and returns a reference
-   * to the JSON object.
-   *
-   * /return A const reference to the finalized JSON graph object.
-   */
-  const nlohmann::json& Finalize();
-
- private:
-  void AddOpTensors(gsl::span<const Qnn_Tensor_t> tensors);
-
-  nlohmann::json json_;
-  std::unordered_set<std::string> seen_tensors_;   // Tracks tensors already added to JSON graph.
-  std::unordered_set<std::string> seen_op_types_;  // Tracks unique operator types.
-};
 
 size_t GetOnnxTensorDataSizeInBytes(size_t num_elements, ONNXTensorElementDataType element_type);
 size_t GetOnnxTensorDataSizeInBytes(gsl::span<const int64_t> shape, ONNXTensorElementDataType element_type);
