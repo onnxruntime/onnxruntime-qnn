@@ -79,6 +79,8 @@ Ort::Status GroupQueryAttentionOpBuilder::IsOpSupported(QnnModelWrapper& qnn_mod
 
   uint32_t cache_capacity = 0;
   RETURN_IF_ERROR(GetGqaCacheCapacity(qnn_model_wrapper, node_unit, cache_capacity));
+  RETURN_IF(backend_type == QnnBackendType::HTP && cache_capacity >= 4096,
+            "GroupQueryAttention with KV cache capacity >= 4096 is not supported on HTP");
 
   const size_t max_num_outputs = 4;
 

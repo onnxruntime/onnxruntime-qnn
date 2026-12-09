@@ -688,6 +688,24 @@ static GqaTestConfig<float, int32_t> MakeGqaSupportTestConfig() {
   return config;
 }
 
+TEST_F(QnnHTPBackendTests, GroupQueryAttention_KvCacheCapacityLimit) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  const ScopedGqaOpAffinityConfig affinity_config(R"({ "op_type": { "GroupQueryAttention": "HTP" } })");
+  const ProviderOptions provider_options{{"backend_type", "htp"}, {"op_affinity", affinity_config.path().string()}};
+  for (const int64_t cache_capacity : {4096, 4097}) {
+    SCOPED_TRACE("cache_capacity=" + std::to_string(cache_capacity));
+    auto config = MakeGqaSupportTestConfig();
+    config.past_key_def.emplace(std::vector<int64_t>{1, 1, cache_capacity, 32}, false, -1.0f, 1.0f);
+    config.past_value_def.emplace(std::vector<int64_t>{1, 1, cache_capacity, 32}, false, -1.0f, 1.0f);
+    const auto expected_assignment = cache_capacity == 4096 ? ExpectedEPNodeAssignment::All
+                                                          : ExpectedEPNodeAssignment::None;
+    // Unused cache entries differ between CPU and HTP; this test checks assignment and execution.
+    ASSERT_NO_FATAL_FAILURE(RunQnnModelTest(BuildGQATestCase(config), provider_options, config.opset,
+                                          EPVerificationParams{expected_assignment, config.tensor_verifier},
+                                          ORT_LOGGING_LEVEL_ERROR, /*verify_outputs=*/false));
+  }
+}
+
 TEST_F(QnnHTPBackendTests, GroupQueryAttention_HeadSink_NotAssigned) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const ScopedGqaOpAffinityConfig affinity_config(R"({ "op_type": { "GroupQueryAttention": "HTP" } })");
