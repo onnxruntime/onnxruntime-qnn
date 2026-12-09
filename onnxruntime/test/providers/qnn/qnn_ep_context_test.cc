@@ -3531,6 +3531,7 @@ TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
       std::filesystem::remove(csv_path, ec);
       std::filesystem::remove(csv_path.parent_path() / (csv_path.stem().string() + "_qnn.log"), ec);
     });
+    std::filesystem::remove(csv_path);
     auto cached_options = so.Clone();
     // AOT predication is fixed during compilation, regardless of the loading option.
     cached_options.AddConfigEntry("ep.qnnexecutionprovider.enable_htp_predication", "0");
