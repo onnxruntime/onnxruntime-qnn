@@ -1295,19 +1295,10 @@ bool OrtVariadicNodeGroupSelector::Check(const OrtGraph* graph, const OrtApi& or
     return false;
   }
 
-  // With >= 2 inputs, each DQ input must also match the Q output's scale/zero-point --
-  // otherwise QNN's fused Concat/Max/Min would silently misinterpret a mismatched
-  // input's raw codes under the output's encoding. Skipped for a single input (nothing
-  // to compare); mirrors Split's selector below, which uses IsQDQPairSupported the same way.
-  //
-  // Concat is special-cased: instead of rejecting the fusion outright on a mismatch,
-  // ConcatOpBuilder bridges each mismatched input with a QNN Convert node that re-encodes
-  // it to the output's scale/zero-point (see concat_op_builder.cc). Max/Min keep the strict
-  // rejection -- re-encoding an input changes rounding at tie-break boundaries, which is a
-  // different (and unreviewed) risk profile for those ops, so they are left unchanged here.
-  //
-  // The bridge only handles per-tensor encodings, so a Concat group is relaxed only when both the
-  // mismatched DQ and the output Q are per-tensor; per-channel mismatches are still rejected.
+  // With >= 2 inputs, each DQ input must also match the Q output's scale/zero-point, to avoid
+  // QNN silently misinterpreting a mismatched input's raw codes under the output's encoding.
+  // Concat is relaxed here when the mismatch is per-tensor: ConcatOpBuilder bridges it with a
+  // QNN Convert node instead (see concat_op_builder.cc). Max/Min keep the strict rejection.
   if (dq_nodes.size() > 1) {
     for (const OrtNode* dq_node : dq_nodes) {
       if (IsQDQPairSupported(graph, ort_api, q_nodes[0], dq_node)) {

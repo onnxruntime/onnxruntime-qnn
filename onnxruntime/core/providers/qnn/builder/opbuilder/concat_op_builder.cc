@@ -28,25 +28,9 @@ class ConcatOpBuilder : public BaseOpBuilder {
                                           bool do_op_validation) const override ORT_MUST_USE_RESULT;
 };
 
-// If `input_name`'s quantization encoding (scale/offset) differs from `output_quant_param`
-// (both per-tensor, same dtype), inserts a QNN Convert node that re-encodes `input_name` to
-// exactly match the Concat's output encoding, and returns the Convert's output name. Otherwise
-// returns `input_name` unchanged.
-//
-// This lets Concat fuse (via the relaxed check in OrtVariadicNodeGroupSelector::Check) even when
-// an input's QDQ encoding doesn't match the output's: instead of silently feeding QNN's fused
-// Concat a raw code under the wrong encoding (the original bug) or rejecting the fusion outright
-// (PR1106's fix), each mismatched input is bridged to the output's encoding with a single native
-// HTP Convert op -- the same pattern softmax_op_builder.cc uses to bridge Softmax's natural
-// encoding to a consumer-expected encoding.
-//
-// Restricted to NPU (HTP/DSP) backends, mirroring softmax_op_builder.cc's NeedsBoundedOutputSplit
-// gate: on the CPU/GPU backends, Convert does not reliably perform the quantization-aware
-// requantization this bridge depends on (observed empirically -- CI model tests on the QNN CPU
-// backend showed large output deviations when a Convert-bridged Concat ran there, consistent with
-// Convert being treated more like a reinterpret/Cast on that backend). On those backends, a
-// genuine mismatch is instead reported as an error so capability validation rejects the node and
-// QNN EP falls back to another provider for it, matching pre-PR1106-relaxation behavior there.
+// Bridges a mismatched Concat input encoding to the output's encoding with a QNN Convert node,
+// the same pattern softmax_op_builder.cc uses for Softmax. NPU-only: Convert does not reliably
+// requantize on CPU/GPU backends, so a genuine mismatch there is reported as an error instead.
 static Ort::Status MaybeInsertConcatInputConvert(QnnModelWrapper& qnn_model_wrapper,
                                                  const OrtNodeUnit& node_unit,
                                                  const std::string& input_name,
