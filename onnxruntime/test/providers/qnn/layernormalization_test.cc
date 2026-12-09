@@ -593,53 +593,95 @@ TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_ScaleExactBiasBroadcast_LargerSh
       ExpectedEPNodeAssignment::All);
 }
 
-// X for the externalized-scale QDQ tests below. The normalized values (z) are standardized to
-// about +-1.5, and the LN output is quantized on a grid sized for that, so the QNN-vs-CPU error is
-// about half a grid step in z, scaled by the per-channel scale. The tolerance is relative to the
-// output range, so each channel must span both signs of z (extremes 0 and 10 in the scale-1.0
-// channel) to give the output range enough width to absorb that.
-static const std::vector<float> kInterleavedX = {1.5f, 8.5f, 4.0f, 6.0f,    // channel 0
-                                                 0.0f, 10.0f, 3.0f, 7.0f};  // channel 1
+// Quantized non-last-axis LayerNorm whose scale/bias must be externalized (broadcast shape, or a
+// non-1 dim before the axis) is not supported on HTP: the intermediate tensors (LN output, Mul
+// output) would need quantization ranges that provably cover their values. The builder rejects
+// these so they fall back to CPU. Exact-size scale/bias (folded into the LN) stay on HTP.
 
-// QDQ: broadcast scale, no bias. Exercises the synthesized ones scale (quantized in the user's
-// scheme) feeding the flattened LN, followed by Mul.
-TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_ScaleBroadcast_NoBias) {
+// Broadcast scale, no bias.
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_ScaleBroadcast_NoBias_FallsBack) {
   RunLayerNormQDQTest<uint8_t, uint8_t>(
-      TestInputDef<float>({1, 2, 4, 1}, false, kInterleavedX),
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
       TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.1f, 1.0f, 2)),
       TestInputDef<float>(),
       {test::MakeAttribute("axis", static_cast<int64_t>(1))},
-      ExpectedEPNodeAssignment::All);
+      ExpectedEPNodeAssignment::None);
 }
 
-// QDQ: exact-size scale, broadcast bias (quantized). The externalized bias
-// feeds Add directly, so this also checks bias/activation quantization compatibility.
-TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_BiasBroadcast) {
+// Exact-size scale (folded), broadcast bias (externalized).
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_BiasBroadcast_FallsBack) {
   RunLayerNormQDQTest<uint8_t, uint8_t>(
       TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
       TestInputDef<float>({2, 4, 1}, true, GetFloatDataInRange(0.1f, 1.0f, 8)),
       TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.0f, 1.0f, 2)),
       {test::MakeAttribute("axis", static_cast<int64_t>(1))},
-      ExpectedEPNodeAssignment::All);
+      ExpectedEPNodeAssignment::None);
 }
 
-TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_ScaleAndBiasBroadcast) {
+// Broadcast scale and bias (both externalized).
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_ScaleAndBiasBroadcast_FallsBack) {
   RunLayerNormQDQTest<uint8_t, uint8_t>(
-      TestInputDef<float>({1, 2, 4, 1}, false, kInterleavedX),
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
       TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.1f, 1.0f, 2)),
       TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.0f, 1.0f, 2)),
       {test::MakeAttribute("axis", static_cast<int64_t>(1))},
-      ExpectedEPNodeAssignment::All);
+      ExpectedEPNodeAssignment::None);
 }
 
-// 16-bit activations + 8-bit weights through the externalize path (16-bit ones-scale dispatch).
-TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_ScaleBroadcast_A16W8) {
+// 16-bit activations + 8-bit weights, broadcast scale.
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_ScaleBroadcast_A16W8_FallsBack) {
   RunLayerNormQDQTest<uint16_t, uint8_t>(
       TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
       TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.1f, 1.0f, 2)),
       TestInputDef<float>(),
       {test::MakeAttribute("axis", static_cast<int64_t>(1))},
-      ExpectedEPNodeAssignment::All,
+      ExpectedEPNodeAssignment::None,
+      true);  // Use 'com.microsoft' Q/DQ ops (uint16).
+}
+
+// Outlier input: N = 16, one 1 and fifteen 0, so z reaches sqrt(N-1) = 3.87. A fixed +-3 range
+// would clip it.
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_OutlierInput_FallsBack) {
+  std::vector<float> x(16, 0.0f);
+  x[0] = 1.0f;
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 8, 1}, false, x),
+      TestInputDef<float>({2, 1, 1}, true, {1.0f, 1.0f}),
+      TestInputDef<float>(),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None);
+}
+
+// Exact-size scale (folded), large broadcast bias (externalized): the tensor before the Add holds
+// Y - beta, which is far from Y's range.
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_LargeBias_FoldedScale_FallsBack) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
+      TestInputDef<float>({2, 4, 1}, true, GetFloatDataInRange(0.9f, 1.1f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, {10.0f, 10.0f}),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None);
+}
+
+// Singleton scale and bias (both externalized).
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_SingletonScaleAndBias_FallsBack) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
+      TestInputDef<float>({1, 1, 1}, true, {1.5f}),
+      TestInputDef<float>({1, 1, 1}, true, {10.0f}),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None);
+}
+
+// Epsilon-dominated input (tiny amplitude) with per-channel scale of different magnitude.
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_EpsilonDominated_A16W8_FallsBack) {
+  RunLayerNormQDQTest<uint16_t, uint8_t>(
+      TestInputDef<float>({1, 2, 4, 1}, false,
+                          {0.0001f, -0.0001f, 0.0001f, -0.0001f, 0.0001f, -0.0001f, 0.0001f, -0.0001f}),
+      TestInputDef<float>({2, 1, 1}, true, {0.5f, 1.0f}),
+      TestInputDef<float>(),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None,
       true);  // Use 'com.microsoft' Q/DQ ops (uint16).
 }
 

@@ -346,7 +346,9 @@ Ort::Status AddExternalizedScaleBiasStages(QnnModelWrapper& qnn_model_wrapper,
   if (externalize_scale) {
     // Mul produces z*gamma, whose magnitude is bounded by gamma * sqrt(N-1) — well past
     // ln_intermediate_qp's sqrt(N-1) range whenever |gamma| > 1. final_output_info.quant_param
-    // is sized for z*gamma+beta and trivially covers z*gamma. Owned copy: the
+    // is sized for z*gamma+beta, which usually covers z*gamma but is NOT guaranteed to (e.g. a
+    // large beta shifts Y's range away from z*gamma). Only the decomposed path reaches this with
+    // quantized outputs; the flattened path rejects that case. Owned copy: the
     // externalize_bias=false branch moves .quant_param into the Mul output tensor below; the
     // externalize_bias=true branch hands it to the Add output later. Either way, mul_out_qp must
     // not alias storage that gets moved out before the requant predicates / scale reads run.
@@ -872,6 +874,10 @@ Ort::Status LayerNormalizationOpBuilder::CheckFlattenableLayerNorm(
     // Bias cannot be applied before scaling, so if scale is externalized then bias must be too.
     externalize_bias = externalize_scale || needs_externalize(bias_shape);
   }
+  TensorInfo output_info{};
+  RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(node_unit.Outputs()[0], output_info));
+  RETURN_IF(output_info.quant_param.IsQuantized() && (externalize_scale || externalize_bias),
+            "QNN LayerNorm: quantized non-last axis LayerNorm with broadcast scale/bias is not supported");
   return Ort::Status();
 }
 
@@ -978,16 +984,14 @@ Ort::Status LayerNormalizationOpBuilder::BuildFlattenedLayerNorm(
   // externalized scale/bias) are built by AddExternalizedScaleBiasStages, shared with the
   // decomposed path. Only the last stage writes the real output (final_tensor_type); earlier stages
   // are NATIVE intermediates.
+  // Quantized outputs never reach the Mul/Add tail: CheckFlattenableLayerNorm rejects quantized
+  // nodes whose scale/bias need externalizing (no provable quant range for the intermediates), so
+  // for quantized outputs LN and Reshape simply use the final output's quant params.
   const bool is_graph_output = qnn_model_wrapper.IsGraphOutput(final_output_name);
   const Qnn_TensorType_t final_tensor_type =
       is_graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
   const bool needs_unflatten = (flat_x_shape != final_output_info.shape);
   const bool has_externalized_stages = externalize_scale || externalize_bias;
-
-  QnnQuantParamsWrapper ln_intermediate_qp;
-  RETURN_IF_ERROR(ComputeLnIntermediateQp(num_norm_elems, final_output_info.qnn_data_type,
-                                          final_output_info.quant_param, externalize_scale,
-                                          ln_intermediate_qp));
 
   enum class FlattenedLayers {
     kLayerNorm,
@@ -1013,7 +1017,8 @@ Ort::Status LayerNormalizationOpBuilder::BuildFlattenedLayerNorm(
                                  : utils::UniqueNameGenerator().New(node_unit, "_ln_" + stage + "_out");
     std::vector<uint32_t> shape = (stages[i] == FlattenedLayers::kLayerNorm) ? flat_x_shape : final_output_info.shape;
     QnnTensorWrapper tensor(name, is_final_stage(i) ? final_tensor_type : QNN_TENSOR_TYPE_NATIVE,
-                            final_output_info.qnn_data_type, ln_intermediate_qp.Copy(), std::move(shape));
+                            final_output_info.qnn_data_type, final_output_info.quant_param.Copy(),
+                            std::move(shape));
     RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(tensor)),
                   ("Failed to add " + stage + " tensor").c_str());
     std::vector<std::string> params;
