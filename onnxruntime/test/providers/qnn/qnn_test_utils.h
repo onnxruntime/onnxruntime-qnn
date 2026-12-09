@@ -1051,6 +1051,8 @@ class QNNTestEnvironment {
   bool dump_onnx() const { return dump_onnx_; }
   bool dump_json() const { return dump_json_; }
   bool dump_dlc() const { return dump_dlc_; }
+  bool dump_qgt_dlc() const { return dump_qgt_dlc_; }
+  const std::string& disable_qgt_passes() const { return disable_qgt_passes_; }
   bool verbose() const { return verbose_; }
 
   std::filesystem::path CreateTestcaseDirs() {
@@ -1095,6 +1097,16 @@ class QNNTestEnvironment {
       dump_dlc_ = true;
     }
 
+    if (IsEnvVarSet("DUMP_QGT_DLC")) {
+      std::cout << "[QNN only] QGT DLC dumping enabled via environment variable." << std::endl;
+      dump_qgt_dlc_ = true;
+    }
+
+    if (const char* value = std::getenv("DISABLE_QGT_PASSES"); value != nullptr && *value != '\0') {
+      disable_qgt_passes_ = value;
+      std::cout << "[QNN only] Disabled QGT passes via environment variable: " << disable_qgt_passes_ << std::endl;
+    }
+
     if (IsEnvVarSet("QNN_VERBOSE")) {
       std::cout << "Verbose enabled via environment variable." << std::endl;
       verbose_ = true;
@@ -1104,6 +1116,8 @@ class QNNTestEnvironment {
   bool dump_onnx_ = false;
   bool dump_json_ = false;
   bool dump_dlc_ = false;
+  bool dump_qgt_dlc_ = false;
+  std::string disable_qgt_passes_;
   bool verbose_ = false;
 };
 
@@ -1379,6 +1393,12 @@ inline void TestQDQModelAccuracy(const GetTestModelFn& f32_model_fn,
     qnn_options["dump_json_qnn_graph"] = "1";
     qnn_options["json_qnn_graph_dir"] = output_dir.string();
   }
+  if (QNNTestEnvironment::GetInstance().dump_qgt_dlc()) {
+    qnn_options["enable_qgt_dump_dlc"] = "1";
+  }
+  if (!QNNTestEnvironment::GetInstance().disable_qgt_passes().empty()) {
+    qnn_options["disable_qgt_passes"] = QNNTestEnvironment::GetInstance().disable_qgt_passes();
+  }
 
   TryEnableQNNSaver(qnn_options);
 
@@ -1632,6 +1652,12 @@ inline void TestFp16ModelAccuracy(const GetTestModelFn& f32_model_fn,
   if (QNNTestEnvironment::GetInstance().dump_json()) {
     qnn_options["dump_json_qnn_graph"] = "1";
     qnn_options["json_qnn_graph_dir"] = output_dir.string();
+  }
+  if (QNNTestEnvironment::GetInstance().dump_qgt_dlc()) {
+    qnn_options["enable_qgt_dump_dlc"] = "1";
+  }
+  if (!QNNTestEnvironment::GetInstance().disable_qgt_passes().empty()) {
+    qnn_options["disable_qgt_passes"] = QNNTestEnvironment::GetInstance().disable_qgt_passes();
   }
 
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))

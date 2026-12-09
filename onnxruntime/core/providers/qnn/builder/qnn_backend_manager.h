@@ -38,6 +38,7 @@
 #include "core/providers/qnn/builder/qnn_configs_helper.h"
 #include "core/providers/qnn/builder/qnn_context_mem_handle_manager.h"
 #include "core/providers/qnn/builder/qnn_def.h"
+#include "core/providers/qnn/builder/qnn_graph_transformer_passes.h"
 #include "core/providers/qnn/builder/qnn_htp_power_config_manager.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #include "core/providers/qnn/builder/qnn_backend_profiling_manager.h"
@@ -146,6 +147,9 @@ struct QnnBackendManagerConfig {
   uint64_t reused_io_limit_mb = 0;
   bool configure_host_mode = false;
   bool htp_context_init_acceleration = false;
+  // Exact QGT pass names to exclude from the default enabled pipeline.
+  std::vector<std::string> disabled_qgt_passes;
+  bool enable_qgt_dump_dlc = false;
 };
 
 class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager> {
@@ -184,6 +188,7 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
         skip_backend_op_validation_(config.skip_backend_op_validation),
         configure_host_mode_(config.configure_host_mode),
         htp_power_config_manager_(power::HtpPowerConfigManager()),
+        qgt_passes_manager_(config.disabled_qgt_passes, config.enable_qgt_dump_dlc),
         api_ptrs_(api_ptrs),
         logger_ptr_(&logger) {}
 
@@ -480,11 +485,11 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   Ort::Status SetGlobalConfig();
 
   // Shared implementation for InitializeBackend / InitializeValidatorBackend.
-  Ort::Status InitializeBackendCommon(const QNN_INTERFACE_VER_TYPE& interface,
+  Ort::Status InitializeBackendCommon(const QNN_INTERFACE_VER_TYPE& qnn_interface,
                                       Qnn_LogHandle_t log_handle,
-                                      Qnn_BackendHandle_t& backend_handle,
-                                      bool& initialized_flag,
-                                      const std::string& backend_label);
+                                      const QnnBackend_Config_t** backend_configs,
+                                      const std::string& backend_label,
+                                      /*out*/ Qnn_BackendHandle_t& backend_handle);
 
   Ort::Status InitializeBackend(bool enable_gpu_weight_sharing = false);
 
@@ -699,11 +704,8 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   void* system_lib_handle_ = nullptr;
   Qnn_BackendHandle_t backend_handle_ = nullptr;
   Qnn_BackendHandle_t validator_backend_handle_ = nullptr;
-  QnnBackend_Config_t** backend_config_ = nullptr;
   // GPU backend weight sharing config (valid only when GPU backend is active, lifetime: owned by this class)
   QnnGpuBackend_CustomConfig_t gpu_backend_custom_config_{};
-  QnnBackend_Config_t backend_config_wrapper_{};
-  QnnBackend_Config_t* backend_configs_ptr_[2]{nullptr, nullptr};
   Qnn_LogHandle_t log_handle_ = nullptr;
   Qnn_LogHandle_t validator_log_handle_ = nullptr;
   Qnn_DeviceHandle_t device_handle_ = nullptr;
@@ -803,6 +805,9 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   // SoC resource collection, especially for multi-SoC binary usage.
   std::vector<QnnSocRecord> soc_records_;
   int32_t active_soc_idx_ = -1;
+
+  // QGT passes.
+  QnnGraphTransformerPassesManager qgt_passes_manager_;
 
   const ApiPtrs api_ptrs_;
   const Ort::Logger* logger_ptr_;

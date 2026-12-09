@@ -5,6 +5,7 @@
 #include "core/providers/qnn/builder/qnn_backend_manager.h"
 #include "core/providers/qnn/builder/qnn_graph_emitter.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -23,6 +24,7 @@
 #include "IR/QnnIrCommon.h"
 #include "IR/QnnIrGraph.h"
 #include "QnnGlobalConfig.h"
+#include "QnnGraphTransformerConfig.h"
 #include "QnnOpDef.h"
 #include "Saver/QnnSaver.h"
 #include "Saver/QnnSaverCommon.h"
@@ -577,6 +579,7 @@ void QnnBackendManager::QnnLogging(const char* format,
   // QNN-EP COPY END
 
   ORT_CXX_LOG(OrtLoggingManager::GetDefaultLogger(), ORT_LOGGING_LEVEL_VERBOSE, stream.str().c_str());
+  std::cout << stream.str() << std::endl;
 }
 
 Ort::Status QnnBackendManager::InitializeQnnLogCommon(const QNN_INTERFACE_VER_TYPE& qnn_interface,
@@ -701,20 +704,17 @@ Ort::Status QnnBackendManager::ResetQnnLogLevel(std::optional<OrtLoggingLevel> o
 
 Ort::Status QnnBackendManager::InitializeBackendCommon(const QNN_INTERFACE_VER_TYPE& qnn_interface,
                                                        Qnn_LogHandle_t log_handle,
-                                                       Qnn_BackendHandle_t& backend_handle,
-                                                       bool& initialized_flag,
-                                                       const std::string& backend_label) {
-  Qnn_ErrorHandle_t result = qnn_interface.backendCreate(log_handle,
-                                                         (const QnnBackend_Config_t**)backend_config_,
-                                                         &backend_handle);
+                                                       const QnnBackend_Config_t** backend_configs,
+                                                       const std::string& backend_label,
+                                                       Qnn_BackendHandle_t& backend_handle) {
+  Qnn_ErrorHandle_t result = qnn_interface.backendCreate(log_handle, backend_configs, &backend_handle);
   RETURN_IF(QNN_BACKEND_NO_ERROR != result,
-            ("Failed to initialize backend (" + backend_label + "). Error: " +
-             QnnErrorHandleToString(result))
+            ("Failed to initialize backend (" + backend_label + "). Error: " + QnnErrorHandleToString(result))
                 .c_str());
 
-  initialized_flag = true;
   return Ort::Status();
 }
+
 
 Ort::Status QnnBackendManager::InitializeBackend(bool enable_gpu_weight_sharing) {
   if (backend_initialized_) {
@@ -722,20 +722,56 @@ Ort::Status QnnBackendManager::InitializeBackend(bool enable_gpu_weight_sharing)
     return Ort::Status();
   }
 
+  std::vector<const QnnBackend_Config_t*> backend_configs;
+
+  QnnBackend_Config_t gpu_weight_sharing_backend_config = QNN_BACKEND_CONFIG_INIT;
   if (IsGpuBackend(GetQnnBackendType()) && enable_gpu_weight_sharing) {
     gpu_backend_custom_config_.option = QNN_GPU_BACKEND_CONFIG_OPTION_WEIGHT_SHARING_ENABLED;
     gpu_backend_custom_config_.weightSharingEnabled = 1;
 
-    backend_config_wrapper_.option = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
-    backend_config_wrapper_.customConfig = &gpu_backend_custom_config_;
-
-    backend_configs_ptr_[0] = &backend_config_wrapper_;
-    backend_configs_ptr_[1] = nullptr;
-
-    backend_config_ = backend_configs_ptr_;
+    gpu_weight_sharing_backend_config.option = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
+    gpu_weight_sharing_backend_config.customConfig = &gpu_backend_custom_config_;
+    backend_configs.push_back(&gpu_weight_sharing_backend_config);
   }
 
-  return InitializeBackendCommon(qnn_interface_, log_handle_, backend_handle_, backend_initialized_, "backend");
+  // QGT backend configs.
+  QnnGraphTransformer_CustomConfig_t enable_qgt_custom_config = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
+  enable_qgt_custom_config.option = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_OPTION_ENABLE_QNN_GRAPH_TRANSFORMS;
+  enable_qgt_custom_config.enableQnnGraphTransformer = true;
+
+  QnnBackend_Config_t enable_qgt_backend_config = QNN_BACKEND_CONFIG_INIT;
+  enable_qgt_backend_config.option = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
+  enable_qgt_backend_config.customConfig = &enable_qgt_custom_config;
+  backend_configs.push_back(&enable_qgt_backend_config);
+
+  QnnGraphTransformer_CustomConfig_t enable_passes_custom_config = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
+  enable_passes_custom_config.option = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_OPTION_ENABLE_PASSES;
+  enable_passes_custom_config.enablePasses = qgt_passes_manager_.GetQnnGraphTransformerDefaultPassNames();
+
+  QnnBackend_Config_t enable_passes_backend_config = QNN_BACKEND_CONFIG_INIT;
+  enable_passes_backend_config.option = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
+  enable_passes_backend_config.customConfig = &enable_passes_custom_config;
+  backend_configs.push_back(&enable_passes_backend_config);
+
+  QnnGraphTransformer_CustomConfig_t enable_dump_dlc_custom_config = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
+  enable_dump_dlc_custom_config.option = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_OPTION_DUMP_DLC;
+  enable_dump_dlc_custom_config.enableDumpDLC = qgt_passes_manager_.IsDumpDlcEnabled();
+  // enable_dump_dlc_custom_config.enableDumpDLC = true;
+
+  QnnBackend_Config_t enable_dump_dlc_backend_config = QNN_BACKEND_CONFIG_INIT;
+  enable_dump_dlc_backend_config.option = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
+  enable_dump_dlc_backend_config.customConfig = &enable_dump_dlc_custom_config;
+  backend_configs.push_back(&enable_dump_dlc_backend_config);
+
+  backend_configs.push_back(nullptr);
+  RETURN_IF_ERROR(InitializeBackendCommon(qnn_interface_,
+                                          log_handle_,
+                                          backend_configs.data(),
+                                          "backend",
+                                          backend_handle_));
+
+  backend_initialized_ = true;
+  return Ort::Status();
 }
 
 Ort::Status QnnBackendManager::InitializeValidatorBackend() {
@@ -744,8 +780,14 @@ Ort::Status QnnBackendManager::InitializeValidatorBackend() {
     return Ort::Status();
   }
 
-  return InitializeBackendCommon(qnn_validator_interface_, validator_log_handle_,
-                                 validator_backend_handle_, validator_backend_initialized_, "validator");
+  RETURN_IF_ERROR(InitializeBackendCommon(qnn_validator_interface_,
+                                          validator_log_handle_,
+                                          /*backend_configs=*/nullptr,
+                                          "validator",
+                                          validator_backend_handle_));
+
+  validator_backend_initialized_ = true;
+  return Ort::Status();
 }
 
 Ort::Status QnnBackendManager::ShutdownBackendCommon(const QNN_INTERFACE_VER_TYPE& qnn_interface,
@@ -2285,6 +2327,9 @@ Ort::Status QnnBackendManager::SetupBackend(
   auto status = Ort::Status();
   if (!qnn_serializer_config_) {
     status = LoadBackend();
+    if (status.IsOK()) {
+      qnn_validator_interface_ = qnn_interface_;
+    }
   } else {
     status = LoadQnnSerializerBackend();
   }
@@ -2361,7 +2406,7 @@ Ort::Status QnnBackendManager::SetupBackend(
     }
   }
 
-  if (status.IsOK() && qnn_serializer_config_ && !skip_backend_op_validation_) {
+  if (status.IsOK() && (qnn_serializer_config_ && !skip_backend_op_validation_ || !qnn_serializer_config_)) {
     status = InitializeQnnValidatorLog();
     if (status.IsOK()) {
       ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "InitializeQnnValidatorLog succeed.");
