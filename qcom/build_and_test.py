@@ -35,6 +35,7 @@ from ep_build.task import (
 )
 from ep_build.tasks.build import (
     AdbTestsTask,
+    BuildCustomOpPackagesTask,
     BuildEpDockerTask,
     BuildEpLinuxTask,
     BuildEpWindowsTask,
@@ -480,7 +481,7 @@ class TaskLibrary:
             [
                 "build_ort_linux_aarch64_manylinux_2_34",
                 "create_venv",
-                (_needs_custom_op_package_builder(), "archive_ort_linux_x86_64"),
+                (_needs_custom_op_package_builder(), "build_custom_op_packages"),
             ]
         )
         def archive_ort_linux_aarch64_manylinux_2_34(self, plan: Plan) -> str:
@@ -503,7 +504,7 @@ class TaskLibrary:
             [
                 "build_ort_linux_aarch64_manylinux_2_34_internal_symbols",
                 "create_venv",
-                (_needs_custom_op_package_builder(), "archive_ort_linux_x86_64"),
+                (_needs_custom_op_package_builder(), "build_custom_op_packages"),
             ]
         )
         def archive_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
@@ -527,7 +528,7 @@ class TaskLibrary:
 
         @task
         @depends(
-            ["build_ort_linux_aarch64_oe_gcc11_2", (_needs_custom_op_package_builder(), "archive_ort_linux_x86_64")]
+            ["build_ort_linux_aarch64_oe_gcc11_2", (_needs_custom_op_package_builder(), "build_custom_op_packages")]
         )
         def archive_ort_linux_aarch64_oe_gcc11_2(self, plan: Plan) -> str:
             return plan.add_step(
@@ -746,6 +747,13 @@ class TaskLibrary:
     )
     def build(self, plan: Plan) -> str:
         return plan.add_step(NoOpTask())
+
+    if is_host_linux() and is_host_x86_64():
+
+        @public_task("Build HTP CustomOp packages without compiling ONNX Runtime")
+        @depends(["create_venv"])
+        def build_custom_op_packages(self, plan: Plan) -> str:
+            return plan.add_step(BuildCustomOpPackagesTask(self.__venv_path, self.__config, self.__qairt_sdk_root))
 
     if is_host_linux() or is_host_mac():
 

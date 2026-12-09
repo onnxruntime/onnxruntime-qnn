@@ -110,6 +110,16 @@ class BuildEpDockerTask(CompositeTask):
         super().__init__(group_name, steps)
 
 
+class BuildCustomOpPackagesTask(BashScriptsWithVenvTask):
+    """Build and package CustomOp fixtures on Linux x86_64 without compiling ORT."""
+
+    def __init__(self, venv: Path, config: BuildConfigT, qairt_sdk_root: Path | None) -> None:
+        cmd = [str(REPO_ROOT / "qcom/scripts/linux/build_custom_op_packages.sh"), config]
+        if qairt_sdk_root is not None:
+            cmd.append(str(qairt_sdk_root))
+        super().__init__("Building HTP CustomOp packages", venv, [cmd], env=ort_build_env_vars())
+
+
 class BuildEpLinuxTask(BashScriptsWithVenvTask):
     """Build ONNX Runtime on a Linux host."""
 

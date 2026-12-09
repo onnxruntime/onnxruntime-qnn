@@ -5,6 +5,7 @@
 # It performs the full end‑to‑end steps required to generate the library.
 # The resulting library is used by ONNX Runtime unit tests.
 
+get_filename_component(_UDO_REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 
 # Package tools are available only on Linux x86_64 hosts.
 set(_UDO_SUPPORTED_HOST OFF)
@@ -51,8 +52,7 @@ if(UNIX)
         set(_TOOLS_DIR "$ENV{ORT_BUILD_TOOLS_PATH}")
         if(NOT _TOOLS_DIR)
             # Mirrors qcom/scripts/linux/tools.sh:get_tools_dir() and qcom/ep_build/tools.py:get_tools_dir().
-            # CMAKE_SOURCE_DIR for onnxruntime is <repo>/cmake, so its parent is the repo root.
-            set(_TOOLS_DIR "${CMAKE_SOURCE_DIR}/../build/tools")
+            set(_TOOLS_DIR "${_UDO_REPO_ROOT}/build/tools")
         endif()
         get_filename_component(LLVM_TOOL_DIR
             "llvm_linux_x86_64-${_LLVM_VERSION}/LLVM-${_LLVM_VERSION}-Linux-X64"
@@ -75,8 +75,8 @@ if(UNIX)
         # Linux context producers also provide DSP packages for AOT-only consumers.
         # Hexagon targets need the Hexagon SDK, but not an Android build or NDK.
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-                     "${CMAKE_SOURCE_DIR}/../qcom/scripts/all/custom_op_targets.json")
-        file(READ "${CMAKE_SOURCE_DIR}/../qcom/scripts/all/custom_op_targets.json" _UDO_TARGET_CONFIG)
+                     "${_UDO_REPO_ROOT}/qcom/scripts/all/custom_op_targets.json")
+        file(READ "${_UDO_REPO_ROOT}/qcom/scripts/all/custom_op_targets.json" _UDO_TARGET_CONFIG)
         string(JSON _UDO_ARCH_COUNT LENGTH "${_UDO_TARGET_CONFIG}")
         math(EXPR _UDO_LAST_ARCH "${_UDO_ARCH_COUNT} - 1")
         file(STRINGS "${TEST_SRC_DIR}/providers/qnn/udo/HTP_Makefile" _UDO_TARGETS_LINE REGEX "^SUPPORTED_TARGETS =")
@@ -131,7 +131,7 @@ if(UNIX)
                 ${TEST_SRC_DIR}/providers/qnn/udo/MyAddOpPackageHtp.xml
                 ${TEST_SRC_DIR}/providers/qnn/udo/MyAddHTP.cpp
                 ${TEST_SRC_DIR}/providers/qnn/udo/HTP_Makefile
-                ${CMAKE_SOURCE_DIR}/../qcom/scripts/all/custom_op_targets.json
+                ${_UDO_REPO_ROOT}/qcom/scripts/all/custom_op_targets.json
         )
         add_custom_target(QnnUDO_MyAdd_HTP
           DEPENDS ${_UDO_OUTPUTS}

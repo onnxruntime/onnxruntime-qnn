@@ -195,18 +195,19 @@ if python "${REPO_ROOT}/qcom/scripts/all/qairt_sdk_identity.py" \
     --sdk "${qairt_sdk_root}" --check-build "${build_dir}/${config}" > /dev/null 2>&1; then
   sdk_build_matches=1
 fi
-# Runtime copies run at POST_BUILD, and package generators may have unchanged
-# headers. A new SDK identity therefore requires fresh outputs, not just CMake.
-if [[ "${mode}" == "build" && -z "${sdk_build_matches}" ]]; then
-  rm -rf "${build_dir}/${config}"
-  rm -f "${qairt_sdk_identity_file_path}"
-fi
-mkdir -p "${build_dir}/${config}"
 
 build_is_dirty=
 if [ "$(update_needed "${build_dir}/${config}" "${qairt_sdk_root}" "${qnn_build_mode}")" ]; then
   build_is_dirty=1
 fi
+
+# Runtime copies run at POST_BUILD, and package generators may have unchanged
+# headers. A new SDK identity therefore requires fresh outputs, not just CMake.
+if [[ "${mode}" == "build" && -n "${build_is_dirty}" && -z "${sdk_build_matches}" ]]; then
+  rm -rf "${build_dir}/${config}"
+  rm -f "${qairt_sdk_identity_file_path}"
+fi
+mkdir -p "${build_dir}/${config}"
 
 common_args=(--cmake_generator "${cmake_generator}" \
              --config "${config}" \
@@ -409,7 +410,7 @@ if [ -n "${make_test_archive}" ]; then
   fi
   if [[ "${target_platform}" == "linux" && "${target_arch}" == aarch64* &&
         "${ORT_QNN_BUILD_UDO_OP_PACKAGES:-ON}" != "OFF" ]]; then
-    udo_host_build="${ORT_QNN_UDO_HOST_BUILD:-${build_root}/linux-x86_64/${config}}"
+    udo_host_build="${ORT_QNN_UDO_HOST_BUILD:-${build_root}/custom-op-packages/${config}}"
     udo_runtime_abi="${qnn_arch_abi:-aarch64-oe-linux-gcc11.2}"
     python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op.py" \
       --producer-package "${udo_host_build}/custom_op" \

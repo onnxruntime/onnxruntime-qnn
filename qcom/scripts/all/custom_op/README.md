@@ -78,8 +78,19 @@ Successful builds record the QAIRT `sdk.yaml` fingerprint. Archive preparation
 verifies that identity without relying on Docker-local paths. Build mode
 refreshes outputs when the identity is missing or changes.
 
-On x86_64 Linux builders, ARM64 archive tasks prepare the DSP package dependency
-automatically. On native ARM64 builders, `ORT_QNN_UDO_HOST_BUILD` selects an
+On x86_64 Linux builders, ARM64 archive tasks invoke `build_custom_op_packages`
+to prepare the DSP package dependency automatically. This standalone task reuses
+the CustomOp CMake target and builds the host registration library and DSP
+libraries without configuring or compiling ORT or creating an x86 test archive:
+
+```sh
+python qcom/build_and_test.py build_custom_op_packages
+```
+
+Outputs are in `build/custom-op-packages/<config>/custom_op/`. Full Linux x86
+ORT builds remain necessary for context generation and validation during tests.
+
+On native ARM64 builders, `ORT_QNN_UDO_HOST_BUILD` selects an
 unpacked SDK-matched Linux x86 package containing `custom_op/`. Neither path
 runs tests during archiving.
 

@@ -194,10 +194,15 @@ def test_successful_build_reuses_unchanged_mode(build_repo: Path, mode: str) -> 
 
 
 def test_successful_mode_switches_reconfigure_and_replace_marker(build_repo: Path) -> None:
-    for mode in ("normal", "coverage", "internal", "normal"):
+    cached_output = build_repo / "build/linux-x86_64/RelWithDebInfo/cached-object.o"
+    for index, mode in enumerate(("normal", "coverage", "internal", "normal")):
         result = run_build(build_repo, mode)
         assert result.returncode == 0, result.stderr
         assert_built_mode(build_repo, mode)
+        if index:
+            assert cached_output.read_text() == "preserve incremental outputs"
+        else:
+            cached_output.write_text("preserve incremental outputs")
 
     calls = (build_repo / "build/linux-x86_64/calls.jsonl").read_text().splitlines()
     assert len(calls) == 4
@@ -390,6 +395,9 @@ def test_linux_arm_archive_stages_without_host_generation(build_repo, optout):
     assert result.returncode == 0, result.stderr
     assert not (build_repo / "custom-op-prepare.txt").exists()
     assert (build_repo / "custom-op-arm-prepare.txt").exists() != optout
+    if not optout:
+        preparation = (build_repo / "custom-op-arm-prepare.txt").read_text()
+        assert str(build_repo / "build/custom-op-packages/RelWithDebInfo/custom_op") in preparation
 
 
 @pytest.mark.parametrize("optout", [False, True])
@@ -473,7 +481,8 @@ def test_failed_sdk_replacement_does_not_certify_old_outputs(build_repo):
     ],
 )
 def test_arm64_archives_depend_on_built_dsp_packages(name):
-    assert "archive_ort_linux_x86_64" in TASK_DEPENDENCIES[name]
+    assert "build_custom_op_packages" in TASK_DEPENDENCIES[name]
+    assert "archive_ort_linux_x86_64" not in TASK_DEPENDENCIES[name]
 
 
 @pytest.mark.parametrize(
@@ -497,7 +506,8 @@ def test_arm64_package_dependency_respects_fixture_selection(packages, external,
     )
     dependencies = json.loads(result.stdout)
     assert len(dependencies) == 3
-    assert all(("archive_ort_linux_x86_64" in deps) == expected for deps in dependencies.values())
+    assert all(("build_custom_op_packages" in deps) == expected for deps in dependencies.values())
+    assert all("archive_ort_linux_x86_64" not in deps for deps in dependencies.values())
 
 
 @pytest.mark.parametrize(
