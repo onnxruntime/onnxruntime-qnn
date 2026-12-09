@@ -155,7 +155,7 @@ if [ -n "${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}" ]; then
         --gtest_output="xml:${provider_report}"
 else
     log_info "-=-=-=- Running ctests -=-=-=-"
-    count_errors ./ctest --verbose --timeout 10800 --stop-on-failure
+    count_errors ./ctest --verbose --timeout "${QNN_PROVIDER_TIMEOUT_SECONDS:-10800}" --stop-on-failure
 fi
 
 # TODO: We will support python wheel in linux

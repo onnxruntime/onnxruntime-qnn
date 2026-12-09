@@ -65,7 +65,6 @@ filter_groups=""
 force_accuracy=false
 generate_goldens=false
 routing_result=""
-python_bin="${PYTHON_BIN:-python3}"
 
 for arg in "$@"; do
     case "${arg}" in
@@ -111,7 +110,6 @@ EOF
             ;;
     esac
 done
-PYTHON_BIN="${python_bin}"
 
 if [ -n "${routing_result}" ]; then
     if prepared_routing_result="$(realpath -m "${routing_result}")" &&
