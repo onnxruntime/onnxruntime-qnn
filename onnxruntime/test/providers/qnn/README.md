@@ -12,9 +12,9 @@ directory, with shared infrastructure factored out alongside them.
 test/providers/qnn/
 ├── *.cc                # Op-level accuracy tests (QnnHTPBackendTests, QnnCPUBackendTests, …)
 │                       #   — legacy integration tier; being migrated into the tiers below
-├── infra/              # Cross-tier mocks, stub backends and golden utilities;
+├── infra/              # Cross-tier mocks, stub backends, golden utilities and operator specs;
 │                       #   independent of any tier directory
-├── test_support/       # Shared test data/helpers and builder-grouped operator specs/assertions;
+├── test_support/       # Shared test data/helpers and builder-grouped operator assertions;
 │                       #   reused by the applicable tiers
 ├── component/          # Function/component-level white-box tests — require a QNN EP
 │                       #   internal-symbol test build; some use libQnnHtp.so for op validation (no session)
@@ -52,11 +52,14 @@ practical. Op-builder tests mirror `core/providers/qnn/builder/opbuilder/` under
   `<builder>_op_test.cc`, retaining `_op`. Trace factory registration and the actual
   implementation; the ONNX op name or legacy test filename alone does not identify
   the builder.
-- **Operator-specific support follows the ONNX op:** group it under
+- **Operator-specific assertions follow the ONNX op:** group them under
   `test_support/builder/opbuilder/<builder>/`, with filenames such as
-  `<onnx-op>_specs.h` and `<onnx-op>_graph_assertions.h`. A shared builder can have
+  `<onnx-op>_graph_assertions.h`. A shared builder can have
   separate support files for each of its ONNX ops. Mirror nested source directories
   in the test and support paths when applicable.
+- **Operator specs retain the current shared location:**
+  `infra/specs/builder/opbuilder/<onnx-op>_specs.h`. Moving specs to a different
+  directory is a separate layout PR, not part of an operator migration.
 - **Shared infrastructure follows its responsibility:** keep framework owners and
   reusable data, quantization and graph helpers shared rather than duplicating them
   in every operator directory.
@@ -78,8 +81,8 @@ onnxruntime/test/providers/qnn/
 ├── component/builder/opbuilder/reshape_op_test.cc
 ├── snapshot/builder/opbuilder/reshape_op_test.cc
 ├── accuracy/builder/opbuilder/reshape_op_test.cc
+├── infra/specs/builder/opbuilder/flatten_specs.h
 └── test_support/builder/opbuilder/reshape/
-    ├── flatten_specs.h
     └── flatten_graph_assertions.h
 ```
 
