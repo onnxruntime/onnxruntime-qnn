@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: MIT
 
 import logging
+import os
 import tarfile
 import zipfile
 from pathlib import Path
 
 import pytest
 from archive_tests import (
+    _TARGET_PLATFORMS,
     PerArchAcceptRules,
     _iter_msvc_redist,
     archive_linux,
@@ -24,6 +26,17 @@ def _touch(p: Path, content: str = "") -> None:
 @pytest.fixture
 def per_arch_rules() -> PerArchAcceptRules:
     return PerArchAcceptRules()
+
+
+@pytest.mark.parametrize(
+    "target_platform",
+    [
+        "linux-x86_64_ubuntu_22_04-internal-symbols",
+        "linux-aarch64_manylinux_2_34-internal-symbols",
+    ],
+)
+def test_internal_symbol_linux_target_platform_is_supported(target_platform: str) -> None:
+    assert target_platform in _TARGET_PLATFORMS
 
 
 # --- accept-list rule unit tests ---
@@ -53,6 +66,7 @@ def test_accepts_top_level_binaries_by_extension(per_arch_rules, name):
         "onnxruntime_plugin_ep_onnx_test",
     ],
 )
+@pytest.mark.skipif(os.name == "nt", reason="Windows filesystems do not expose Linux executable mode bits.")
 def test_accepts_linux_top_level_executables_no_extension(per_arch_rules, tmp_path, name):
     p = tmp_path / name
     _touch(p)
@@ -157,6 +171,7 @@ def test_accepts_aar_test_apks(per_arch_rules, rel):
 # --- end-to-end archive smoke ---
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows filesystems do not expose Linux executable mode bits.")
 def test_archive_linux_excludes_testdata(tmp_path):
     """Build a fake Release tree, run archive_linux, confirm testdata is NOT in the archive."""
     repo_root = tmp_path / "repo"
@@ -165,6 +180,8 @@ def test_archive_linux_excludes_testdata(tmp_path):
     rel = build_root / plat / "Release"
     _touch(rel / "libonnxruntime.so", "B")
     _touch(rel / "libQnnHtp.so", "B")
+    _touch(rel / "custom_op/op_packages/htp/libQnnMyAddOpPackage.so", "host")
+    _touch(rel / "custom_op/op_packages/htp/hexagon-v81/libQnnMyAddOpPackage.so", "dsp")
     _touch(rel / "onnxruntime_provider_test", "B")
     (rel / "onnxruntime_provider_test").chmod(0o755)
     _touch(rel / "CTestTestfile.cmake", "ctest")
@@ -195,6 +212,12 @@ def test_archive_linux_excludes_testdata(tmp_path):
     assert any(n.endswith("Release/onnxruntime_provider_test") for n in names)
     assert any(n.endswith("subdir/libonnxruntime_providers_qnn.so") for n in names)
     assert any(n.endswith("qcom/scripts/all/foo.py") for n in names)
+
+    for fixture in [
+        "op_packages/htp/libQnnMyAddOpPackage.so",
+        "op_packages/htp/hexagon-v81/libQnnMyAddOpPackage.so",
+    ]:
+        assert any(n.endswith("Release/custom_op/" + fixture) for n in names)
 
     # CRUCIAL: testdata is NOT inside the archive
     assert not any("testdata/" in n for n in names), [n for n in names if "testdata" in n]
@@ -243,6 +266,8 @@ def _make_fake_vc_redist(redist_root: Path, arch_subdir: str) -> None:
     [
         ("windows-x86_64", "x64"),
         ("windows-arm64", "arm64"),
+        ("windows-arm64-internal-symbols", "arm64"),
+        ("windows-x86_64-internal-symbols", "x64"),
         ("windows-arm64ec", "arm64"),  # arm64ec loads the native ARM64 CRT
         ("windows-arm64x", "arm64"),  # arm64x is a hybrid arm64+arm64ec set; native ARM64 CRT
     ],
@@ -268,11 +293,11 @@ def test_archive_windows_bundles_msvc_redist(tmp_path, plat, arch_subdir):
     assert not any(n.endswith(".manifest") for n in names)
 
 
-def test_archive_windows_redist_colocates_with_binaries_nested_layout(tmp_path):
+@pytest.mark.parametrize("plat", ("windows-arm64", "windows-arm64-internal-symbols"))
+def test_archive_windows_redist_colocates_with_binaries_nested_layout(tmp_path, plat):
     """Regression: in the VS multi-config layout binaries nest at Release/Release/, so the
     redist must land there too — otherwise the loader can't find it on a clean machine."""
     repo_root = tmp_path / "repo"
-    plat = "windows-arm64"
     _make_fake_windows_tree_nested(repo_root, plat)
     redist_root = tmp_path / "redist"
     _make_fake_vc_redist(redist_root, "arm64")

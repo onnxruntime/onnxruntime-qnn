@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_node_group/cast_lone_q_fusion.h"
@@ -34,6 +35,8 @@
 #include "core/providers/qnn/builder/qnn_node_group/reshape_transpose_rank5.h"
 #include "core/providers/qnn/builder/qnn_node_group/reshape_transpose_rank5_to_rank4.h"
 #include "core/providers/qnn/builder/qnn_node_group/scale_softmax_fusion.h"
+#include "core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.h"
+#include "core/providers/qnn/builder/qnn_node_group/sequence_length_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/tanh_gelu_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/transpose_reshape_transpose_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/udo_fusion.h"
@@ -117,6 +120,25 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
     {"Reshape", {SpaceToDepthFusion::TryFusion, Rank6ToRank5Fusion::TryFusion, ReshapeTransposeFusion::TryFusion, Rank5ToRank4Fusion::TryFusion}},
     {"Concat", {SliceConcatSpaceToDepthFusion::TryFusion}},
     {"Transpose", {ChannelShuffleFusion::TryFusion, TransposeReshapeTransposeFusion::TryFusion}}};
+    {kOpDequantizeLinear, {DQQFusion::TryFusion}},
+    {kOpDynamicQuantizeLinear, {DqlDqFusion::TryFusion}},
+    {kOpMatMulInteger, {DQMatMulIntegerFusion::TryFusion}},
+    {kOpConvInteger, {DQConvIntegerFusion::TryFusion}},
+    {kOpGather, {GatherTransposeReshapeFusion::TryFusion}},
+    {kOpHardSigmoid, {HardSigmoidMulFusion::TryFusion}},
+    {kOpMatMul, {LowPowerBlockQuantizedMatMulFusion::TryFusion}},
+    {kOpGemm, {LowPowerBlockQuantizedGemmFusion::TryFusion, ReshapeGemmFusionGroup::TryFusion4, ReshapeGemmFusionGroup::TryFusion3, ReshapeGemmFusionGroup::TryFusion2}},
+    {kOpMul, {ScaleSoftmaxFusion::TryFusion}},
+    {kOpCast, {CastLoneQFusion::TryFusion}},
+    {kOpErf, {GeluFusion::TryFusion}},
+    {kOpTanh, {TanhGeluFusion::TryFusion}},
+    {kOpReduceMean, {LayerNormFusion::TryFusionFull, LayerNormFusion::TryFusionGammaOnly, LayerNormFusion::TryFusionCoreOnly}},
+    {kOpReduceL2, {L2NormFusion::TryFusion}},
+    {kOpEinsum, {ReshapeEinsumReshapeNodeGroup::TryFusion}},
+    {kOpReshape, {SpaceToDepthFusion::TryFusion, ChannelShuffleFusion::TryFusionFromReshape, Rank6ToRank5Fusion::TryFusion, ReshapeTransposeFusion::TryFusion, Rank5ToRank4Fusion::TryFusion}},
+    {kOpConcat, {SliceConcatSpaceToDepthFusion::TryFusion}},
+    {kOpSequenceConstruct, {SequenceAtFusion::TryFusion, SequenceLengthFusion::TryFusion}},
+    {kOpTranspose, {ChannelShuffleFusion::TryFusion, TransposeReshapeTransposeFusion::TryFusion}}};
 
 void registerUDO(const std::string& node_type, const std::string& op_package) {
   std::function<std::unique_ptr<IQnnNodeGroup>(QnnModelWrapper & qnn_model_wrapper,
@@ -162,15 +184,34 @@ static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
       starting_node_unit.OpType() != "Reshape" &&
       starting_node_unit.OpType() != "LayerNormalization" &&
       starting_node_unit.OpType() != "Concat") {
+      starting_node_unit.OpType() != kOpGather &&
+      starting_node_unit.OpType() != kOpMatMul &&
+      starting_node_unit.OpType() != kOpGemm &&
+      starting_node_unit.OpType() != kOpErf &&
+      starting_node_unit.OpType() != kOpTanh &&
+      starting_node_unit.OpType() != kOpReshape &&
+      starting_node_unit.OpType() != kOpConcat) {
     return nullptr;
   }
 
   auto iter = fusions.find(starting_node_unit.OpType());
   if (iter != fusions.end()) {
     for (auto& fusion_func : iter->second) {
+      QnnModelWrapper::FusionValidationGuard validation_guard(qnn_model_wrapper);
       std::unique_ptr<IQnnNodeGroup> fused_node_group = fusion_func(qnn_model_wrapper, starting_node_unit, node_to_node_unit,
                                                                     node_unit_to_qnn_node_group, logger);
       if (fused_node_group) {
+        // Check affinity before committing the fusion's validation wrappers.
+        // Preserve existing behavior: affinity rejection falls back to individual
+        // NodeUnits without trying smaller fusion candidates.
+        const OpAffinityMap& affinity = qnn_model_wrapper.GetModelSettings().op_affinity;
+        for (const OrtNodeUnit* member : fused_node_group->GetNodeUnits()) {
+          if (!affinity.Evaluate(member->OpType(), qnn_model_wrapper.GetQnnBackendType()).IsOK()) {
+            return nullptr;
+          }
+        }
+
+        validation_guard.Commit();
         return fused_node_group;
       }
     }
@@ -228,21 +269,6 @@ static Ort::Status GetQnnNodeGroupsImpl(/*out*/ std::vector<std::unique_ptr<IQnn
     std::unique_ptr<IQnnNodeGroup> fused_node_group = TryQnnFusions(qnn_model_wrapper, *node_unit,
                                                                     node_to_node_unit, node_unit_to_qnn_node_group,
                                                                     logger);
-
-    // op_affinity: a fusion must not smuggle an affinity-pinned-away op onto QNN as part of a
-    // larger accepted group. Discard the fusion if any member's op type is rejected for this
-    // session's backend.
-    // TODO: discarding the whole fusion falls each member NodeUnit back to being wrapped
-    // individually; it does not try to re-fuse the remaining members into a smaller group.
-    if (fused_node_group != nullptr) {
-      const OpAffinityMap& affinity = qnn_model_wrapper.GetModelSettings().op_affinity;
-      for (const OrtNodeUnit* member : fused_node_group->GetNodeUnits()) {
-        if (!affinity.Evaluate(member->OpType(), qnn_model_wrapper.GetQnnBackendType()).IsOK()) {
-          fused_node_group = nullptr;
-          break;
-        }
-      }
-    }
 
     if (fused_node_group) {
       const size_t index = qnn_node_groups.size();

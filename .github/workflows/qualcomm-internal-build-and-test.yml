@@ -50,8 +50,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
-          # No submodules: the gate only needs git history, not the working tree.
+          fetch-depth: 1
+          # No submodules: the gate only needs the checked-out tree and PR base tree.
       - name: Detect changed paths
         id: gate
         run: |
@@ -70,8 +70,17 @@ jobs:
             exit 1
           fi
 
-          if ! changed=$(git diff --name-only "origin/${base_ref}...HEAD"); then
-            echo "::error::git diff against origin/${base_ref}...HEAD failed"
+          base_sha="${{ github.event.pull_request.base.sha }}"
+          if [ -z "${base_sha}" ]; then
+            echo "::error::pull_request.base.sha is empty (base_ref=${base_ref})"
+            exit 1
+          fi
+
+          # A full checkout downloads every remote branch. Fetch only the exact
+          # target-branch snapshot needed for this PR.
+          git fetch --no-tags --depth=1 origin "${base_sha}"
+          if ! changed=$(git diff --name-only "${base_sha}" HEAD); then
+            echo "::error::git diff against ${base_ref} (${base_sha}) failed"
             exit 1
           fi
 
@@ -87,6 +96,15 @@ jobs:
           else
             echo "code=false" >> "${GITHUB_OUTPUT}"
           fi
+
+      - name: Prune Git history from the runner workspace
+        if: always()
+        continue-on-error: true
+        run: |
+          git for-each-ref --format='delete %(refname)' refs/remotes refs/tags |
+            git update-ref --stdin
+          git reflog expire --expire=now --all
+          git gc --prune=now
 
   build-linux-aarch64-oe-gcc11_2:
     if: ${{ inputs.do_all }}
@@ -127,8 +145,11 @@ jobs:
       target_arch: x86_64_ubuntu_22_04
       testdata_archive_artifact_name: testdata-tarbz2
       target_py_vsn: ${{ inputs.target_py_vsn }}
+      qnn_internal_test_symbols: true
       run_tests: true
       test_wheel: false
+      # Run validation locally while preserving the canonical test archive publication.
+      build_test_same_runner: true
       upload_test_archive: true
       upload_wheel: true
 
@@ -144,6 +165,8 @@ jobs:
       target_arch: aarch64_manylinux_2_34
       testdata_archive_artifact_name: testdata-tarbz2
       target_py_vsn: ${{ inputs.target_py_vsn }}
+      qnn_internal_test_symbols: true
+      # Preserve the canonical Linux CI test-archive artifact contract.
       upload_test_archive: true
       upload_wheel: true
       test_wheel: false
@@ -159,14 +182,16 @@ jobs:
     with:
       has_code_changes: ${{ needs['path-filter'].outputs.code == 'true' }}
       target_arch: arm64
-      testdata_archive_artifact_name: testdata-zip
       build_runner_arch: ${{ inputs.windows_arm64_runner_arch }}
       test_runner_arch: arm64
-      upload_wheel: ${{ inputs.windows_arm64_runner_arch == 'ARM64' && inputs.target_py_vsn }}
-      upload_test_archive: ${{ inputs.windows_arm64_runner_arch != 'ARM64' }}
-      build_test_same_runner: ${{ inputs.windows_arm64_runner_arch == 'ARM64' }}
       target_py_vsn: ${{ inputs.windows_arm64_runner_arch == 'ARM64' && inputs.target_py_vsn || 'None' }}
+      qnn_internal_test_symbols: true
+      run_tests: true
+      build_test_same_runner: false
+      testdata_archive_artifact_name: testdata-zip
       nightly_build: ${{ inputs.nightly_build }}
+      upload_wheel: ${{ inputs.windows_arm64_runner_arch == 'ARM64' && inputs.target_py_vsn != 'None' }}
+      upload_test_archive: true
 
   build-and-test-windows-arm64ec:
     if: ${{ inputs.do_all }}
@@ -195,6 +220,11 @@ jobs:
       target_arch: x86_64
       testdata_archive_artifact_name: testdata-zip
       target_py_vsn: ${{ inputs.target_py_vsn }}
+      qnn_internal_test_symbols: true
+      run_tests: true
+      build_test_same_runner: true
+      upload_wheel: false
+      upload_test_archive: false
 
   lint:
     if: ${{ inputs.do_all }}
@@ -207,6 +237,11 @@ jobs:
       - name: Run Linting Tool
         run: |
           python3 qcom/build_and_test.py lint
+      - name: Run QNN script tests
+        run: |
+          venv/bin/python qcom/scripts/all/package_manager.py --package=cmake_linux_x86_64 --install
+          cmake_bin_dir=$(venv/bin/python qcom/scripts/all/package_manager.py --package=cmake_linux_x86_64 --print-bin-dir)
+          CMAKE_EXECUTABLE="$cmake_bin_dir/cmake" venv/bin/python -m pytest qcom/scripts/all/tests qcom/scripts/linux/tests -q
 
   build-android-aarch64:
     if: ${{ inputs.do_all }}

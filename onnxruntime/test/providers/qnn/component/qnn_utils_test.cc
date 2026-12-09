@@ -8,8 +8,14 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -20,8 +26,17 @@
 #include "QnnInterface.h"
 #include "QnnTypes.h"
 
+#include "core/providers/qnn/builder/opbuilder/normalize_indices_utils.h"
 #include "core/providers/qnn/builder/qnn_def.h"
+#include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
+
+// Ordinary utility and model-wrapper consumers must not acquire the JSON
+// implementation through these headers. json_fwd.hpp is sufficient for declarations.
+#ifdef INCLUDE_NLOHMANN_JSON_HPP_
+#error "QNN utility/model-wrapper headers must not include nlohmann/json.hpp"
+#endif
+
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
 // Forward declarations for operator<< overloads defined in qnn_utils.cc
@@ -50,6 +65,288 @@ namespace test {
 // using-declaration (not a wildcard using-directive) is required so that
 // `oss << qnn_value` resolves to the qnn::utils overload.
 using qnn::utils::operator<<;
+
+TEST(QnnUnit_UtilsTest, LowPowerBlockQuantizeData_ZeroBlockSizeReturnsError) {
+  const std::vector<float> data = {1.0f, 2.0f, 4.0f, 6.0f};
+  const std::vector<uint32_t> shape = {1, 4};
+  const std::vector<float> channel_scales = {1.0f};
+  const std::vector<uint8_t> block_scales = {1, 2};
+  const std::vector<int32_t> offsets = {0};
+  const std::vector<uint32_t> block_scales_shape = {1, 2};
+  std::vector<uint8_t> quant_bytes(data.size(), 0xAB);
+
+  const auto status = qnn::utils::LowPowerBlockQuantizeData(
+      data, shape, channel_scales, block_scales, offsets, quant_bytes,
+      QNN_DATATYPE_SFIXED_POINT_8, 0, 0, 0, block_scales_shape);
+
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_NE(std::string(status.GetErrorMessage()).find("Data block size must be greater than zero"),
+            std::string::npos);
+  EXPECT_EQ(quant_bytes, std::vector<uint8_t>(data.size(), 0xAB));
+}
+
+TEST(QnnUnit_UtilsTest, LowPowerBlockQuantizeData_ValidBlockSizeQuantizesAllElements) {
+  const std::vector<float> data = {1.0f, 2.0f, 4.0f, 6.0f};
+  const std::vector<uint32_t> shape = {1, 4};
+  const std::vector<float> channel_scales = {1.0f};
+  const std::vector<uint8_t> block_scales = {1, 2};
+  const std::vector<int32_t> offsets = {0};
+  const std::vector<uint32_t> block_scales_shape = {1, 2};
+  std::vector<uint8_t> quant_bytes(data.size());
+
+  const auto status = qnn::utils::LowPowerBlockQuantizeData(
+      data, shape, channel_scales, block_scales, offsets, quant_bytes,
+      QNN_DATATYPE_SFIXED_POINT_8, 0, 0, 2, block_scales_shape);
+
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  // q = round(data / (channel_scale * block_scale)); each block has two elements.
+  EXPECT_EQ(quant_bytes, (std::vector<uint8_t>{1, 2, 2, 3}));
+}
+
+TEST(QnnUnit_UtilsTest, QuantizeData_PerTensorQuantizationRemainsSupported) {
+  const std::vector<float> data = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<uint32_t> shape = {4};
+  const std::vector<float> scales = {1.0f};
+  const std::vector<int32_t> offsets = {0};
+  std::vector<uint8_t> quant_bytes(data.size());
+
+  const auto status = qnn::utils::QuantizeData(
+      data, shape, scales, offsets, quant_bytes, QNN_DATATYPE_SFIXED_POINT_8, std::nullopt);
+
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(quant_bytes, (std::vector<uint8_t>{1, 2, 3, 4}));
+}
+
+TEST(QnnUnit_UtilsTest, OstreamLpbq_UnknownLengthPayloadsAreNotRead) {
+  Qnn_ScaleOffset_t scale_offset = {0.5f, 0};
+  uint8_t block_scale = 2;
+  Qnn_BlockwiseExpansion_t lpbq = QNN_BLOCKWISE_EXPANSION_INIT;
+  lpbq.axis = 0;
+  lpbq.numBlocksPerAxis = 4;
+  lpbq.blockScaleBitwidth = 4;
+  lpbq.blockScaleStorageType = QNN_BLOCKWISE_EXPANSION_BITWIDTH_SCALE_STORAGE_8;
+  // The generic printer has no tensor shape with which to validate these one-element buffers.
+  lpbq.scaleOffsets = &scale_offset;
+  lpbq.blocksScale8 = &block_scale;
+  Qnn_QuantizeParams_t params = QNN_QUANTIZE_PARAMS_INIT;
+  params.encodingDefinition = QNN_DEFINITION_DEFINED;
+  params.quantizationEncoding = QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION;
+  params.blockwiseExpansion = &lpbq;
+
+  std::ostringstream out;
+  out << params;
+
+  EXPECT_NE(out.str().find("numBlocksPerAxis=4"), std::string::npos);
+  EXPECT_NE(out.str().find("blockScaleBitwidth=4"), std::string::npos);
+  EXPECT_EQ(out.str().find("scales=("), std::string::npos);
+  EXPECT_EQ(out.str().find("offsets=("), std::string::npos);
+  EXPECT_EQ(out.str().find("perBlockIntScales=("), std::string::npos);
+}
+
+// =============================================================================
+// qnn::utils::NormalizeIndicesBytes
+// =============================================================================
+
+template <typename T>
+static std::vector<uint8_t> ToBytes(const std::vector<T>& values) {
+  std::vector<uint8_t> bytes(values.size() * sizeof(T));
+  std::memcpy(bytes.data(), values.data(), bytes.size());
+  return bytes;
+}
+
+TEST(QnnUnit_NormalizeIndicesTest, Int64RejectsValueAboveInt32MaxWithoutTruncation) {
+  const int64_t index = static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
+  const std::vector<uint8_t> input = ToBytes(std::vector<int64_t>{index});
+  std::vector<uint8_t> output;
+  bool has_negative_indices = false;
+
+  EXPECT_FALSE(qnn::utils::NormalizeIndicesBytes<int64_t>(
+      input, [i = index](size_t) { return i + 1; }, output, has_negative_indices));
+  EXPECT_FALSE(has_negative_indices);
+}
+
+TEST(QnnUnit_NormalizeIndicesTest, Int64AcceptsInt32Max) {
+  const int64_t index = std::numeric_limits<int32_t>::max();
+  const std::vector<uint8_t> input = ToBytes(std::vector<int64_t>{index});
+  std::vector<uint8_t> output;
+  bool has_negative_indices = false;
+
+  ASSERT_TRUE(qnn::utils::NormalizeIndicesBytes<int64_t>(
+      input, [i = index](size_t) { return i + 1; }, output, has_negative_indices));
+  ASSERT_EQ(output.size(), sizeof(int32_t));
+  EXPECT_EQ(*reinterpret_cast<const int32_t*>(output.data()), std::numeric_limits<int32_t>::max());
+  EXPECT_FALSE(has_negative_indices);
+}
+
+TEST(QnnUnit_NormalizeIndicesTest, Int64NormalizesInRangeNegativeValue) {
+  const std::vector<uint8_t> input = ToBytes(std::vector<int64_t>{-1});
+  std::vector<uint8_t> output;
+  bool has_negative_indices = false;
+
+  ASSERT_TRUE(qnn::utils::NormalizeIndicesBytes<int64_t>(
+      input, [](size_t) { return 4; }, output, has_negative_indices));
+  ASSERT_EQ(output.size(), sizeof(int32_t));
+  EXPECT_EQ(*reinterpret_cast<const int32_t*>(output.data()), 3);
+  EXPECT_TRUE(has_negative_indices);
+}
+
+// =============================================================================
+// qnn::utils::InvertPerm
+// =============================================================================
+
+TEST(QnnUnit_UtilsTest, InvertPerm_ValidPermutation) {
+  const std::vector<int64_t> perm{2, 0, 1};
+  std::vector<int64_t> inverse(perm.size());
+
+  EXPECT_TRUE(qnn::utils::InvertPerm(gsl::make_span(perm), gsl::make_span(inverse)).IsOK());
+  EXPECT_EQ(inverse, (std::vector<int64_t>{1, 2, 0}));
+}
+
+TEST(QnnUnit_UtilsTest, InvertPerm_OutOfRangeElementReturnsError) {
+  for (const std::vector<int64_t>& perm : {
+           std::vector<int64_t>{0, -1},
+           std::vector<int64_t>{0, 2},
+       }) {
+    std::vector<int64_t> inverse(perm.size());
+    EXPECT_FALSE(qnn::utils::InvertPerm(gsl::make_span(perm), gsl::make_span(inverse)).IsOK());
+  }
+}
+
+// =============================================================================
+// qnn::utils::NeedsHtpTransposeReshapeWorkaround
+// =============================================================================
+
+namespace {
+
+bool ReferenceTransposePreservesFlatOrder(const std::vector<uint32_t>& shape,
+                                          const std::vector<uint32_t>& perm) {
+  const size_t rank = shape.size();
+  std::vector<uint32_t> output_shape(rank);
+  for (size_t i = 0; i < rank; ++i) {
+    output_shape[i] = shape[perm[i]];
+  }
+
+  std::vector<size_t> input_strides(rank, 1);
+  for (size_t i = rank; i-- > 1;) {
+    input_strides[i - 1] = input_strides[i] * shape[i];
+  }
+
+  size_t num_elems = 1;
+  for (uint32_t dim : shape) {
+    num_elems *= dim;
+  }
+
+  for (size_t output_index = 0; output_index < num_elems; ++output_index) {
+    size_t remaining = output_index;
+    size_t input_index = 0;
+    for (size_t i = rank; i-- > 0;) {
+      const size_t coord = remaining % output_shape[i];
+      remaining /= output_shape[i];
+      input_index += coord * input_strides[perm[i]];
+    }
+    if (input_index != output_index) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CheckNeedsHtpTransposeReshapeWorkaround(const std::vector<uint32_t>& input_shape,
+                                             const std::vector<uint32_t>& perm,
+                                             const std::vector<uint32_t>& output_shape) {
+  return qnn::utils::NeedsHtpTransposeReshapeWorkaround(gsl::make_span(input_shape),
+                                                        gsl::make_span(perm),
+                                                        gsl::make_span(output_shape));
+}
+
+}  // namespace
+
+TEST(QnnUnit_UtilsTest, NeedsHtpTransposeReshapeWorkaroundIssue1020Case) {
+  // [128, 1, 128] with perm [1, 0, 2] moves only the size-1 axis. HTP used to
+  // return the transposed data instead of the original flat order.
+  EXPECT_TRUE(CheckNeedsHtpTransposeReshapeWorkaround({128, 1, 128}, {1, 0, 2}, {1, 128, 128}));
+}
+
+TEST(QnnUnit_UtilsTest, NeedsHtpTransposeReshapeWorkaroundMovesUnitAxes) {
+  EXPECT_TRUE(CheckNeedsHtpTransposeReshapeWorkaround({1, 2, 1, 3}, {2, 0, 1, 3}, {1, 1, 2, 3}));
+  EXPECT_TRUE(CheckNeedsHtpTransposeReshapeWorkaround({2, 1, 3, 1}, {0, 2, 3, 1}, {2, 3, 1, 1}));
+  EXPECT_TRUE(CheckNeedsHtpTransposeReshapeWorkaround({2, 1, 3}, {0, 2, 1}, {2, 3, 1}));
+}
+
+TEST(QnnUnit_UtilsTest, NeedsHtpTransposeReshapeWorkaroundSkipsNoopPerms) {
+  // Identity and same-shape unit-only Transposes do not need the workaround.
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({2, 3}, {0, 1}, {2, 3}));
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({1}, {0}, {1}));
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({1, 2, 1}, {2, 1, 0}, {1, 2, 1}));
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({1, 1, 1}, {2, 0, 1}, {1, 1, 1}));
+}
+
+TEST(QnnUnit_UtilsTest, NeedsHtpTransposeReshapeWorkaroundKeepsNonUnitAxisOrder) {
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({2, 3}, {1, 0}, {3, 2}));
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({2, 1, 3}, {2, 0, 1}, {3, 2, 1}));
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({2, 1, 3, 1}, {3, 2, 1, 0}, {1, 3, 1, 2}));
+}
+
+TEST(QnnUnit_UtilsTest, NeedsHtpTransposeReshapeWorkaroundRejectsInvalidPermutation) {
+  // Duplicate axis.
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({2, 3}, {0, 0}, {2, 2}));
+  // Out-of-range axis.
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({2, 3}, {0, 2}, {2, 4}));
+  // Rank mismatch.
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({2, 3}, {0}, {2, 3}));
+}
+
+TEST(QnnUnit_UtilsTest, NeedsHtpTransposeReshapeWorkaroundRejectsMismatchedOutputShape) {
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({1, 2, 2}, {1, 0, 2}, {2, 2, 1}));
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({1, 2, 1}, {1, 0, 2}, {1, 1, 2}));
+}
+
+TEST(QnnUnit_UtilsTest, NeedsHtpTransposeReshapeWorkaroundRejectsZeroSizedDims) {
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({0, 3}, {1, 0}, {3, 0}));
+  EXPECT_FALSE(CheckNeedsHtpTransposeReshapeWorkaround({1, 0, 3}, {0, 2, 1}, {1, 3, 0}));
+}
+
+TEST(QnnUnit_UtilsTest, NeedsHtpTransposeReshapeWorkaroundMatchesFlatOrderExhaustively) {
+  for (size_t rank = 1; rank <= 5; ++rank) {
+    std::vector<uint32_t> perm(rank);
+    std::iota(perm.begin(), perm.end(), 0u);
+
+    std::vector<std::vector<uint32_t>> permutations;
+    do {
+      permutations.push_back(perm);
+    } while (std::next_permutation(perm.begin(), perm.end()));
+
+    std::vector<uint32_t> identity_perm(rank);
+    std::iota(identity_perm.begin(), identity_perm.end(), 0u);
+
+    size_t num_shapes = 1;
+    for (size_t i = 0; i < rank; ++i) {
+      num_shapes *= 3;
+    }
+
+    std::vector<uint32_t> shape(rank);
+    for (size_t shape_index = 0; shape_index < num_shapes; ++shape_index) {
+      size_t value = shape_index;
+      for (size_t i = 0; i < rank; ++i) {
+        shape[i] = static_cast<uint32_t>(1 + value % 3);
+        value /= 3;
+      }
+
+      for (const auto& candidate_perm : permutations) {
+        std::vector<uint32_t> output_shape(rank);
+        for (size_t i = 0; i < rank; ++i) {
+          output_shape[i] = shape[candidate_perm[i]];
+        }
+
+        const bool expected = candidate_perm != identity_perm && shape != output_shape &&
+                              ReferenceTransposePreservesFlatOrder(shape, candidate_perm);
+        EXPECT_EQ(CheckNeedsHtpTransposeReshapeWorkaround(shape, candidate_perm, output_shape), expected)
+            << "shape=" << ::testing::PrintToString(shape)
+            << " perm=" << ::testing::PrintToString(candidate_perm);
+      }
+    }
+  }
+}
 
 // =============================================================================
 // qnn::utils::GetElementSizeByType(Qnn_DataType_t)
@@ -153,6 +450,37 @@ TEST(QnnUnit_UtilsTest, GetQnnTensorDataSizeInBytes_SpanMultiDim) {
   EXPECT_EQ(
       qnn::utils::GetQnnTensorDataSizeInBytes(shape_span, QNN_DATATYPE_FLOAT_32),
       2u * 3u * 4u * sizeof(float));
+}
+
+TEST(QnnUnit_UtilsTest, GetQnnTensorDataSizeInBytes_CheckedShapeProductOverflowReturnsError) {
+  const std::vector<uint32_t> shape = {
+      std::numeric_limits<uint32_t>::max(),
+      std::numeric_limits<uint32_t>::max(),
+      2u,
+  };
+  size_t data_size = 0;
+
+  const Ort::Status status = qnn::utils::GetQnnTensorDataSizeInBytes(
+      gsl::make_span(shape), QNN_DATATYPE_SFIXED_POINT_16, data_size);
+
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_NE(std::string(status.GetErrorMessage()).find("element count overflow"), std::string::npos);
+}
+
+TEST(QnnUnit_UtilsTest, GetQnnTensorDataSizeInBytes_CheckedByteCountOverflowReturnsError) {
+  std::vector<uint32_t> shape;
+  if constexpr (sizeof(size_t) == 8) {
+    shape = {std::numeric_limits<uint32_t>::max(), std::numeric_limits<uint32_t>::max()};
+  } else {
+    shape = {std::numeric_limits<uint32_t>::max()};
+  }
+  size_t data_size = 0;
+
+  const Ort::Status status = qnn::utils::GetQnnTensorDataSizeInBytes(
+      gsl::make_span(shape), QNN_DATATYPE_SFIXED_POINT_16, data_size);
+
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_NE(std::string(status.GetErrorMessage()).find("byte size overflow"), std::string::npos);
 }
 
 // =============================================================================
@@ -508,180 +836,6 @@ TEST(QnnUnit_UtilsTest, OstreamQnnParamType_DefaultBranch) {
   std::ostringstream oss;
   oss << static_cast<Qnn_ParamType_t>(999);
   EXPECT_NE(oss.str().find("Unknown"), std::string::npos);
-}
-
-// =============================================================================
-// QnnJSONGraph — exercises AppendQnnElemsToJSONArray data-type branches.
-// TensorFixture owns the shape vector and raw data so Qnn_Tensor_t pointers
-// remain valid throughout the test.
-// =============================================================================
-
-struct TensorFixture {
-  std::string name;
-  std::vector<uint32_t> shape;
-  std::vector<uint8_t> raw_bytes;
-  Qnn_Tensor_t tensor = QNN_TENSOR_INIT;
-
-  template <typename T>
-  void Init(std::string tensor_name, Qnn_DataType_t dt, std::vector<T> typed_data) {
-    name = std::move(tensor_name);
-    shape = {static_cast<uint32_t>(typed_data.size())};
-    raw_bytes.resize(typed_data.size() * sizeof(T));
-    std::memcpy(raw_bytes.data(), typed_data.data(), raw_bytes.size());
-    tensor = QNN_TENSOR_INIT;
-    qnn::SetQnnTensorName(tensor, name.c_str());
-    qnn::SetQnnTensorType(tensor, QNN_TENSOR_TYPE_STATIC);
-    qnn::SetQnnTensorDataType(tensor, dt);
-    qnn::SetQnnTensorDim(tensor, shape);
-    qnn::SetQnnTensorMemType(tensor, QNN_TENSORMEMTYPE_RAW);
-    qnn::SetQnnTensorClientBuf(tensor, raw_bytes.data(),
-                               static_cast<uint32_t>(raw_bytes.size()));
-  }
-
-  void InitIO(std::string tensor_name, Qnn_DataType_t dt, std::vector<uint32_t> dims) {
-    name = std::move(tensor_name);
-    shape = std::move(dims);
-    tensor = QNN_TENSOR_INIT;
-    qnn::SetQnnTensorName(tensor, name.c_str());
-    qnn::SetQnnTensorDataType(tensor, dt);
-    qnn::SetQnnTensorDim(tensor, shape);
-  }
-};
-
-template <typename DataT>
-static void RunJsonGraphParamTest(const char* op_name, Qnn_DataType_t param_dt,
-                                  Qnn_DataType_t io_dt, std::vector<DataT> data) {
-  TensorFixture param_fix, in_fix, out_fix;
-  param_fix.Init<DataT>(std::string(op_name) + "_p", param_dt, std::move(data));
-  in_fix.InitIO(std::string(op_name) + "_in", io_dt,
-                {static_cast<uint32_t>(param_fix.shape[0])});
-  out_fix.InitIO(std::string(op_name) + "_out", io_dt, in_fix.shape);
-
-  Qnn_Param_t param{};
-  param.paramType = QNN_PARAMTYPE_TENSOR;
-  param.name = "w";
-  param.tensorParam = param_fix.tensor;
-
-  qnn::QnnOpConfigWrapper op(op_name, "qti.aisw", "Relu",
-                             {in_fix.tensor}, {out_fix.tensor}, {param});
-  qnn::utils::QnnJSONGraph json_graph;
-  json_graph.AddOp(op);
-  auto j = json_graph.Finalize();
-  EXPECT_FALSE(j.dump().empty()) << "for op=" << op_name;
-  ASSERT_TRUE(j.contains("graph")) << "missing 'graph' key for op=" << op_name;
-  EXPECT_TRUE(!j["graph"]["nodes"].empty()) << "for op=" << op_name;
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_SFixedPoint8) {
-  RunJsonGraphParamTest<int8_t>("op_i8", QNN_DATATYPE_SFIXED_POINT_8,
-                                QNN_DATATYPE_SFIXED_POINT_8, {-1, 0, 1, 2});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_SFixedPoint16) {
-  RunJsonGraphParamTest<int16_t>("op_i16", QNN_DATATYPE_SFIXED_POINT_16,
-                                 QNN_DATATYPE_SFIXED_POINT_16, {-100, 0, 100});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Int32) {
-  RunJsonGraphParamTest<int32_t>("op_i32", QNN_DATATYPE_INT_32,
-                                 QNN_DATATYPE_INT_32, {1, 2});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Int64) {
-  RunJsonGraphParamTest<int64_t>("op_i64", QNN_DATATYPE_INT_64,
-                                 QNN_DATATYPE_INT_64, {100000LL});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_UFixedPoint8) {
-  RunJsonGraphParamTest<uint8_t>("op_u8", QNN_DATATYPE_UFIXED_POINT_8,
-                                 QNN_DATATYPE_UFIXED_POINT_8, {10u, 20u, 30u});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_UFixedPoint16) {
-  RunJsonGraphParamTest<uint16_t>("op_u16", QNN_DATATYPE_UFIXED_POINT_16,
-                                  QNN_DATATYPE_UFIXED_POINT_16, {1u, 2u});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_UFixedPoint32) {
-  RunJsonGraphParamTest<uint32_t>("op_u32", QNN_DATATYPE_UFIXED_POINT_32,
-                                  QNN_DATATYPE_UFIXED_POINT_32, {5u});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Uint64) {
-  RunJsonGraphParamTest<uint64_t>("op_u64", QNN_DATATYPE_UINT_64,
-                                  QNN_DATATYPE_UINT_64, {999999ULL});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Float32) {
-  RunJsonGraphParamTest<float>("op_f32", QNN_DATATYPE_FLOAT_32,
-                               QNN_DATATYPE_FLOAT_32, {0.5f, -0.5f});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Float16) {
-  RunJsonGraphParamTest<Ort::Float16_t>("op_f16", QNN_DATATYPE_FLOAT_16,
-                                        QNN_DATATYPE_FLOAT_16,
-                                        {Ort::Float16_t(1.0f)});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Int8Raw) {
-  RunJsonGraphParamTest<int8_t>("op_i8_raw", QNN_DATATYPE_INT_8,
-                                QNN_DATATYPE_INT_8, {-1, 0, 1, 2});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Int16Raw) {
-  RunJsonGraphParamTest<int16_t>("op_i16_raw", QNN_DATATYPE_INT_16,
-                                 QNN_DATATYPE_INT_16, {-100, 0, 100});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Uint8Raw) {
-  RunJsonGraphParamTest<uint8_t>("op_u8_raw", QNN_DATATYPE_UINT_8,
-                                 QNN_DATATYPE_UINT_8, {10u, 20u, 30u});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Uint16Raw) {
-  RunJsonGraphParamTest<uint16_t>("op_u16_raw", QNN_DATATYPE_UINT_16,
-                                  QNN_DATATYPE_UINT_16, {1u, 2u});
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Uint32Raw) {
-  RunJsonGraphParamTest<uint32_t>("op_u32_raw", QNN_DATATYPE_UINT_32,
-                                  QNN_DATATYPE_UINT_32, {5u, 10u});
-}
-
-// =============================================================================
-// QnnJSONGraph — exercises GetQnnScalarParamJSON via SCALAR params.
-// =============================================================================
-
-static void RunJsonGraphScalarParamTest(const char* op_name, Qnn_DataType_t scalar_dt) {
-  TensorFixture in_fix, out_fix;
-  in_fix.InitIO(std::string(op_name) + "_in", QNN_DATATYPE_FLOAT_32, {4});
-  out_fix.InitIO(std::string(op_name) + "_out", QNN_DATATYPE_FLOAT_32, {4});
-
-  Qnn_Scalar_t scalar_val{};
-  scalar_val.dataType = scalar_dt;
-
-  Qnn_Param_t param{};
-  param.paramType = QNN_PARAMTYPE_SCALAR;
-  param.name = "axis";
-  param.scalarParam = scalar_val;
-
-  qnn::QnnOpConfigWrapper op(op_name, "qti.aisw", "Relu",
-                             {in_fix.tensor}, {out_fix.tensor}, {param});
-  qnn::utils::QnnJSONGraph json_graph;
-  json_graph.AddOp(op);
-  EXPECT_FALSE(json_graph.Finalize().dump().empty()) << "for op=" << op_name;
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_ScalarParam_Int16CoversBranch) {
-  RunJsonGraphScalarParamTest("op_sp_i16", QNN_DATATYPE_INT_16);
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_ScalarParam_Uint8CoversBranch) {
-  RunJsonGraphScalarParamTest("op_sp_u8", QNN_DATATYPE_UINT_8);
-}
-
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_ScalarParam_Uint16CoversBranch) {
-  RunJsonGraphScalarParamTest("op_sp_u16", QNN_DATATYPE_UINT_16);
 }
 
 // =============================================================================
@@ -1204,6 +1358,29 @@ TEST(QnnUnit_UtilsTest, TwoDimensionTranspose_Raw_BufferSizeMismatchFails) {
   EXPECT_FALSE(qnn::utils::TwoDimensionTranspose(2, 3, 0, input, output).IsOK());
 }
 
+TEST(QnnUnit_UtilsTest, TwoDimensionTranspose_Template_ValidatesShapeAndElementCount) {
+  auto logger = MakeNullLogger();
+  const std::vector<int32_t> input{0, 1, 2, 3, 4, 5};
+  std::vector<int32_t> output;
+
+  EXPECT_FALSE(qnn::utils::TwoDimensionTranspose(input, std::vector<uint32_t>{6}, output, logger).IsOK());
+  EXPECT_FALSE(qnn::utils::TwoDimensionTranspose(input, std::vector<uint32_t>{2, 2}, output, logger).IsOK());
+
+  ASSERT_TRUE(qnn::utils::TwoDimensionTranspose(input, std::vector<uint32_t>{2, 3}, output, logger).IsOK());
+  EXPECT_EQ(output, (std::vector<int32_t>{0, 3, 1, 4, 2, 5}));
+}
+
+TEST(QnnUnit_UtilsTest, TwoDimensionTranspose_Vector_ShapeSizeMismatchFails) {
+  const std::vector<uint8_t> input(4, 0);
+  const std::vector<uint32_t> oversized_shape = {std::numeric_limits<uint32_t>::max(),
+                                                 std::numeric_limits<uint32_t>::max()};
+  std::vector<uint8_t> output;
+  const Ort::Logger logger = MakeNullLogger();
+
+  EXPECT_FALSE(qnn::utils::TwoDimensionTranspose(input, oversized_shape, output, logger).IsOK());
+  EXPECT_TRUE(output.empty());
+}
+
 // =============================================================================
 // RequantizeBiasTensor — per-tensor and per-channel round-trip
 // =============================================================================
@@ -1236,6 +1413,38 @@ TEST(QnnUnit_UtilsTest, RequantizeBiasTensor_PerTensor_RoundTrip) {
   EXPECT_EQ(out_vals[1], -20);
 }
 
+TEST(QnnUnit_UtilsTest, RequantizeBiasTensor_PerTensor_ChangesScaleAndOffset) {
+  // QNN convention: real_value = (quantized_value + offset) * scale.
+  // 15 -> (15 - 5) * 0.2 = 2.0 -> 2.0 / 0.1 - 0 = 20.
+  const std::vector<int32_t> int32_vals = {15};
+  std::vector<uint8_t> bias_data(int32_vals.size() * sizeof(int32_t));
+  std::memcpy(bias_data.data(), int32_vals.data(), bias_data.size());
+
+  const std::vector<uint32_t> bias_shape = {1};
+  const std::vector<float> current_scales = {0.2f};
+  const std::vector<int32_t> current_offsets = {-5};
+  const std::vector<float> weights_scales = {0.5f};
+  constexpr float activation_scale = 0.2f;  // new_scale = 0.5 * 0.2 = 0.1
+
+  std::vector<uint8_t> requantized;
+  std::vector<float> new_scales;
+  std::vector<int32_t> new_offsets;
+  Ort::Status st = qnn::utils::RequantizeBiasTensor(
+      bias_data, bias_shape, current_scales, current_offsets,
+      weights_scales, activation_scale, QNN_DATATYPE_SFIXED_POINT_32,
+      requantized, new_scales, new_offsets);
+
+  ASSERT_TRUE(st.IsOK());
+  ASSERT_EQ(new_scales.size(), 1u);
+  ASSERT_EQ(new_offsets.size(), 1u);
+  EXPECT_FLOAT_EQ(new_scales[0], 0.1f);
+  EXPECT_EQ(new_offsets[0], 0);
+
+  std::vector<int32_t> out_vals(1);
+  std::memcpy(out_vals.data(), requantized.data(), requantized.size());
+  EXPECT_EQ(out_vals[0], 20);
+}
+
 TEST(QnnUnit_UtilsTest, RequantizeBiasTensor_PerChannel_ScalesUpdated) {
   std::vector<int32_t> int32_vals = {5, -10};
   std::vector<uint8_t> bias_data(int32_vals.size() * sizeof(int32_t));
@@ -1266,13 +1475,48 @@ TEST(QnnUnit_UtilsTest, RequantizeBiasTensor_PerChannel_ScalesUpdated) {
   EXPECT_EQ(out_vals[1], -10);
 }
 
+TEST(QnnUnit_UtilsTest, RequantizeBiasTensor_PerChannel_ChangesScaleAndOffset) {
+  // Channel 0: (15 - 5) * 0.2 = 2.0, then 2.0 / 0.1 - 0 = 20.
+  // Channel 1: (-4 + 2) * 0.5 = -1.0, then -1.0 / 0.25 - 0 = -4.
+  const std::vector<int32_t> int32_vals = {15, -4};
+  std::vector<uint8_t> bias_data(int32_vals.size() * sizeof(int32_t));
+  std::memcpy(bias_data.data(), int32_vals.data(), bias_data.size());
+
+  const std::vector<uint32_t> bias_shape = {2};
+  const std::vector<float> current_scales = {0.2f, 0.5f};
+  const std::vector<int32_t> current_offsets = {-5, 2};
+  const std::vector<float> weights_scales = {0.5f, 1.25f};
+  constexpr float activation_scale = 0.2f;  // new_scales = {0.1, 0.25}
+
+  std::vector<uint8_t> requantized;
+  std::vector<float> new_scales;
+  std::vector<int32_t> new_offsets;
+  Ort::Status st = qnn::utils::RequantizeBiasTensor(
+      bias_data, bias_shape, current_scales, current_offsets,
+      weights_scales, activation_scale, QNN_DATATYPE_SFIXED_POINT_32,
+      requantized, new_scales, new_offsets, /*axis=*/0LL);
+
+  ASSERT_TRUE(st.IsOK());
+  ASSERT_EQ(new_scales.size(), 2u);
+  ASSERT_EQ(new_offsets.size(), 2u);
+  EXPECT_FLOAT_EQ(new_scales[0], 0.1f);
+  EXPECT_FLOAT_EQ(new_scales[1], 0.25f);
+  EXPECT_EQ(new_offsets[0], 0);
+  EXPECT_EQ(new_offsets[1], 0);
+
+  std::vector<int32_t> out_vals(2);
+  std::memcpy(out_vals.data(), requantized.data(), requantized.size());
+  EXPECT_EQ(out_vals[0], 20);
+  EXPECT_EQ(out_vals[1], -4);
+}
+
 // =============================================================================
 // GetQnnErrorMessage / GetVerboseQnnErrorMessage
 // =============================================================================
 
 TEST(QnnUnit_UtilsTest, GetQnnErrorMessage_ReturnsNonEmptyString) {
   QnnRealHtpBackendContext backend;
-  ASSERT_TRUE(backend.IsValid()) << "libQnnHtp.so not available";
+  ASSERT_TRUE(backend.IsValid()) << QnnHtpBackendLibraryName() << " not available";
   std::string msg = qnn::utils::GetQnnErrorMessage(backend.qnn_interface,
                                                    static_cast<Qnn_ErrorHandle_t>(1));
   EXPECT_FALSE(msg.empty());
@@ -1280,7 +1524,7 @@ TEST(QnnUnit_UtilsTest, GetQnnErrorMessage_ReturnsNonEmptyString) {
 
 TEST(QnnUnit_UtilsTest, GetVerboseQnnErrorMessage_ReturnsNonEmptyString) {
   QnnRealHtpBackendContext backend;
-  ASSERT_TRUE(backend.IsValid()) << "libQnnHtp.so not available";
+  ASSERT_TRUE(backend.IsValid()) << QnnHtpBackendLibraryName() << " not available";
   std::string msg = qnn::utils::GetVerboseQnnErrorMessage(backend.qnn_interface,
                                                           static_cast<Qnn_ErrorHandle_t>(1));
   EXPECT_FALSE(msg.empty());
@@ -1603,6 +1847,82 @@ TEST(QnnUnit_UtilsTest, SignExtendUnpackedSubByteData_EmptySpanIsSafe) {
                                             gsl::make_span(bytes));
   EXPECT_TRUE(bytes.empty());
 }
+
+TEST(QnnUnit_UtilsTest, ResolveExternalDataPath_ValidRelativePathStaysInModelDirectory) {
+  std::filesystem::path resolved_path;
+  auto status = qnn::utils::ResolveExternalDataPath(std::filesystem::current_path(),
+                                                    std::filesystem::path("weights") / "data.bin",
+                                                    resolved_path);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(resolved_path.parent_path().filename(), "weights");
+  EXPECT_EQ(resolved_path.filename(), "data.bin");
+}
+
+TEST(QnnUnit_UtilsTest, ResolveExternalDataPath_ParentTraversalReturnsError) {
+  std::filesystem::path resolved_path;
+  auto status = qnn::utils::ResolveExternalDataPath(std::filesystem::current_path(),
+                                                    "../outside.bin", resolved_path);
+  EXPECT_FALSE(status.IsOK());
+}
+
+TEST(QnnUnit_UtilsTest, ResolveExternalDataPath_EmptyModelDirectoryUsesCurrentDirectory) {
+  std::filesystem::path resolved_path;
+  auto status = qnn::utils::ResolveExternalDataPath({}, "data.bin", resolved_path);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(resolved_path, std::filesystem::weakly_canonical(std::filesystem::current_path() / "data.bin"));
+}
+
+TEST(QnnUnit_UtilsTest, ResolveExternalDataPath_RootedPathReturnsError) {
+  std::filesystem::path resolved_path;
+  auto status = qnn::utils::ResolveExternalDataPath(std::filesystem::current_path(),
+                                                    std::filesystem::path("/") / "outside.bin",
+                                                    resolved_path);
+  EXPECT_FALSE(status.IsOK());
+}
+
+TEST(QnnUnit_UtilsTest, ResolveExternalDataPath_SymlinkOutsideModelDirectoryReturnsError) {
+  const std::filesystem::path test_root =
+      std::filesystem::temp_directory_path() /
+      ("qnn_external_data_path_test_" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const std::filesystem::path model_directory = test_root / "model";
+  const std::filesystem::path outside_directory = test_root / "outside";
+  const std::filesystem::path outside_file = outside_directory / "outside.bin";
+  const std::filesystem::path link = model_directory / "data.bin";
+
+  std::error_code error_code;
+  std::filesystem::remove_all(test_root, error_code);
+  ASSERT_TRUE(std::filesystem::create_directories(model_directory, error_code)) << error_code.message();
+  ASSERT_TRUE(std::filesystem::create_directories(outside_directory, error_code)) << error_code.message();
+  std::ofstream(outside_file).put('x');
+  ASSERT_TRUE(std::filesystem::exists(outside_file));
+
+  std::filesystem::create_symlink(outside_file, link, error_code);
+  if (error_code) {
+    const std::string symlink_error = error_code.message();
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(test_root, cleanup_error);
+    GTEST_SKIP() << "Symlink creation is not supported: " << symlink_error;
+  }
+
+  std::filesystem::path resolved_path;
+  auto status = qnn::utils::ResolveExternalDataPath(model_directory, link.filename(), resolved_path);
+  EXPECT_FALSE(status.IsOK());
+
+  std::filesystem::remove_all(test_root, error_code);
+}
+
+#ifdef _WIN32
+TEST(QnnUnit_UtilsTest, ResolveExternalDataPath_RootedWindowsPathsReturnError) {
+  for (const std::filesystem::path& path : {std::filesystem::path("\\outside.bin"),
+                                            std::filesystem::path("C:outside.bin"),
+                                            std::filesystem::path("C:\\outside.bin")}) {
+    std::filesystem::path resolved_path;
+    auto status = qnn::utils::ResolveExternalDataPath(std::filesystem::current_path(), path, resolved_path);
+    EXPECT_FALSE(status.IsOK()) << path.string();
+  }
+}
+#endif
 
 }  // namespace test
 }  // namespace onnxruntime

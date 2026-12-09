@@ -48,15 +48,48 @@ function run_model_test() {
 
     log_info "-=-=-=- Running onnx/models ${suite} tests with the ABI-stable EP plugin -=-=-=-"
 
+    local runner_test_path="${test_path}"
+    local filtered_test_root=""
+    local filtered_test_path=""
+    if [ "${suite}" = "node" ]; then
+        # The upstream plugin runner takes a whole suite directory and has no
+        # per-case skip flag. Filter QNN-owned exclusions into a temporary copy.
+        # The filter requires a destination that does not yet exist. Keep the
+        # temporary parent separate from the destination passed to the filter.
+        filtered_test_root=$(mktemp -d -t qnn-model-tests.XXXXXX)
+        filtered_test_path="${filtered_test_root}/${suite}"
+        # Remove the temporary copy on either a normal return or an early
+        # script exit (including a filter failure or interruption).
+        trap 'if [ -n "${filtered_test_root}" ]; then rm -rf -- "${filtered_test_root}" || true; fi; trap - RETURN EXIT' RETURN EXIT
+        set +e
+        "${python_exe}" "${REPO_ROOT}/qcom/scripts/all/model_test_filter.py" \
+            --source "${test_path}" \
+            --destination "${filtered_test_path}" \
+            --suite "${suite}" \
+            --backend "${backend}" | tee "${model_log}"
+        filter_return_code=${PIPESTATUS[0]}
+        set -e
+        if [ ${filter_return_code} -ne 0 ]; then
+            errors=$(($errors+1))
+            return
+        fi
+        runner_test_path="${filtered_test_path}"
+    fi
+
     set +e
     "${build_dir}/onnxruntime_plugin_ep_onnx_test" \
         -j 1 \
         --plugin_ep_libs "qnn|libonnxruntime_providers_qnn.so" \
         --plugin_eps qnn \
         -i "backend_type|${backend}" \
-        "${test_path}" 2>&1 | tee "${model_log}"
+        "${runner_test_path}" 2>&1 | tee -a "${model_log}"
     test_return_code=$?
     set -e
+    if [ -n "${filtered_test_root}" ]; then
+        rm -rf -- "${filtered_test_root}" || log_warn "Failed to remove filtered model-test suite: ${filtered_test_root}"
+        filtered_test_root=""
+        trap - RETURN EXIT
+    fi
 
     if [ -f "${model_log}" ]; then
         "${python_exe}" "${REPO_ROOT}/qcom/scripts/all/model_test_log_to_junit_xml.py" \
@@ -91,9 +124,31 @@ onnx_models_root="$(get_onnx_models_dir)"
 orig_build_dir=$(sed -n "s@# Build directory: @@p" CTestTestfile.cmake)
 sed --in-place=".bak" "s@${orig_build_dir}@${build_dir}@g" CTestTestfile.cmake
 
+if [ "$(uname -m)" == "aarch64" ]; then
+    # Linux ARM64 has no snapshot golden producer or accuracy routing yet.
+    sed --in-place=".bak" \
+        '/onnxruntime_provider_test/s@--gtest_filter=-QnnAcc_\*@--gtest_filter=-QnnSnapshot_*@g' \
+        CTestTestfile.cmake
+
+    grep -q -- '--gtest_filter=-QnnSnapshot_\*' CTestTestfile.cmake ||
+        { echo "ERROR: failed to apply Linux ARM64 provider-test filter"; exit 1; }
+fi
+
 log_info "-=-=-=- Running ctests -=-=-=-"
 exclude_args=()
-count_errors ./ctest --verbose --timeout 10800 --stop-on-failure "${exclude_args[@]}"
+if [ -n "${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}" ]; then
+    # Snapshot drift is a routing signal, not a failure: the CI workflow runs
+    # the two-pass runner after this baseline suite to verify only the paired
+    # accuracy cases. Keep the ordinary provider tests in this step, but leave
+    # both snapshot and accuracy tiers to that runner.
+    count_errors ./ctest --verbose --timeout 10800 --stop-on-failure \
+        --exclude-regex '^onnxruntime_provider_test$' "${exclude_args[@]}"
+    count_errors ./onnxruntime_provider_test \
+        --gtest_filter='-QnnSnapshot_*:QnnAcc_*' \
+        --gtest_output="xml:${build_dir}/onnxruntime_provider_test.results.xml"
+else
+    count_errors ./ctest --verbose --timeout 10800 --stop-on-failure "${exclude_args[@]}"
+fi
 
 # TODO: We will support python wheel in linux
 # log_info "-=-=-=- Running Python tests -=-=-=-"

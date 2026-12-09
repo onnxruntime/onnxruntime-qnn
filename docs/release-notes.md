@@ -1,3 +1,182 @@
+# ONNX Runtime QNN Execution Provider v2.9.40
+
+**ONNX Runtime Compatibility:** >= 1.24.1 (compiled with v1.30.0)<br>
+**QAIRT SDK Compatibility:** 2.53.40<br>
+
+This is a WinML-specific patch release built with QAIRT 2.53.40 and ORT 1.30.0. This version is **not available on PyPI, NuGet or Maven** and is only distributed through **WinML channels**.<br>
+
+For the mainline release of ORT QNN EP, please use [v2.9.0](https://github.com/onnxruntime/onnxruntime-qnn/releases/tag/v2.9.0) which was built with QAIRT 2.53.0 and ORT 1.30.0 and is available on **PyPI, NuGet and Maven**<br>
+
+**Full Changelog:** [rel-2.9.0...rel-2.9.40](https://github.com/onnxruntime/onnxruntime-qnn/compare/rel-2.9.0...rel-2.9.40)
+
+---
+
+---
+
+# ONNX Runtime QNN Execution Provider v2.9.0
+
+**ONNX Runtime Compatibility:** >= 1.24.1 (compiled with v1.30.0)<br>
+**QAIRT SDK Compatibility:** 2.53.0
+
+```
+pip install onnxruntime==1.30.0
+pip install onnxruntime-qnn==2.9.0
+```
+
+## Dependency Upgrades and Packaging
+
+- **QAIRT SDK 2.53.0** — Upgrades QAIRT SDK from 2.52.0 to 2.53.0.
+- **ONNX Runtime Core 1.30.0** — Upgrades ONNX Runtime Core from 1.29.0 to 1.30.0. ([#973](https://github.com/onnxruntime/onnxruntime-qnn/pull/973))
+- **Hexagon HTP v85 packaging (Linux only)** — Adds HTP v85 Skel and Stub libraries to Linux release artifacts. ([#1079](https://github.com/onnxruntime/onnxruntime-qnn/pull/1079), [#1084](https://github.com/onnxruntime/onnxruntime-qnn/pull/1084), [#1100](https://github.com/onnxruntime/onnxruntime-qnn/pull/1100))
+
+## New Ops and Fusions
+
+- **SequenceAt** and **SequenceLength** — Adds SequenceAt and SequenceLength as node group fusions. ([#924](https://github.com/onnxruntime/onnxruntime-qnn/pull/924), [#1033](https://github.com/onnxruntime/onnxruntime-qnn/pull/1033))
+- **Float Slice+Concat stem to SpaceToDepth** — Fuses the float Slice+Concat stem to SpaceToDepth, including the YOLO Focus ordering without Gather. ([#984](https://github.com/onnxruntime/onnxruntime-qnn/pull/984))
+- **GroupNormalization QDQ groups** — Selects GroupNormalization QDQ node groups for fusion. ([#1072](https://github.com/onnxruntime/onnxruntime-qnn/pull/1072))
+- **Scale into Softmax beta** — Fuses a single-element (non-scalar) scale into Softmax beta. ([#1002](https://github.com/onnxruntime/onnxruntime-qnn/pull/1002))
+- **LayerNormFusion** — Supports FP16 constants and partial (core-only / gamma-only) fusion. ([#1007](https://github.com/onnxruntime/onnxruntime-qnn/pull/1007))
+- **Rank6ToRank5Fusion** — Adds an S2D-permutation fallback and merge-first-two-dims handling. ([#998](https://github.com/onnxruntime/onnxruntime-qnn/pull/998))
+- **RandomNormalLike (FP16)** — Supports native FP16 RandomNormalLike on HTP. ([#1042](https://github.com/onnxruntime/onnxruntime-qnn/pull/1042))
+- **GatherND (BOOL)** — Supports BOOL GatherND on HTP. ([#1021](https://github.com/onnxruntime/onnxruntime-qnn/pull/1021))
+- **Gemm LPBQ** — Supports LPBQ encodings for Gemm. ([#991](https://github.com/onnxruntime/onnxruntime-qnn/pull/991))
+
+For the full list of supported operators, see [Supported ONNX Operators](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
+
+## Improvements
+
+- **`htp_context_init_acceleration` provider option** — Opts in to faster cached HTP context initialization on QAIRT SDK 2.47+, including external, embedded, multi-SoC, prepare-and-load and SSR loading paths. Disabled by default; enabling it can reduce concurrent inference performance. ([#1120](https://github.com/onnxruntime/onnxruntime-qnn/pull/1120))
+- **HTP GroupQueryAttention** — Adds INT64 position-ID conversion and normalizes windows covering the full cache to full attention. Extended `attention_bias`, `local_window_size` and `sliding_window_cache` support is enabled only in builds using QAIRT SDK 2.53+ (QNN API 2.42+). HTP GQA requires an explicit HTP pin through Op Affinity and retains its documented performance and accuracy limitations. ([#988](https://github.com/onnxruntime/onnxruntime-qnn/pull/988))
+- **`use_native_matmul` session config** — Adds a session config for native MatMul lowering. ([#821](https://github.com/onnxruntime/onnxruntime-qnn/pull/821))
+- **Offline compilation with virtual devices** — Adds support for virtual devices to enable offline compilation. ([#896](https://github.com/onnxruntime/onnxruntime-qnn/pull/896))
+- **HTP shared-memory allocator and data transfer** — Adds a factory-level allocator that can be created before a session, plus factory data transfer for shared memory. Zero-copy requires explicit shared-memory allocation/binding with `enable_htp_shared_memory_allocator=1`; default tensor allocations remain on host memory. ([#656](https://github.com/onnxruntime/onnxruntime-qnn/pull/656), [#979](https://github.com/onnxruntime/onnxruntime-qnn/pull/979), [#1073](https://github.com/onnxruntime/onnxruntime-qnn/pull/1073))
+- **Windows ARM64EC support** — Enables multithreaded graph preparation, the CPU backend opt-in, the Genie pathway and file mapping on ARM64EC, and adds an ARM64EC architecture gate for GPU weight-sharing. ([#1052](https://github.com/onnxruntime/onnxruntime-qnn/pull/1052), [#1054](https://github.com/onnxruntime/onnxruntime-qnn/pull/1054), [#1053](https://github.com/onnxruntime/onnxruntime-qnn/pull/1053), [#1026](https://github.com/onnxruntime/onnxruntime-qnn/pull/1026), [#726](https://github.com/onnxruntime/onnxruntime-qnn/pull/726))
+- **Genie** — Prioritizes the lm-executor use case and handles a missing backend extension file. ([#1038](https://github.com/onnxruntime/onnxruntime-qnn/pull/1038))
+- **Mixed-precision QDQ bridging** — Bridges mismatched activation/output precision through Convert for QDQ ops, MatMul, LayerNorm and Gemm, and supports mixed-precision Convert to graph outputs. ([#881](https://github.com/onnxruntime/onnxruntime-qnn/pull/881), [#999](https://github.com/onnxruntime/onnxruntime-qnn/pull/999), [#1056](https://github.com/onnxruntime/onnxruntime-qnn/pull/1056), [#997](https://github.com/onnxruntime/onnxruntime-qnn/pull/997))
+- **Constant folding** — Folds DQ→Q and Transpose to static tensors. ([#895](https://github.com/onnxruntime/onnxruntime-qnn/pull/895))
+- **Early failure with CPU fallback disabled** — Fails early when nodes are unsupported and CPU fallback is disabled. ([#1028](https://github.com/onnxruntime/onnxruntime-qnn/pull/1028))
+- **Input validation hardening** — Hardens integer parsing of provider/run options and validates cached context graph metadata, Einsum equations/ranks and LPBQ per-block int scales. ([#533](https://github.com/onnxruntime/onnxruntime-qnn/pull/533), [#941](https://github.com/onnxruntime/onnxruntime-qnn/pull/941), [#942](https://github.com/onnxruntime/onnxruntime-qnn/pull/942), [#982](https://github.com/onnxruntime/onnxruntime-qnn/pull/982))
+
+## Op Translation Fixes
+
+- **TopK** — Normalizes negative axes and validates axis bounds against input and output ranks before inserting transposes. ([#918](https://github.com/onnxruntime/onnxruntime-qnn/pull/918))
+- **Gather / GatherBlockQuantized static indices** — Normalizes negative indices and validates bounds before converting INT64 indices to INT32. Static out-of-range GatherBlockQuantized indices fall back to CPU to preserve ONNX zero-fill behavior. ([#909](https://github.com/onnxruntime/onnxruntime-qnn/pull/909))
+- **LayerNormalization** — Lowers multi-axis LayerNormalization for HTP via reshape-flatten. ([#970](https://github.com/onnxruntime/onnxruntime-qnn/pull/970))
+- **RMSNormalization** — Handles shapes outside native kernel support. ([#995](https://github.com/onnxruntime/onnxruntime-qnn/pull/995))
+- **Expand** — Shrinks the ones tensor using QNN implicit broadcast. ([#1011](https://github.com/onnxruntime/onnxruntime-qnn/pull/1011))
+- **Transpose** — Works around an HTP unit-dimension Transpose bug using Reshape. ([#1036](https://github.com/onnxruntime/onnxruntime-qnn/pull/1036))
+- **GELU** — Works around a slow rank-3 HTP GELU layout. ([#1068](https://github.com/onnxruntime/onnxruntime-qnn/pull/1068))
+- **Cast (uint8 → float32/float16)** — Fixes the HTP cast via decomposition. ([#1066](https://github.com/onnxruntime/onnxruntime-qnn/pull/1066))
+- **Conv a16w16 on V68** — Rejects the unsupported configuration during `IsOpSupported`. ([#1051](https://github.com/onnxruntime/onnxruntime-qnn/pull/1051))
+- **Attention decomposition** — Always emits `transpose_in0`/`transpose_in1` on the decomposed MatMuls. ([#1062](https://github.com/onnxruntime/onnxruntime-qnn/pull/1062))
+- **DepthToSpace / SpaceToDepth** — Propagates per-tensor input quantization to the output and updates SpaceToDepth/ChannelShuffle fusion handling for ORT Core layout transformations. ([#971](https://github.com/onnxruntime/onnxruntime-qnn/pull/971), [#857](https://github.com/onnxruntime/onnxruntime-qnn/pull/857))
+
+## Bug Fixes
+
+- **Provider-only profiling** — Serializes access to shared profiling handles during parallel graph preparation, preventing intermittent event extraction failures. ([#1083](https://github.com/onnxruntime/onnxruntime-qnn/pull/1083))
+- **Prepare-only ETW callbacks** — Fixes callback lifetime handling in prepare-only sessions. ([#1097](https://github.com/onnxruntime/onnxruntime-qnn/pull/1097))
+- **Async context callbacks** — Fixes async context callback lifetime races and synchronizes DMA callback mappings. ([#839](https://github.com/onnxruntime/onnxruntime-qnn/pull/839), [#1013](https://github.com/onnxruntime/onnxruntime-qnn/pull/1013))
+- **Graph prepare completion** — Fixes the graph prepare completion barrier. ([#917](https://github.com/onnxruntime/onnxruntime-qnn/pull/917))
+- **Node group fusion rollback** — Rolls back state after a failed fusion validation. ([#1041](https://github.com/onnxruntime/onnxruntime-qnn/pull/1041))
+
+**Full Changelog:** [rel-2.8.0...rel-2.9.0](https://github.com/onnxruntime/onnxruntime-qnn/compare/rel-2.8.0...rel-2.9.0)
+
+## Contributors
+
+This release includes contributions from:
+
+[Ankur Shukla](https://github.com/ankus-qti), [Ashima Jain](https://github.com/qti-ashimaj), [Ashwath Shankarnarayan](https://github.com/qti-ashwshan), [Badri Narayanan](https://github.com/qti-mbadnara), [Calvin Nguyen](https://github.com/quic-calvnguy), [Chun-Chih Teng](https://github.com/qti-chuteng), [Chung-Ho Wu](https://github.com/chunghow-qti), [Hua-Yu Chou](https://github.com/huaychou), [Kuan-Yu Lin](https://github.com/kuanyul-qti), [Kyle Romero](https://github.com/qti-kromero), [Min Fong Hong](https://github.com/minfhong-qti), [Pranjal Singh Thakur](https://github.com/pratha-qti), [Shubham Patel](https://github.com/qti-shubham), [Tirupathi Reddy T](https://github.com/tirupath-qti), [Tzu-Hsuan Wei](https://github.com/tzuhsuanwei), [Vineeth Jatoth](https://github.com/vjatoth-qti), [Yu-Hung Chuang](https://github.com/yuhuchua-qti), [Yuduo Wu](https://github.com/qti-yuduo)
+
+---
+
+---
+
+# ONNX Runtime QNN Execution Provider v2.8.0
+
+**ONNX Runtime Compatibility:** >= 1.24.1 (compiled with v1.29.0)<br>
+**QAIRT SDK Compatibility:** 2.52.0
+
+```
+pip install onnxruntime==1.29.0
+pip install onnxruntime-qnn==2.8.0
+```
+
+## New Ops and Fusions
+
+- **QTI AISW block operators** — Added plugin plumbing and op support for QTI AISW block operators. ([#910](https://github.com/onnxruntime/onnxruntime-qnn/pull/910), [#911](https://github.com/onnxruntime/onnxruntime-qnn/pull/911))
+- **Flatten-led Gemm fusions** — Fuses supported Flatten-led Gemm patterns and emits warnings for unsupported groups. ([#905](https://github.com/onnxruntime/onnxruntime-qnn/pull/905))
+- **SpaceToDepth stem fusion** — Adds QDQ-aware strided Slice+Concat stem fusion for SpaceToDepth. ([#820](https://github.com/onnxruntime/onnxruntime-qnn/pull/820))
+
+For the full list of supported operators, see [Supported ONNX Operators](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
+
+## Improvements
+
+- **Multi-core NPU support** — Adds QNN EP support for multi-core NPU execution. ([#790](https://github.com/onnxruntime/onnxruntime-qnn/pull/790))
+- **ORT profiling timeline support** — Adds ORT profiling timeline integration for QNN EP events. ([#767](https://github.com/onnxruntime/onnxruntime-qnn/pull/767))
+- **Cross-device preparation on WoS** — Enables preparing QNN contexts on one Windows-on-Snapdragon device and running on another. ([#771](https://github.com/onnxruntime/onnxruntime-qnn/pull/771))
+- **SoC model to HTP architecture mapping** — Adds SoC model mapping to select the corresponding HTP architecture. ([#830](https://github.com/onnxruntime/onnxruntime-qnn/pull/830))
+- **Faster compiled-model session initialization** — Reuses the backend created during compatibility validation when loading EPContext models, avoiding a duplicate backend setup. ([#1006](https://github.com/onnxruntime/onnxruntime-qnn/pull/1006))
+- **Compiled-model encryption sample apps** — Wires the prepare and run encryption sample apps into the build. ([#799](https://github.com/onnxruntime/onnxruntime-qnn/pull/799))
+- **UDO reference sample scripts** — Adds reference scripts for building and using UDO packages. ([#757](https://github.com/onnxruntime/onnxruntime-qnn/pull/757))
+
+## Op Translation Fixes
+
+- **Slice** — Handles safe zero-sized Slice outputs used by Slice-to-Concat patterns and validates initializer lengths before indexing. ([#875](https://github.com/onnxruntime/onnxruntime-qnn/pull/875))
+- **Dynamic uint16 MatMul** — Gates dynamic uint16 MatMul conversion and increases the accepted U16-to-U8 quantization-error threshold to 15%. ([#793](https://github.com/onnxruntime/onnxruntime-qnn/pull/793), [#1030](https://github.com/onnxruntime/onnxruntime-qnn/pull/1030))
+- **MatMulNBits** — Fixes padded zero-point handling. ([#856](https://github.com/onnxruntime/onnxruntime-qnn/pull/856))
+- **Gemm absorbed-Reshape path** — Rejects dynamic bias in the absorbed Reshape to FullyConnected path instead of generating an invalid graph. ([#860](https://github.com/onnxruntime/onnxruntime-qnn/pull/860))
+- **GRU with dynamic input shapes** — Rejects unsupported dynamic-shape GRU nodes during partitioning so they fall back to CPU instead of failing during QNN graph finalization. ([#872](https://github.com/onnxruntime/onnxruntime-qnn/pull/872))
+- **RMSNormalization** — Decomposes broadcast-scale RMSNormalization as native RMSNorm plus scale for unsupported broadcast-scale cases. ([#854](https://github.com/onnxruntime/onnxruntime-qnn/pull/854))
+- **InstanceNormalization** — Supports rank-5 InstanceNormalization by flattening to rank 4. ([#897](https://github.com/onnxruntime/onnxruntime-qnn/pull/897))
+- **ScaleSoftmax** — Restricts the fusion to the last axis. ([#899](https://github.com/onnxruntime/onnxruntime-qnn/pull/899))
+- **HardSigmoidMul fusion** — Fixes missing reversed Mul input ordering. ([#535](https://github.com/onnxruntime/onnxruntime-qnn/pull/535))
+
+## Bug Fixes
+
+- **SSR graph execute with EP context weight sharing** — Fixes and re-enables the SSRGraphExecuteEpContextWeightSharing test path. ([#732](https://github.com/onnxruntime/onnxruntime-qnn/pull/732))
+- **Shared context singleton lifetime** — Fixes a stale SharedContext singleton leak. ([#822](https://github.com/onnxruntime/onnxruntime-qnn/pull/822))
+- **Tensor and permutation validation** — Validates tensor indices during setup and ChannelShuffle permutations during translation. ([#913](https://github.com/onnxruntime/onnxruntime-qnn/pull/913), [#915](https://github.com/onnxruntime/onnxruntime-qnn/pull/915))
+- **Android and Windows build fixes** — Fixes Android builds when `JAVA_HOME` points to JDK < 17 and fixes a Windows ARM64 debug unreachable-code warning. ([#814](https://github.com/onnxruntime/onnxruntime-qnn/pull/814), [#884](https://github.com/onnxruntime/onnxruntime-qnn/pull/884))
+
+**Full Changelog:** [rel-2.7.0...rel-2.8.0](https://github.com/onnxruntime/onnxruntime-qnn/compare/rel-2.7.0...rel-2.8.0)
+
+## Contributors
+
+This release includes contributions from:
+
+[Ashwath Shankarnarayan](https://github.com/qti-ashwshan), [Badri Narayanan](https://github.com/qti-mbadnara), [chunghow-qti](https://github.com/chunghow-qti), [Calvin Nguyen](https://github.com/quic-calvnguy), [Chun-Chih Teng](https://github.com/qti-chuteng), [Hua-Yu Chou](https://github.com/huaychou), [Hung-Jui Wang](https://github.com/qti-hungjuiw), [Kuan-Yu Lin](https://github.com/kuanyul-qti), [Matthew Sinclair](https://github.com/qti-mattsinc), [Min Fong Hong](https://github.com/minfhong-qti), [Nischay Mamidi](https://github.com/qti-niscmami), [Pranjal Singh Thakur](https://github.com/pratha-qti), [Shubham Patel](https://github.com/qti-shubham), [Tirupathi Reddy T](https://github.com/tirupath-qti), [Tzu-Hsuan Wei](https://github.com/tzuhsuanwei), [Yu-Hung Chuang](https://github.com/yuhuchua-qti), [Yuduo Wu](https://github.com/qti-yuduo)
+
+---
+
+---
+
+# ONNX Runtime QNN Execution Provider v2.7.40
+
+**ONNX Runtime Compatibility:** >= 1.24.1 (compiled with v1.29.0)<br>
+**QAIRT SDK Compatibility:** 2.51.40<br>
+
+This is a WinML-specific patch release built with QAIRT 2.51.40 and ORT 1.29.0. This version is **not available on PyPI, NuGet or Maven** and is only distributed through **WinML channels**.<br>
+
+For the mainline release of ORT QNN EP, please use [v2.7.0](https://github.com/onnxruntime/onnxruntime-qnn/releases/tag/v2.7.0) which was built with QAIRT 2.51.0 and ORT 1.29.0 and is available on **PyPI, NuGet and Maven**<br>
+
+## Bug Fixes
+
+- **ExternalResourceImporter D3D12 device creation** — Delayed the `D3D12CreateDevice` call in `ExternalResourceImporter` until memory or semaphore import is actually needed. This fixes WebNN conformance test timeouts caused by unnecessary device initialization overhead. ([#907](https://github.com/onnxruntime/onnxruntime-qnn/pull/907))
+- **Deallocation of FastRPC buffers due to file mapping** - On systems where read-only import buffers are unsupported, memory can be allocated in NPU memory space and never deallocated. Allocated buffers will now be added to a container and deallocated on failed QNN context creation in this situation. ([#929](https://github.com/onnxruntime/onnxruntime-qnn/pull/929))
+
+**Full Changelog:** [rel-2.7.0...rel-2.7.40](https://github.com/onnxruntime/onnxruntime-qnn/compare/rel-2.7.0...rel-2.7.40)
+
+## Contributors
+
+This release includes contributions from:
+
+[Matthew Sinclair](https://github.com/qti-mattsinc),
+[Calvin Nguyen](https://github.com/quic-calvnguy)
+
+---
+
+---
+
 # ONNX Runtime QNN Execution Provider v2.7.0
 
 **ONNX Runtime Compatibility:** >= 1.24.1 (compiled with v1.29.0)<br>
@@ -16,7 +195,7 @@ pip install onnxruntime-qnn==2.7.0
 - **Swish** ([#777](https://github.com/onnxruntime/onnxruntime-qnn/pull/777))
 - **MatMul+Add+Relu QDQ node group fusion** ([#694](https://github.com/onnxruntime/onnxruntime-qnn/pull/694))
 
-For the full list of supported operators, see [Supported ONNX Operators](execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
+For the full list of supported operators, see [Supported ONNX Operators](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
 
 ## Improvements
 
@@ -99,7 +278,7 @@ pip install onnxruntime-qnn==2.6.0
 - **ERF-based Gelu fusion** ([#648](https://github.com/onnxruntime/onnxruntime-qnn/pull/648))
 - **SpaceToDepth RTR-only fusion** ([#629](https://github.com/onnxruntime/onnxruntime-qnn/pull/629))
 
-For the full list of supported operators, see [Supported ONNX Operators](execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
+For the full list of supported operators, see [Supported ONNX Operators](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
 
 ## Improvements
 
@@ -170,7 +349,7 @@ pip install onnxruntime-qnn==2.5.0
 - **Reshape-Gemm-Reshape(-Reshape) fusion** — Fuses `Reshape(ND→2D) → Gemm → [Reshape(2D→MD) → [Reshape(MD→PD)]]` into `QNN_OP_FULLY_CONNECTED` (+ `QNN_OP_RESHAPE`), matching the pattern ORT emits for ND matmul+add. ([#232](https://github.com/onnxruntime/onnxruntime-qnn/pull/232))
 - **MatMul → Conv2D (1x1) for LPBQ** — Lowers `MatMul` to `QNN_OP_CONV_2D` with 1x1 weights when LPBQ encodings are present. ([#357](https://github.com/onnxruntime/onnxruntime-qnn/pull/357))
 
-For the full list of supported operators, see [Supported ONNX Operators](execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
+For the full list of supported operators, see [Supported ONNX Operators](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
 
 ## Improvements
 
@@ -180,7 +359,7 @@ For the full list of supported operators, see [Supported ONNX Operators](executi
 - **Framework op tracing** — Added `dump_qnn_ep_input_graph` session config, a source-to-optimized ONNX structural matcher, and profiling-CSV enrichment with original ONNX source ops, closing the source→optimized→QNN-op provenance gap. ([#491](https://github.com/onnxruntime/onnxruntime-qnn/pull/491))
 - **QNN API error diagnostics** — `graphFinalize`, `graphExecute`, `graphCreate`, and `contextApplyBinarySection` failures now include the QNN symbolic error string, not just a bare integer code. ([#532](https://github.com/onnxruntime/onnxruntime-qnn/pull/532))
 - **RMSNorm (HTP)** — Removed the dummy all-zeros beta tensor on QAIRT SDK 2.49+, which now accepts beta as a truly optional input. ([#581](https://github.com/onnxruntime/onnxruntime-qnn/pull/581))
-- **4-bit block-quantized (BQ) weights on HTP** — New `enable_block_quant_weight_optimization` session option converts int4 BQ weight encodings to LPBQ when supported, falling back to the standard BQ compatibility path otherwise. See [Configuration Options](execution_providers/QNN-ExecutionProvider.md#configuration-options) for details and trade-offs. ([#307](https://github.com/onnxruntime/onnxruntime-qnn/pull/307))
+- **4-bit block-quantized (BQ) weights on HTP** — New `enable_block_quant_weight_optimization` session option converts int4 BQ weight encodings to LPBQ when supported, falling back to the standard BQ compatibility path otherwise. See [Configuration Options](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#configuration-options) for details and trade-offs. ([#307](https://github.com/onnxruntime/onnxruntime-qnn/pull/307))
 - **HTP fp16 overflow clamping** — New `fp16_clamp_overflow` HTP session option (default OFF, requires QNN API >= 2.38 / QAIRT 2.49) clamps fp16 Conv overflow instead of producing NaN/Inf. Intentionally undocumented as it changes HTP numerical behavior. ([#686](https://github.com/onnxruntime/onnxruntime-qnn/pull/686))
 
 ## Op Translation Fixes
@@ -254,7 +433,7 @@ pip install onnxruntime-qnn==2.4.0
 - **GroupQueryAttention (GPU)** — Support `com.Microsoft.GroupQueryAttention` by mapping onto `QNN_OP_GROUP_QUERY_ATTENTION`, enabling GQA nodes in LLMs to run on GPU for better performance. ([#424](https://github.com/onnxruntime/onnxruntime-qnn/pull/424))
 - **DynamicQuantizeLinear → DequantizeLinear** — Fuses DQL+DQ round-trips into an identity Transpose, eliminating CPU fallback in models with incomplete quantization conversion. ([#490](https://github.com/onnxruntime/onnxruntime-qnn/pull/490))
 
-For the full list of supported operators, see [Supported ONNX Operators](execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
+For the full list of supported operators, see [Supported ONNX Operators](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
 
 ## Improvements
 
@@ -314,7 +493,7 @@ pip install onnxruntime-qnn==2.3.0
 - **Linux x86_64 Python wheels** — New **preview** wheels for Ubuntu 22.04 (`manylinux_2_35_x86_64`), Python 3.11–3.14. Requires GLIBC >= 2.35 due to QAIRT library dependencies.
 - **Maven (Android)** — New Android ARM64 package. Group ID / Artifact ID: `com.qualcomm.qti:onnxruntime-android-qnn`.
 
-For instructions on building wheels across different architectures, see the [Build Guide](execution_providers/build.md).
+For instructions on building wheels across different architectures, see the [Build Guide](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/build.md).
 
 ### Platform Support
 
@@ -335,11 +514,11 @@ For instructions on building wheels across different architectures, see the [Bui
 - **DynamicQuantizeLinear + MatMulInteger** — Fuses `DQL → MatMulInteger → Cast → Mul → [Add]` into a float QNN MatMul. ([#367](https://github.com/onnxruntime/onnxruntime-qnn/pull/367))
 - **DynamicQuantizeLinear + ConvInteger** — Fuses `DQL → ConvInteger → Cast → Mul → [Add]` into a float QNN Conv2d. ([#364](https://github.com/onnxruntime/onnxruntime-qnn/pull/364))
 
-For the full list of supported operators, see [Supported ONNX Operators](execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
+For the full list of supported operators, see [Supported ONNX Operators](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators) and for supported fusions, see [Supported Operator Fusions](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-operator-fusions).
 
 ## Improvements
 
-- Added `htp_share_resource_optimization` and `ep.enable_htp_prepare_only` provider options. See [Configuration Options](execution_providers/QNN-ExecutionProvider.md#configuration-options). ([#107](https://github.com/onnxruntime/onnxruntime-qnn/pull/107), [#347](https://github.com/onnxruntime/onnxruntime-qnn/pull/347))
+- Added `htp_share_resource_optimization` and `ep.enable_htp_prepare_only` provider options. See [Configuration Options](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#configuration-options). ([#107](https://github.com/onnxruntime/onnxruntime-qnn/pull/107), [#347](https://github.com/onnxruntime/onnxruntime-qnn/pull/347))
 - Added int32 input support for ScatterElements (QAIRT 2.45+). ([#247](https://github.com/onnxruntime/onnxruntime-qnn/pull/247))
 - GatherND now uses shared index-normalization primitives for consistency with ScatterND/ScatterElements. ([#336](https://github.com/onnxruntime/onnxruntime-qnn/pull/336))
 - Gemm with `beta=0.0` now maps to QNN FullyConnected without bias instead of falling back to CPU. ([#375](https://github.com/onnxruntime/onnxruntime-qnn/pull/375))
@@ -418,7 +597,7 @@ pip install onnxruntime-qnn==2.2.0
 
 This release includes contributions from:
 
-[Arnav Deshpande](https://github.com/qti-arnadesh), [Ashwath Shankarnarayan](https://github.com/qti-ashwshan), [Badri Narayanan](https://github.com/qti-mbadnara), [Calvin Nguyen](https://github.com/quic-calvnguy), [Cheng-Hsin Weng](https://github.com/qti-chenweng), [Chun-Chih Teng](https://github.com/qti-chuteng), [Hua-Yu Chou](https://github.com/huaychou), [Hung-Jui Wang](https://github.com/qti-hungjuiw), [Jeff Kilpatrick](https:/github.com/qti-jkilpatrick), [Kuan-Yu Lin](https://github.com/kuanyul-qti), [Kyle Romero](https://github.com/qti-kromero), [Matthew Sinclair](https://github.com/qti-mattsinc), [Mike Hsu](https://github.com/quic-muchhsu), [Min Fong Hong](https://github.com/minfhong-qti), [Shubham Patel](https://github.com/qti-shubham), [Tirupathi Reddy T](https://github.com/tirupath-qti), [Yathindra Kota](https://github.com/quic-ykota), [Yuduo Wu](https://github.com/qti-yuduo), [Yu-Hung Chuang](https://github.com/yuhuchua-qti)
+[Arnav Deshpande](https://github.com/qti-arnadesh), [Ashwath Shankarnarayan](https://github.com/qti-ashwshan), [Badri Narayanan](https://github.com/qti-mbadnara), [Calvin Nguyen](https://github.com/quic-calvnguy), [Cheng-Hsin Weng](https://github.com/qti-chenweng), [Chun-Chih Teng](https://github.com/qti-chuteng), [Hua-Yu Chou](https://github.com/huaychou), [Hung-Jui Wang](https://github.com/qti-hungjuiw), [Jeff Kilpatrick](https://github.com/qti-jkilpatrick), [Kuan-Yu Lin](https://github.com/kuanyul-qti), [Kyle Romero](https://github.com/qti-kromero), [Matthew Sinclair](https://github.com/qti-mattsinc), [Mike Hsu](https://github.com/quic-muchhsu), [Min Fong Hong](https://github.com/minfhong-qti), [Shubham Patel](https://github.com/qti-shubham), [Tirupathi Reddy T](https://github.com/tirupath-qti), [Yathindra Kota](https://github.com/quic-ykota), [Yuduo Wu](https://github.com/qti-yuduo), [Yu-Hung Chuang](https://github.com/yuhuchua-qti)
 
 ---
 
@@ -467,7 +646,7 @@ pip install onnxruntime-qnn==2.1.1
 
 This release includes contributions from:
 
-[Arnav Deshpande](https://github.com/qti-arnadesh), [Ashwath Shankarnarayan](https://github.com/qti-ashwshan), [Badri Narayanan](https://github.com/qti-mbadnara), [Calvin Nguyen](https://github.com/quic-calvnguy), [Cheng-Hsin Weng](https://github.com/qti-chenweng), [Chun-Chih Teng](https://github.com/qti-chuteng), [Hua-Yu Chou](https://github.com/huaychou), [Hung-Jui Wang](https://github.com/qti-hungjuiw), [Jeff Kilpatrick](https:/github.com/qti-jkilpatrick), [Kuan-Yu Lin](https://github.com/kuanyul-qti), [Kyle Romero](https://github.com/qti-kromero), [Matthew Sinclair](https://github.com/qti-mattsinc), [Mike Hsu](https://github.com/quic-muchhsu), [Min Fong Hong](https://github.com/minfhong-qti), [Samrat Dutta](https://github.com/samrdutt-design), [Shubham Patel](https://github.com/qti-shubham), [Tirupathi Reddy T](https://github.com/tirupath-qti), [Yathindra Kota](https://github.com/quic-ykota), [Yuduo Wu](https://github.com/qti-yuduo), [Yu-Hung Chuang](https://github.com/yuhuchua-qti)
+[Arnav Deshpande](https://github.com/qti-arnadesh), [Ashwath Shankarnarayan](https://github.com/qti-ashwshan), [Badri Narayanan](https://github.com/qti-mbadnara), [Calvin Nguyen](https://github.com/quic-calvnguy), [Cheng-Hsin Weng](https://github.com/qti-chenweng), [Chun-Chih Teng](https://github.com/qti-chuteng), [Hua-Yu Chou](https://github.com/huaychou), [Hung-Jui Wang](https://github.com/qti-hungjuiw), [Jeff Kilpatrick](https://github.com/qti-jkilpatrick), [Kuan-Yu Lin](https://github.com/kuanyul-qti), [Kyle Romero](https://github.com/qti-kromero), [Matthew Sinclair](https://github.com/qti-mattsinc), [Mike Hsu](https://github.com/quic-muchhsu), [Min Fong Hong](https://github.com/minfhong-qti), [Samrat Dutta](https://github.com/samrdutt-design), [Shubham Patel](https://github.com/qti-shubham), [Tirupathi Reddy T](https://github.com/tirupath-qti), [Yathindra Kota](https://github.com/quic-ykota), [Yuduo Wu](https://github.com/qti-yuduo), [Yu-Hung Chuang](https://github.com/yuhuchua-qti)
 
 ---
 
@@ -542,7 +721,7 @@ Extended offline compilation support to x64 platforms for graphs using MEMHANDLE
 - **SpaceToDepth** — Added DCR (Depth-Column-Row) mode attribute.
 - **Resize** — Added cubic interpolation mode.
 
-For a complete list of operators supported by QNN and ORT QNN EP, refer to the [ORT QNN EP operator list](docs/execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators). For detailed QNN operator definitions and backend-specific constraints, see the [QNN Master Operator Definition](https://docs.qualcomm.com/doc/80-63442-10/topic/MasterOpDef.html).
+For a complete list of operators supported by QNN and ORT QNN EP, refer to the [ORT QNN EP operator list](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators). For detailed QNN operator definitions and backend-specific constraints, see the [QNN Master Operator Definition](https://docs.qualcomm.com/doc/80-63442-10/topic/MasterOpDef.html).
 
 ---
 
@@ -594,7 +773,7 @@ Various correctness and stability fixes across the EP.
 
 This release includes contributions from:
 
-[Arnav Deshpande](https://github.com/qti-arnadesh), [Ashwath Shankarnarayan](https://github.com/qti-ashwshan), [Badri Narayanan](https://github.com/qti-mbadnara), [Calvin Nguyen](https://github.com/quic-calvnguy), [Cheng-Hsin Weng](https://github.com/qti-chenweng), [Chun-Chih Teng](https://github.com/qti-chuteng), [Hua-Yu Chou](https://github.com/huaychou), [Hung-Jui Wang](https://github.com/qti-hungjuiw), [Jeff Kilpatrick](https:/github.com/qti-jkilpatrick), [Kuan-Yu Lin](https://github.com/kuanyul-qti), [Kyle Romero](https://github.com/qti-kromero), [Matthew Sinclair](https://github.com/qti-mattsinc), [Mike Hsu](https://github.com/quic-muchhsu), [Min Fong Hong](https://github.com/minfhong-qti), [Samrat Dutta](https://github.com/samrdutt-design), [Shubham Patel](https://github.com/qti-shubham), [Tirupathi Reddy T](https://github.com/tirupath-qti), [Yathindra Kota](https://github.com/quic-ykota), [Yuduo Wu](https://github.com/qti-yuduo), [Yu-Hung Chuang](https://github.com/yuhuchua-qti)
+[Arnav Deshpande](https://github.com/qti-arnadesh), [Ashwath Shankarnarayan](https://github.com/qti-ashwshan), [Badri Narayanan](https://github.com/qti-mbadnara), [Calvin Nguyen](https://github.com/quic-calvnguy), [Cheng-Hsin Weng](https://github.com/qti-chenweng), [Chun-Chih Teng](https://github.com/qti-chuteng), [Hua-Yu Chou](https://github.com/huaychou), [Hung-Jui Wang](https://github.com/qti-hungjuiw), [Jeff Kilpatrick](https://github.com/qti-jkilpatrick), [Kuan-Yu Lin](https://github.com/kuanyul-qti), [Kyle Romero](https://github.com/qti-kromero), [Matthew Sinclair](https://github.com/qti-mattsinc), [Mike Hsu](https://github.com/quic-muchhsu), [Min Fong Hong](https://github.com/minfhong-qti), [Samrat Dutta](https://github.com/samrdutt-design), [Shubham Patel](https://github.com/qti-shubham), [Tirupathi Reddy T](https://github.com/tirupath-qti), [Yathindra Kota](https://github.com/quic-ykota), [Yuduo Wu](https://github.com/qti-yuduo), [Yu-Hung Chuang](https://github.com/yuhuchua-qti)
 
 ---
 ---
@@ -624,7 +803,7 @@ This replaces the previous built-in EP model (distributed as `onnxruntime-qnn` w
 
 v2.0.0 delivers the same capabilities as the built-in QNN EP in ONNX Runtime 1.24, re-implemented on the new plugin architecture:
 
-- **97 ONNX operators supported** — [full operator list](docs/execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators)
+- **97 ONNX operators supported** — [full operator list](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#supported-onnx-operators)
 - **HTP, CPU, and GPU backend support** via [Qualcomm AI Runtime SDK (QAIRT)](https://qpm.qualcomm.com/#/main/tools/details/Qualcomm_AI_Runtime_SDK)
 - **Context binary caching** with cross-version compatibility verification
 - **Mixed precision inference** — automatic FP32-to-FP16 conversion on HTP
@@ -650,8 +829,8 @@ Migrating from the built-in QNN EP (`onnxruntime-qnn`) to the Plugin QNN EP (`on
 
 **Client impact and migration guide:**
 - [Plugin EP Usage Guide](https://onnxruntime.ai/docs/execution-providers/plugin-ep-libraries/usage.html) — covers the new registration API and session setup
-- [C++ example](docs/execution_providers/QNN-ExecutionProvider.md#c)
-- [Python example and more](docs/execution_providers/QNN-ExecutionProvider.md#qnn-execution-provider)
+- [C++ example](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#c)
+- [Python example and more](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md#qnn-execution-provider)
 
 ---
 
@@ -677,9 +856,9 @@ Migrating from the built-in QNN EP (`onnxruntime-qnn`) to the Plugin QNN EP (`on
 
 | Topic | Link |
 |---|---|
-| QNN EP documentation | [QNN-ExecutionProvider.md](docs/execution_providers/QNN-ExecutionProvider.md) |
-| Build from source | [Build Guide](docs/execution_providers/build.md) |
-| Development guide | [Development Guide](docs/execution_providers/development.md) |
+| QNN EP documentation | [QNN-ExecutionProvider.md](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/QNN-ExecutionProvider.md) |
+| Build from source | [Build Guide](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/build.md) |
+| Development guide | [Development Guide](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/docs/execution_providers/development.md) |
 | Plugin EP overview | [Plugin EP Libraries](https://onnxruntime.ai/docs/execution-providers/plugin-ep-libraries/) |
 | Plugin EP usage | [Plugin EP Usage](https://onnxruntime.ai/docs/execution-providers/plugin-ep-libraries/usage.html) |
 

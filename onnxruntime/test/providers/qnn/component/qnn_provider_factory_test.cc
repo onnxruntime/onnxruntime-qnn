@@ -7,8 +7,9 @@
 // without constructing a real QnnEp instance. They exercise:
 //   - Basic getters (name/vendor/version/vendor-id/is-stream-aware) and the
 //     ctor's CreateMemoryInfo_V2 wiring.
+//   - Factory data-transfer creation.
 //   - Trivial factory methods that never dispatch through the OrtApi tables
-//     (CreateDataTransferImpl, ReleaseEpImpl(nullptr)).
+//     (ReleaseEpImpl(nullptr)).
 //   - CreateEpFactories / ReleaseEpFactory extern-"C" entry points, focused
 //     on argument-validation and version-check error paths that do NOT
 //     reach the QnnEpFactory ctor's Ort::InitApi() (which would clobber the
@@ -20,23 +21,33 @@
 // Real-QnnEp paths (autoep CreateEpImpl clone + AddSessionConfigEntry, and
 // Validate / Incompatibility temp-EP construction) are covered by the
 // QnnUnit_ProviderFactoryHtpTest fixture at the end of this file; those
-// tests GTEST_SKIP() when libQnnHtp.so is unavailable. This mirrors
+// tests GTEST_SKIP() when the platform HTP backend is unavailable. This mirrors
 // QnnUnit_BackendManagerHtpTest — component-level tests with a real backend
 // load but no ORT session.
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "core/providers/qnn/ort_api.h"
+#include "core/providers/qnn/qnn_allocator.h"
+
+#include "test/providers/qnn/infra/qnn_test_windows_compat.h"
+
 #include "core/providers/qnn/qnn_provider_factory.h"
+#include "core/providers/qnn/soc_utility/soc_utils.h"
+#include "onnxruntime_config.h"
+#include "onnxruntime_ep_device_ep_metadata_keys.h"
 
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
@@ -110,6 +121,14 @@ class FactoryStubContext {
   // per test before calling into factory code.
   std::unordered_map<const OrtHardwareDevice*, OrtHardwareDeviceType> device_type_map;
   std::unordered_map<const OrtHardwareDevice*, uint32_t> device_vendor_map;
+  std::unordered_map<const OrtHardwareDevice*, uint32_t> device_id_map;
+  std::unordered_set<const OrtHardwareDevice*> virtual_devices;
+  std::unordered_map<std::string, std::string> env_config;
+  bool fail_get_env_config = false;
+  uint32_t synthesized_device_id = 0;
+
+  // Ordered log of (key, value) pairs passed to AddKeyValuePair (e.g., hw device metadata).
+  std::vector<std::pair<std::string, std::string>> added_kv_pairs;
 
   // Ordered log of every OrtHardwareDevice* passed to CreateEpDevice.
   std::vector<const OrtHardwareDevice*> created_ep_devices;
@@ -117,6 +136,17 @@ class FactoryStubContext {
   // If non-zero, the next call to CreateEpDevice returns an error status
   // instead of a fake pointer; the counter is decremented for each call.
   int fail_next_create_ep_device = 0;
+  bool fail_after_first_ep_device = false;
+  size_t released_hw_device_count = 0;
+
+  // Count of EpDevice_AddAllocatorInfo invocations.
+  int add_allocator_info_calls = 0;
+
+  // If non-zero, the next EpDevice_AddAllocatorInfo call returns an error.
+  int fail_next_add_allocator_info = 0;
+
+  // Count of ReleaseEpDevice invocations.
+  int release_ep_device_calls = 0;
 
   // Version string reported by MakeFakeApiBase()'s GetVersionString. An empty
   // string is reported back as a nullptr (exercises the "(null)" branch of the
@@ -148,6 +178,14 @@ class FactoryStubContext {
   int clone_session_options_calls = 0;
 
   FactoryStubContext() {
+    // QnnEpFactory owns the real Ort::CustomOpDomain objects it registers in
+    // its constructor. Forward these callbacks to the real ORT API so the
+    // domains can be released safely while the global stub API is installed.
+    const OrtApi* real_ort_api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+    stub_ort_api.CreateCustomOpDomain = real_ort_api->CreateCustomOpDomain;
+    stub_ort_api.ReleaseCustomOpDomain = real_ort_api->ReleaseCustomOpDomain;
+    stub_ort_api.CustomOpDomain_Add = real_ort_api->CustomOpDomain_Add;
+
     InstallOrtApiStubs();
     InstallOrtEpApiStubs();
   }
@@ -162,6 +200,15 @@ class FactoryStubContext {
 
  private:
   void InstallOrtApiStubs() {
+    stub_ort_api.GetEpApi = []() noexcept -> const OrtEpApi* {
+      auto* self = current_;
+      return self == nullptr ? nullptr : &self->stub_ep_api;
+    };
+    stub_ort_api.GetModelEditorApi = []() noexcept -> const OrtModelEditorApi* {
+      auto* self = current_;
+      return self == nullptr ? nullptr : &self->stub_editor_api;
+    };
+
     // QnnEp probes the v28 EPContext experimental API during construction.
     // This fake runtime has no experimental APIs, so report them unavailable
     // rather than leaving the lookup entry null.
@@ -190,12 +237,39 @@ class FactoryStubContext {
       return nullptr;
     };
     stub_ort_api.ReleaseMemoryInfo = [](OrtMemoryInfo*) noexcept {};
+    stub_ort_api.MemoryInfoGetDeviceMemType =
+        [](const OrtMemoryInfo*) noexcept -> OrtDeviceMemoryType {
+      return OrtDeviceMemoryType_HOST_ACCESSIBLE;
+    };
 
     stub_ort_api.CreateKeyValuePairs = [](OrtKeyValuePairs** out) noexcept {
       *out = reinterpret_cast<OrtKeyValuePairs*>(kFakeToken);
     };
-    stub_ort_api.AddKeyValuePair = [](OrtKeyValuePairs*, const char*, const char*) noexcept {};
+    stub_ort_api.AddKeyValuePair = [](OrtKeyValuePairs*, const char* key, const char* value) noexcept {
+      if (auto* self = current_) {
+        self->added_kv_pairs.emplace_back(key ? key : "", value ? value : "");
+      }
+    };
     stub_ort_api.ReleaseKeyValuePairs = [](OrtKeyValuePairs*) noexcept {};
+    stub_ort_api.GetKeyValuePairs = [](const OrtKeyValuePairs*, const char* const** keys,
+                                       const char* const** values, size_t* num_entries) noexcept {
+      static const char* metadata_keys[] = {kOrtHardwareDevice_MetadataKey_IsVirtual};
+      static const char* metadata_values[] = {"1"};
+      *keys = metadata_keys;
+      *values = metadata_values;
+      *num_entries = 1;
+    };
+    stub_ort_api.GetKeyValue = [](const OrtKeyValuePairs*, const char* key) noexcept -> const char* {
+      auto* self = current_;
+      if (self == nullptr || key == nullptr) return nullptr;
+      const auto it = self->env_config.find(key);
+      return it == self->env_config.end() ? nullptr : it->second.c_str();
+    };
+    stub_ort_api.HardwareDevice_Metadata = [](const OrtHardwareDevice* device) noexcept -> const OrtKeyValuePairs* {
+      auto* self = current_;
+      if (!self || !self->virtual_devices.count(device)) return nullptr;
+      return reinterpret_cast<const OrtKeyValuePairs*>(kFakeToken);
+    };
 
     stub_ort_api.HardwareDevice_Type =
         [](const OrtHardwareDevice* dev) noexcept -> OrtHardwareDeviceType {
@@ -210,6 +284,12 @@ class FactoryStubContext {
       if (self == nullptr) return 0;
       auto it = self->device_vendor_map.find(dev);
       return it == self->device_vendor_map.end() ? 0 : it->second;
+    };
+    stub_ort_api.HardwareDevice_DeviceId = [](const OrtHardwareDevice* dev) noexcept -> uint32_t {
+      auto* self = current_;
+      if (!self) return 0;
+      const auto it = self->device_id_map.find(dev);
+      return it == self->device_id_map.end() ? 0 : it->second;
     };
 
     stub_ort_api.HasSessionConfigEntry =
@@ -292,11 +372,23 @@ class FactoryStubContext {
   }
 
   void InstallOrtEpApiStubs() {
+    stub_ep_api.GetEnvConfigEntries = [](OrtKeyValuePairs** out) noexcept -> OrtStatus* {
+      if (current_ && current_->fail_get_env_config) {
+        return reinterpret_cast<OrtStatus*>(new StatusRecord{ORT_FAIL, "stub environment failure"});
+      }
+      *out = reinterpret_cast<OrtKeyValuePairs*>(kFakeToken);
+      return nullptr;
+    };
     stub_ep_api.CreateEpDevice =
         [](OrtEpFactory*, const OrtHardwareDevice* device,
            const OrtKeyValuePairs*, const OrtKeyValuePairs*,
            OrtEpDevice** ep_device) noexcept -> OrtStatus* {
       auto* self = current_;
+      if (self && self->fail_after_first_ep_device && self->created_ep_devices.size() == 1) {
+        self->fail_after_first_ep_device = false;
+        *ep_device = nullptr;
+        return reinterpret_cast<OrtStatus*>(new StatusRecord{ORT_FAIL, "stub second CreateEpDevice failure"});
+      }
       if (self && self->fail_next_create_ep_device > 0) {
         --self->fail_next_create_ep_device;
         *ep_device = nullptr;
@@ -306,18 +398,32 @@ class FactoryStubContext {
       *ep_device = reinterpret_cast<OrtEpDevice*>(kFakeToken);
       return nullptr;
     };
-    stub_ep_api.ReleaseEpDevice = [](OrtEpDevice*) noexcept {};
+    stub_ep_api.ReleaseEpDevice = [](OrtEpDevice*) noexcept {
+      if (auto* self = current_) ++self->release_ep_device_calls;
+    };
     stub_ep_api.CreateHardwareDevice =
-        [](OrtHardwareDeviceType, uint32_t, uint32_t, const char*,
+        [](OrtHardwareDeviceType, uint32_t, uint32_t device_id, const char*,
            const OrtKeyValuePairs*, OrtHardwareDevice** out) noexcept -> OrtStatus* {
+      if (current_) current_->synthesized_device_id = device_id;
       // 3 was chosen as a fresh tag distinct from kFakeToken so tests can
       // identify the synthesized NPU device by pointer.
       *out = reinterpret_cast<OrtHardwareDevice*>(3);
       return nullptr;
     };
-    stub_ep_api.ReleaseHardwareDevice = [](OrtHardwareDevice*) noexcept {};
+    stub_ep_api.ReleaseHardwareDevice = [](OrtHardwareDevice*) noexcept {
+      if (current_) ++current_->released_hw_device_count;
+    };
     stub_ep_api.EpDevice_AddAllocatorInfo =
-        [](OrtEpDevice*, const OrtMemoryInfo*) noexcept -> OrtStatus* { return nullptr; };
+        [](OrtEpDevice*, const OrtMemoryInfo*) noexcept -> OrtStatus* {
+      if (auto* self = current_) {
+        ++self->add_allocator_info_calls;
+        if (self->fail_next_add_allocator_info > 0) {
+          --self->fail_next_add_allocator_info;
+          return reinterpret_cast<OrtStatus*>(new StatusRecord{ORT_FAIL, "stub AddAllocatorInfo failure"});
+        }
+      }
+      return nullptr;
+    };
     stub_ep_api.DeviceEpIncompatibilityDetails_SetDetails =
         [](OrtDeviceEpIncompatibilityDetails*, uint32_t, int32_t, const char*) noexcept -> OrtStatus* {
       if (auto* self = current_) ++self->set_details_calls;
@@ -328,13 +434,16 @@ class FactoryStubContext {
 
 thread_local FactoryStubContext* FactoryStubContext::current_ = nullptr;
 
-// RAII installer for FactoryStubContext::current_. Stub lambdas read the
-// active context through this TLS pointer since C function pointers have no
-// user-data slot. Restoring the previous value on scope exit keeps the stub
-// state predictable if a test happens to nest contexts.
+// RAII installer for FactoryStubContext::current_ and the matching global ORT
+// API. Stub lambdas read the active context through this TLS pointer since C
+// function pointers have no user-data slot. The API override is also required
+// while constructing QnnEpFactory because its custom-op setup uses Ort C++
+// wrappers, and Windows keeps separate API state in the test EXE and provider
+// DLL.
 class UseFactoryStubs {
  public:
-  explicit UseFactoryStubs(FactoryStubContext& ctx) noexcept {
+  explicit UseFactoryStubs(FactoryStubContext& ctx)
+      : global_override_(&ctx.stub_ort_api) {
     prev_ = FactoryStubContext::current_;
     FactoryStubContext::current_ = &ctx;
   }
@@ -344,28 +453,8 @@ class UseFactoryStubs {
   UseFactoryStubs& operator=(const UseFactoryStubs&) = delete;
 
  private:
-  FactoryStubContext* prev_;
-};
-
-// Combines UseFactoryStubs with OrtGlobalApiOverride so that Ort::Logger's
-// C++ ctor (invoked during QnnEp's member-initialiser list when the factory
-// calls std::make_unique<QnnEp>) routes through the stubbed
-// Logger_GetLoggingSeverityLevel and short-circuits at FATAL. Without the
-// global override, the Ort::Logger ctor would call the real
-// Logger_GetLoggingSeverityLevel on our fake OrtLogger* token and SIGSEGV.
-// Used exclusively by Group 6 (QnnUnit_ProviderFactoryHtpTest) tests that
-// reach QnnEp construction; other groups keep their existing stub scopes.
-class UseGlobalFactoryStubs {
- public:
-  explicit UseGlobalFactoryStubs(FactoryStubContext& ctx)
-      : use_stubs_(ctx), global_override_(&ctx.stub_ort_api) {}
-
-  UseGlobalFactoryStubs(const UseGlobalFactoryStubs&) = delete;
-  UseGlobalFactoryStubs& operator=(const UseGlobalFactoryStubs&) = delete;
-
- private:
-  UseFactoryStubs use_stubs_;
   OrtGlobalApiOverride global_override_;
+  FactoryStubContext* prev_;
 };
 
 // Builds a fake OrtApiBase whose GetVersionString / GetApi route through the
@@ -388,14 +477,11 @@ static OrtApiBase MakeFakeApiBase() {
   return base;
 }
 
-// Base fixture: resets the process-wide default logger to nullptr at the start
-// of each test so that HasDefaultLogger()==false is the default state. Tests
-// that need a non-null default logger call OrtLoggingManager::SetDefaultLogger
-// themselves.
+// Base fixture: make HasDefaultLogger()==false in both the test executable and
+// provider DLL by default, then restore their previous state after each test.
 class QnnUnit_ProviderFactoryTest : public ::testing::Test {
  protected:
-  void SetUp() override { OrtLoggingManager::SetDefaultLogger(nullptr); }
-  void TearDown() override { OrtLoggingManager::SetDefaultLogger(nullptr); }
+  ScopedDefaultLoggerOverride default_logger_scope_{nullptr};
 };
 
 // Convenience: Qualcomm vendor ID computed the same way as in the factory
@@ -437,7 +523,7 @@ TEST_F(QnnUnit_ProviderFactoryTest, GetVersion_ReturnsSemver) {
   FactoryStubContext ctx;
   UseFactoryStubs use(ctx);
   QnnEpFactory factory("ep", ctx.MakeApiPtrs());
-  EXPECT_STREQ(factory.GetVersion(&factory), "0.1.0");
+  EXPECT_STREQ(factory.GetVersion(&factory), ORT_QNN_EP_VERSION);
 }
 
 TEST_F(QnnUnit_ProviderFactoryTest, IsStreamAware_ReturnsFalse) {
@@ -447,13 +533,53 @@ TEST_F(QnnUnit_ProviderFactoryTest, IsStreamAware_ReturnsFalse) {
   EXPECT_FALSE(factory.IsStreamAware(&factory));
 }
 
-TEST_F(QnnUnit_ProviderFactoryTest, CreateDataTransfer_SetsNullAndReturnsOk) {
+TEST_F(QnnUnit_ProviderFactoryTest, CreateDataTransfer_ReturnsInitializedTransfer) {
   FactoryStubContext ctx;
   UseFactoryStubs use(ctx);
   QnnEpFactory factory("ep", ctx.MakeApiPtrs());
-  OrtDataTransferImpl* transfer = reinterpret_cast<OrtDataTransferImpl*>(0xDEAD);
+  OrtDataTransferImpl* transfer = nullptr;
   EXPECT_EQ(factory.CreateDataTransfer(&factory, &transfer), nullptr);
-  EXPECT_EQ(transfer, nullptr);
+  ASSERT_NE(transfer, nullptr);
+  EXPECT_EQ(transfer->ort_version_supported, ORT_API_VERSION);
+  EXPECT_NE(transfer->CanCopy, nullptr);
+  EXPECT_NE(transfer->CopyTensors, nullptr);
+  EXPECT_NE(transfer->Release, nullptr);
+  transfer->Release(transfer);
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, CreateAllocator_HostAccessible_DoesNotLoadRpcMem) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+
+  // ORT calls the factory allocator callback while registering every
+  // advertised allocator. Creating that allocator must not load RPCMEM, which
+  // is intentionally unavailable in this host-only unit test.
+  OrtAllocator* allocator = nullptr;
+  OrtStatus* status = factory.CreateAllocator(
+      &factory, reinterpret_cast<const OrtMemoryInfo*>(kFakeToken), nullptr, &allocator);
+
+  EXPECT_EQ(status, nullptr);
+  ASSERT_NE(allocator, nullptr);
+  EXPECT_NE(allocator->Alloc, nullptr);
+  EXPECT_NE(allocator->Free, nullptr);
+  EXPECT_NE(allocator->Info, nullptr);
+  EXPECT_EQ(allocator->Reserve, allocator->Alloc);
+  EXPECT_EQ(allocator->Info(allocator), reinterpret_cast<const OrtMemoryInfo*>(kFakeToken));
+#ifndef _WIN32
+  EXPECT_EQ(allocator->Alloc, qnn::HtpSharedMemoryAllocator::AllocImpl);
+#endif
+  factory.ReleaseAllocator(&factory, allocator);
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, CreateAllocator_NullMemoryInfo_ReturnsNullAllocator) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+
+  OrtAllocator* allocator = reinterpret_cast<OrtAllocator*>(kFakeToken);
+  EXPECT_EQ(factory.CreateAllocator(&factory, nullptr, nullptr, &allocator), nullptr);
+  EXPECT_EQ(allocator, nullptr);
 }
 
 TEST_F(QnnUnit_ProviderFactoryTest, ReleaseEp_NullPointer_NoCrash) {
@@ -631,7 +757,8 @@ TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_GpuQualcomm_CreatesEpDev
 }
 
 TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_CpuHost_CreatesEpDevice) {
-  // On the x86_64 coverage host QnnCpuBackendEnabled() is always true.
+  // QNN test_main opts into CPU advertisement on ARM64 before EP registration.
+  // On x86, CPU advertisement is enabled by default for the HTP emulator.
   FactoryStubContext ctx;
   UseFactoryStubs use(ctx);
   QnnEpFactory factory("ep", ctx.MakeApiPtrs());
@@ -647,6 +774,30 @@ TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_CpuHost_CreatesEpDevice)
   EXPECT_EQ(num, 1u);
   ASSERT_EQ(ctx.created_ep_devices.size(), 1u);
   EXPECT_EQ(ctx.created_ep_devices[0], cpu);
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_HtpHost_CreatesEpDevice) {
+#if !QNN_ARCH_ARM64
+  GTEST_SKIP() << "This HTP-host discovery case is for ARM64 hosts.";
+#endif
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+
+  // The fake device id is arbitrary; discovery is driven by device type and
+  // Qualcomm vendor id below.
+  constexpr uint32_t kFakeHtpDeviceId = 35;
+  OrtHardwareDevice* htp = MakeFakeHwDevice(kFakeHtpDeviceId);
+  ctx.device_type_map[htp] = OrtHardwareDeviceType_NPU;
+  ctx.device_vendor_map[htp] = kQualcommVendorId;
+
+  const OrtHardwareDevice* devices[] = {htp};
+  OrtEpDevice* ep_devices[1] = {nullptr};
+  size_t num = 0;
+  EXPECT_EQ(factory.GetSupportedDevices(&factory, devices, 1, ep_devices, 1, &num), nullptr);
+  EXPECT_EQ(num, 1u);
+  ASSERT_EQ(ctx.created_ep_devices.size(), 1u);
+  EXPECT_EQ(ctx.created_ep_devices[0], htp);
 }
 
 TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_VendorMismatch_NotCreated) {
@@ -694,6 +845,42 @@ TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_MaxEpDevicesTruncates) {
   EXPECT_EQ(ctx.created_ep_devices[0], npu);
 }
 
+#if defined(_WIN32) && QNN_ARCH_ARM64 && \
+    (QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 40))
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_EnvironmentError_PropagatesError) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+  ctx.fail_get_env_config = true;
+  OrtEpDevice* ep_devices[4] = {};
+  size_t num = 0;
+  OrtStatus* status = factory.GetSupportedDevices(&factory, nullptr, 0, ep_devices, 4, &num);
+  ASSERT_NE(status, nullptr);
+  EXPECT_EQ(StubStatusCode(ctx, status), ORT_FAIL);
+  EXPECT_EQ(num, 0u);
+  ctx.stub_ort_api.ReleaseStatus(status);
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_InvalidHardwareId_RejectsBeforeAdvertising) {
+  for (const char* value : {"", "0x", "-1", "+1", " 41304430", "41304430junk", "100000000"}) {
+    SCOPED_TRACE(value);
+    FactoryStubContext ctx;
+    UseFactoryStubs use(ctx);
+    QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+    ctx.env_config["ep_factory.ep.qnn_hardware_device_id"] = value;
+    OrtEpDevice* ep_devices[4] = {};
+    size_t num = 0;
+    OrtStatus* status = factory.GetSupportedDevices(&factory, nullptr, 0, ep_devices, 4, &num);
+    ASSERT_NE(status, nullptr);
+    EXPECT_EQ(StubStatusCode(ctx, status), ORT_INVALID_ARGUMENT);
+    EXPECT_EQ(num, 0u);
+    ctx.stub_ort_api.ReleaseStatus(status);
+  }
+}
+
+#endif  // defined(_WIN32) && QNN_ARCH_ARM64 && QNN API >= 2.40
+
 TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_CreateEpDeviceFails_PropagatesError) {
   FactoryStubContext ctx;
   UseFactoryStubs use(ctx);
@@ -709,15 +896,336 @@ TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_CreateEpDeviceFails_Prop
   size_t num = 0;
   // The supported NPU passes the filter, so CreateEpDevice is invoked and its
   // error status must propagate out of GetSupportedDevices.
-  // Note: the create_ep_device lambda increments num_ep_devices before it
-  // returns, so the caller sees num == 1 with ep_devices[0] == nullptr.
+  // Failed creation must not publish an output slot.
   OrtStatus* status = factory.GetSupportedDevices(&factory, devices, 1, ep_devices, 4, &num);
   ASSERT_NE(status, nullptr);
   EXPECT_EQ(StubStatusCode(ctx, status), ORT_FAIL);
-  EXPECT_EQ(num, 1u);
+  EXPECT_EQ(num, 0u);
   EXPECT_EQ(ep_devices[0], nullptr);
   EXPECT_TRUE(ctx.created_ep_devices.empty());
+  EXPECT_EQ(ctx.add_allocator_info_calls, 0);
   ctx.stub_ort_api.ReleaseStatus(status);
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_AddAllocatorInfoFails_DoesNotPublishDevice) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+
+  OrtHardwareDevice* npu = MakeFakeHwDevice(18);
+  ctx.device_type_map[npu] = OrtHardwareDeviceType_NPU;
+  ctx.device_vendor_map[npu] = kQualcommVendorId;
+  ctx.fail_next_add_allocator_info = 1;
+
+  const OrtHardwareDevice* devices[] = {npu};
+  OrtEpDevice* ep_devices[4] = {nullptr};
+  size_t num = 0;
+  OrtStatus* status = factory.GetSupportedDevices(&factory, devices, 1, ep_devices, 4, &num);
+
+  ASSERT_NE(status, nullptr);
+  EXPECT_EQ(StubStatusCode(ctx, status), ORT_FAIL);
+  EXPECT_EQ(num, 0u);
+  EXPECT_EQ(ep_devices[0], nullptr);
+  EXPECT_EQ(ctx.add_allocator_info_calls, 1);
+  EXPECT_EQ(ctx.release_ep_device_calls, 1);
+  ctx.stub_ort_api.ReleaseStatus(status);
+}
+
+#if defined(_WIN32) && QNN_ARCH_ARM64 && \
+    (QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 40))
+
+TEST_F(QnnUnit_ProviderFactoryTest, CreateEp_VirtualNpuRejectsConflictingSocWithSameHtpArchitecture) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
+  const auto npu = MakeFakeHwDevice(125);
+  ctx.device_type_map[npu] = OrtHardwareDeviceType_NPU;
+  ctx.virtual_devices.insert(npu);
+  ctx.env_config["target_architecture"] = "60";
+  // Both SoCs use HTP V73, but the selected SoC must still be preserved.
+  ctx.session_config["ep.qnnexecutionprovider.soc_model"] = "43";
+  const OrtHardwareDevice* devices[] = {npu};
+  const OrtKeyValuePairs* metadata[] = {reinterpret_cast<const OrtKeyValuePairs*>(kFakeToken)};
+  OrtEp* ep = nullptr;
+  OrtStatus* status = factory.CreateEp(
+      &factory, devices, metadata, 1, reinterpret_cast<const OrtSessionOptions*>(kFakeToken),
+      reinterpret_cast<const OrtLogger*>(kFakeToken), &ep);
+  ASSERT_NE(status, nullptr);
+  EXPECT_EQ(StubStatusCode(ctx, status), ORT_INVALID_ARGUMENT);
+  EXPECT_NE(StubStatusMsg(ctx, status).find("soc_model"), std::string::npos);
+  EXPECT_EQ(ep, nullptr);
+  ctx.stub_ort_api.ReleaseStatus(status);
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_TargetRequiresIdentity) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+  ctx.env_config["ep_factory.ep.qnn_target_architecture"] = "60";
+  OrtEpDevice* ep_devices[4] = {};
+  size_t num = 0;
+  OrtStatus* status = factory.GetSupportedDevices(&factory, nullptr, 0, ep_devices, 4, &num);
+  ASSERT_NE(status, nullptr);
+  EXPECT_EQ(StubStatusCode(ctx, status), ORT_INVALID_ARGUMENT);
+  EXPECT_EQ(num, 0u);
+  ctx.stub_ort_api.ReleaseStatus(status);
+}
+
+#endif  // defined(_WIN32) && QNN_ARCH_ARM64 && QNN API >= 2.40
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_PartialFailureReleasesOutputs) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+  const auto npu = MakeFakeHwDevice(117);
+  const auto gpu = MakeFakeHwDevice(118);
+  ctx.device_type_map[npu] = OrtHardwareDeviceType_NPU;
+  ctx.device_type_map[gpu] = OrtHardwareDeviceType_GPU;
+  ctx.device_vendor_map[npu] = ctx.device_vendor_map[gpu] = kQualcommVendorId;
+  ctx.fail_after_first_ep_device = true;
+  const OrtHardwareDevice* hardware[] = {npu, gpu};
+  OrtEpDevice* output[4] = {};
+  size_t count = 0;
+  OrtStatus* status = factory.GetSupportedDevices(&factory, hardware, 2, output, 4, &count);
+  ASSERT_NE(status, nullptr);
+  EXPECT_EQ(count, 0u);
+  EXPECT_EQ(output[0], nullptr);
+  EXPECT_EQ(ctx.release_ep_device_calls, 1);
+  ctx.stub_ort_api.ReleaseStatus(status);
+}
+
+#if defined(_WIN32) && QNN_ARCH_ARM64 && \
+    (QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 40))
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_InvalidTargetRejectsBeforeAdvertising) {
+  for (const char* target : {"", "0", "-60", "+60", "60junk", "4294967296", "htp-v73", " 60"}) {
+    SCOPED_TRACE(target);
+    FactoryStubContext ctx;
+    UseFactoryStubs use(ctx);
+    QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+    ctx.env_config["ep_factory.ep.qnn_hardware_device_id"] = "41304430";
+    ctx.env_config["ep_factory.ep.qnn_target_architecture"] = target;
+    OrtEpDevice* ep_devices[4] = {};
+    size_t num = 0;
+    OrtStatus* status = factory.GetSupportedDevices(&factory, nullptr, 0, ep_devices, 4, &num);
+    ASSERT_NE(status, nullptr);
+    EXPECT_EQ(StubStatusCode(ctx, status), ORT_INVALID_ARGUMENT);
+    EXPECT_EQ(num, 0u);
+    ctx.stub_ort_api.ReleaseStatus(status);
+  }
+}
+
+#endif  // defined(_WIN32) && QNN_ARCH_ARM64 && QNN API >= 2.40
+
+TEST(QnnHtpTargetTest, SocModelTargetIsDistinctFromHtpArchitecture) {
+  EXPECT_EQ(qnn::soc::ParseSocModelTarget("60"), 60u);
+  EXPECT_EQ(qnn::soc::MapHtpArchFromSocModel(60), 73u);
+  EXPECT_EQ(qnn::soc::MapHtpArchFromSocModel(88), 81u);
+  EXPECT_FALSE(qnn::soc::ParseSocModelTarget("htp-v73"));
+  EXPECT_FALSE(qnn::soc::ParseSocModelTarget("0"));
+  EXPECT_FALSE(qnn::soc::ParseSocModelTarget("4294967296"));
+}
+
+TEST(QnnHtpTargetTest, SessionDefaultsAreNotConcreteTargets) {
+  EXPECT_EQ(qnn::soc::ParseHtpArchitecture(""), 0u);
+  EXPECT_EQ(qnn::soc::ParseHtpArchitecture("0"), 0u);
+  for (const char* value : {"073", "+73", "73junk", " 73", "999"}) {
+    EXPECT_FALSE(qnn::soc::ParseHtpArchitecture(value));
+  }
+}
+
+#if defined(_WIN32) && QNN_ARCH_ARM64 && \
+    (QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 40))
+
+TEST_F(QnnUnit_ProviderFactoryTest,
+       GetSupportedDevices_Arm64CompilerTargetAdvertisesMatchingVirtualNpu) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
+  ctx.env_config["allow_virtual_devices"] = "1";
+  ctx.env_config["ep_factory.QNNExecutionProvider.qnn_hardware_device_id"] = "41304430";
+  ctx.env_config["ep_factory.QNNExecutionProvider.qnn_target_architecture"] = "60";
+
+  OrtEpDevice* ep_devices[4] = {};
+  size_t num = 0;
+  EXPECT_EQ(factory.GetSupportedDevices(&factory, nullptr, 0, ep_devices, 4, &num), nullptr);
+  EXPECT_EQ(num, 1u);
+  EXPECT_EQ(ctx.synthesized_device_id, 0x41304430u);
+  ASSERT_EQ(ctx.created_ep_devices.size(), 1u);
+  EXPECT_TRUE(std::find(ctx.added_kv_pairs.begin(), ctx.added_kv_pairs.end(),
+                        std::pair<std::string, std::string>{kOrtHardwareDevice_MetadataKey_IsVirtual, "1"}) !=
+              ctx.added_kv_pairs.end());
+  EXPECT_TRUE(std::find(ctx.added_kv_pairs.begin(), ctx.added_kv_pairs.end(),
+                        std::pair<std::string, std::string>{"target_architecture", "60"}) !=
+              ctx.added_kv_pairs.end());
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest,
+       GetSupportedDevices_Arm64OptInWithoutIdentityPreservesHostDiscovery) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
+  ctx.env_config["allow_virtual_devices"] = "1";
+
+  OrtEpDevice* ep_devices[4] = {};
+  size_t num = 0;
+  OrtStatus* status = factory.GetSupportedDevices(&factory, nullptr, 0, ep_devices, 4, &num);
+  ASSERT_EQ(status, nullptr);
+  EXPECT_EQ(num, 1u);  // Preserve the generic discovery path from #896.
+}
+
+#endif  // defined(_WIN32) && QNN_ARCH_ARM64 && QNN API >= 2.40
+
+// ===========================================================================
+// Group 3b: GetSupportedDevicesImpl — x86/x64 cross-compile NPU synthesis.
+//
+// On x86/x64 hosts (no real Qualcomm NPU), GetSupportedDevicesImpl should
+// synthesize a virtual NPU OrtHardwareDevice for AOT cross-compilation.
+// ===========================================================================
+
+#if !QNN_ARCH_ARM64
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_RepeatedSynthesisRetainsHardware) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  ctx.env_config["allow_virtual_devices"] = "1";
+  {
+    QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+    for (int i = 0; i < 2; ++i) {
+      OrtEpDevice* output[4] = {};
+      size_t count = 0;
+      EXPECT_EQ(factory.GetSupportedDevices(&factory, nullptr, 0, output, 4, &count), nullptr);
+      ASSERT_EQ(count, 1u);
+      EXPECT_EQ(ctx.released_hw_device_count, 0u);
+    }
+  }
+  EXPECT_EQ(ctx.released_hw_device_count, 2u);
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_CrossCompileHost_AdvertisesVirtualNpu) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+  ctx.env_config["allow_virtual_devices"] = "1";
+
+  // Pass no devices at all — no NPU in the input array.
+  OrtEpDevice* ep_devices[4] = {nullptr};
+  size_t num = 0;
+  EXPECT_EQ(factory.GetSupportedDevices(&factory, nullptr, 0, ep_devices, 4, &num), nullptr);
+
+  // On x86, the cross-compile NPU synthesis should fire.
+  EXPECT_GE(num, 1u);
+  ASSERT_FALSE(ctx.created_ep_devices.empty());
+
+  // The synthesized device must have IsVirtual="1" metadata.
+  bool found_is_virtual = false;
+  for (const auto& kv : ctx.added_kv_pairs) {
+    if (kv.first == kOrtHardwareDevice_MetadataKey_IsVirtual && kv.second == "1") {
+      found_is_virtual = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_is_virtual) << "Synthesized NPU on x86 must have IsVirtual=1 metadata.";
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_CrossCompileHost_CpuDeviceUnaffected) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+  ctx.env_config["allow_virtual_devices"] = "1";
+
+  // Pass only a CPU device — no NPU in the input array.
+  OrtHardwareDevice* cpu = MakeFakeHwDevice(30);
+  ctx.device_type_map[cpu] = OrtHardwareDeviceType_CPU;
+  ctx.device_vendor_map[cpu] = 0;
+
+  const OrtHardwareDevice* devices[] = {cpu};
+  OrtEpDevice* ep_devices[4] = {nullptr};
+  size_t num = 0;
+  EXPECT_EQ(factory.GetSupportedDevices(&factory, devices, 1, ep_devices, 4, &num), nullptr);
+
+  // Both CPU (from input) and synthesized virtual NPU (from cross-compile path).
+  EXPECT_EQ(num, 2u);
+  ASSERT_EQ(ctx.created_ep_devices.size(), 2u);
+  EXPECT_EQ(ctx.created_ep_devices[0], cpu);
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_CrossCompileHostWithoutOptIn_DoesNotAdvertiseVirtualNpu) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+
+  OrtEpDevice* ep_devices[4] = {nullptr};
+  size_t num = 0;
+  EXPECT_EQ(factory.GetSupportedDevices(&factory, nullptr, 0, ep_devices, 4, &num), nullptr);
+
+  EXPECT_EQ(num, 0u);
+  EXPECT_TRUE(ctx.created_ep_devices.empty());
+  EXPECT_TRUE(ctx.added_kv_pairs.empty());
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_CrossCompileHost_ExplicitNpuNoDoubleSynthesis) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+
+  // Pass an explicit Qualcomm NPU device on x86 — synthesis should NOT fire.
+  OrtHardwareDevice* npu = MakeFakeHwDevice(32);
+  ctx.device_type_map[npu] = OrtHardwareDeviceType_NPU;
+  ctx.device_vendor_map[npu] = kQualcommVendorId;
+
+  const OrtHardwareDevice* devices[] = {npu};
+  OrtEpDevice* ep_devices[4] = {nullptr};
+  size_t num = 0;
+  EXPECT_EQ(factory.GetSupportedDevices(&factory, devices, 1, ep_devices, 4, &num), nullptr);
+
+  // Only the explicitly provided NPU — no virtual synthesis despite being on x86.
+  EXPECT_EQ(num, 1u);
+  ASSERT_EQ(ctx.created_ep_devices.size(), 1u);
+  EXPECT_EQ(ctx.created_ep_devices[0], npu);
+
+  // No IsVirtual metadata should have been added for the real NPU.
+  bool found_is_virtual = false;
+  for (const auto& kv : ctx.added_kv_pairs) {
+    if (kv.first == kOrtHardwareDevice_MetadataKey_IsVirtual) {
+      found_is_virtual = true;
+      break;
+    }
+  }
+  EXPECT_FALSE(found_is_virtual) << "Explicit NPU on x86 — no synthesis, no IsVirtual metadata.";
+}
+
+#endif  // !QNN_ARCH_ARM64
+
+TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_RealNpuPresent_NoSynthesis) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+
+  // Pass a real Qualcomm NPU — synthesis should NOT fire.
+  OrtHardwareDevice* npu = MakeFakeHwDevice(31);
+  ctx.device_type_map[npu] = OrtHardwareDeviceType_NPU;
+  ctx.device_vendor_map[npu] = kQualcommVendorId;
+
+  const OrtHardwareDevice* devices[] = {npu};
+  OrtEpDevice* ep_devices[4] = {nullptr};
+  size_t num = 0;
+  EXPECT_EQ(factory.GetSupportedDevices(&factory, devices, 1, ep_devices, 4, &num), nullptr);
+
+  // Only the real NPU, no synthesis.
+  EXPECT_EQ(num, 1u);
+  ASSERT_EQ(ctx.created_ep_devices.size(), 1u);
+  EXPECT_EQ(ctx.created_ep_devices[0], npu);
+
+  // No IsVirtual metadata should have been added.
+  bool found_is_virtual = false;
+  for (const auto& kv : ctx.added_kv_pairs) {
+    if (kv.first == kOrtHardwareDevice_MetadataKey_IsVirtual) {
+      found_is_virtual = true;
+      break;
+    }
+  }
+  EXPECT_FALSE(found_is_virtual) << "Real NPU present — no synthesis, no IsVirtual metadata.";
 }
 
 // ===========================================================================
@@ -976,10 +1484,10 @@ TEST_F(QnnUnit_ProviderFactoryTest, ReleaseAllocator_UnknownType_NoCrash) {
   FactoryStubContext ctx;
   UseFactoryStubs use(ctx);
   QnnEpFactory factory("ep", ctx.MakeApiPtrs());
-  // Default qnn_allocator_type_ is NONE → neither HTP-shared nor DX12 → the
-  // "unknown type" warning branch runs. Must not crash.
-  auto* allocator = reinterpret_cast<OrtAllocator*>(kFakeToken);
-  factory.ReleaseAllocator(&factory, allocator);
+  // An allocator with no recognized callback takes the warning branch and is
+  // not deleted. Use a valid object because release dispatch reads Alloc.
+  OrtAllocator allocator{};
+  factory.ReleaseAllocator(&factory, &allocator);
 }
 
 TEST_F(QnnUnit_ProviderFactoryTest, ReleaseEpFactory_NullPointer_ReturnsNull) {
@@ -994,7 +1502,7 @@ TEST_F(QnnUnit_ProviderFactoryTest, ReleaseEpFactory_NullPointer_ReturnsNull) {
 //   - ValidateCompiledModelCompatibilityInfoImpl temp-EP construction path.
 //   - GetHardwareDeviceIncompatibilityDetailsImpl temp-EP construction path.
 //
-// QnnEp construction dlopens libQnnHtp.so via QnnBackendManager; the fixture
+// QnnEp construction loads the platform HTP backend via QnnBackendManager; the fixture
 // GTEST_SKIP()s when the backend is unavailable, mirroring
 // QnnUnit_BackendManagerHtpTest / QnnUnit_ExecutionProviderHtpTest.
 //
@@ -1011,27 +1519,26 @@ TEST_F(QnnUnit_ProviderFactoryTest, ReleaseEpFactory_NullPointer_ReturnsNull) {
 class QnnUnit_ProviderFactoryHtpTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    OrtLoggingManager::SetDefaultLogger(nullptr);
     QnnRealHtpBackendContext htp_check;
     if (!htp_check.IsValid()) {
-      GTEST_SKIP() << "libQnnHtp.so not available";
+      GTEST_SKIP() << QnnHtpBackendLibraryName() << " not available";
     }
   }
 
-  void TearDown() override { OrtLoggingManager::SetDefaultLogger(nullptr); }
+  ScopedDefaultLoggerOverride default_logger_scope_{nullptr};
 };
 
 // Verifies that CreateEpImpl enters the autoep branch when neither
 // backend_type nor backend_path is set: it must CloneSessionOptions once and
-// AddSessionConfigEntry a "backend_path" entry whose value ends in
-// libQnnHtp.so (derived from kDefaultBackends[NPU]). QnnEp construction may
+// AddSessionConfigEntry a "backend_path" entry whose value ends in the
+// platform HTP backend (derived from kDefaultBackends[NPU]). QnnEp construction may
 // or may not succeed depending on whether the auto-computed path is
 // resolvable at runtime; either outcome is acceptable — the autoep
 // side-effects are what this test locks in.
 TEST_F(QnnUnit_ProviderFactoryHtpTest,
        CreateEp_AutoepNpuQualcomm_ClonesAndAddsBackendPath) {
   FactoryStubContext ctx;  // empty session_config → autoep branch
-  UseGlobalFactoryStubs use(ctx);
+  UseFactoryStubs use(ctx);
   QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
 
   OrtHardwareDevice* npu = MakeFakeHwDevice(20);
@@ -1054,13 +1561,13 @@ TEST_F(QnnUnit_ProviderFactoryHtpTest,
   bool added_backend_path = false;
   for (const auto& kv : ctx.added_config_entries) {
     if (kv.first.find("backend_path") != std::string::npos &&
-        kv.second.find("libQnnHtp.so") != std::string::npos) {
+        kv.second.find(QnnHtpBackendLibraryName()) != std::string::npos) {
       added_backend_path = true;
       break;
     }
   }
   EXPECT_TRUE(added_backend_path)
-      << "autoep should have added a backend_path entry ending in libQnnHtp.so";
+      << "autoep should have added a backend_path entry ending in " << QnnHtpBackendLibraryName();
 
   if (status == nullptr) {
     EXPECT_NE(ep, nullptr);
@@ -1070,13 +1577,62 @@ TEST_F(QnnUnit_ProviderFactoryHtpTest,
   }
 }
 
+#if defined(_WIN32) && QNN_ARCH_ARM64 && \
+    (QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 40))
+
+TEST_F(QnnUnit_ProviderFactoryHtpTest,
+       CreateEp_VirtualNpu_InjectsLockdownAotDefaultsAndTarget) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
+
+  OrtHardwareDevice* virtual_npu = MakeFakeHwDevice(25);
+  ctx.device_type_map[virtual_npu] = OrtHardwareDeviceType_NPU;
+  ctx.device_vendor_map[virtual_npu] = kQualcommVendorId;
+  ctx.virtual_devices.insert(virtual_npu);
+  ctx.env_config["target_architecture"] = "60";
+
+  auto* fake_session_opts = reinterpret_cast<OrtSessionOptions*>(kFakeToken);
+  auto* fake_logger = reinterpret_cast<OrtLogger*>(kFakeToken);
+  auto* fake_metadata = reinterpret_cast<const OrtKeyValuePairs*>(kFakeToken);
+  OrtEp* ep = nullptr;
+  const OrtHardwareDevice* devices[] = {virtual_npu};
+  const OrtKeyValuePairs* metadata[] = {fake_metadata};
+
+  OrtStatus* status = factory.CreateEp(&factory, devices, metadata, 1,
+                                       fake_session_opts, fake_logger, &ep);
+
+  const auto has_entry = [&ctx](std::string_view suffix, std::string_view value) {
+    return std::any_of(ctx.added_config_entries.begin(), ctx.added_config_entries.end(),
+                       [suffix, value](const auto& entry) {
+                         const std::string_view key = entry.first;
+                         return key.size() >= suffix.size() &&
+                                key.substr(key.size() - suffix.size()) == suffix && entry.second == value;
+                       });
+  };
+  EXPECT_TRUE(has_entry("htp_arch", "73"));
+  EXPECT_TRUE(has_entry("soc_model", "60"));
+  EXPECT_TRUE(has_entry("ep.context_enable", "1"));
+  EXPECT_TRUE(has_entry("enable_htp_prepare_only", "1"));
+  EXPECT_TRUE(has_entry("enable_htp_cross_device_prepare", "1"));
+
+  if (status == nullptr) {
+    EXPECT_NE(ep, nullptr);
+    factory.ReleaseEp(&factory, ep);
+  } else {
+    ctx.stub_ort_api.ReleaseStatus(status);
+  }
+}
+
+#endif  // defined(_WIN32) && QNN_ARCH_ARM64 && QNN API >= 2.40
+
 // Multi-device autoep: NPU + GPU present, no backend_type/backend_path — the
 // factory should pick the NPU (and log a warning). Covers the multi-device
 // std::find_if(is_npu) branch of CreateEpImpl.
 TEST_F(QnnUnit_ProviderFactoryHtpTest,
        CreateEp_AutoepMultiDeviceNpuAndGpu_PicksNpu) {
   FactoryStubContext ctx;
-  UseGlobalFactoryStubs use(ctx);
+  UseFactoryStubs use(ctx);
   QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
 
   OrtHardwareDevice* npu = MakeFakeHwDevice(21);
@@ -1100,7 +1656,7 @@ TEST_F(QnnUnit_ProviderFactoryHtpTest,
   bool added_htp_path = false;
   for (const auto& kv : ctx.added_config_entries) {
     if (kv.first.find("backend_path") != std::string::npos &&
-        kv.second.find("libQnnHtp.so") != std::string::npos) {
+        kv.second.find(QnnHtpBackendLibraryName()) != std::string::npos) {
       added_htp_path = true;
       break;
     }
@@ -1123,12 +1679,12 @@ TEST_F(QnnUnit_ProviderFactoryHtpTest,
 TEST_F(QnnUnit_ProviderFactoryHtpTest,
        ValidateCompatibilityInfo_NpuNoQnnEp_WiresHtpBackendType) {
   FactoryStubContext ctx;
-  UseGlobalFactoryStubs use(ctx);
-  QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
+  UseFactoryStubs use(ctx);
 
   // ValidateCompiledModelCompatibilityInfoImpl requires HasDefaultLogger().
   auto* fake_logger = reinterpret_cast<OrtLogger*>(kFakeToken);
-  OrtLoggingManager::SetDefaultLogger(fake_logger);
+  ScopedDefaultLoggerOverride logger_scope(fake_logger);
+  QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
 
   OrtHardwareDevice* npu = MakeFakeHwDevice(23);
   ctx.device_type_map[npu] = OrtHardwareDeviceType_NPU;
@@ -1159,11 +1715,10 @@ TEST_F(QnnUnit_ProviderFactoryHtpTest,
 TEST_F(QnnUnit_ProviderFactoryHtpTest,
        GetHardwareDeviceIncompatibilityDetails_NpuQualcomm_WiresHtpBackendType) {
   FactoryStubContext ctx;
-  UseGlobalFactoryStubs use(ctx);
-  QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
-
+  UseFactoryStubs use(ctx);
   auto* fake_logger = reinterpret_cast<OrtLogger*>(kFakeToken);
-  OrtLoggingManager::SetDefaultLogger(fake_logger);
+  ScopedDefaultLoggerOverride logger_scope(fake_logger);
+  QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
 
   OrtHardwareDevice* npu = MakeFakeHwDevice(24);
   ctx.device_type_map[npu] = OrtHardwareDeviceType_NPU;

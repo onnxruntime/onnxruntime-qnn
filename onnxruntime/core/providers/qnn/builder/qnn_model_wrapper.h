@@ -4,12 +4,14 @@
 #pragma once
 
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "HTP/QnnHtpDeviceConfigShared.h"
-#include "nlohmann/json.hpp"
+#include "nlohmann/json_fwd.hpp"
 
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_quant_params_wrapper.h"
@@ -25,6 +27,10 @@ class BF16ConversionGuard;
 class OpTraceCollector;
 // Prevent QnnBackendManager change triggering op builder rebuild on incremental build.
 class QnnBackendManager;
+class QnnGraphEmitter;
+namespace utils {
+class QnnJSONGraph;
+}
 
 // Stores information about an ONNX input or output tensor.
 // Filled out by QnnModelWrapper::GetTensorInfo()
@@ -41,6 +47,8 @@ struct ModelSettings {
   bool htp_shared_memory = false;
   bool htp_bf16_enable = false;
   bool enable_block_quant_weight_optimization = false;
+  bool use_native_matmul = false;
+  bool force_symmetric_uint16_on_matmul = false;
   bool enable_htp_monolithic_lstm = false;
   OpAffinityMap op_affinity;  // default-constructed = unconfigured; always safe to query.
 };
@@ -62,13 +70,14 @@ class QnnModelWrapper {
                   bool is_post_layout_transform = false);
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnModelWrapper);
 
-  ~QnnModelWrapper() = default;
+  ~QnnModelWrapper();
 
   const ModelSettings& GetModelSettings() const { return model_settings_; }
 
   QnnHtpDevice_Arch_t GetHtpArch() const;
 
-  bool CreateQnnGraph(const Qnn_ContextHandle_t& context,
+  bool CreateQnnGraph(QnnGraphEmitter& graph_emitter,
+                      const Qnn_ContextHandle_t& context,
                       const std::string& graph_name,
                       const QnnGraph_Config_t** graph_configs = nullptr);
 
@@ -81,13 +90,32 @@ class QnnModelWrapper {
   // Sets the QNN tensor memory type based on model settings and whether the tensor is a graph input/output.
   void SetTensorMemTypeFromSettings(QnnTensorWrapper& tensor_wrapper, const std::string& tensor_name);
 
+  // Rolls back tensor and parameter registrations from a rejected fusion
+  // validation attempt. Does not restore changes to existing wrappers.
+  class FusionValidationGuard {
+   public:
+    explicit FusionValidationGuard(QnnModelWrapper& wrapper);
+    ~FusionValidationGuard() noexcept;
+    ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(FusionValidationGuard);
+
+    void Commit() noexcept { committed_ = true; }
+
+   private:
+    friend class QnnModelWrapper;
+
+    QnnModelWrapper& wrapper_;
+    std::vector<std::string> tensor_names_;
+    std::vector<std::string> param_names_;
+    bool committed_ = false;
+  };
+
   // Add to internal tensor wrapper table
   bool AddTensorWrapper(QnnTensorWrapper&& tensor_wrapper);
 
   // Add to internal param wrapper table
   bool AddParamWrapper(QnnParamWrapper&& param_wrapper);
 
-  const QnnTensorWrapper& GetQnnTensorWrapper(const std::string& tensor_name);
+  const QnnTensorWrapper& GetQnnTensorWrapper(const std::string& tensor_name) const;
 
   // Utility function to validate a QNN node. Does not modify this object's state.
   Ort::Status ValidateQnnNode(const std::string& node_name,
@@ -211,9 +239,7 @@ class QnnModelWrapper {
     return graph_inputs_.indices.find(tensor_name) != graph_inputs_.indices.end();
   }
 
-  const nlohmann::json& GetQnnJSONGraph() {
-    return json_qnn_graph_.Finalize();
-  }
+  const nlohmann::json& GetQnnJSONGraph();
 
   Qnn_TensorType_t GetTensorType(const std::string& tensor_name) const {
     if (IsConstantInput(tensor_name)) {
@@ -278,6 +304,9 @@ class QnnModelWrapper {
                              bool is_for_input = true,
                              bool is_for_output = false);
 
+  // Adds a Transpose node. A non-identity, shape-changing perm that only reorders size-1
+  // dimensions is lowered to an equivalent Reshape to work around a QNN HTP miscomputation.
+  // See https://github.com/onnxruntime/onnxruntime-qnn/issues/1020.
   Ort::Status AddTransposeNode(size_t node_index,
                                const std::string& input_name,
                                const std::string& output_name,
@@ -353,9 +382,22 @@ class QnnModelWrapper {
                             tensor_data_type, quantize_param, do_op_validation, is_for_input, is_for_output);
   }
 
+  // Registers a static bias initializer tensor with the given shape and quant params.
+  // Used when bias data is already correctly quantized and only needs to be registered.
+  Ort::Status AddStaticBiasTensor(const std::string& bias_name,
+                                  const std::vector<uint32_t>& bias_shape,
+                                  Qnn_DataType_t data_type,
+                                  QnnQuantParamsWrapper quant_params,
+                                  std::vector<uint8_t> bias_data,
+                                  std::vector<std::string>& input_names);
+
+  // Validates packed data against the initializer's shape and element type before
+  // expanding sub-byte elements. expected_byte_size, when provided, constrains
+  // the returned buffer (after any sub-byte expansion), e.g. to one scalar.
   Ort::Status UnpackInitializerData(const OrtValueInfo* initializer,
                                     std::vector<uint8_t>& unpacked_tensor,
-                                    const bool unpack_sub_byte_to_8_bit = true) const;
+                                    const bool unpack_sub_byte_to_8_bit = true,
+                                    std::optional<size_t> expected_byte_size = std::nullopt) const;
 
   QnnBackendType GetQnnBackendType() const;
 
@@ -573,7 +615,7 @@ class QnnModelWrapper {
   const GraphInputOutputInfo& graph_inputs_;
   const GraphInputOutputInfo& graph_outputs_;
   ModelSettings model_settings_ = {};
-  utils::QnnJSONGraph json_qnn_graph_;
+  std::unique_ptr<utils::QnnJSONGraph> json_qnn_graph_;
   const ApiPtrs api_ptrs_;
 
   std::unordered_map<std::string, std::string>* tensor_name_overrides_ = nullptr;
@@ -591,6 +633,9 @@ class QnnModelWrapper {
 
   // A flag for model wrapper users (e.g., op builders, node group fusions) to know whether pre- or post-layout transform.
   bool is_post_layout_transform_ = false;
+
+  // Non-owning. Non-null only while a fusion candidate is being evaluated.
+  FusionValidationGuard* active_fusion_validation_guard_ = nullptr;
 };  // QnnModelWrapper
 
 template <typename T>
