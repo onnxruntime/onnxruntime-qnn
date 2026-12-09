@@ -259,8 +259,10 @@ Ort::Status AcosOpBuilder::ProcessLut8Bit(QnnModelWrapper& qnn_model_wrapper, co
   std::vector<uint8_t> table_bytes(kLutSize);
   for (size_t k = 0; k < kLutSize; ++k) {
     const int32_t code = static_cast<int32_t>(k) - index_bias;
-    const double x = static_cast<double>(in_scale) * (static_cast<double>(code) + static_cast<double>(in_offset));
-    const double y = std::acos(x);  // NaN when |x| > 1
+    // Dequantize in float, as the DequantizeLinear kernel does: in double, scale * 255 can land a few ULP above 1.0
+    // for a [-1, 0] range, turning the endpoint acos(-1) = pi into NaN.
+    const float x = in_scale * static_cast<float>(code + in_offset);
+    const double y = std::acos(static_cast<double>(x));  // NaN when |x| > 1
     const int32_t q = QuantizeClamped(y, out_scale, out_offset, q_min, q_max);
     table_bytes[k] = is_signed ? static_cast<uint8_t>(static_cast<int8_t>(q)) : static_cast<uint8_t>(q);
   }

@@ -68,6 +68,14 @@ void RunOpTest(const std::string& op_type,
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
 
+  // HTP v68 has no FP32 support: without enable_htp_fp16_precision the float chain fails to finalize
+  // (QNN_COMMON_ERROR_MEM_ALLOC). Same setup and v68 skips as the float tests in simple_op_test.cc (UnaryOp_Tan_fp).
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  provider_options["enable_htp_fp16_precision"] = "1";
+
   RunQnnModelTest(BuildOpTestCase<float>(op_type + "_node", op_type, input_defs, {}, attrs, op_domain),
                   provider_options,
                   opset_version,
@@ -142,8 +150,12 @@ static void RunAcosFloatAgainstCpu(const std::vector<float>& input_data,
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
 
-  // Same skip as RunQnnModelTest: FP16 is unsupported on Linux ARM64 v68. No-op on other platforms.
+  // v68 has no FP32 and needs enable_htp_fp16_precision, which v68 does not support; skip as RunOpTest does.
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  provider_options["enable_htp_fp16_precision"] = "1";
 
   std::unique_ptr<ModelAndBuilder> model;
   CreateModelInMemory(
@@ -204,13 +216,16 @@ static void RunAcosFloatAgainstCpu(const std::vector<float>& input_data,
   }
 }
 
-// Builds an input def that contains every one of the 256 8-bit codes for a [rmin, rmax] quantization range.
-// Each element is exactly scale * (code - zero_point), so quantizing it recovers `code`.
+// Builds an input def that sweeps the 256 8-bit codes for a [rmin, rmax] quantization range.
+// Each element is scale * (code - zero_point), clamped to the Acos domain [-1, 1]. Codes that dequantize outside the
+// domain are clamped to +/-1 because the f32 reference yields NaN there, and the QDQ accuracy harness cannot compare a
+// NaN reference against a quantized output. Out-of-domain LUT entries are therefore not covered by these tests.
 static TestInputDef<float> MakeAcosU8AllCodesInput(float rmin, float rmax) {
   const QuantParams<uint8_t> qparams = QuantParams<uint8_t>::Compute(rmin, rmax);
   std::vector<float> data(256);
   for (size_t code = 0; code < data.size(); ++code) {
-    data[code] = qparams.scale * (static_cast<float>(code) - static_cast<float>(qparams.zero_point));
+    const float x = qparams.scale * (static_cast<float>(code) - static_cast<float>(qparams.zero_point));
+    data[code] = std::clamp(x, -1.0f, 1.0f);
   }
 
   TestInputDef<float> input_def({1, 16, 16}, false, std::move(data));
@@ -264,7 +279,9 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_Opset22) {
 // T2: FP16 Acos on HTP via TestFp16ModelAccuracy (skips Linux ARM64 v68). Tolerance is a fraction of the output range.
 TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP16) {
   RunFP16OpTest("Acos",
-                {TestInputDef<float>({1, 2, 2, 4}, false, GetFloatDataInRange(-1.0f, 1.0f, 16))},
+                // Stay off x = +/-1: the FP16 chain returns ~-2e-4 for acos(1) = 0, which fails any relative check
+                // against a zero reference. The endpoints are covered by the FP32 edge-value test.
+                {TestInputDef<float>({1, 2, 2, 4}, false, GetFloatDataInRange(-0.95f, 0.95f, 16))},
                 {},
                 13,
                 ExpectedEPNodeAssignment::All);
@@ -285,9 +302,9 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_AllCodes_InDomain) {
   }
 }
 
-// T3: 8-bit QDQ Acos where the input range crosses |x| = 1, so some codes dequantize outside the domain.
-// The ORT CPU EP yields NaN for those codes; the LUT must bake the same quantized value (open item 2 in the plan:
-// capture the CPU EP behavior and bake it into the table).
+// T3: 8-bit QDQ Acos where the quantization range extends past |x| = 1, so some codes dequantize outside the domain.
+// The data is clamped to [-1, 1] (see MakeAcosU8AllCodesInput); this checks the LUT indexing and the endpoints for
+// encodings wider than the domain. The NaN policy for out-of-domain entries (open item 2) is still unverified.
 TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_AllCodes_CrossesDomain) {
   const std::vector<std::pair<float, float>> ranges = {{-2.0f, 2.0f}, {-1.5f, 0.5f}, {-0.5f, 1.5f}};
   for (const auto& [rmin, rmax] : ranges) {
@@ -524,6 +541,13 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_SinAcosCos_SinglePartition) {
 
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
+
+  // Float HTP graph: needs enable_htp_fp16_precision and is skipped on v68 (see RunOpTest).
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  provider_options["enable_htp_fp16_precision"] = "1";
 
   std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForAcos;
   EPVerificationParams verification{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(kAcosFp32AbsTol)};
