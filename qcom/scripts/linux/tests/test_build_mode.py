@@ -563,3 +563,78 @@ def test_ordinary_runner_requires_arm64_cohort(build_repo, arch, required, polic
     # The mocked CustomOp test fails; ordinary ctest/model runners pass. This
     # checks both activation and failure propagation, including missing fixtures.
     assert result.returncode == int(executes), result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("packages", ["ON", "OFF", "missing-library"])
+def test_fresh_x86_build_schedules_custom_op_aot_without_archiving(build_repo, monkeypatch, packages):
+    """Use real preparation and test runners; mock only compilation and executables."""
+    enabled = packages != "OFF"
+    override = "ON" if enabled else "OFF"
+    assert run_build(build_repo, "normal", udo_packages=override).returncode == 0
+    build = build_repo / "build/linux-x86_64/RelWithDebInfo"
+    assert not (build / "custom_op/run_custom_op_tests.sh").exists()
+    assert not (build_repo / "archive-call.json").exists()
+    all_scripts = build_repo / "qcom/scripts/all"
+    for name in ("prepare_custom_op.py", "custom_op_targets.py", "custom_op_targets.json"):
+        shutil.copy2(QCOM_ROOT / "scripts/all" / name, all_scripts / name)
+    shutil.copytree(QCOM_ROOT / "scripts/all/custom_op", all_scripts / "custom_op")
+    if enabled:
+        htp = build / "custom_op/op_packages/htp"
+        for directory in (htp, *(htp / f"hexagon-v{arch}" for arch in (73, 75, 79, 81))):
+            directory.mkdir(parents=True)
+            (directory / "libQnnMyAddOpPackage.so").write_text("compiled fixture")
+        if packages == "missing-library":
+            (htp / "hexagon-v81/libQnnMyAddOpPackage.so").unlink()
+    shutil.copy2(SCRIPT.parent / "run_tests.sh", build_repo / "qcom/scripts/linux/run_tests.sh")
+    # Let the test stage replace the initial fixture's non-executable placeholders.
+    for name in ("run_tests.sh", "ctest"):
+        (build / name).unlink()
+    (build / "CTestTestfile.cmake").write_text("# Build directory: /previous/build\n")
+    for executable in (build_repo / "fake-tools/ctest", build / "onnxruntime_plugin_ep_onnx_test"):
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+    with (build_repo / "qcom/scripts/linux/tools.sh").open("a") as stream:
+        stream.write('get_onnx_models_dir() { echo "${REPO_ROOT}/models"; }\n')
+    (build_repo / "models/testdata/qdq-with-context-cache").mkdir(parents=True)
+    (all_scripts / "model_test_filter.py").write_text(
+        "import sys\nfrom pathlib import Path\nPath(sys.argv[sys.argv.index('--destination')+1]).mkdir()\n"
+    )
+    (all_scripts / "model_test_log_to_junit_xml.py").write_text("print('<testsuite/>')\n")
+    provider = build / "onnxruntime_provider_test"
+    provider.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "name = next(arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('--gtest_filter='))\n"
+        "report = next(arg.split('xml:', 1)[1] for arg in sys.argv if arg.startswith('--gtest_output='))\n"
+        "with Path('custom-op-calls.jsonl').open('a') as stream:\n"
+        "    stream.write(json.dumps(name) + '\\n')\n"
+        "if 'GenerateContext' in name:\n"
+        "    context = Path(os.environ['ORT_QNN_UDO_CONTEXT_DIR'])\n"
+        "    (context / 'myadd_ctx.onnx').write_text('generated model')\n"
+        "    (context / 'myadd.bin').write_text('generated context')\n"
+        'Path(report).write_text(\'<testsuites tests="1"><testcase name="executed"/></testsuites>\')\n'
+    )
+    provider.chmod(0o755)
+    monkeypatch.setenv("ORT_QNN_UDO_CONTEXT_DIR", str(build / "custom_op_contexts"))
+    monkeypatch.setenv("QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY", "")
+    result = run_build(build_repo, "normal", task_mode="test", udo_packages=override)
+    if packages == "missing-library":
+        assert result.returncode != 0
+        assert "Missing or empty Custom Op artifact" in result.stderr
+        assert not (build / "custom-op-calls.jsonl").exists()
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (build_repo / "archive-call.json").exists()
+    calls = build / "custom-op-calls.jsonl"
+    if not enabled:
+        assert not calls.exists()
+        assert not (build / "custom_op/run_custom_op_tests.sh").exists()
+        return
+    executed = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert executed == ["*UDO_Op_MyAdd*"] + [
+        name
+        for _ in range(4)
+        for name in ("QnnHTPUdoTests.UDO_AOT_GenerateContext", "QnnHTPUdoTests.UDO_AOT_LoadContext")
+    ]
+    assert not (build / "custom_op/contexts").exists()
+    assert (build / "custom_op_contexts/81/myadd_ctx.onnx").is_file()

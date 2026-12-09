@@ -485,6 +485,12 @@ else
   fi
 
   if [ -n "${run_tests}" ]; then
+    # Fresh build -> test must schedule CustomOp AOT without an earlier archive.
+    if [[ "${build_udo_packages}" == "ON" ]]; then
+      python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op.py" \
+        --build "${build_dir}/${config}" \
+        --qairt-sdk "${qairt_sdk_root}"
+    fi
     cd "${build_dir}/${config}/"
 
     # Run tests using our ctest wrapper.

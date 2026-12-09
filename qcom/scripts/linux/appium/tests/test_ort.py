@@ -71,7 +71,14 @@ class TestOrt(TestBase):
             pytest.skip("Custom Op device automation requires Android or Linux ARM64")
         if CONFIG.build_target.startswith("linux-aarch64") and CONFIG.custom_op_htp_arch is None:
             pytest.skip("Linux CustomOp AOT requires an explicitly selected supported HTP cohort")
-        script = Path(CONFIG.host_build_root) / "custom_op/run_custom_op_tests.sh"
+        build_root = Path(CONFIG.host_build_root)
+        policy_file = build_root / "custom_op_policy.txt"
+        if policy_file.is_file():
+            policy = policy_file.read_text().strip()
+            assert policy in {"ON", "OFF"}, "Invalid CustomOp package policy"
+            if policy == "OFF":
+                pytest.skip("CustomOp explicitly disabled for this package")
+        script = build_root / "custom_op/run_custom_op_tests.sh"
         assert script.is_file(), "Device CI archive must contain the Custom Op test package"
         if CONFIG.custom_op_htp_arch is not None:
             targets = json.loads((script.parent / "targets.json").read_text())

@@ -219,3 +219,44 @@ def test_qdc_rejects_unavailable_or_mismatched_test_contexts(qdc_cli, monkeypatc
         monkeypatch.setenv("ORT_QNN_UDO_CONTEXT_DIR", str(contexts))
     with pytest.raises(ValueError, match="contexts|context|same QAIRT SDK"):
         qdc_cli.RunnerCli._RunnerCli__add_appium(source, qdc_cli.Platform.QUALCOMM_LINUX, 73)
+
+
+@pytest.mark.parametrize("platform", ["android-aarch64", "linux-aarch64_oe_gcc11_2"])
+@pytest.mark.parametrize("fixture", [False, True])
+def test_explicit_off_package_skips_custom_op(appium_case, tmp_path, platform, fixture):
+    case, config = appium_case
+    config.build_target = platform
+    config.custom_op_htp_arch = None if platform == "android-aarch64" else 73
+    (tmp_path / "custom_op_policy.txt").write_text("OFF\n")
+    if fixture:
+        script = tmp_path / "custom_op/run_custom_op_tests.sh"
+        script.parent.mkdir()
+        script.touch()
+    with pytest.raises(pytest.skip.Exception, match="explicitly disabled"):
+        case.test_custom_op()
+    case._TestOrt__assert_passes.assert_not_called()
+
+
+@pytest.mark.parametrize("policy", [None, "ON", "", "invalid"])
+def test_android_policy_retains_strict_missing_fixture_checks(appium_case, tmp_path, policy):
+    case, config = appium_case
+    config.build_target = "android-aarch64"
+    if policy is not None:
+        (tmp_path / "custom_op_policy.txt").write_text(policy)
+    message = "must contain" if policy in (None, "ON") else "Invalid CustomOp package policy"
+    with pytest.raises(AssertionError, match=message):
+        case.test_custom_op()
+    case._TestOrt__assert_passes.assert_not_called()
+
+
+@pytest.mark.parametrize("policy", [None, "ON"])
+def test_android_enabled_package_runs_custom_op(appium_case, tmp_path, policy):
+    case, config = appium_case
+    config.build_target = "android-aarch64"
+    if policy is not None:
+        (tmp_path / "custom_op_policy.txt").write_text(policy)
+    script = tmp_path / "custom_op/run_custom_op_tests.sh"
+    script.parent.mkdir()
+    script.touch()
+    case.test_custom_op()
+    case._TestOrt__assert_passes.assert_called_once_with(["sh", "/tests/custom_op/run_custom_op_tests.sh"])
