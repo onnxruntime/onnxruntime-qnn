@@ -27,9 +27,9 @@ class QnnModelWrapper;
 /// - Rank(t1) == Rank(t2) == 5
 /// - There exists a position `p` in the rank-5 perm where perm[p+1] == perm[p] + 1
 ///   (i.e., two adjacent input dims are moved as a contiguous block by the Transpose).
-/// - If the merged pair is unchanged from R1's input (same dimensions and prefix element count),
-///   only rewrite when the backend rejects the rank-5 Transpose. Otherwise retain the rank-4
-///   optimization for newly split axes, such as the window-partition example below.
+/// - Skip fusion if R1 preserves the merged pair (same dimensions and prefix element count).
+///   Standalone validation checks rank-5 support. Newly split axes remain eligible for the
+///   rank-4 optimization, as in the window-partition example below.
 /// Example: [1, 133, 133, 128] -> Reshape([19, 7, 19, 7, 128]) -> Transpose([0, 2, 1, 3, 4]) -> Reshape
 ///   becomes [1, 133, 133, 128] -> Reshape([19, 7, 19, 896]) -> Transpose([0, 2, 1, 3]) -> Reshape.
 /// </summary>
