@@ -194,6 +194,8 @@ When `htp_share_resource_optimization` is set to "1" or "2", initialization opti
 |'extreme_power_saver'|Extreme power saver mode.|
 |'sustained_high_performance'|Sustained high performance mode.|
 
+The performance mode applies only while a graph is compiling or running. Outside that window, an idle session places no voltage-corner requirement on the HTP, so it does not raise the clock for other sessions. With `burst` and `sustained_high_performance`, the boosted vote is held briefly after a run so back-to-back runs avoid ramping up again.
+
 |`"qnn_saver_path"`|Description|
 |---|---|
 |File path (string)|File path to the QNN Saver backend library ('QnnSaver.dll' or 'libQnnSaver.so'). Dumps QNN API calls to disk for replay/debugging.|
