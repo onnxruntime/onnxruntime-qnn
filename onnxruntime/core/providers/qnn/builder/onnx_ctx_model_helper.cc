@@ -77,7 +77,7 @@ Ort::Status GetEpContextDlcPath(const OrtGraph** graphs, size_t count, const Ort
 
         if (op_type != nullptr && std::string(op_type) == EPCONTEXT_OP) {
           OrtNodeAttrHelper node_helper(*node);
-          dlc_path = qnn::utils::GetLowercaseString(node_helper.Get(EP_DLC_CONTEXT, ""));
+          dlc_path = node_helper.Get(EP_DLC_CONTEXT, "");
           if (dlc_path != "") {
             return Ort::Status();
           }
@@ -103,11 +103,11 @@ Ort::Status ResolveEpContextBinaryPath(const std::filesystem::path& model_direct
   std::error_code error_code;
   const std::filesystem::path canonical_model_directory =
       std::filesystem::weakly_canonical(model_directory, error_code);
-  RETURN_IF(error_code, "Failed to resolve the EPContext model directory: ", error_code.message());
+  RETURN_IF(error_code, ("Failed to resolve the EPContext model directory: " + error_code.message()).c_str());
 
   const std::filesystem::path candidate_path =
       std::filesystem::weakly_canonical(canonical_model_directory / normalized_relative_path, error_code);
-  RETURN_IF(error_code, "Failed to resolve the EPContext binary path: ", error_code.message());
+  RETURN_IF(error_code, ("Failed to resolve the EPContext binary path: " + error_code.message()).c_str());
 
   const std::filesystem::path path_relative_to_model = candidate_path.lexically_relative(canonical_model_directory);
   RETURN_IF(path_relative_to_model.empty() || path_relative_to_model.has_root_path(),

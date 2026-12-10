@@ -377,54 +377,27 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextDlcPath_SymlinkOutsideModel
   EXPECT_FALSE(status.IsOK());
 }
 
-TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextDlcPath_AbsolutePath_ReturnsError) {
-  CtxHelperTestContext ctx;
-  FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, "qnn");
-  FakeOpAttr ctx_type = FakeOpAttr::MakeString(EP_CONTEXT_TYPE, "dlc");
-  FakeOpAttr dlc_ctx = FakeOpAttr::MakeString(EP_DLC_CONTEXT, "/outside/model.dlc");
-  FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
-  node.attrs[SOURCE] = &source;
-  node.attrs[EP_CONTEXT_TYPE] = &ctx_type;
-  node.attrs[EP_DLC_CONTEXT] = &dlc_ctx;
-  FakeGraph g{{node}, {}, {}, {}};
-  const OrtGraph* graphs[] = {g.AsGraph()};
-  std::string dlc_path;
-  auto status = GetEpContextDlcPath(graphs, 1, ctx.api, dlc_path);
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextDlcPath_AbsolutePath_ReturnsError) {
+  std::filesystem::path resolved_dlc_path;
+  const auto status = ResolveEpContextDlcPath(std::filesystem::current_path(),
+                                              std::filesystem::current_path() / "outside/model.dlc",
+                                              resolved_dlc_path);
   EXPECT_FALSE(status.IsOK());
 }
 
-TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextDlcPath_ParentTraversal_ReturnsError) {
-  CtxHelperTestContext ctx;
-  FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, "qnn");
-  FakeOpAttr ctx_type = FakeOpAttr::MakeString(EP_CONTEXT_TYPE, "dlc");
-  FakeOpAttr dlc_ctx = FakeOpAttr::MakeString(EP_DLC_CONTEXT, "../outside/model.dlc");
-  FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
-  node.attrs[SOURCE] = &source;
-  node.attrs[EP_CONTEXT_TYPE] = &ctx_type;
-  node.attrs[EP_DLC_CONTEXT] = &dlc_ctx;
-  FakeGraph g{{node}, {}, {}, {}};
-  const OrtGraph* graphs[] = {g.AsGraph()};
-  std::string dlc_path;
-  auto status = GetEpContextDlcPath(graphs, 1, ctx.api, dlc_path);
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextDlcPath_ParentTraversal_ReturnsError) {
+  std::filesystem::path resolved_dlc_path;
+  const auto status = ResolveEpContextDlcPath(std::filesystem::current_path(), "../outside/model.dlc",
+                                              resolved_dlc_path);
   EXPECT_FALSE(status.IsOK());
 }
 
 #ifdef _WIN32
-TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextDlcPath_WindowsRootedPaths_ReturnError) {
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextDlcPath_WindowsRootedPaths_ReturnError) {
   for (const std::string& invalid_path : {R"(\\server\share\model.dlc)", R"(C:\model.dlc)",
                                           R"(C:model.dlc)", R"(\model.dlc)"}) {
-    CtxHelperTestContext ctx;
-    FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, "qnn");
-    FakeOpAttr ctx_type = FakeOpAttr::MakeString(EP_CONTEXT_TYPE, "dlc");
-    FakeOpAttr dlc_ctx = FakeOpAttr::MakeString(EP_DLC_CONTEXT, invalid_path);
-    FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
-    node.attrs[SOURCE] = &source;
-    node.attrs[EP_CONTEXT_TYPE] = &ctx_type;
-    node.attrs[EP_DLC_CONTEXT] = &dlc_ctx;
-    FakeGraph g{{node}, {}, {}, {}};
-    const OrtGraph* graphs[] = {g.AsGraph()};
-    std::string dlc_path;
-    auto status = GetEpContextDlcPath(graphs, 1, ctx.api, dlc_path);
+    std::filesystem::path resolved_dlc_path;
+    const auto status = ResolveEpContextDlcPath(std::filesystem::current_path(), invalid_path, resolved_dlc_path);
     EXPECT_FALSE(status.IsOK()) << invalid_path;
   }
 }
