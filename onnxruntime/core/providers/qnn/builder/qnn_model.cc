@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 #include "core/providers/qnn/builder/qnn_model.h"
+#ifdef USE_QAIRT_API
+#include "core/providers/qnn/runtime/qairt/qairt_profiling_manager.h"
+#endif
 
 #include <iostream>
 #include <fstream>
@@ -10,6 +13,7 @@
 
 #include "HTP/QnnHtpGraph.h"
 #include "QnnOpDef.h"
+#include "nlohmann/json.hpp"
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_configs_helper.h"
@@ -30,6 +34,17 @@ namespace onnxruntime {
 namespace qnn {
 
 namespace {
+
+bool IsQnnSsrError(Qnn_ErrorHandle_t status) {
+  const auto error_code = QNN_GET_ERROR_CODE(status);
+  return error_code == QNN_COMMON_ERROR_SYSTEM_COMMUNICATION ||
+         error_code == QNN_COMMON_ERROR_SYSTEM_COMMUNICATION_FATAL;
+}
+
+Ort::Status LogUnrecoverableSsrError(const Ort::Logger& logger, const std::string& error_message) {
+  ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_ERROR, error_message.c_str());
+  return Ort::Status(error_message.c_str(), QNN_SSR_UNRECOVERABLE_ERROR_CODE);
+}
 
 // Resolves the correct I/O order for a QNN fused subgraph, preferring ONNX declaration order.
 // For each ONNX-declared name, tries `tensor_name_overrides_reversed` first (handles renames),
@@ -73,9 +88,12 @@ std::vector<std::string> ResolveGraphInputOutputOrder(
 bool QnnModel::GetGraphInfoFromModel(QnnModelWrapper& model_wrapper, const Ort::Logger& /* logger */) {
   bool rt = true;
 
-  graph_info_ = std::make_unique<GraphInfo>(qnn_graph_emitter_->Graph(),
+  const bool is_qnn_runtime = backend_manager_->GetRuntimeKind() == BackendRuntimeKind::Qnn;
+  const auto graph = is_qnn_runtime ? QnnGraph().Graph() : nullptr;
+  const auto context = is_qnn_runtime ? QnnGraph().Context() : nullptr;
+  graph_info_ = std::make_unique<GraphInfo>(graph,
                                             model_wrapper.GetQnnGraphName(),
-                                            qnn_graph_emitter_->Context(),
+                                            context,
                                             std::move(model_wrapper.GetGraphInputTensorWrappers()),
                                             std::move(model_wrapper.GetGraphOutputTensorWrappers()));
 
@@ -102,6 +120,16 @@ Ort::Status QnnModel::SetGraphInputOutputInfo(const QnnModelContext& context) {
     }
   }
 
+  unbound_graph_inputs_.clear();
+  if (context.unconsumed_inputs != nullptr) {
+    for (const auto& unconsumed : *context.unconsumed_inputs) {
+      if (fused_input_names.insert(unconsumed.name).second) {
+        fused_input_order.push_back(unconsumed.name);
+        unbound_graph_inputs_.push_back(unconsumed);
+      }
+    }
+  }
+
   std::unordered_map<std::string, std::string> tensor_name_overrides_reversed;
   if (context.tensor_name_overrides) {
     for (const auto& [internal, onnx] : *context.tensor_name_overrides) {
@@ -124,7 +152,9 @@ Ort::Status QnnModel::SetGraphInputOutputInfo(const QnnModelContext& context) {
   for (size_t i = 0; i < input_defs.size(); ++i) {
     const auto& value_info = input_defs[i];
     std::string name = value_info.GetName();
-    if (IsConstantInitializer(ort_graph, name)) continue;
+    if (IsConstantInitializer(ort_graph, name)) {
+      continue;
+    }
 
     auto shape_info = value_info.TypeInfo().GetTensorTypeAndShapeInfo();
     ONNXTensorElementDataType elem_type = shape_info.GetElementType();
@@ -295,7 +325,7 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
   QnnModelWrapper qnn_model_wrapper = QnnModelWrapper(ort_graph,
                                                       api_ptrs_,
                                                       logger,
-                                                      *qnn_backend_manager_,
+                                                      *backend_manager_,
                                                       graph_inputs_,
                                                       graph_outputs_,
                                                       *context.model_settings,
@@ -303,17 +333,58 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
                                                       trace_collector.get(),
                                                       /*is_post_layout_transform=*/true);
 
+  for (const auto& unbound : unbound_graph_inputs_) {
+    const std::string& unconsumed = unbound.name;
+    Qnn_DataType_t qnn_data_type = QNN_DATATYPE_UNDEFINED;
+    RETURN_IF_ERROR(utils::GetQnnDataType(/*is_quantized_tensor=*/false,
+                                          unbound.data_type,
+                                          qnn_data_type,
+                                          qnn_backend_manager_->GetQnnBackendType()));
+    std::vector<uint32_t> qnn_shape;
+    RETURN_IF_NOT(QnnModelWrapper::GetOnnxShape(std::optional<std::vector<int64_t>>(unbound.shape), qnn_shape),
+                  ("Unsupported shape for unconsumed graph input: " + unconsumed).c_str());
+    std::vector<uint32_t> sink_shape = qnn_shape;
+    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(QnnTensorWrapper(unconsumed,
+                                                                      QNN_TENSOR_TYPE_APP_WRITE,
+                                                                      qnn_data_type,
+                                                                      QnnQuantParamsWrapper(),
+                                                                      std::move(qnn_shape))),
+                  ("Failed to add unconsumed graph input: " + unconsumed).c_str());
+    // QnnIr crashes on a graph input with no consumer; a Cast with an unread output gives it one.
+    RETURN_IF_ERROR(qnn_model_wrapper.AddCastNode(unconsumed + "_unconsumed_sink",
+                                                  unconsumed,
+                                                  unconsumed + "_unconsumed_sink_out",
+                                                  QNN_TENSOR_TYPE_NATIVE,
+                                                  qnn_data_type,
+                                                  QnnQuantParamsWrapper(),
+                                                  std::move(sink_shape),
+                                                  /*do_op_validation=*/false));
+  }
+
   qnn::profile::ProfilingInfo profiling_info;
   QnnProfilingScope profiling_scope;
-  RETURN_IF_ERROR(qnn_backend_manager_->GetProfilingManager().CreateSetupProfilingScope(
-      profiling_info,
-      graph_name,
-      OrtProfilingOperation::COMPOSE,
-      ProfilingMethodType::COMPOSE_GRAPHS,
-      profiling_scope));
+  Qnn_ContextHandle_t graph_context = nullptr;
+#ifdef USE_QAIRT_API
+  QairtProfilingManager::Scope qairt_scope;
+  if (qairt_backend_manager_) {
+    QnnEpProfiler* profiler = nullptr;
+#if QNN_ORT_EP_PROFILING_API_ENABLED
+    profiler = QnnEpProfiler::Current();
+#endif
+    RETURN_IF_ERROR(qairt_profiler_->Begin(qairt_scope, graph_name, OrtProfilingOperation::COMPOSE, profiler));
+  } else
+#endif
+  {
+    RETURN_IF_ERROR(qnn_backend_manager_->GetProfilingManager().CreateSetupProfilingScope(
+        profiling_info,
+        graph_name,
+        OrtProfilingOperation::COMPOSE,
+        ProfilingMethodType::COMPOSE_GRAPHS,
+        profiling_scope));
 
-  bool rt = qnn_model_wrapper.CreateQnnGraph(*qnn_graph_emitter_, qnn_backend_manager_->GetQnnContext(),
-                                             graph_name, context.graph_configs);
+    graph_context = qnn_backend_manager_->GetQnnContext();
+  }
+  const bool rt = qnn_model_wrapper.CreateQnnGraph(*graph_emitter_, graph_context, graph_name, context.graph_configs);
 
   RETURN_IF_NOT(rt, "Failed to initialize qnn_model_wrapper.");
 
@@ -341,12 +412,19 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
   const bool build_json_graph = !context.json_qnn_graph_path.empty();
   RETURN_IF_NOT(qnn_model_wrapper.ComposeQnnGraph(build_json_graph), "Failed to compose Qnn graph.");
 
-  profiling_scope.Complete(profiling_info);
+#ifdef USE_QAIRT_API
+  if (qairt_backend_manager_) {
+    RETURN_IF_ERROR(qairt_profiler_->Complete(qairt_scope));
+  } else
+#endif
+  {
+    profiling_scope.Complete(profiling_info);
 
-  // Drain after the complete QNN graph composition so both provider CSV and ORT session
-  // profiling include the graph-add and graph-compose QAIRT events.
-  if (!profiling_info.graph_name.empty()) {
-    RETURN_IF_ERROR(qnn_backend_manager_->GetProfilingManager().ExtractBackendProfilingInfo(profiling_info, logger));
+    // Drain after the complete QNN graph composition so both provider CSV and ORT session
+    // profiling include the graph-add and graph-compose QAIRT events.
+    if (!profiling_info.graph_name.empty()) {
+      RETURN_IF_ERROR(qnn_backend_manager_->GetProfilingManager().ExtractBackendProfilingInfo(profiling_info, logger));
+    }
   }
 
   // Collect framework op trace after graph composition
@@ -355,7 +433,14 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
     trace_collector->Finalize(graph_name, qnn_model_wrapper, *context.op_trace_output, per_graph_lookup);
     // Hand the per-graph lookup off to the profiling manager, which owns the
     // session-wide lookup that extraction reads from.
-    qnn_backend_manager_->GetProfilingManager().MergeOpTraceLookup(std::move(per_graph_lookup));
+#ifdef USE_QAIRT_API
+    if (qairt_backend_manager_) {
+      qairt_profiler_->MergeOpTraceLookup(std::move(per_graph_lookup));
+    } else
+#endif
+    {
+      qnn_backend_manager_->GetProfilingManager().MergeOpTraceLookup(std::move(per_graph_lookup));
+    }
   }
 
   LogTensorDetails(qnn_model_wrapper, graph_name, context.json_qnn_graph_path, logger);
@@ -380,6 +465,12 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
 }
 
 Ort::Status QnnModel::FinalizeGraphs(const Ort::Logger& logger) {
+#ifdef USE_QAIRT_API
+  if (qairt_backend_manager_) {
+    return FinalizeQairtGraph(logger);
+  }
+#endif
+
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, "FinalizeGraphs started.");
 
   qnn::profile::ProfilingInfo profiling_info;
@@ -395,7 +486,8 @@ Ort::Status QnnModel::FinalizeGraphs(const Ort::Logger& logger) {
       ProfilingMethodType::FINALIZE,
       profiling_scope));
 
-  Ort::Status finalize_status = qnn_graph_emitter_->Finalize(profiling_scope.Handle());
+  const QnnGraphProfile graph_profile(profiling_scope.Handle());
+  Ort::Status finalize_status = graph_emitter_->Finalize(&graph_profile);
 
   profiling_scope.Complete(profiling_info);
 
@@ -441,6 +533,12 @@ Ort::Status QnnModel::SetupQnnInputOutput(const Ort::Logger& logger) {
 
 Ort::Status QnnModel::ApplyRuntimeGraphConfigs(const HtpGraphConfigs_t& configs,
                                                const Ort::Logger& logger) {
+#ifdef USE_QAIRT_API
+  if (qairt_backend_manager_) {
+    return MAKE_EP_FAIL("QAIRT runtime graph configuration is not implemented.");
+  }
+#endif
+
   // Caches configs for re-application after an SSR event re-retrieves the graph handle.
   // Each call overwrites runtime_graph_configs_; RecoverFromSSR always re-applies the most
   // recently cached value. Normal usage calls this once at session creation, but correctness
@@ -474,7 +572,7 @@ Ort::Status QnnModel::ApplyRuntimeGraphConfigs(const HtpGraphConfigs_t& configs,
     return Ort::Status();  // Nothing runtime-applicable was requested.
   }
 
-  const Ort::Status set_config_status = qnn_graph_emitter_->SetConfig(graph_configs);
+  const Ort::Status set_config_status = QnnGraph().SetConfig(graph_configs);
   if (!set_config_status.IsOK()) {
     // QNN_GRAPH_ERROR_GRAPH_FINALIZED here means an option in the set is not runtime-settable
     // on this SDK and must move back to compile-time wiring in InitQnnHtpGraphConfigs.
@@ -493,6 +591,16 @@ Ort::Status QnnModel::BindQnnTensorMemoryToOrtValueMemory(const Ort::Logger& log
                                                           uint32_t ort_value_data_size,
                                                           Qnn_ContextHandle_t qnn_context,
                                                           Qnn_Tensor_t& qnn_tensor) {
+#ifdef USE_QAIRT_API
+  if (qairt_backend_manager_) {
+    OrtMemoryInfoDeviceType device;
+    api_ptrs_.ort_api.MemoryInfoGetDeviceType(ort_value_memory_info, &device);
+    RETURN_IF(device != OrtMemoryInfoDeviceType_CPU, "QAIRT registered/imported-memory binding is not implemented.");
+    SetQnnTensorMemType(qnn_tensor, QNN_TENSORMEMTYPE_RAW);
+    SetQnnTensorClientBuf(qnn_tensor, ort_value_data, ort_value_data_size);
+    return Ort::Status();
+  }
+#endif
   // either set qnn_tensor memHandle or clientBuf
   OrtMemoryInfoDeviceType ort_value_memory_info_device_type;
   api_ptrs_.ort_api.MemoryInfoGetDeviceType(ort_value_memory_info, &ort_value_memory_info_device_type);
@@ -515,6 +623,11 @@ Ort::Status QnnModel::BindQnnTensorMemoryToOrtValueMemory(const Ort::Logger& log
   }
   const bool can_use_imported_memory =
       uses_imported_memory && QnnExternalResourceImporterImpl::FindImportMemory(ort_value_data);
+  // App-owned host allocations imported through the external resource importer. Their QNN mem handles are retained
+  // across runs until the import handle is released. This does not require the shared-memory allocator option.
+  if (uses_shared_memory && !has_matching_shared_allocation && IsNpuBackend(qnn_backend_manager_->GetQnnBackendType())) {
+    has_matching_shared_allocation = QnnExternalResourceImporterImpl::FindImportedHostMemory(ort_value_data).has_value();
+  }
 #else
   const bool can_use_imported_memory = false;
 #endif
@@ -549,12 +662,18 @@ Ort::Status QnnModel::BindQnnTensorMemoryToOrtValueMemory(const Ort::Logger& log
 Ort::Status QnnModel::RetrieveGraph(GraphInfo& graph_info, Qnn_ContextHandle_t context) {
   // RetrieveGraph leaves the emitter unchanged on failure, so metadata remains
   // attached to the same graph/context pair until a replacement succeeds.
-  RETURN_IF_ERROR(qnn_graph_emitter_->RetrieveGraph(context, graph_info.Name()));
-  graph_info.ResetHandles(qnn_graph_emitter_->Graph(), qnn_graph_emitter_->Context());
+  RETURN_IF_ERROR(QnnGraph().RetrieveGraph(context, graph_info.Name()));
+  graph_info.ResetHandles(QnnGraph().Graph(), QnnGraph().Context());
   return Ort::Status();
 }
 
 Ort::Status QnnModel::RecoverFromSSR(const Ort::Logger& logger, const qnn::EpContextIoDispatch& io_dispatch) {
+#ifdef USE_QAIRT_API
+  if (qairt_backend_manager_) {
+    return MAKE_EP_FAIL("QAIRT context recovery is not implemented.");
+  }
+#endif
+
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
               ("SSR recovery: reloading QNN context for graph: " + graph_info_->Name()).c_str());
 
@@ -595,26 +714,28 @@ Ort::Status QnnModel::RecoverFromSSR(const Ort::Logger& logger, const qnn::EpCon
   return ApplyRuntimeGraphConfigs(runtime_graph_configs_, logger);
 }
 
-Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
-                                          const Ort::Logger& logger,
-                                          Qnn_ErrorHandle_t& execute_status,
-                                          QnnEpProfiler* ort_profiler) {
+Ort::Status QnnModel::BindGraphInputOutput(OrtKernelContext* context, const Ort::Logger& logger,
+                                           std::vector<Qnn_Tensor_t>& qnn_inputs,
+                                           std::vector<Qnn_Tensor_t>& qnn_outputs) {
   using namespace qnn::utils;
   auto TensorDataSize = [&ort_api = api_ptrs_.ort_api](auto ort_tensor) -> size_t {
     OrtTensorTypeAndShapeInfo* tensor_type_and_shape = nullptr;
     OrtStatusPtr tensor_status = ort_api.GetTensorTypeAndShape(ort_tensor, &tensor_type_and_shape);
     if (tensor_status != nullptr) {
+      ort_api.ReleaseStatus(tensor_status);
       return 0;
     }
     size_t length;
     tensor_status = ort_api.GetTensorShapeElementCount(tensor_type_and_shape, &length);
     if (tensor_status != nullptr) {
+      ort_api.ReleaseStatus(tensor_status);
       ort_api.ReleaseTensorTypeAndShapeInfo(tensor_type_and_shape);
       return 0;
     }
     ONNXTensorElementDataType element_type;
     tensor_status = ort_api.GetTensorElementType(tensor_type_and_shape, &element_type);
     if (tensor_status != nullptr) {
+      ort_api.ReleaseStatus(tensor_status);
       ort_api.ReleaseTensorTypeAndShapeInfo(tensor_type_and_shape);
       return 0;
     }
@@ -623,7 +744,6 @@ Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
     return element_size * length;
   };
 
-  std::vector<Qnn_Tensor_t> qnn_inputs;
   qnn_inputs.reserve(qnn_input_infos_.size());
 
   for (const auto& qnn_input_info : qnn_input_infos_) {
@@ -659,7 +779,6 @@ Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
         qnn_inputs.back()));
   }
 
-  std::vector<Qnn_Tensor_t> qnn_outputs;
   qnn_outputs.reserve(qnn_output_infos_.size());
 
   for (auto& qnn_output_info : qnn_output_infos_) {
@@ -703,6 +822,16 @@ Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
         qnn_outputs.back()));
   }
 
+  return Ort::Status();
+}
+
+Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
+                                          const Ort::Logger& logger,
+                                          Qnn_ErrorHandle_t& execute_status,
+                                          QnnEpProfiler* ort_profiler) {
+  std::vector<Qnn_Tensor_t> qnn_inputs, qnn_outputs;
+  RETURN_IF_ERROR(BindGraphInputOutput(context, logger, qnn_inputs, qnn_outputs));
+
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("Start execute QNN graph:" + graph_info_->Name()).c_str());
 
   qnn::profile::ProfilingInfo profiling_info;
@@ -745,12 +874,15 @@ Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
 
   RETURN_IF_ERROR(qnn_backend_manager_->SetPerThreadHtpPowerConfigs(thread_id, true));
 
-  execute_status = qnn_graph_emitter_->Execute(qnn_inputs.data(),
-                                               static_cast<uint32_t>(qnn_inputs.size()),
-                                               qnn_outputs.data(),
-                                               static_cast<uint32_t>(qnn_outputs.size()),
-                                               profile_backend_handle,
-                                               nullptr);
+  const QnnGraphProfile graph_profile(profile_backend_handle);
+  GraphExecutionResult execution_result;
+  RETURN_IF_ERROR(graph_emitter_->Execute(qnn_inputs.data(),
+                                          static_cast<uint32_t>(qnn_inputs.size()),
+                                          qnn_outputs.data(),
+                                          static_cast<uint32_t>(qnn_outputs.size()),
+                                          &graph_profile,
+                                          execution_result));
+  execute_status = static_cast<Qnn_ErrorHandle_t>(execution_result.native_error_code);
 
   profiling_scope.Complete(profiling_info);
 
@@ -787,6 +919,12 @@ Ort::Status QnnModel::ExecuteGraph(OrtKernelContext* context,
                                    const Ort::Logger& logger,
                                    const qnn::EpContextIoDispatch& io_dispatch,
                                    QnnEpProfiler* ort_profiler) {
+#ifdef USE_QAIRT_API
+  if (qairt_backend_manager_) {
+    return ExecuteQairtGraph(context, logger, ort_profiler);
+  }
+#endif
+
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, "QnnModel::ExecuteGraphs");
   size_t num_inputs;
   ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.KernelContext_GetInputCount(context, &num_inputs));
@@ -826,12 +964,18 @@ Ort::Status QnnModel::ExecuteGraph(OrtKernelContext* context,
 #endif
   RETURN_IF_ERROR(BindAndExecuteGraph(context, logger, execute_status, ort_profiler));
 
-  if (QNN_COMMON_ERROR_SYSTEM_COMMUNICATION == execute_status) {
+  if (IsQnnSsrError(execute_status)) {
 #if QNN_ORT_EP_PROFILING_API_ENABLED
     if (ort_profiler) {
       ort_profiler->DiscardPendingExecuteProfilingExtractionsSince(pending_extraction_mark);
     }
 #endif
+    if (QNN_GET_ERROR_CODE(execute_status) == QNN_COMMON_ERROR_SYSTEM_COMMUNICATION_FATAL) {
+      return LogUnrecoverableSsrError(
+          logger, "NPU crashed. Fatal SSR communication failure. " +
+                      utils::FormatQnnError(qnn_backend_manager_->GetQnnInterface(), execute_status));
+    }
+
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_ERROR,
                 "NPU crashed. SSR detected during QNN graph execute.");
     if (!context_bin_filepath_.empty()) {
@@ -840,28 +984,31 @@ Ort::Status QnnModel::ExecuteGraph(OrtKernelContext* context,
 
       // Retry once with fresh context and re-bound tensors.
       RETURN_IF_ERROR(BindAndExecuteGraph(context, logger, execute_status, ort_profiler));
-      if (QNN_COMMON_ERROR_SYSTEM_COMMUNICATION == execute_status) {
+      if (IsQnnSsrError(execute_status)) {
 #if QNN_ORT_EP_PROFILING_API_ENABLED
         if (ort_profiler) {
           ort_profiler->DiscardPendingExecuteProfilingExtractionsSince(pending_extraction_mark);
         }
 #endif
-        return Ort::Status("NPU crashed again after SSR recovery.", QNN_SSR_UNRECOVERABLE_ERROR_CODE);
+        const std::string message = "NPU crashed again after SSR recovery. " +
+                                    utils::FormatQnnError(qnn_backend_manager_->GetQnnInterface(), execute_status);
+        return Ort::Status(message.c_str(), QNN_SSR_UNRECOVERABLE_ERROR_CODE);
       }
-      if (QNN_GRAPH_NO_ERROR == execute_status) {
+      if (QNN_GRAPH_NO_ERROR == QNN_GET_ERROR_CODE(execute_status)) {
         ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING, "SSR recovery succeeded.");
       }
     } else {
       // No context binary filepath — either JIT mode or embed_mode=1.
       // SSR recovery requires a context binary on disk to reload from, so skip recovery.
-      std::ostringstream oss;
-      oss << "NPU crashed. SSR detected. Recovery not supported"
-             " (no context binary on disk — JIT or embed_mode=1). Error code: "
-          << execute_status;
-      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_ERROR, oss.str().c_str());
-      return Ort::Status(oss.str().c_str(), QNN_SSR_UNRECOVERABLE_ERROR_CODE);
+      return LogUnrecoverableSsrError(
+          logger,
+          "NPU crashed. SSR detected. Recovery not supported"
+          " (no context binary on disk — JIT or embed_mode=1). " +
+              utils::FormatQnnError(qnn_backend_manager_->GetQnnInterface(), execute_status));
     }
-  } else if (QNN_GRAPH_NO_ERROR != execute_status) {
+  }
+
+  if (QNN_GRAPH_NO_ERROR != QNN_GET_ERROR_CODE(execute_status)) {
     return MAKE_EP_FAIL(("QNN graph execute error. " +
                          utils::FormatQnnError(qnn_backend_manager_->GetQnnInterface(), execute_status))
                             .c_str());
@@ -877,7 +1024,7 @@ Ort::Status QnnModel::SetupTensors(std::vector<QnnTensorInfo>& qnn_tensor_infos,
   size_t tensor_count = tensor_wrappers.size();
   if (tensor_count == 0) {
     RETURN_IF_NOT(is_input, "The count of graph outputs should be nonzero!");
-    RETURN_IF_NOT(IsGpuBackend(qnn_backend_manager_->GetQnnBackendType()),
+    RETURN_IF_NOT(IsGpuBackend(qnn_backend_type_),
                   "Having zero graph inputs is not supported on this backend.");
     qnn_tensor_infos.clear();
     return Ort::Status();
@@ -894,6 +1041,10 @@ Ort::Status QnnModel::SetupTensors(std::vector<QnnTensorInfo>& qnn_tensor_infos,
   }
 
   for (auto& tensor_wrapper : tensor_wrappers) {
+    if (is_input && std::any_of(unbound_graph_inputs_.begin(), unbound_graph_inputs_.end(),
+                                [&](const UnconsumedGraphInput& u) { return u.name == tensor_wrapper.GetName(); })) {
+      continue;  // No ORT input to bind.
+    }
     RETURN_IF(utils::QnnTensorHasDynamicShape(tensor_wrapper.GetQnnTensor()),
               ("QNN tensor (" + tensor_wrapper.GetName() + ") has dynamic shape. This is not supported yet.").c_str());
 

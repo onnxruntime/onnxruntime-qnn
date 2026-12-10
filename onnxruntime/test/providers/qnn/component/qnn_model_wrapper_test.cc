@@ -5,6 +5,10 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <stdexcept>
 
 #include "QnnBackend.h"
@@ -13,7 +17,7 @@
 #include "QnnTypes.h"
 
 #include "core/providers/qnn/builder/qnn_def.h"
-#include "core/providers/qnn/builder/qnn_graph_emitter.h"
+#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
@@ -25,6 +29,12 @@ namespace {
 Qnn_ErrorHandle_t StubErrorGetMessage(Qnn_ErrorHandle_t, const char** message) {
   *message = "stub QNN error";
   return QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t StubCreateCompositionGraph(Qnn_ContextHandle_t context, const char*,
+                                             const QnnGraph_Config_t**, Qnn_GraphHandle_t* graph) {
+  *graph = reinterpret_cast<Qnn_GraphHandle_t>(context);
+  return QNN_GRAPH_NO_ERROR;
 }
 
 // Context for constructing a QnnModelWrapper in function-level unit tests.
@@ -58,7 +68,11 @@ struct QnnModelWrapperTestContext : public OrtApiStubContext {
 
   QNN_INTERFACE_VER_TYPE& qnn_interface = backend_manager.QnnInterface();
   Qnn_BackendHandle_t& backend_handle = backend_manager.BackendHandle();
-  qnn::QnnGraphEmitter graph_emitter{qnn_interface};
+  qnn::QnnGraphEmitter graph_emitter{qnn_interface, [this](const Qnn_OpConfig_t& op) {
+                                       const auto status = qnn::QnnGraphEmitter::ValidateOp(qnn_interface, backend_handle, op);
+                                       RETURN_IF(status != QNN_SUCCESS, "Stub operation validation failed.");
+                                       return Ort::Status();
+                                     }};
 
   // No validator interface in unit tests — validator_backend_handle stays null so
   // ValidateQnnNode routes through qnn_interface / backend_handle. Tests that want
@@ -83,6 +97,15 @@ struct QnnModelWrapperTestContext : public OrtApiStubContext {
         input_info,
         output_info,
         settings);
+  }
+
+  bool InitializeCompositionGraph(qnn::QnnModelWrapper& wrapper) {
+    qnn_interface.graphCreate = StubCreateCompositionGraph;
+    // Match the production lifecycle: initialize the emitter before composing
+    // tensors and nodes. This context owns it for the wrapper's full lifetime.
+    return wrapper.CreateQnnGraph(graph_emitter,
+                                  reinterpret_cast<Qnn_ContextHandle_t>(&fake_graph_sentinel_),
+                                  "composition_test");
   }
 };
 
@@ -208,6 +231,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_EmptyOpList_ReturnsFalse) {
   QnnModelWrapperTestContext ctx;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   EXPECT_FALSE(wrapper->ComposeQnnGraph());
 }
@@ -710,6 +734,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_NativeTensors_Succeeds) {
   ctx.qnn_interface.graphAddNode = StubGraphAddNode;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   // No graph I/O names — RegisterGraphInputOutputInOrder is a no-op loop.
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_FLOAT_32,
@@ -731,6 +756,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_DuplicateNodeNames_AreRenamed) {
   ctx.qnn_interface.graphAddNode = StubGraphAddNodeCaptureNames;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   qnn::QnnTensorWrapper input("input", QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_FLOAT_32,
                               qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
@@ -772,6 +798,7 @@ TEST(QnnUnit_ModelWrapperTest, RegisterGraphInputOutputInOrder_AppTypeIOTensors_
   ctx.qnn_interface.graphAddNode = StubGraphAddNode;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
                            qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
@@ -794,6 +821,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_WithScalarParam_Succeeds) {
   ctx.qnn_interface.graphAddNode = StubGraphAddNode;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_FLOAT_32,
                            qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
@@ -831,6 +859,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_BF16Enabled_ProcessesConversions)
   qnn::ModelSettings settings{};
   settings.htp_bf16_enable = true;
   auto wrapper = ctx.CreateWrapper(settings, qnn::QnnBackendType::HTP);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   // FP32 graph I/O tensors — BF16 conversion will insert Cast ops around the main op.
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
@@ -922,6 +951,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_MissingInputTensor_ReturnsFalse) 
   ctx.qnn_interface.graphAddNode = StubGraphAddNode;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   // Add only the output tensor; "nonexistent_in" is never added to the map.
   qnn::QnnTensorWrapper out("out", QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_FLOAT_32,
@@ -941,6 +971,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_MissingParam_ReturnsFalse) {
   ctx.qnn_interface.graphAddNode = StubGraphAddNode;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_FLOAT_32,
                            qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
@@ -972,6 +1003,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_BF16_NativeIntermediateInput_Conv
   qnn::ModelSettings settings{};
   settings.htp_bf16_enable = true;
   auto wrapper = ctx.CreateWrapper(settings, qnn::QnnBackendType::HTP);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   // "mid" is a NATIVE FP32 tensor that is NOT a graph input or output.
   // ProcessBF16InputConversion hits the NATIVE && FP32 branch and converts it in-place.
@@ -1004,6 +1036,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_BF16_NativeFP32Output_ConvertedIn
   qnn::ModelSettings settings{};
   settings.htp_bf16_enable = true;
   auto wrapper = ctx.CreateWrapper(settings, qnn::QnnBackendType::HTP);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   // "inp": APP_WRITE FP32 graph input → ProcessBF16InputConversion inserts FP32→BF16 cast.
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
@@ -1032,6 +1065,7 @@ TEST(QnnUnit_ModelWrapperTest, RegisterGraphInputOutputInOrder_WrongType_SkipsPr
   ctx.qnn_interface.graphAddNode = StubGraphAddNode;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_FLOAT_32,
                            qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
@@ -1058,6 +1092,7 @@ TEST(QnnUnit_ModelWrapperTest, RegisterGraphInputOutputInOrder_AlreadyCreated_Sk
   ctx.qnn_interface.graphAddNode = StubGraphAddNode;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
                            qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
@@ -1089,6 +1124,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_BF16_CalledTwice_CastTensorReused
   qnn::ModelSettings settings{};
   settings.htp_bf16_enable = true;
   auto wrapper = ctx.CreateWrapper(settings, qnn::QnnBackendType::HTP);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
                            qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
@@ -1121,6 +1157,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_BF16_StaticNonConstantInput_AddsC
   qnn::ModelSettings settings{};
   settings.htp_bf16_enable = true;
   auto wrapper = ctx.CreateWrapper(settings, qnn::QnnBackendType::HTP);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   // "inp": STATIC FP32, not a graph input or constant → hits STATIC non-constant branch.
   // Provide a client buffer matching the tensor size (4 floats = 16 bytes) to pass the
@@ -1162,6 +1199,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_GraphAddNodeFails_ReturnsFalse) {
   ctx.qnn_interface.graphAddNode = StubGraphAddNodeFail;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
                            qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
@@ -1186,6 +1224,7 @@ TEST(QnnUnit_ModelWrapperTest, RegisterGraphInputOutputInOrder_TensorCreateFails
   ctx.qnn_interface.tensorCreateGraphTensor = StubTensorCreateFail;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   // "inp" must be in model_tensors_map_ as APP_WRITE so all pre-checks pass before the SDK call.
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
@@ -1206,6 +1245,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_BuildJson_Succeeds) {
   ctx.qnn_interface.graphAddNode = StubGraphAddNode;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
                            qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
@@ -1230,6 +1270,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_BF16_ProcessBF16Conversions_Input
   qnn::ModelSettings settings{};
   settings.htp_bf16_enable = true;
   auto wrapper = ctx.CreateWrapper(settings, qnn::QnnBackendType::HTP);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   // Add "out" but intentionally omit "missing_inp" to trigger the BF16 input-not-found failure.
   qnn::QnnTensorWrapper out("out", QNN_TENSOR_TYPE_APP_READ, QNN_DATATYPE_FLOAT_32,
@@ -1254,6 +1295,7 @@ TEST(QnnUnit_ModelWrapperTest, RegisterGraphInputOutputInOrder_OffloadIoQuant_Se
   // Non-null overrides with an entry for "inp" → GetTensorNameOverride("inp") returns non-null.
   std::unordered_map<std::string, std::string> overrides{{"inp", "inp_orig"}};
   auto wrapper = MakeWrapperWithOverrides(ctx, settings, &overrides);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
                            qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
@@ -1275,6 +1317,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_MissingOutputTensor_ReturnsFalse)
   ctx.qnn_interface.tensorCreateGraphTensor = StubTensorCreateSuccess;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   // Add "inp" but NOT "out_missing" — CreateQnnInputOutputTensors for outputs will fail.
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
@@ -1342,6 +1385,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_InputTensorCreate_InMainLoop_Fail
   ctx.qnn_interface.tensorCreateGraphTensor = StubTensorCreateFail;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   qnn::QnnTensorWrapper in("inp", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
                            qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
@@ -1362,6 +1406,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_ParamTensorCreate_InMainLoop_Fail
   ctx.qnn_interface.tensorCreateGraphTensor = StubTensorCreateFail;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   // TENSOR-type param: CreateQnnGraphParam → CreateTensorInQnnGraph → tensorCreateGraphTensor.
   // Data size must match: 1 element × sizeof(uint32_t) = 4 bytes for QNN_DATATYPE_UINT_32.
@@ -1392,6 +1437,7 @@ TEST(QnnUnit_ModelWrapperTest, ComposeQnnGraph_BF16_NativeBF16Input_ElseBranch_S
   qnn::ModelSettings settings{};
   settings.htp_bf16_enable = true;
   auto wrapper = ctx.CreateWrapper(settings, qnn::QnnBackendType::HTP);
+  ASSERT_TRUE(ctx.InitializeCompositionGraph(*wrapper));
 
   // NATIVE BF16 tensors: is_graph_input_or_init=true for "inp" but dtype≠FP32 →
   // none of the first three BF16 conditions match → else branch at line ~323.
@@ -1531,6 +1577,11 @@ TEST(QnnUnit_ModelWrapperTest, ValidateQnnNode_HtpBackend_InvalidOpType_Fails) {
                                          std::move(outputs),
                                          {});
   EXPECT_FALSE(status.IsOK());
+  EXPECT_EQ(status.GetErrorCode(), ORT_EP_FAIL);
+  const std::string error_message = status.GetErrorMessage();
+  EXPECT_NE(error_message.find("bad_node"), std::string::npos);
+  EXPECT_NE(error_message.find("NonExistentOp_QnnUT"), std::string::npos);
+  EXPECT_NE(error_message.find("backendValidateOpConfig"), std::string::npos);
 }
 
 // ── IsExternalOverrideTarget, IsPerChannelQuantized (no-quant path) ──
@@ -1927,6 +1978,7 @@ OrtStatus* StubValueInfoGetExternalNull(const OrtValueInfo*,
   *info = nullptr;
   return nullptr;
 }
+
 OrtStatus* StubGetValueInfoTypeInfo(const OrtValueInfo*,
                                     const OrtTypeInfo** type_info) noexcept {
   *type_info = reinterpret_cast<const OrtTypeInfo*>(&g_type_info_sentinel);
@@ -1966,6 +2018,13 @@ OrtStatus* StubGetTensorData(const OrtValue*, const void** out) noexcept {
 
 // Installs all unpack stubs on ctx.
 void SetupUnpackStubs(QnnModelWrapperTestContext& ctx) {
+  // C++ API wrappers and Ort::Status use the global API, including when tests
+  // route tensor metadata lookups through this stub table.
+  const auto& api = Ort::GetApi();
+  ctx.stub_ort_api.CreateStatus = api.CreateStatus;
+  ctx.stub_ort_api.GetErrorCode = api.GetErrorCode;
+  ctx.stub_ort_api.GetErrorMessage = api.GetErrorMessage;
+  ctx.stub_ort_api.ReleaseStatus = api.ReleaseStatus;
   ctx.stub_ort_api.Graph_GetModelPath = StubGraphGetModelPathEmpty;
   ctx.stub_ort_api.ValueInfo_GetExternalInitializerInfo = StubValueInfoGetExternalNull;
   ctx.stub_ort_api.GetValueInfoTypeInfo = StubGetValueInfoTypeInfo;
@@ -2017,6 +2076,278 @@ TEST(QnnUnit_ModelWrapperTest, UnpackInitializerData_INT8_ReturnsRawBytes) {
   ASSERT_TRUE(s.IsOK());
   ASSERT_EQ(result.size(), 1u);
   EXPECT_EQ(static_cast<int8_t>(result[0]), -5);
+}
+
+namespace {
+struct InitializerByteSizeCase {
+  ONNXTensorElementDataType type;
+  std::vector<int64_t> shape;
+  std::vector<uint8_t> packed_bytes;
+  std::vector<uint8_t> expanded_bytes;
+};
+
+// External metadata exposes the actual buffer length independently of the
+// declared shape. Malformed cases must fail before opening the external file.
+static std::filesystem::path g_external_initializer_path;
+static std::filesystem::path g_external_initializer_model_path;
+static size_t g_external_initializer_byte_size = 0;
+static size_t g_external_initializer_file_queries = 0;
+static size_t g_external_initializer_releases = 0;
+
+void SetupExternalUnpackStubs(QnnModelWrapperTestContext& ctx) {
+  SetupUnpackStubs(ctx);
+  ctx.stub_ort_api.Graph_GetModelPath =
+      [](const OrtGraph*, const ORTCHAR_T** model_path) noexcept -> OrtStatus* {
+    *model_path = g_external_initializer_model_path.c_str();
+    return nullptr;
+  };
+  ctx.stub_ort_api.ValueInfo_GetExternalInitializerInfo =
+      [](const OrtValueInfo*, OrtExternalInitializerInfo** info) noexcept -> OrtStatus* {
+    *info = reinterpret_cast<OrtExternalInitializerInfo*>(&g_initializer_value_sentinel);
+    return nullptr;
+  };
+  ctx.stub_ort_api.ExternalInitializerInfo_GetFilePath =
+      [](const OrtExternalInitializerInfo*) noexcept -> const ORTCHAR_T* {
+    ++g_external_initializer_file_queries;
+    return g_external_initializer_path.c_str();
+  };
+  ctx.stub_ort_api.ExternalInitializerInfo_GetFileOffset =
+      [](const OrtExternalInitializerInfo*) noexcept -> int64_t { return 0; };
+  ctx.stub_ort_api.ExternalInitializerInfo_GetByteSize =
+      [](const OrtExternalInitializerInfo*) noexcept -> size_t { return g_external_initializer_byte_size; };
+  ctx.stub_ort_api.ReleaseExternalInitializerInfo =
+      [](OrtExternalInitializerInfo*) noexcept { ++g_external_initializer_releases; };
+}
+
+class QnnUnit_InitializerByteSizeTest : public ::testing::TestWithParam<InitializerByteSizeCase> {
+ protected:
+  void SetUp() override {
+    const auto& test_case = GetParam();
+    g_element_type = test_case.type;
+    g_tensor_dims = test_case.shape;
+    g_tensor_raw_data = test_case.packed_bytes.data();
+    g_external_initializer_byte_size = test_case.packed_bytes.size();
+    g_external_initializer_file_queries = 0;
+    g_external_initializer_releases = 0;
+    const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    g_external_initializer_model_path = std::filesystem::temp_directory_path() / "model.onnx";
+    g_external_initializer_path = "qnn_initializer_size_" + std::to_string(timestamp) + ".bin";
+    SetupExternalUnpackStubs(ctx_);
+    wrapper_ = ctx_.CreateWrapper(qnn::ModelSettings{});
+  }
+
+  void TearDown() override {
+    std::error_code error;
+    std::filesystem::remove(g_external_initializer_model_path.parent_path() / g_external_initializer_path, error);
+  }
+
+  void WriteExternalBytes() {
+    std::ofstream stream(g_external_initializer_model_path.parent_path() / g_external_initializer_path, std::ios::binary);
+    ASSERT_TRUE(stream.is_open());
+    const auto& bytes = GetParam().packed_bytes;
+    stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(stream.good());
+  }
+
+  const OrtValueInfo* initializer_ = reinterpret_cast<const OrtValueInfo*>(&g_type_info_sentinel);
+  QnnModelWrapperTestContext ctx_;
+  std::unique_ptr<qnn::QnnModelWrapper> wrapper_;
+};
+}  // namespace
+
+TEST_P(QnnUnit_InitializerByteSizeTest, RejectsMismatchedExternalBytesBeforeReadingFile) {
+  OrtGlobalApiOverride api_guard(&ctx_.stub_ort_api);
+  for (const size_t byte_size : {size_t{0}, GetParam().packed_bytes.size() - 1, GetParam().packed_bytes.size() + 1}) {
+    SCOPED_TRACE(byte_size);
+    g_external_initializer_byte_size = byte_size;
+    std::vector<uint8_t> bytes{0xAA};
+    const auto status = wrapper_->UnpackInitializerData(initializer_, bytes);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_NE(std::string(status.GetErrorMessage()).find("byte count"), std::string::npos);
+    EXPECT_EQ(bytes, (std::vector<uint8_t>{0xAA}));
+  }
+  EXPECT_EQ(g_external_initializer_file_queries, 0u);
+  EXPECT_EQ(g_external_initializer_releases, 3u);
+}
+
+TEST_P(QnnUnit_InitializerByteSizeTest, AcceptsValidExternalBytesInBothUnpackingModes) {
+  OrtGlobalApiOverride api_guard(&ctx_.stub_ort_api);
+  WriteExternalBytes();
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  for (const bool expand_sub_byte : {false, true}) {
+    SCOPED_TRACE(expand_sub_byte);
+    std::vector<uint8_t> bytes;
+    const auto& expected = expand_sub_byte ? GetParam().expanded_bytes : GetParam().packed_bytes;
+    const auto status = wrapper_->UnpackInitializerData(initializer_, bytes, expand_sub_byte, expected.size());
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    EXPECT_EQ(bytes, expected);
+  }
+  EXPECT_EQ(g_external_initializer_file_queries, 2u);
+  EXPECT_EQ(g_external_initializer_releases, 2u);
+}
+
+TEST_P(QnnUnit_InitializerByteSizeTest, AcceptsValidEmbeddedBytesInBothUnpackingModes) {
+  OrtGlobalApiOverride api_guard(&ctx_.stub_ort_api);
+  ctx_.stub_ort_api.ValueInfo_GetExternalInitializerInfo = StubValueInfoGetExternalNull;
+  for (const bool expand_sub_byte : {false, true}) {
+    SCOPED_TRACE(expand_sub_byte);
+    std::vector<uint8_t> bytes;
+    const auto& expected = expand_sub_byte ? GetParam().expanded_bytes : GetParam().packed_bytes;
+    const auto status = wrapper_->UnpackInitializerData(initializer_, bytes, expand_sub_byte, expected.size());
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    EXPECT_EQ(bytes, expected);
+  }
+  EXPECT_EQ(g_external_initializer_releases, 0u);
+}
+
+TEST_P(QnnUnit_InitializerByteSizeTest, RejectsCallerSizeMismatchForEmbeddedAndExternalData) {
+  OrtGlobalApiOverride api_guard(&ctx_.stub_ort_api);
+  for (const bool external : {false, true}) {
+    SCOPED_TRACE(external);
+    ctx_.stub_ort_api.ValueInfo_GetExternalInitializerInfo = external
+        ? [](const OrtValueInfo*, OrtExternalInitializerInfo** info) noexcept -> OrtStatus* {
+      ADD_FAILURE() << "Mismatched caller size must be rejected before reading data";
+      *info = nullptr;
+      return nullptr;
+    }
+    : StubValueInfoGetExternalNull;
+    for (const bool expand_sub_byte : {false, true}) {
+      const auto& expected = expand_sub_byte ? GetParam().expanded_bytes : GetParam().packed_bytes;
+      std::vector<uint8_t> bytes;
+      const auto status = wrapper_->UnpackInitializerData(initializer_, bytes, expand_sub_byte, expected.size() + 1);
+      ASSERT_FALSE(status.IsOK());
+      EXPECT_NE(std::string(status.GetErrorMessage()).find("expected size"), std::string::npos);
+    }
+  }
+  EXPECT_EQ(g_external_initializer_file_queries, 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TensorTypes, QnnUnit_InitializerByteSizeTest,
+    ::testing::Values(
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}, {0, 0, 0x80, 0x3F}, {0, 0, 0x80, 0x3F}},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {}, {1, 0, 0, 0}, {1, 0, 0, 0}},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {}, std::vector<uint8_t>(8, 0), std::vector<uint8_t>(8, 0)},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {2}, std::vector<uint8_t>(16, 0), std::vector<uint8_t>(16, 0)},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2, 3, 2, 2}, std::vector<uint8_t>(96, 0), std::vector<uint8_t>(96, 0)},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, {4}, {0xFF, 0, 1, 2}, {0xFF, 0, 1, 2}},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {4}, {1, 2, 3, 4}, {1, 2, 3, 4}},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, {3}, {1, 0, 1}, {1, 0, 1}},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {3}, std::vector<uint8_t>(6, 0), std::vector<uint8_t>(6, 0)},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16, {3}, std::vector<uint8_t>(6, 0), std::vector<uint8_t>(6, 0)},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4, {3}, {0xD1, 0x02}, {1, 13, 2}},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4, {3}, {0xD1, 0x02}, {1, 13, 2}},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_INT2, {5}, {0xE4, 0x01}, {0, 1, 2, 3, 1}},
+        InitializerByteSizeCase{ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT2, {5}, {0xE4, 0x01}, {0, 1, 2, 3, 1}}));
+
+TEST(QnnUnit_ModelWrapperTest, UnpackInitializerData_NullInitializer_ReturnsErrorBeforeApiCalls) {
+  QnnModelWrapperTestContext ctx;
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  // Tensor and model-path API stubs are intentionally absent.
+  std::vector<uint8_t> bytes;
+  const auto status = wrapper->UnpackInitializerData(nullptr, bytes);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_NE(std::string(status.GetErrorMessage()).find("must not be null"), std::string::npos);
+}
+
+TEST(QnnUnit_ModelWrapperTest, UnpackInitializerData_EmptyInitializer_RejectsScalarContract) {
+  g_element_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  g_tensor_dims = {0};
+  g_tensor_raw_data = nullptr;
+  QnnModelWrapperTestContext ctx;
+  SetupUnpackStubs(ctx);
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  std::vector<uint8_t> bytes;
+  const auto status = wrapper->UnpackInitializerData(
+      reinterpret_cast<const OrtValueInfo*>(&g_type_info_sentinel), bytes, true, sizeof(float));
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_NE(std::string(status.GetErrorMessage()).find("expected size"), std::string::npos);
+  // A zero-element initializer is valid when the caller allows an empty tensor.
+  const auto empty_status = wrapper->UnpackInitializerData(
+      reinterpret_cast<const OrtValueInfo*>(&g_type_info_sentinel), bytes);
+  EXPECT_TRUE(empty_status.IsOK()) << empty_status.GetErrorMessage();
+  EXPECT_TRUE(bytes.empty());
+}
+
+TEST(QnnUnit_ModelWrapperTest, UnpackInitializerData_InvalidShape_ReturnsErrorWithoutThrowing) {
+  g_element_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  QnnModelWrapperTestContext ctx;
+  SetupUnpackStubs(ctx);
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  const auto* initializer = reinterpret_cast<const OrtValueInfo*>(&g_type_info_sentinel);
+  for (const auto& shape : {std::vector<int64_t>{-1},
+                            std::vector<int64_t>{std::numeric_limits<int64_t>::max(), 3},
+                            std::vector<int64_t>{std::numeric_limits<int64_t>::max()}}) {
+    g_tensor_dims = shape;
+    std::vector<uint8_t> bytes;
+    Ort::Status status;
+    ASSERT_NO_THROW(status = wrapper->UnpackInitializerData(initializer, bytes));
+    EXPECT_FALSE(status.IsOK());
+  }
+}
+
+TEST(QnnUnit_ModelWrapperTest, UnpackInitializerData_ShapeApiFailure_PropagatesError) {
+  g_element_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  QnnModelWrapperTestContext ctx;
+  SetupUnpackStubs(ctx);
+  ctx.stub_ort_api.GetDimensionsCount = [](const OrtTensorTypeAndShapeInfo*, size_t*) noexcept -> OrtStatus* {
+    return Ort::Status("shape lookup failed", ORT_INVALID_ARGUMENT).release();
+  };
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  std::vector<uint8_t> bytes{0xAA};
+  Ort::Status status;
+  ASSERT_NO_THROW(status = wrapper->UnpackInitializerData(
+                      reinterpret_cast<const OrtValueInfo*>(&g_type_info_sentinel), bytes));
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_EQ(status.GetErrorCode(), ORT_INVALID_ARGUMENT);
+  EXPECT_EQ(std::string(status.GetErrorMessage()), "shape lookup failed");
+  EXPECT_EQ(bytes, (std::vector<uint8_t>{0xAA}));
+}
+
+TEST(QnnUnit_ModelWrapperTest, UnpackInitializerData_ExternalAllocationException_ReleasesMetadata) {
+  g_element_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+  const size_t max_size = std::vector<uint8_t>().max_size();
+  // Exceed vector::max_size() so resize throws without attempting an allocation.
+  g_tensor_dims = {static_cast<int64_t>(max_size), 2};
+  g_external_initializer_byte_size = max_size * 2;
+  g_external_initializer_releases = 0;
+  g_external_initializer_model_path = std::filesystem::temp_directory_path() / "model.onnx";
+  g_external_initializer_path = "qnn_initializer_allocation_exception.bin";
+  QnnModelWrapperTestContext ctx;
+  SetupExternalUnpackStubs(ctx);
+  OrtGlobalApiOverride api_guard(&ctx.stub_ort_api);
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  std::vector<uint8_t> bytes;
+  EXPECT_THROW(wrapper->UnpackInitializerData(
+                   reinterpret_cast<const OrtValueInfo*>(&g_type_info_sentinel), bytes),
+               std::length_error);
+  EXPECT_EQ(g_external_initializer_releases, 1u);
+}
+
+TEST(QnnUnit_ModelWrapperTest, UnpackInitializerData_ExternalApiError_PropagatesErrorWithoutMetadata) {
+  g_element_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+  g_tensor_dims = {1};
+  g_external_initializer_file_queries = 0;
+  g_external_initializer_releases = 0;
+  QnnModelWrapperTestContext ctx;
+  SetupExternalUnpackStubs(ctx);
+  ctx.stub_ort_api.ValueInfo_GetExternalInitializerInfo =
+      [](const OrtValueInfo*, OrtExternalInitializerInfo** info) noexcept -> OrtStatus* {
+    // The ORT API only publishes metadata after a successful lookup.
+    EXPECT_EQ(*info, nullptr);
+    return Ort::Status("external metadata lookup failed", ORT_FAIL).release();
+  };
+  OrtGlobalApiOverride api_guard(&ctx.stub_ort_api);
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  std::vector<uint8_t> bytes{0xAB};
+  const auto status = wrapper->UnpackInitializerData(
+      reinterpret_cast<const OrtValueInfo*>(&g_type_info_sentinel), bytes);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_EQ(status.GetErrorCode(), ORT_FAIL);
+  EXPECT_EQ(std::string(status.GetErrorMessage()), "external metadata lookup failed");
+  EXPECT_EQ(bytes, (std::vector<uint8_t>{0xAB}));
+  EXPECT_EQ(g_external_initializer_file_queries, 0u);
+  EXPECT_EQ(g_external_initializer_releases, 0u);
 }
 
 // UnpackZeroPoints: null input pointer → RETURN_IF fires → error.

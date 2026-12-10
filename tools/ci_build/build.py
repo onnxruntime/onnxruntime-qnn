@@ -694,6 +694,10 @@ def build_python_wheel(
 
         args = [sys.executable, os.path.join(source_dir, "setup.py"), "bdist_wheel"]
 
+        cross_plat = os.environ.get("ORT_QNN_WHEEL_PLAT_NAME")
+        if cross_plat:
+            args.append(f"--plat-name={cross_plat}")
+
         # Any combination of the following arguments can be applied
         if nightly_build:
             args.append("--nightly_build")

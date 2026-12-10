@@ -6,15 +6,17 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <numeric>
 #include <utility>
 #include <vector>
 
 #include "QnnInterface.h"
 
+#include "core/providers/qnn/runtime/interfaces/backend_manager_interface.h"
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
-#include "core/providers/qnn/builder/qnn_backend_manager.h"
-#include "core/providers/qnn/builder/qnn_graph_emitter.h"
+#include "core/providers/qnn/runtime/interfaces/graph_emitter_interface.h"
+#include "core/providers/qnn/builder/qnn_json_graph.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "core/providers/qnn/ort_api.h"
@@ -25,7 +27,7 @@ namespace qnn {
 QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
                                  const ApiPtrs& api_ptrs,
                                  const Ort::Logger& logger,
-                                 const QnnBackendManager& qnn_backend_manager,
+                                 IBackendManager& backend_manager,
                                  const GraphInputOutputInfo& graph_inputs,
                                  const GraphInputOutputInfo& graph_outputs,
                                  const ModelSettings& model_settings,
@@ -34,29 +36,37 @@ QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
                                  bool is_post_layout_transform)
     : ort_graph_(ort_graph),
       logger_(logger),
-      qnn_backend_manager_(qnn_backend_manager),
+      backend_manager_(&backend_manager),
       graph_inputs_(graph_inputs),
       graph_outputs_(graph_outputs),
       model_settings_(model_settings),
+      json_qnn_graph_(std::make_unique<utils::QnnJSONGraph>()),
       api_ptrs_(api_ptrs),
       tensor_name_overrides_(tensor_name_overrides),
       op_trace_collector_(op_trace_collector),
       is_post_layout_transform_(is_post_layout_transform) {
-  // Invariant: validator interface and handle must both be set or both be null.
-  // They are populated together by QnnBackendManager::LoadQnnSerializerBackend() (QnnIr flow).
-  assert((qnn_backend_manager_.GetQnnValidatorBackendHandle() == nullptr) ==
-         (qnn_backend_manager_.GetQnnValidatorInterface().backendValidateOpConfig == nullptr));
+  if (graph_emitter_ == nullptr) {
+    owned_graph_emitter_ = backend_manager.CreateGraphEmitter();
+    graph_emitter_ = owned_graph_emitter_.get();
+  }
+  assert(graph_emitter_ != nullptr);
+}
+
+QnnModelWrapper::~QnnModelWrapper() = default;
+
+const nlohmann::json& QnnModelWrapper::GetQnnJSONGraph() {
+  return json_qnn_graph_->Finalize();
 }
 
 QnnHtpDevice_Arch_t QnnModelWrapper::GetHtpArch() const {
-  return qnn_backend_manager_.GetHtpArch();
+  return backend_manager_->GetHtpArch();
 }
 
 QnnBackendType QnnModelWrapper::GetQnnBackendType() const {
-  return qnn_backend_manager_.GetQnnBackendType();
+  return backend_manager_->GetBackendType();
 }
 
-bool QnnModelWrapper::CreateQnnGraph(QnnGraphEmitter& graph_emitter,
+bool QnnModelWrapper::CreateQnnGraph(IGraphEmitter& graph_emitter,
                                      const Qnn_ContextHandle_t& context,
                                      const std::string& graph_name,
                                      const QnnGraph_Config_t** graph_configs) {
@@ -70,10 +80,10 @@ bool QnnModelWrapper::CreateQnnGraph(QnnGraphEmitter& graph_emitter,
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, status.GetErrorMessage().c_str());
     return false;
   }
-
-  graph_ = graph_emitter.Graph();
+  // QnnModel owns the emitter; the wrapper borrows it during composition only.
+  graph_emitter_ = &graph_emitter;
+  owned_graph_emitter_.reset();
   graph_name_ = graph_name;
-  graph_context_ = graph_emitter.Context();
   ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, ("Created Qnn graph: " + graph_name).c_str());
   return true;
 }
@@ -138,6 +148,10 @@ Ort::Status QnnModelWrapper::MakeTensorWrapper(const TensorInfo& tensor_info,
 
 void QnnModelWrapper::SetTensorMemTypeFromSettings(QnnTensorWrapper& tensor_wrapper,
                                                    const std::string& tensor_name) {
+  // This is only the build-time default. QnnModel::BindQnnTensorMemoryToOrtValueMemory sets each graph I/O tensor's
+  // memType per Run: MEMHANDLE for QNN shared or imported memory (including imported host allocations when this
+  // option is off, so a RAW-built tensor is executed as MEMHANDLE), and RAW (clientBuf) for anything else. This relies
+  // on QNN honoring the memType of the tensors passed to graphExecute rather than the one used at graph build time.
   Qnn_TensorMemType_t mem_type = QNN_TENSORMEMTYPE_RAW;
   if (true == model_settings_.htp_shared_memory && (IsGraphInput(tensor_name) || IsGraphOutput(tensor_name))) {
     mem_type = QNN_TENSORMEMTYPE_MEMHANDLE;
@@ -240,11 +254,10 @@ bool QnnModelWrapper::CreateQnnInputOutputTensors(const std::string& qnn_node_na
         it->second.SetResolvedTensorName(*name);
       }
       std::string error_string;
-      auto rt = it->second.CreateQnnGraphTensor(qnn_backend_manager_.GetQnnInterface(),
-                                                graph_,
-                                                qnn_node_name,
-                                                qnn_tensor_id_map_,
-                                                error_string);
+      const bool rt = it->second.CreateQnnGraphTensor(*graph_emitter_,
+                                                      qnn_node_name,
+                                                      qnn_tensor_id_map_,
+                                                      error_string);
       if (!rt) {
         ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, error_string.c_str());
         return false;
@@ -271,11 +284,10 @@ bool QnnModelWrapper::CreateQnnParamTensors(const std::string& qnn_node_name,
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, ("Add parameter tensor: " + it->second.GetName()).c_str());
     if (!do_op_validation) {
       std::string error_string;
-      auto rt = it->second.CreateQnnGraphParam(qnn_backend_manager_.GetQnnInterface(),
-                                               graph_,
-                                               qnn_node_name,
-                                               qnn_tensor_id_map_,
-                                               error_string);
+      const bool rt = it->second.CreateQnnGraphParam(*graph_emitter_,
+                                                     qnn_node_name,
+                                                     qnn_tensor_id_map_,
+                                                     error_string);
       if (!rt) {
         ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, error_string.c_str());
         return false;
@@ -307,19 +319,9 @@ Ort::Status QnnModelWrapper::ValidateQnnNode(const std::string& node_name,
 }
 
 Ort::Status QnnModelWrapper::ValidateQnnNode(QnnOpConfigWrapper& op_config, std::string& error_msg) const {
-  bool ok;
-  if (qnn_backend_manager_.GetQnnValidatorBackendHandle() != nullptr) {
-    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, "Op validation using validator backend (e.g. HTP).");
-
-    ok = op_config.QnnGraphOpValidation(qnn_backend_manager_.GetQnnValidatorInterface(),
-                                        qnn_backend_manager_.GetQnnValidatorBackendHandle(),
-                                        error_msg);
-  } else {
-    ok = op_config.QnnGraphOpValidation(qnn_backend_manager_.GetQnnInterface(),
-                                        qnn_backend_manager_.GetQnnBackendHandle(),
-                                        error_msg);
+  if (!op_config.QnnGraphOpValidation(*graph_emitter_, error_msg)) {
+    return MAKE_EP_FAIL(error_msg.c_str());
   }
-  RETURN_IF_NOT(ok, error_msg.c_str());
   return Ort::Status();
 }
 
@@ -718,11 +720,11 @@ bool QnnModelWrapper::RegisterGraphInputOutputInOrder() {
       }
 
       std::string error;
-      if (!it->second.CreateQnnGraphTensor(qnn_backend_manager_.GetQnnInterface(),
-                                           graph_,
-                                           io_type,
-                                           qnn_tensor_id_map_,
-                                           error)) {
+      const bool ok = it->second.CreateQnnGraphTensor(*graph_emitter_,
+                                                      io_type,
+                                                      qnn_tensor_id_map_,
+                                                      error);
+      if (!ok) {
         ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR,
                     (std::string("Failed to pre-register ") + io_type + ": " + name + ". " + error).c_str());
         return false;
@@ -736,6 +738,8 @@ bool QnnModelWrapper::RegisterGraphInputOutputInOrder() {
 }
 
 bool QnnModelWrapper::ComposeQnnGraph(bool build_json_qnn_graph) {
+  ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE,
+              "ComposeQnnGraph routing tensors and nodes through IGraphEmitter.");
   ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, "Compose Qnn Graph.");
   if (qnn_op_property_list_.empty()) {
     return false;
@@ -787,14 +791,14 @@ bool QnnModelWrapper::ComposeQnnGraph(bool build_json_qnn_graph) {
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, oss.str().c_str());
 
     std::string error_msg;
-    bool rt = op_config_wrapper.CreateQnnGraphOp(qnn_backend_manager_.GetQnnInterface(), graph_, error_msg);
+    const bool rt = op_config_wrapper.CreateQnnGraphOp(*graph_emitter_, error_msg);
     if (!rt) {
       ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, error_msg.c_str());
       return false;
     }
 
     if (build_json_qnn_graph) {
-      json_qnn_graph_.AddOp(op_config_wrapper);
+      json_qnn_graph_->AddOp(op_config_wrapper);
     }
   }
 
@@ -1105,16 +1109,6 @@ Ort::Status QnnModelWrapper::AddTransposeNode(size_t node_index,
   // we don't need this right now.
   RETURN_IF(quantize_param.IsPerChannel(),
             "Do not support inserted Transpose nodes with per-channel quantization");
-
-  if (utils::NeedsHtpTransposeReshapeWorkaround(input_shape, transpose_perm, output_shape)) {
-    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE,
-                ("Lowering Transpose node '" + output_name +
-                 "' to Reshape because its perm only reorders size-1 dimensions.")
-                    .c_str());
-    return AddReshapeNode(input_name, output_name, input_shape, output_shape, tensor_data_type,
-                          quantize_param, do_op_validation, is_for_input, is_for_output);
-  }
-
   // During GetCapability, upstream node groups that validate via ValidateQnnNode() do not
   // populate model_tensors_map_, so the input wrapper may be missing. Register a NATIVE
   // fallback; AddTensorWrapper is idempotent, so Compose-path registration still wins.
@@ -1222,39 +1216,59 @@ void QnnModelWrapper::GetGraphInputOutputTensorWrapper(const std::vector<std::st
 
 Ort::Status QnnModelWrapper::UnpackInitializerData(const OrtValueInfo* initializer,
                                                    std::vector<uint8_t>& unpacked_tensor,
-                                                   const bool unpack_sub_byte_to_8_bit) const {
+                                                   const bool unpack_sub_byte_to_8_bit,
+                                                   std::optional<size_t> expected_byte_size) const {
+  RETURN_IF(initializer == nullptr, "Initializer to unpack must not be null.");
+  const OrtTypeInfo* type_info = nullptr;
+  ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.GetValueInfoTypeInfo(initializer, &type_info));
+  const OrtTensorTypeAndShapeInfo* tensor_type_and_shape_info = nullptr;
+  ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.CastTypeInfoToTensorInfo(type_info, &tensor_type_and_shape_info));
+  RETURN_IF(tensor_type_and_shape_info == nullptr, "Initializer to unpack must be a tensor.");
+  ONNXTensorElementDataType onnx_data_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+  ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.GetTensorElementType(tensor_type_and_shape_info, &onnx_data_type));
+
+  size_t num_dims = 0;
+  ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.GetDimensionsCount(tensor_type_and_shape_info, &num_dims));
+  std::vector<int64_t> shape(num_dims);
+  ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.GetDimensions(tensor_type_and_shape_info, shape.data(), shape.size()));
+  RETURN_IF(std::any_of(shape.begin(), shape.end(), [](int64_t dim) { return dim < 0; }),
+            "Initializer shape must not contain negative dimensions.");
+  size_t num_elements = 0;
+  size_t packed_byte_size = 0;
+  try {
+    num_elements = utils::GetOnnxTensorDataSizeInBytes(shape, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+    packed_byte_size = utils::GetOnnxTensorDataSizeInBytes(num_elements, onnx_data_type);
+  } catch (const std::exception& error) {
+    return MAKE_EP_FAIL(error.what());
+  }
+  const bool is_sub_byte = onnx_data_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4 ||
+                           onnx_data_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4 ||
+                           onnx_data_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT2 ||
+                           onnx_data_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT2;
+  const size_t output_byte_size = unpack_sub_byte_to_8_bit && is_sub_byte ? num_elements : packed_byte_size;
+  RETURN_IF(expected_byte_size.has_value() && *expected_byte_size != output_byte_size,
+            "Initializer byte count does not match the caller's expected size.");
+
   const ORTCHAR_T* model_path = nullptr;
   ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.Graph_GetModelPath(&ort_graph_, &model_path));
   RETURN_IF_ERROR(utils::UnpackInitializerData(api_ptrs_.ort_api,
                                                initializer,
                                                std::filesystem::path(model_path),
-                                               unpacked_tensor));
-
-  const OrtTypeInfo* type_info = nullptr;
-  ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.GetValueInfoTypeInfo(initializer, &type_info));
-  const OrtTensorTypeAndShapeInfo* tensor_type_and_shape_info = nullptr;
-  ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.CastTypeInfoToTensorInfo(type_info, &tensor_type_and_shape_info));
-  ONNXTensorElementDataType onnx_data_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
-  ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.GetTensorElementType(tensor_type_and_shape_info, &onnx_data_type));
+                                               unpacked_tensor,
+                                               packed_byte_size));
+  RETURN_IF(unpacked_tensor.size() != packed_byte_size,
+            "Initializer byte count does not match its declared shape and element type.");
 
   // If unpack_sub_byte_to_8_bit is true, unpack 2-bit/4-bit elements to one byte each because
   // QNN HTP treats sub-byte int2/int4 as a full int8.
   if (unpack_sub_byte_to_8_bit && onnx_data_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4) {
-    std::vector<int64_t> shape = utils::GetInitializerShape(initializer, api_ptrs_.ort_api);
-    const size_t num_int4_elems = std::accumulate(shape.begin(), shape.end(), static_cast<size_t>(1), std::multiplies<size_t>());
-    RETURN_IF_ERROR(utils::UnpackInt4ToInt8<true>(num_int4_elems, unpacked_tensor));
+    RETURN_IF_ERROR(utils::UnpackInt4ToInt8<true>(num_elements, unpacked_tensor));
   } else if (unpack_sub_byte_to_8_bit && onnx_data_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4) {
-    std::vector<int64_t> shape = utils::GetInitializerShape(initializer, api_ptrs_.ort_api);
-    const size_t num_uint4_elems = std::accumulate(shape.begin(), shape.end(), static_cast<size_t>(1), std::multiplies<size_t>());
-    RETURN_IF_ERROR(utils::UnpackInt4ToInt8<false>(num_uint4_elems, unpacked_tensor));
+    RETURN_IF_ERROR(utils::UnpackInt4ToInt8<false>(num_elements, unpacked_tensor));
   } else if (unpack_sub_byte_to_8_bit && onnx_data_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT2) {
-    std::vector<int64_t> shape = utils::GetInitializerShape(initializer, api_ptrs_.ort_api);
-    const size_t num_int2_elems = std::accumulate(shape.begin(), shape.end(), static_cast<size_t>(1), std::multiplies<size_t>());
-    RETURN_IF_ERROR(utils::UnpackInt2ToInt8<true>(num_int2_elems, unpacked_tensor));
+    RETURN_IF_ERROR(utils::UnpackInt2ToInt8<true>(num_elements, unpacked_tensor));
   } else if (unpack_sub_byte_to_8_bit && onnx_data_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT2) {
-    std::vector<int64_t> shape = utils::GetInitializerShape(initializer, api_ptrs_.ort_api);
-    const size_t num_uint2_elems = std::accumulate(shape.begin(), shape.end(), static_cast<size_t>(1), std::multiplies<size_t>());
-    RETURN_IF_ERROR(utils::UnpackInt2ToInt8<false>(num_uint2_elems, unpacked_tensor));
+    RETURN_IF_ERROR(utils::UnpackInt2ToInt8<false>(num_elements, unpacked_tensor));
   }
 
   return Ort::Status();
