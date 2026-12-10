@@ -37,4 +37,4 @@ rm -f -- "${identity}"
   "-Donnxruntime_QNN_UDO_GENERATOR_PYTHON:FILEPATH=$(command -v python)"
 "${cmake}" --build "${build}" --target QnnUDO_MyAdd_HTP --parallel
 python "${identity_tool}" --sdk "${sdk}" --output "${identity}"
-python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op.py" --build "${build}" --qairt-sdk "${sdk}"
+python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" --build "${build}" --qairt-sdk "${sdk}"

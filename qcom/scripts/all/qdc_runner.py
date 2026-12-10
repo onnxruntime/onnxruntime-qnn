@@ -25,7 +25,7 @@ from typing import NamedTuple
 import backoff
 import httpx
 import requests
-from custom_op_targets import supported_custom_op_arches
+from custom_op.custom_op_targets import supported_custom_op_arches
 from extract_testdata import MAPPING as _TESTDATA_MAPPING
 from extract_testdata import extract_to_staging
 from package_manager import PackageManager

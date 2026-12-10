@@ -19,10 +19,10 @@ from unittest.mock import Mock
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[4]
+REPO = Path(__file__).resolve().parents[5]
 sys.path.insert(0, str(REPO / "qcom"))
 
-from custom_op_targets import supported_custom_op_arches  # noqa: E402
+from custom_op.custom_op_targets import supported_custom_op_arches  # noqa: E402
 from ep_build.tasks.build import QdcTestsTask  # noqa: E402
 
 

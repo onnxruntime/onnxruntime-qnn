@@ -139,7 +139,7 @@ sh build/linux-x86_64/Release/custom_op/run_custom_op_tests.sh
 ```
 
 Archive mode verifies the built libraries and QAIRT SDK identity, then includes
-the runner and target metadata from `qcom/scripts/all/custom_op_targets.json`.
+the runner and target metadata from `qcom/scripts/all/custom_op/custom_op_targets.json`.
 It does not run the provider tests or generate contexts.
 
 The test runner checks JIT, then generates and loads contexts in separate
@@ -184,7 +184,7 @@ CMake produces both halves of the HTP package beside the test executable:
 - `custom_op/op_packages/htp/libQnnMyAddOpPackage.so`: ARM64 preparation library (`:CPU`).
 - `custom_op/op_packages/htp/hexagon-v<arch>/libQnnMyAddOpPackage.so`: Hexagon execution libraries (`:HTP`) for v73, v75, v79, and v81.
 
-The target definitions in `qcom/scripts/all/custom_op_targets.json` select the
+The target definitions in `qcom/scripts/all/custom_op/custom_op_targets.json` select the
 DSP architectures to build; Android context generation uses the queried device
 target. The tests query the
 actual device architecture and select its matching package subdirectory.

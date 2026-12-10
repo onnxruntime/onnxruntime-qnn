@@ -475,7 +475,7 @@ class QdcTestsTask(RunExecutablesWithVenvTask):
             custom_op_arch = os.environ.get("QDC_QLI_CUSTOM_OP_HTP_ARCH")
             if custom_op_device or custom_op_arch:
                 if not custom_op_device or custom_op_arch not in json.loads(
-                    (REPO_ROOT / "qcom/scripts/all/custom_op_targets.json").read_text()
+                    (REPO_ROOT / "qcom/scripts/all/custom_op/custom_op_targets.json").read_text()
                 ):
                     raise ValueError("Select a QDC_QLI_CUSTOM_OP_DEVICE_ID and supported QDC_QLI_CUSTOM_OP_HTP_ARCH")
                 cmd.extend(["--qdc-qli-id", custom_op_device, "--qdc-qli-custom-op-htp-arch", custom_op_arch])

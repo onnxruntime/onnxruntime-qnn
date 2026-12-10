@@ -54,7 +54,8 @@ def build_repo(tmp_path: Path) -> Path:
     sdk = tmp_path / "fake-qairt"
     sdk.mkdir()
     (sdk / "sdk.yaml").write_text("version: 2.52.0\nbuild_id: 261104115025\n")
-    (all_scripts / "prepare_custom_op.py").write_text(
+    (all_scripts / "custom_op").mkdir()
+    (all_scripts / "custom_op/prepare_custom_op.py").write_text(
         "import sys\nfrom pathlib import Path\n"
         "name = 'custom-op-arm-prepare.txt' if '--producer-package' in sys.argv else 'custom-op-prepare.txt'\n"
         "Path(name).write_text(' '.join(sys.argv[1:]))\n"
@@ -575,8 +576,7 @@ def test_fresh_x86_build_schedules_custom_op_aot_without_archiving(build_repo, m
     assert not (build / "custom_op/run_custom_op_tests.sh").exists()
     assert not (build_repo / "archive-call.json").exists()
     all_scripts = build_repo / "qcom/scripts/all"
-    for name in ("prepare_custom_op.py", "custom_op_targets.py", "custom_op_targets.json"):
-        shutil.copy2(QCOM_ROOT / "scripts/all" / name, all_scripts / name)
+    shutil.rmtree(all_scripts / "custom_op")
     shutil.copytree(QCOM_ROOT / "scripts/all/custom_op", all_scripts / "custom_op")
     if enabled:
         htp = build / "custom_op/op_packages/htp"

@@ -20,7 +20,7 @@ def test_packaged_runner_rejects_skips_and_empty_suites(tmp_path, report):
     (package / "targets").mkdir()
     (package / "targets/73.txt").write_text("73:60:8")
     script = package / "run_custom_op_tests.sh"
-    shutil.copyfile(TARGETS.parent / "custom_op/run_custom_op_tests.sh", script)
+    shutil.copyfile(TARGETS.parent / "run_custom_op_tests.sh", script)
     runner = tmp_path / "onnxruntime_provider_test"
     runner.write_text(
         f"#!{sys.executable}\n"
@@ -48,7 +48,7 @@ def test_packaged_device_runner_selects_queried_device_target(
         (context / "target.txt").write_text(f"{arch}:{soc}:8\n")
         (context.parent / "sdk-identity.json").write_text("{}")
     script = package / "run_custom_op_tests.sh"
-    shutil.copyfile(TARGETS.parent / "custom_op/run_custom_op_tests.sh", script)
+    shutil.copyfile(TARGETS.parent / "run_custom_op_tests.sh", script)
     tools = tmp_path / "tools"
     tools.mkdir()
     uname = tools / "uname"
@@ -108,7 +108,7 @@ def test_linux_runner_generates_and_reloads_contexts_during_testing(tmp_path, mo
         (package / f"targets/{arch}.txt").write_text(
             ":".join(str(target[key]) for key in ("htp_arch", "soc_model", "vtcm_mb"))
         )
-    shutil.copyfile(TARGETS.parent / "custom_op/run_custom_op_tests.sh", package / "run_custom_op_tests.sh")
+    shutil.copyfile(TARGETS.parent / "run_custom_op_tests.sh", package / "run_custom_op_tests.sh")
     runner = build / "onnxruntime_provider_test"
     runner.write_text(
         f"#!{sys.executable}\n"
@@ -152,7 +152,7 @@ def test_context_rerun_publishes_only_validated_outputs(tmp_path, monkeypatch, a
             ":".join(str(target[key]) for key in ("htp_arch", "soc_model", "vtcm_mb"))
         )
     script = package / "run_custom_op_tests.sh"
-    shutil.copyfile(TARGETS.parent / "custom_op/run_custom_op_tests.sh", script)
+    shutil.copyfile(TARGETS.parent / "run_custom_op_tests.sh", script)
     # Reuse SDK A outputs, including files that a new invocation must not retain.
     context_root = tmp_path / "published outputs"
     for arch in json.loads(TARGETS.read_text()):
@@ -229,7 +229,7 @@ def test_producer_rejects_unsupported_root_without_mutation(tmp_path, kind, suff
     (package / "targets").mkdir(parents=True)
     (package / "targets/73.txt").write_text("73:60:8")
     script = package / "run_custom_op_tests.sh"
-    shutil.copyfile(TARGETS.parent / "custom_op/run_custom_op_tests.sh", script)
+    shutil.copyfile(TARGETS.parent / "run_custom_op_tests.sh", script)
     runner = tmp_path / "onnxruntime_provider_test"
     runner.write_text("#!/bin/sh\nexit 99\n")
     runner.chmod(0o755)

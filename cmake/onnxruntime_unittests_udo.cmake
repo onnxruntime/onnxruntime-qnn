@@ -75,8 +75,8 @@ if(UNIX)
         # Linux context producers also provide DSP packages for AOT-only consumers.
         # Hexagon targets need the Hexagon SDK, but not an Android build or NDK.
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-                     "${_UDO_REPO_ROOT}/qcom/scripts/all/custom_op_targets.json")
-        file(READ "${_UDO_REPO_ROOT}/qcom/scripts/all/custom_op_targets.json" _UDO_TARGET_CONFIG)
+                     "${_UDO_REPO_ROOT}/qcom/scripts/all/custom_op/custom_op_targets.json")
+        file(READ "${_UDO_REPO_ROOT}/qcom/scripts/all/custom_op/custom_op_targets.json" _UDO_TARGET_CONFIG)
         string(JSON _UDO_ARCH_COUNT LENGTH "${_UDO_TARGET_CONFIG}")
         math(EXPR _UDO_LAST_ARCH "${_UDO_ARCH_COUNT} - 1")
         file(STRINGS "${TEST_SRC_DIR}/providers/qnn/udo/HTP_Makefile" _UDO_TARGETS_LINE REGEX "^SUPPORTED_TARGETS =")
@@ -131,7 +131,7 @@ if(UNIX)
                 ${TEST_SRC_DIR}/providers/qnn/udo/MyAddOpPackageHtp.xml
                 ${TEST_SRC_DIR}/providers/qnn/udo/MyAddHTP.cpp
                 ${TEST_SRC_DIR}/providers/qnn/udo/HTP_Makefile
-                ${_UDO_REPO_ROOT}/qcom/scripts/all/custom_op_targets.json
+                ${_UDO_REPO_ROOT}/qcom/scripts/all/custom_op/custom_op_targets.json
         )
         add_custom_target(QnnUDO_MyAdd_HTP
           DEPENDS ${_UDO_OUTPUTS}

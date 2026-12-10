@@ -32,7 +32,7 @@ Use a separate output root for each concurrently running producer.
 Generated contexts are not included in build archives. Test reports remain beside the executable. Failed, skipped,
 missing and zero-executed tests fail the runner.
 
-`qcom/scripts/all/custom_op_targets.json` owns the supported architecture set
+`qcom/scripts/all/custom_op/custom_op_targets.json` owns the supported architecture set
 and Linux simulator target tuples. CMake builds a DSP package for every listed
 architecture; packaging includes the corresponding metadata. Android selects
 its matching package and generates contexts using the actual device tuple.

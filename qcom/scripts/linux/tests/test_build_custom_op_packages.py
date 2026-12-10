@@ -34,8 +34,7 @@ def package_repo(tmp_path):
     )
     all_scripts = tmp_path / "qcom/scripts/all"
     all_scripts.mkdir()
-    for name in ("qairt_sdk_identity.py", "prepare_custom_op.py", "custom_op_targets.py", "custom_op_targets.json"):
-        shutil.copy2(ROOT / "qcom/scripts/all" / name, all_scripts / name)
+    shutil.copy2(ROOT / "qcom/scripts/all/qairt_sdk_identity.py", all_scripts / "qairt_sdk_identity.py")
     shutil.copytree(ROOT / "qcom/scripts/all/custom_op", all_scripts / "custom_op")
     sdk = tmp_path / "sdk"
     sdk.mkdir()

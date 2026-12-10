@@ -6,7 +6,7 @@ import struct
 from pathlib import Path
 
 import pytest
-from prepare_custom_op import prepare, prepare_arm64
+from custom_op.prepare_custom_op import prepare, prepare_arm64
 from qairt_sdk_identity import sdk_identity
 
 TARGETS = Path(__file__).parents[1] / "custom_op_targets.json"

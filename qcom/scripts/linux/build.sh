@@ -404,7 +404,7 @@ if [ -n "${make_test_archive}" ]; then
     archive_custom_op="${ORT_QNN_BUILD_UDO_OP_PACKAGES:-ON}"
   fi
   if [[ "${build_udo_packages}" == "ON" ]]; then
-    python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op.py" \
+    python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" \
       --build "${build_dir}/${config}" \
       --qairt-sdk "${qairt_sdk_root}"
   fi
@@ -412,7 +412,7 @@ if [ -n "${make_test_archive}" ]; then
         "${ORT_QNN_BUILD_UDO_OP_PACKAGES:-ON}" != "OFF" ]]; then
     udo_host_build="${ORT_QNN_UDO_HOST_BUILD:-${build_root}/custom-op-packages/${config}}"
     udo_runtime_abi="${qnn_arch_abi:-aarch64-oe-linux-gcc11.2}"
-    python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op.py" \
+    python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" \
       --producer-package "${udo_host_build}/custom_op" \
       --build "${build_dir}/${config}" \
       --qairt-sdk "${qairt_sdk_root}" \
@@ -487,7 +487,7 @@ else
   if [ -n "${run_tests}" ]; then
     # Fresh build -> test must schedule CustomOp AOT without an earlier archive.
     if [[ "${build_udo_packages}" == "ON" ]]; then
-      python "${REPO_ROOT}/qcom/scripts/all/prepare_custom_op.py" \
+      python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" \
         --build "${build_dir}/${config}" \
         --qairt-sdk "${qairt_sdk_root}"
     fi

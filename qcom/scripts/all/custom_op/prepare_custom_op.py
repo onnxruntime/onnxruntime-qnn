@@ -8,10 +8,13 @@ import argparse
 import json
 import shutil
 import struct
+import sys
 import tempfile
 from pathlib import Path
 
-from custom_op_targets import read_targets
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from custom_op.custom_op_targets import read_targets
 from qairt_sdk_identity import require_build_sdk
 
 
@@ -32,7 +35,7 @@ def require_file(path: Path, machine: int | None = None) -> None:
 
 def write_metadata(destination: Path, targets: dict, identity: dict[str, str]) -> None:
     for name in ("run_custom_op_tests.sh", "README.md"):
-        shutil.copy2(Path(__file__).parent / "custom_op" / name, destination / name)
+        shutil.copy2(Path(__file__).parent / name, destination / name)
     (destination / "targets.json").write_text(json.dumps(targets, indent=2) + "\n")
     (destination / "sdk-version.txt").unlink(missing_ok=True)
     (destination / "sdk-identity.json").write_text(json.dumps(identity, indent=2) + "\n")
