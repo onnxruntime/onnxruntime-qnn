@@ -94,3 +94,46 @@ def test_qa_repack_allows_disabled_or_legacy_archives(tmp_path, policy, stale_fi
     if passes:
         with zipfile.ZipFile(tmp_path / "output/test_package/onnxruntime-qnn-test-test_package.zip") as package:
             assert not any("/custom_op/" in name for name in package.namelist())
+
+
+@pytest.mark.parametrize("arch", ["arm64", "arm64ec", "x86_64"])
+@pytest.mark.parametrize("extra_crt", [False, True])
+def test_windows_repack_uses_target_crt_requirements(tmp_path, arch, extra_crt):
+    binary = tmp_path / "source/build/Release"
+    binary.mkdir(parents=True)
+    for name in (
+        "ep_weight_sharing_ctx_gen.exe",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "onnxruntime.dll",
+        "onnxruntime_perf_test.exe",
+        "onnxruntime_plugin_ep_onnx_test.exe",
+        "onnxruntime_provider_test.exe",
+        "onnxruntime_providers_qnn.dll",
+        "onnxruntime_providers_shared.dll",
+        "vcruntime140.dll",
+    ):
+        (binary / name).write_text(name)
+    if extra_crt:
+        (binary / "vcruntime140_1.dll").write_text("extra CRT")
+    fixture = binary / "custom_op/contexts/73/myadd.bin"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text("context")
+    archives = tmp_path / "archives"
+    archives.mkdir()
+    with zipfile.ZipFile(archives / f"tests-windows-{arch}.zip", "w") as archive:
+        for path in binary.rglob("*"):
+            if path.is_file():
+                archive.write(path, path.relative_to(binary.parent))
+    result = subprocess.run(
+        ["bash", str(SCRIPT), str(archives), str(tmp_path / "output"), "test"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    complete = arch != "x86_64" or extra_crt
+    assert (result.returncode == 0) == complete, result.stdout + result.stderr
+    if complete:
+        with zipfile.ZipFile(tmp_path / "output/test_package/onnxruntime-qnn-test-test_package.zip") as package:
+            assert package.read(f"windows-{arch}/custom_op/contexts/73/myadd.bin") == b"context"
+            assert (f"windows-{arch}/vcruntime140_1.dll" in package.namelist()) == extra_crt

@@ -100,3 +100,13 @@ def test_arm64_rejects_producer_sdk_mismatch(assets):
     (producer / "custom_op/sdk-identity.json").write_text("{}")
     with pytest.raises(ValueError, match="same QAIRT SDK"):
         prepare_arm64(producer / "custom_op", consumer / "custom_op", sdk)
+
+
+def test_windows_profile_packages_metadata_without_changing_native_targets(assets):
+    producer, _, sdk = assets
+    prepare(producer, TARGETS, sdk)
+    package = producer / "custom_op"
+    prepare(producer, TARGETS.with_name("custom_op_windows_targets.json"), sdk, "windows")
+    assert (package / "targets/81.txt").read_text() == "81:87:8\n"
+    assert (package / "windows/targets/81.txt").read_text() == "81:88:8\n"
+    assert not (package / "windows/contexts").exists()

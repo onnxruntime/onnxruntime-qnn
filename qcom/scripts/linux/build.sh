@@ -405,6 +405,13 @@ if [ -n "${make_test_archive}" ]; then
     python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" \
       --build "${build_dir}/${config}" \
       --qairt-sdk "${qairt_sdk_root}"
+    if [[ "${target_platform}" == "linux" ]]; then
+      # Package Windows target metadata; generate contexts only during testing.
+      python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" \
+        --build "${build_dir}/${config}" --profile windows \
+        --targets "${REPO_ROOT}/qcom/scripts/all/custom_op/custom_op_windows_targets.json" \
+        --qairt-sdk "${qairt_sdk_root}"
+    fi
   fi
   if [[ "${target_platform}" == "linux" && "${target_arch}" == aarch64* &&
         "${ORT_QNN_BUILD_UDO_OP_PACKAGES:-ON}" != "OFF" ]]; then

@@ -39,17 +39,21 @@ def write_metadata(destination: Path, targets: dict, identity: dict[str, str]) -
     (destination / "targets.json").write_text(json.dumps(targets, indent=2) + "\n")
     (destination / "sdk-version.txt").unlink(missing_ok=True)
     (destination / "sdk-identity.json").write_text(json.dumps(identity, indent=2) + "\n")
-    metadata = destination / "targets"
+    write_targets(destination / "targets", targets)
+
+
+def write_targets(destination: Path, targets: dict) -> None:
+    metadata = destination
     if metadata.exists():
         shutil.rmtree(metadata)
-    metadata.mkdir()
+    metadata.mkdir(parents=True)
     for arch, target in targets.items():
         (metadata / f"{arch}.txt").write_text(
             ":".join(str(target[key]) for key in ("htp_arch", "soc_model", "vtcm_mb")) + "\n"
         )
 
 
-def prepare(build: Path, targets_file: Path, qairt_sdk: Path) -> None:
+def prepare(build: Path, targets_file: Path, qairt_sdk: Path, profile: str | None = None) -> None:
     build = build.resolve()
     identity = require_build_sdk(build, qairt_sdk)
     destination = build / "custom_op"
@@ -58,6 +62,9 @@ def prepare(build: Path, targets_file: Path, qairt_sdk: Path) -> None:
     libraries.extend(destination / f"op_packages/htp/hexagon-v{arch}/libQnnMyAddOpPackage.so" for arch in targets)
     for library in libraries:
         require_file(library)
+    if profile is not None:
+        write_targets(destination / profile / "targets", targets)
+        return
     # Contexts are test outputs; archives contain only the built assets.
     if (destination / "contexts").exists():
         shutil.rmtree(destination / "contexts")
@@ -103,6 +110,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--qairt-sdk", type=Path, required=True)
+    parser.add_argument("--profile", choices=["windows"], help="Package additional target metadata only")
     parser.add_argument("--producer-package", type=Path, help="Stage Linux ARM64 assets from an x86 package")
     parser.add_argument("--runtime-abi", default="aarch64-oe-linux-gcc11.2")
     parser.add_argument("--targets", type=Path, default=Path(__file__).with_name("custom_op_targets.json"))
@@ -110,7 +118,7 @@ def main() -> None:
     if args.producer_package:
         prepare_arm64(args.producer_package, args.build / "custom_op", args.qairt_sdk, args.runtime_abi)
     else:
-        prepare(args.build, args.targets, args.qairt_sdk)
+        prepare(args.build, args.targets, args.qairt_sdk, args.profile)
 
 
 if __name__ == "__main__":
