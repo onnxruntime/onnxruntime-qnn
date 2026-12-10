@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/spacetodepth_fusion.h"
 
 #include <gsl/gsl>
@@ -27,8 +28,6 @@ namespace qnn {
 namespace {
 
 constexpr char kAttrTransposePerm[] = "perm";
-constexpr char kOpReshape[] = "Reshape";
-constexpr char kOpTranspose[] = "Transpose";
 constexpr size_t kRank4 = 4;
 constexpr size_t kRank5 = 5;
 constexpr size_t kRank6 = 6;

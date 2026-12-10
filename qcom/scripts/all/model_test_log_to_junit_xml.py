@@ -119,7 +119,9 @@ def parse(log_path: Path) -> list[TestSuite]:
     test_suites: list[TestSuite] = []
 
     test_suite: TestSuite | None = None
-    for line in log_path.read_text(encoding=log_encoding).splitlines():
+    has_result = False
+    lines = iter(log_path.read_text(encoding=log_encoding).splitlines())
+    for line in lines:
         if (x := load_exp.match(line)) is not None:
             case, test_dir_str = x.groups()
             test_dir = Path(test_dir_str)
@@ -130,7 +132,12 @@ def parse(log_path: Path) -> list[TestSuite]:
             test_suite.cases[case] = TestCase(suite_name, case, model_path)
             continue
         if end_of_suite_exp.match(line) is not None:
-            assert test_suite is not None, "test_suite is none"
+            has_result = True
+            if test_suite is None:
+                if next(lines, "").strip() != "Models: 0" or next(lines, "").strip() != "Total test cases: 0":
+                    raise ValueError(f"Result summary without loaded models in {log_path}")
+                logging.warning("No models were executed in %s", log_path)
+                continue
             test_suites.append(test_suite)
             test_suite = None
             continue
@@ -143,7 +150,9 @@ def parse(log_path: Path) -> list[TestSuite]:
                 assert test_suite is not None, "test_suite is none"
                 test_suite.cases[x.group(1)].failure_messages.append(line)
     if test_suite is not None:
-        test_suites.append(test_suite)
+        raise ValueError(f"Incomplete model test results in {log_path}: missing result summary")
+    if not has_result:
+        raise ValueError(f"No model test results found in {log_path}")
     return test_suites
 
 
