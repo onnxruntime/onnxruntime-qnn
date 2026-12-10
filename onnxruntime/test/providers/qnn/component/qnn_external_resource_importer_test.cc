@@ -763,7 +763,8 @@ class QnnUnit_HostAllocationImportBackendTest : public QnnUnit_HostAllocationImp
     tensor.v1.dataType = QNN_DATATYPE_FLOAT_32;
     tensor.v1.rank = 1;
     tensor.v1.dimensions = &dim_;
-    return backend_->GetMutable()->GetOrRegisterContextMemHandle(kContext, address, tensor, mem_handle);
+    const auto lease = backend_->GetMutable()->GetContextHandleLease(kContext);
+    return backend_->GetMutable()->GetOrRegisterContextMemHandle(lease, address, tensor, mem_handle);
   }
 
   static inline const Qnn_ContextHandle_t kContext = reinterpret_cast<Qnn_ContextHandle_t>(uintptr_t{0x10});
