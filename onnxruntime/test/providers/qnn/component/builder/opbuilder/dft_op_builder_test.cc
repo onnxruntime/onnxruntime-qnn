@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -157,15 +158,22 @@ class QnnUnit_DftOpBuilderTest : public ::testing::Test {
 
   Ort::Status Run(bool validate = false, qnn::QnnBackendType backend = qnn::QnnBackendType::HTP,
                   bool qdq = false) {
+    wrapper_ = context_.CreateWrapper(qnn::ModelSettings{}, backend);
+    return Build(validate, qdq, false);
+  }
+
+  // Builds on the existing wrapper_. IsOpSupported is the capability path that owns the rollback guard.
+  Ort::Status Build(bool validate, bool qdq, bool is_op_supported) {
     const auto* builder = qnn::GetOpBuilder("DFT");
     if (builder == nullptr) return Ort::Status("DFT builder not registered", ORT_FAIL);
-    wrapper_ = context_.CreateWrapper(qnn::ModelSettings{}, backend);
     OrtErrorCode error_code = ORT_OK;
     std::string message;
     {
       auto node = qdq ? MakeMockQDQNodeUnit("DFT", inputs_, outputs_, "dft_contract", "", opset_, 0, attrs_)
                       : MakeMockNodeUnit("DFT", inputs_, outputs_, "dft_contract", "", opset_, 0, attrs_);
-      const auto status = builder->AddToModelBuilder(*wrapper_, node, context_.ort_logger, validate);
+      const auto status = is_op_supported
+                              ? builder->IsOpSupported(*wrapper_, node, context_.ort_logger)
+                              : builder->AddToModelBuilder(*wrapper_, node, context_.ort_logger, validate);
       if (status.IsOK()) return Ort::Status();
       // Release the fake API status while its owning mock node is still alive.
       error_code = status.GetErrorCode();
@@ -178,6 +186,22 @@ class QnnUnit_DftOpBuilderTest : public ::testing::Test {
     Ort::Status status;
     ASSERT_NO_THROW(status = Run(validate));
     EXPECT_FALSE(status.IsOK()) << "DFT accepted an unsupported contract";
+  }
+
+  // Fresh HTP wrapper holding one pre-existing tensor that capability checks must leave untouched.
+  void PrepareWrapperWithExistingTensor() {
+    wrapper_ = context_.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::HTP);
+    ASSERT_TRUE(wrapper_->AddTensorWrapper(qnn::QnnTensorWrapper("existing", QNN_TENSOR_TYPE_NATIVE,
+                                                                 QNN_DATATYPE_FLOAT_32, qnn::QnnQuantParamsWrapper(),
+                                                                 std::vector<uint32_t>{4})));
+  }
+
+  std::set<std::string> TensorNames() const {
+    std::set<std::string> names;
+    for (const auto& entry : wrapper_->GetModelTensorsMap()) {
+      names.insert(entry.first);
+    }
+    return names;
   }
 
   size_t CountValidated(const std::string& type) const {
@@ -450,6 +474,36 @@ TEST_F(QnnUnit_DftOpBuilderTest, PropagatesBackendTransposeRejection) {
   EXPECT_FALSE(status.IsOK());
   EXPECT_EQ(CountValidated(QNN_OP_TRANSPOSE), 1u);
   EXPECT_EQ(CountValidated(QNN_OP_STFT), 0u);
+}
+
+TEST_F(QnnUnit_DftOpBuilderTest, IsOpSupportedRollsBackRejectedDecomposition) {
+  // Axis 0 makes Transpose the first validated op (immediate failure); STFT fails after intermediates exist.
+  inputs_[0].shape = std::vector<int64_t>{8, 2, 3, 1};
+  outputs_[0].shape = std::vector<int64_t>{8, 2, 3, 2};
+  SetScalar(2, 0);
+  for (const std::string rejected_op : {QNN_OP_TRANSPOSE, QNN_OP_STFT}) {
+    SCOPED_TRACE(rejected_op);
+    PrepareWrapperWithExistingTensor();
+    const auto before = TensorNames();
+    g_dft_validated_nodes.clear();
+    g_dft_rejected_op = rejected_op;
+
+    EXPECT_FALSE(Build(true, false, true).IsOK());
+    EXPECT_EQ(CountValidated(rejected_op), 1u);
+    EXPECT_EQ(TensorNames(), before) << "Rejected DFT left generated tensor wrappers behind";
+    EXPECT_EQ(wrapper_->GetQnnTensorWrapper("existing").GetTensorDims(), (std::vector<uint32_t>{4}));
+  }
+}
+
+TEST_F(QnnUnit_DftOpBuilderTest, IsOpSupportedCommitsAcceptedDecomposition) {
+  PrepareWrapperWithExistingTensor();
+  const auto before = TensorNames();
+
+  ASSERT_TRUE(Build(true, false, true).IsOK());
+  const auto after = TensorNames();
+  EXPECT_TRUE(std::includes(after.begin(), after.end(), before.begin(), before.end()));
+  EXPECT_GT(after.size(), before.size()) << "Accepted DFT did not commit its generated tensor wrappers";
+  EXPECT_EQ(wrapper_->GetQnnTensorWrapper("existing").GetTensorDims(), (std::vector<uint32_t>{4}));
 }
 
 TEST_F(QnnUnit_DftOpBuilderTest, IrfftDefaultLengthAndRealOutput) {
