@@ -13,21 +13,29 @@ function update_needed() {
   if [ ! -f "${1}/build.ninja" ]; then
     log_debug "${1}/build.ninja does not exist"
     echo "1"
-  elif [ -f "${qairt_sdk_file_path}" ]; then
-    if [ "$(cat ${qairt_sdk_file_path})" != "${2}" ]; then
-      log_debug "New QAIRT SDK detected"
-      echo "1"
-    else
-      log_debug "No update needed"
-    fi
-  else
+  elif [ ! -f "${qairt_sdk_file_path}" ]; then
     log_debug "No record of previous QAIRT SDK"
     echo "1"
+  elif [ "$(cat "${qairt_sdk_file_path}")" != "${2}" ]; then
+    log_debug "New QAIRT SDK detected"
+    echo "1"
+  elif [ ! -f "${qnn_build_mode_file_path}" ]; then
+    log_debug "No record of previous QNN build mode"
+    echo "1"
+  elif [ "$(cat "${qnn_build_mode_file_path}")" != "${3}" ]; then
+    log_debug "QNN coverage/internal-symbol build mode changed"
+    echo "1"
+  else
+    log_debug "No update needed"
   fi
 }
 
 function save_qairt_sdk_path() {
   echo "${1}" > "${qairt_sdk_file_path}"
+}
+
+function save_qnn_build_mode() {
+  echo "${1}" > "${qnn_build_mode_file_path}"
 }
 
 config="Release"
@@ -40,7 +48,10 @@ warnings_as_errors=1
 build_java=
 build_archive=
 enable_coverage=
+enable_qnn_internal_test_symbols=
 enable_asan=
+build_dir_suffix=
+cross_compile=
 for i in "$@"; do
   case $i in
     --build-archive)
@@ -75,6 +86,18 @@ for i in "$@"; do
       enable_coverage=1
       shift
       ;;
+    --enable-qnn-internal-test-symbols)
+      enable_qnn_internal_test_symbols=1
+      shift
+      ;;
+    --build-dir-suffix=*)
+      build_dir_suffix="${i#*=}"
+      shift
+      ;;
+    --cross-compile)
+      cross_compile=1
+      shift
+      ;;
     --ort-home=*)
       ort_prebuilt_root="${i#*=}"
       shift
@@ -107,31 +130,63 @@ done
 
 cmake_generator="Ninja"
 
+if [ -n "${build_dir_suffix}" ] && [[ ! "${build_dir_suffix}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  die "Invalid --build-dir-suffix: ${build_dir_suffix}"
+fi
+
+coverage_cmake_value=OFF
+if [ -n "${enable_coverage}" ]; then
+  coverage_cmake_value=ON
+fi
+internal_symbols_cmake_value=OFF
+# Preserve the existing coverage-build contract: coverage includes the QNN EP
+# component, snapshot, and accuracy tiers that require internal-symbol access.
+if [ -n "${enable_coverage}" ] || [ -n "${enable_qnn_internal_test_symbols}" ]; then
+  internal_symbols_cmake_value=ON
+fi
+build_udo_packages=OFF
+if [[ "${target_platform}" == "linux" &&
+      ( "${target_arch}" == "x86_64" || "${target_arch}" == "x86_64_ubuntu_22_04" ) ]]; then
+  build_udo_packages=ON
+fi
+build_udo_packages="${ORT_QNN_BUILD_UDO_OP_PACKAGES:-${build_udo_packages}}"
+if [[ "${build_udo_packages}" != "ON" && "${build_udo_packages}" != "OFF" ]]; then
+  die "ORT_QNN_BUILD_UDO_OP_PACKAGES must be ON or OFF"
+fi
+udo_generator_python="$(command -v python)"
+qnn_build_mode="coverage=${coverage_cmake_value};internal_symbols=${internal_symbols_cmake_value};udo=${build_udo_packages}"
+
 build_root="${REPO_ROOT}/build"
-build_dir="${build_root}/${target_platform}-${target_arch}"
+build_dir_name="${target_platform}-${target_arch}"
+if [ -n "${build_dir_suffix}" ]; then
+  build_dir_name+="-${build_dir_suffix}"
+fi
+build_dir="${build_root}/${build_dir_name}"
 
 qairt_sdk_file_path="${build_dir}/qairt-sdk-path-${config}.txt"
+# build.py reruns CMake only when --update is provided. Track the resolved mode
+# so switching coverage/internal-symbol settings cannot reuse a stale CMake cache.
+qnn_build_mode_file_path="${build_dir}/qnn-build-mode-${config}.txt"
 
 if [ -z "${qairt_sdk_root}" ]; then
     qairt_sdk_root="$(get_qairt_contentdir)"
 fi
 
 cmake_bindir="$(get_cmake_bindir)"
-llvm_contentdir="$(get_llvm_contentdir)"
-# Trigger Hexagon SDK download/extract; cmake discovers the path via ORT_BUILD_TOOLS_PATH.
-get_hexagon_sdk_contentdir > /dev/null
-# Surface the canonical tools dir to cmake so onnxruntime_unittests_udo.cmake can locate
-# LLVM / Hexagon SDK without relying on a CMAKE_*_BINARY_DIR-relative fallback (which can
-# resolve outside ${REPO_ROOT}/build/tools depending on where the cmake file is included).
+# Download package-only toolchains only for an enabled fixture build.
 export ORT_BUILD_TOOLS_PATH="$(get_tools_dir)"
-PATH="${cmake_bindir}:$(get_ninja_bindir):${llvm_contentdir}/bin:${PATH}"
+PATH="${cmake_bindir}:$(get_ninja_bindir):${PATH}"
+if [[ "${build_udo_packages}" == "ON" ]]; then
+  llvm_contentdir="$(get_llvm_contentdir)"
+  get_hexagon_sdk_contentdir > /dev/null
+  PATH="${llvm_contentdir}/bin:${PATH}"
+fi
 
 mkdir -p "${build_dir}/${config}"
 
 build_is_dirty=
-if [ $(update_needed "${build_dir}/${config}" "${qairt_sdk_root}") ]; then
+if [ "$(update_needed "${build_dir}/${config}" "${qairt_sdk_root}" "${qnn_build_mode}")" ]; then
   build_is_dirty=1
-  save_qairt_sdk_path "${qairt_sdk_root}"
 fi
 
 common_args=(--cmake_generator "${cmake_generator}" \
@@ -139,6 +194,9 @@ common_args=(--cmake_generator "${cmake_generator}" \
              --parallel \
              --build_dir "${build_dir}" \
 )
+
+common_args+=(--cmake_extra_defines "onnxruntime_QNN_BUILD_UDO_OP_PACKAGES:BOOL=${build_udo_packages}"
+              "onnxruntime_QNN_UDO_GENERATOR_PYTHON:FILEPATH=${udo_generator_python}")
 
 if [ -n "${qnn_arch_abi}" ]; then
   common_args+=(--cmake_extra_defines "QNN_ARCH_ABI=${qnn_arch_abi}")
@@ -150,13 +208,12 @@ if [ -n "${target_py_version}" ]; then
   build_venv="${build_dir}/venv-${target_py_version}"
   if [ ! -d "${build_venv}" ]; then
     log_debug "Creating venv for build in ${build_venv}"
-    if command -v "python${target_py_version}" >/dev/null 2>&1; then
-      "python${target_py_version}" -m venv "${build_venv}"
-    elif command -v uv >/dev/null 2>&1; then
-      log_info "python${target_py_version} not found; using uv to provision interpreter."
+    if command -v uv >/dev/null 2>&1; then
       uv venv --seed --python "${target_py_version}" "${build_venv}"
+    elif command -v "python${target_py_version}" >/dev/null 2>&1; then
+      "python${target_py_version}" -m venv "${build_venv}"
     else
-      log_info "Neither python${target_py_version} nor uv found; bootstrapping uv into ${build_dir}/_uv_bootstrap."
+      log_info "Neither uv nor python${target_py_version} found; bootstrapping uv into ${build_dir}/_uv_bootstrap."
       uv_bootstrap_dir="${build_dir}/_uv_bootstrap"
       python3 -m pip install --quiet --target="${uv_bootstrap_dir}" uv
       # Prefer the console-script binary; fall back to module form if the wheel didn't ship one.
@@ -220,6 +277,25 @@ case "${target_platform}" in
           platform_args+=(--cmake_extra_defines
                           CMAKE_TOOLCHAIN_FILE:FILEPATH="${toolchain_cmake}"
                           ARM64:BOOL=TRUE)
+        # --cross-compile is the preferred trigger for this branch; the
+        # ORT_BUILD_LINUX_TOOLCHAIN_ROOT check is retained for compatibility
+        # with callers that set the env var directly without using build_and_test.py.
+        elif [ -n "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT:-}" ] || [ -n "${cross_compile}" ]; then
+          if [ -z "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT:-}" ] || [ ! -d "${ORT_BUILD_LINUX_TOOLCHAIN_ROOT}" ]; then
+            export ORT_BUILD_LINUX_TOOLCHAIN_ROOT="$(get_linux_oe_gcc112_toolchain_root)"
+          fi
+          toolchain_cmake="${REPO_ROOT}/qcom/scripts/linux/linux-aarch64-gcc11.toolchain.cmake"
+          # Force cmake reconfiguration: the compiler and generator differ from any
+          # native aarch64 cache that may exist in the same build directory.
+          action_args+=("--update")
+          platform_args+=(--cmake_extra_defines
+                          CMAKE_TOOLCHAIN_FILE:FILEPATH="${toolchain_cmake}"
+                          CMAKE_MAKE_PROGRAM:FILEPATH="$(get_ninja_bindir)/ninja"
+                          ARM64:BOOL=TRUE)
+          # Signal to build.py which platform tag to stamp on the wheel.
+          if [ "${target_arch}" = "aarch64_manylinux_2_34" ] && [ -n "${cross_compile}" ]; then
+            export ORT_QNN_WHEEL_PLAT_NAME="manylinux_2_34_aarch64"
+          fi
         fi
         ;;
       test)
@@ -243,9 +319,12 @@ case "${target_platform}" in
 
     # JDK 21's jlink is not compatible with Android 34's core modules,
     # so Java 17 is used instead.
+    # JAVA_HOME must be exported unconditionally (not just for --build-java) because
+    # sdkmanager checks JAVA_HOME before PATH; a pre-existing JAVA_HOME pointing to
+    # JDK < 17 causes the NDK install step to fail even when java17 is on PATH.
     PATH="$(get_java17_bindir):${PATH}"
+    export JAVA_HOME="$(get_java17_contentdir)"
     if [ -n "${build_java}" ]; then
-      export JAVA_HOME="$(get_java17_contentdir)"
       export GRADLE_USER_HOME="${build_root}/gradle-home"
     fi
 
@@ -302,7 +381,7 @@ trap scrub_mirror EXIT
 if [ -n "${make_test_archive}" ]; then
   python "${REPO_ROOT}/qcom/scripts/all/archive_tests.py" \
     "--config=${config}" \
-    "--target-platform=${target_platform}-${target_arch}" \
+    "--target-platform=${build_dir_name}" \
     "--qairt-sdk-root=${qairt_sdk_root}"
 else
   cd "${REPO_ROOT}"
@@ -331,12 +410,20 @@ else
       package_args+=(--wheel_name_suffix "qcom_internal" --nightly_build)
     fi
 
-    if [ -n "${enable_coverage}" ]; then
-      common_args+=(--cmake_extra_defines "ENABLE_COVERAGE:BOOL=ON")
-    fi
+    # Always set both values, including OFF, so a reused build directory cannot
+    # retain a previous coverage or internal-symbol configuration from CMakeCache.
+    common_args+=(--cmake_extra_defines
+                  "ENABLE_COVERAGE:BOOL=${coverage_cmake_value}"
+                  "onnxruntime_QNN_ENABLE_INTERNAL_TEST_SYMBOLS:BOOL=${internal_symbols_cmake_value}")
 
     if [ -n "${enable_asan}" ]; then
       common_args+=(--enable_address_sanitizer)
+    fi
+
+    # Reconfiguration may change the cache even if the subsequent build fails.
+    # Keep the old mode invalid until the entire build succeeds.
+    if [ -n "${build_is_dirty}" ]; then
+      rm -f "${qnn_build_mode_file_path}"
     fi
 
     "${python_for_build}" ${REPO_ROOT}/tools/ci_build/build.py \
@@ -345,6 +432,13 @@ else
       "${qnn_args[@]}" \
       "${platform_args[@]}" \
       "${package_args[@]}"
+
+    # Record the resolved configuration only after CMake/build succeeds. A
+    # failed reconfigure must be retried rather than treated as cache-valid.
+    if [ -n "${build_is_dirty}" ]; then
+      save_qairt_sdk_path "${qairt_sdk_root}"
+      save_qnn_build_mode "${qnn_build_mode}"
+    fi
   fi
 
   if [ -n "${run_tests}" ]; then

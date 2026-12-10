@@ -46,6 +46,10 @@ param (
     [ValidateSet("", "3.11", "3.12", "3.13", "3.14")]
     [string]$TargetPyVersion = "",
 
+    [Parameter(Mandatory = $false,
+               HelpMessage = "Build QNN EP with internal symbols exported for tests. Not for production.")]
+    [bool]$QnnInternalTestSymbols = $false,
+
     [Parameter(Mandatory = $true,
                HelpMessage = "Python virtual environment to activate.")]
     [string]$PyVEnv
@@ -71,6 +75,10 @@ else {
         }
     }
     $BuildDir = (Join-Path $BuildRoot "windows-$BuildDirArch")
+}
+
+if ($QnnInternalTestSymbols) {
+    $BuildDir = "$BuildDir-internal-symbols"
 }
 
 if (-not (Test-Path $BuildDir)) {
@@ -208,6 +216,10 @@ if ($CMakeGenerator -eq "Ninja") {
     $PlatformArgs += "--cmake_extra_defines", "CMAKE_OBJECT_PATH_MAX=240"
 }
 
+if ($QnnInternalTestSymbols) {
+    $PlatformArgs += "--cmake_extra_defines", "onnxruntime_QNN_ENABLE_INTERNAL_TEST_SYMBOLS=ON"
+}
+
 $VersionSuffixArg = @()
 if ($env:ORT_VERSION_SUFFIX) {
     $VersionSuffixArg += "--version_suffix", "$env:ORT_VERSION_SUFFIX"
@@ -261,10 +273,14 @@ Push-Location $RepoRoot
 $failed = $false
 if ($MakeTestArchive) {
     $VcRedistDir = (Get-VcRedistDir)
+    $TestArchivePlatform = "windows-$BuildDirArch"
+    if ($QnnInternalTestSymbols) {
+        $TestArchivePlatform += "-internal-symbols"
+    }
     python.exe "$RepoRoot\qcom\scripts\all\archive_tests.py" `
         "--config=$Config" `
         "--qairt-sdk-root=$QairtSdkRoot" `
-        "--target-platform=windows-$BuildDirArch" `
+        "--target-platform=$TestArchivePlatform" `
         "--vc-redist-dir=$VcRedistDir"
     if (-not $?) {
         $failed = $true
@@ -282,6 +298,7 @@ else {
             New-Item -ItemType Directory (Join-Path $BuildDir $Config) | Out-Null
         }
         Copy-Item -Path $TestRunner -Destination (Join-Path $BuildDir $Config)
+        Copy-Item -Path $RepoRoot\qcom\scripts\windows\utils.ps1 -Destination (Join-Path $BuildDir $Config)
         Copy-Item (Join-Path $CMakeBinDir "ctest.exe") -Destination (Join-Path $BuildDir $Config)
         Copy-Item -Path $RepoRoot\qcom\scripts\all\python_test_files.txt -Destination (Join-Path $BuildDir $Config)
     }
@@ -346,7 +363,13 @@ else {
 
         Push-Location (Join-Path $BuildDir $Config)
         $OnnxModelsRoot = (Get-OnnxModelsRoot)
-        & .\run_tests.ps1 -Config $Config -OnnxModelsRoot $OnnxModelsRoot
+        $ProviderTestProcesses = 1
+        $Arm64InternalTests = $QnnInternalTestSymbols -and $Arch -eq "ARM64" -and -not $BuildAsX
+        if ($Arm64InternalTests) {
+            $ProviderTestProcesses = 2
+        }
+        & .\run_tests.ps1 -Config $Config -OnnxModelsRoot $OnnxModelsRoot `
+            -ProviderTestProcesses $ProviderTestProcesses -SkipQnnSnapshots:$Arm64InternalTests
 
         if (-not $?) {
             $failed = $true

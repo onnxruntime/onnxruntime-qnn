@@ -16,11 +16,17 @@ from ..task import (
     RunExecutablesTask,
     RunExecutablesWithVenvTask,
     RunInTempDirectoryTask,
+    Task,
     UpdateJsonFileTask,
+    WriteTextTask,
 )
 from ..typing import BuildConfigT, TargetArchLinuxT, TargetArchWindowsT, TargetPyVersionT
 from ..util import BASH_EXECUTABLE, REPO_ROOT, git_head_sha
-from .docker import DOCKER_REPO_ROOT, MANYLINUX_2_34_AARCH64_TAG, DockerBuildAndTestTask
+from .docker import (
+    DOCKER_REPO_ROOT,
+    MANYLINUX_2_34_AARCH64_TAG,
+    DockerBuildAndTestTask,
+)
 from .windows import RunPowershellScriptsTask
 
 
@@ -43,30 +49,64 @@ class BuildEpDockerTask(CompositeTask):
         inner_task: str = "_build_ort_linux_aarch64_manylinux_2_34",
         docker_tag: str = MANYLINUX_2_34_AARCH64_TAG,
         platform: str = "linux/aarch64",
+        build_dir_suffix: str | None = None,
+        python: str | None = None,
+        venv_name: str = "venv.build",
+        clean_build_dir: bool = False,
     ) -> None:
-        dist_rel_dir = Path("build") / f"linux-{target_arch}" / config / "dist"
+        build_dir_name = f"linux-{target_arch}"
+        if build_dir_suffix is not None:
+            build_dir_name += f"-{build_dir_suffix}"
+        dist_rel_dir = Path("build") / build_dir_name / config / "dist"
 
-        super().__init__(
-            group_name,
-            [
-                RemovePathsTask(
-                    "Deleting wheels to workaround ORT build bug",
-                    (REPO_ROOT / dist_rel_dir).glob("*.whl"),
-                ),
-                DockerBuildAndTestTask(
-                    "Building ONNX Runtime inside a container",
-                    [inner_task],
-                    target_py_version,
-                    docker_tag,
-                    volumes={REPO_ROOT: DOCKER_REPO_ROOT},
-                    venv_path=DOCKER_REPO_ROOT / "build" / "venv.build",
-                    qairt_sdk_root=qairt_sdk_root,
-                    ccache_root=ccache_root,
-                    build_archive=build_archive,
-                    platform=platform,
-                ),
-            ],
+        steps: list[Task] = []
+
+        cross_compile_stamp = "cross-compile"
+        stamp_path = REPO_ROOT / "build" / build_dir_name / ".compiler-stamp"
+
+        if clean_build_dir:
+            existing_stamp = stamp_path.read_text().strip() if stamp_path.exists() else ""
+            if existing_stamp != cross_compile_stamp:
+                # Only wipe when switching compiler (e.g. from a previous native aarch64 build).
+                # On a fresh CI runner or after the first cross-compile, the stamp matches and we
+                # skip the wipe, enabling incremental builds.
+                steps.append(
+                    RemovePathsTask(
+                        "Cleaning build directory (compiler changed; cross-compile requires a fresh build)",
+                        [REPO_ROOT / "build" / build_dir_name],
+                    )
+                )
+        else:
+            # Only delete stale wheels when we are NOT wiping the whole tree.
+            # When clean_build_dir is True the tree is already gone, so this is a no-op.
+            if target_py_version:
+                py_tag = f"cp{target_py_version.replace('.', '')}"
+                whl_glob = (REPO_ROOT / dist_rel_dir).glob(f"*-{py_tag}-*.whl")
+            else:
+                whl_glob = (REPO_ROOT / dist_rel_dir).glob("*.whl")
+            steps.append(RemovePathsTask("Deleting wheels to workaround ORT build bug", whl_glob))
+
+        steps.append(
+            DockerBuildAndTestTask(
+                "Building ONNX Runtime inside a container",
+                [inner_task],
+                target_py_version,
+                docker_tag,
+                volumes={REPO_ROOT: DOCKER_REPO_ROOT},
+                venv_path=DOCKER_REPO_ROOT / "build" / venv_name,
+                qairt_sdk_root=qairt_sdk_root,
+                ccache_root=ccache_root,
+                build_archive=build_archive,
+                platform=platform,
+                python=python,
+            )
         )
+
+        if clean_build_dir:
+            # Written only on success (CompositeTask stops on first failure).
+            steps.append(WriteTextTask(None, stamp_path, cross_compile_stamp))
+
+        super().__init__(group_name, steps)
 
 
 class BuildEpLinuxTask(BashScriptsWithVenvTask):
@@ -86,6 +126,8 @@ class BuildEpLinuxTask(BashScriptsWithVenvTask):
         extra_args: Iterable[str] | None = None,
         env: Mapping[str, str] | None = None,
         build_archive: bool = False,
+        qnn_internal_test_symbols: bool = False,
+        build_dir_suffix: str | None = None,
     ) -> None:
         cmd = [
             str(REPO_ROOT / "qcom" / "scripts" / "linux" / "build.sh"),
@@ -107,6 +149,12 @@ class BuildEpLinuxTask(BashScriptsWithVenvTask):
         if build_archive:
             cmd.append("--build-archive")
 
+        if qnn_internal_test_symbols:
+            cmd.append("--enable-qnn-internal-test-symbols")
+
+        if build_dir_suffix is not None:
+            cmd.append(f"--build-dir-suffix={build_dir_suffix}")
+
         if extra_args is not None:
             cmd.extend(extra_args)
 
@@ -127,6 +175,7 @@ class BuildEpWindowsTask(RunPowershellScriptsTask):
         build_as_x: bool = False,
         build_nuget: bool = False,
         build_archive: bool = False,
+        qnn_internal_test_symbols: bool = False,
     ) -> None:
         cmd = [
             str(REPO_ROOT / "qcom" / "scripts" / "windows" / "build.ps1"),
@@ -156,6 +205,9 @@ class BuildEpWindowsTask(RunPowershellScriptsTask):
 
         if build_archive:
             cmd.extend(["-BuildArchive", "1"])
+
+        if qnn_internal_test_symbols:
+            cmd.extend(["-QnnInternalTestSymbols", "1"])
 
         super().__init__(group_name, [cmd], env=ort_build_env_vars())
 
@@ -209,9 +261,12 @@ class RunAsanTask(BashScriptsWithVenvTask):
 class GenerateDiffCoverageTask(CompositeTask):
     """Generate patch/diff coverage report using diff-cover.
 
-    Chains three steps:
-      1. git fetch origin <base_branch>   — ensures the base ref is available locally.
-      2. git diff <base_branch>...HEAD    — captures the PR diff as a unified diff file.
+    Chains three steps. With ``base_commit``, it fetches only that commit at depth 1 and
+    uses a two-tree diff, which supports shallow CI checkouts. Otherwise it retains the
+    local-development behavior of fetching ``base_branch`` and using a merge-base diff.
+
+      1. git fetch origin <base>          — ensures the base ref is available locally.
+      2. git diff <base>[...]HEAD         — captures the PR diff as a unified diff file.
       3. generate_diff_coverage.sh        — converts coverage.xml + patch.diff into an
                                             HTML/text diff-cover report.
 
@@ -226,9 +281,17 @@ class GenerateDiffCoverageTask(CompositeTask):
         build_dir: Path,
         config: str = "RelWithDebInfo",
         base_branch: str = "origin/main",
+        base_commit: str | None = None,
     ) -> None:
         diff_file = build_dir / config / "patch.diff"
         coverage_xml = build_dir / config / "coverage" / "coverage.xml"
+
+        if base_commit:
+            fetch_command = ["git", "fetch", "--no-tags", "--depth=1", "origin", base_commit]
+            diff_command = f"git diff {base_commit} HEAD > {diff_file}"
+        else:
+            fetch_command = ["git", "fetch", "origin", base_branch.removeprefix("origin/")]
+            diff_command = f"git diff {base_branch}...HEAD > {diff_file}"
 
         diff_script_cmd = [
             str(REPO_ROOT / "qcom" / "scripts" / "linux" / "generate_diff_coverage.sh"),
@@ -240,12 +303,12 @@ class GenerateDiffCoverageTask(CompositeTask):
             group_name,
             [
                 RunExecutablesTask(
-                    "Fetching base branch",
-                    [["git", "fetch", "origin", base_branch.removeprefix("origin/")]],
+                    "Fetching diff base",
+                    [fetch_command],
                 ),
                 RunExecutablesTask(
                     "Generating git diff",
-                    [[BASH_EXECUTABLE, "-c", f"git diff {base_branch}...HEAD > {diff_file}"]],
+                    [[BASH_EXECUTABLE, "-c", diff_command]],
                 ),
                 BashScriptsWithVenvTask(
                     "Generating diff coverage report",

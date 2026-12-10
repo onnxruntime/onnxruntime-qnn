@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/utils.h"
 
 #include <algorithm>
@@ -163,10 +164,17 @@ const OrtNodeUnit* GetChildNodeUnitAllowQdq(
 
     // 4. If the child is Q/DQ wrapper(s), skip through them and look at the next math child.
     // Example: DQ -> op -> Q -> DQ -> ...
+    // Only Q/DQ nodes inside a QDQGroup are skipped; a standalone one (e.g., a requantization) is a real op.
     while (potential_child != nullptr) {
       const std::string child_op = Ort::ConstNode(potential_child).GetOperatorType();
-      if (child_op != QUANTIZE_LINEAR && child_op != DEQUANTIZE_LINEAR) {
+      if (child_op != kOpQuantizeLinear && child_op != kOpDequantizeLinear) {
         break;
+      }
+
+      const auto qdq_node_unit_it = node_unit_map.find(potential_child);
+      if (qdq_node_unit_it == node_unit_map.end() ||
+          qdq_node_unit_it->second->UnitType() != OrtNodeUnit::Type::QDQGroup) {
+        return nullptr;
       }
 
       const std::vector<Ort::ConstValueInfo> qdq_outputs = Ort::ConstNode(potential_child).GetOutputs();
@@ -472,6 +480,66 @@ bool IsScalarConstantApprox(const QnnModelWrapper& qmw,
                             float tol) {
   const auto val = GetScalarConstantValue(qmw, input_name);
   return val.has_value() && std::abs(*val - expected) <= tol;
+}
+
+std::optional<std::vector<int64_t>> GetTensorShape(const OrtApi& ort_api, const OrtValueInfo* value_info) {
+  if (value_info == nullptr) {
+    return std::nullopt;
+  }
+
+  const OrtTypeInfo* type_info = nullptr;
+  if (ort_api.GetValueInfoTypeInfo(value_info, &type_info) != nullptr) {
+    return std::nullopt;
+  }
+
+  const OrtTensorTypeAndShapeInfo* tensor_info = nullptr;
+  if (ort_api.CastTypeInfoToTensorInfo(type_info, &tensor_info) != nullptr) {
+    return std::nullopt;
+  }
+
+  size_t dims_count = 0;
+  if (ort_api.GetDimensionsCount(tensor_info, &dims_count) != nullptr) {
+    return std::nullopt;
+  }
+
+  std::vector<int64_t> dims(dims_count);
+  if (ort_api.GetDimensions(tensor_info, dims.data(), dims_count) != nullptr) {
+    return std::nullopt;
+  }
+
+  return dims;
+}
+
+const OrtNodeUnit* FindUniqueSequenceConsumer(
+    const std::string& seq_output_name,
+    const std::string& required_op_type,
+    const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit) {
+  // Count ALL raw-node consumers of the sequence edge first, regardless of UnitType.
+  // Filtering by SingleNode before counting would silently ignore QDQ-wrapped consumers
+  // and produce a false "unique consumer" result when fan-out actually exists.
+  const OrtNodeUnit* result = nullptr;
+  size_t total_consumers = 0;
+  for (const auto& [node_ptr, unit_ptr] : node_to_node_unit) {
+    if (unit_ptr == nullptr) continue;
+    const Ort::ConstNode candidate_node(node_ptr);
+    bool consumes_sequence = false;
+    for (const auto& inp : candidate_node.GetInputs()) {
+      if (inp.GetName() == seq_output_name) {
+        consumes_sequence = true;
+        break;
+      }
+    }
+    if (!consumes_sequence) continue;
+    ++total_consumers;
+    // Track the expected consumer only if it is a SingleNode with the right op type.
+    if (unit_ptr->UnitType() == OrtNodeUnit::Type::SingleNode &&
+        unit_ptr->OpType() == required_op_type) {
+      result = unit_ptr;
+    }
+  }
+  // Require exactly one raw-node consumer in total.  Any fan-out (or a single
+  // QDQ-wrapped consumer) returns nullptr so fusion is skipped.
+  return (total_consumers == 1 && result != nullptr) ? result : nullptr;
 }
 
 }  // namespace qnn

@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 #include "core/providers/qnn/ort_api.h"
 
@@ -67,13 +68,30 @@ struct RpcMemApi {
   rpcmem::AllocFnPtr alloc;
   rpcmem::FreeFnPtr free;
   rpcmem::ToFdFnPtr to_fd;
-  rpcmem::RegisterBufFnPtr register_buf;
+  rpcmem::RegisterBufFnPtr register_buf;  // Optional on non-Windows platforms.
 };
+
+// FastRPC buffer registration protocol for CPU memory that FastRPC did not allocate. register_buf returns nothing:
+// to_fd reports the result (-1 when the buffer is not mapped). An fd of -1 deregisters, and the attributes must match
+// the registration.
+
+// Maps [buf, buf + size) with `attr`. Returns the mapping's fd, or -1 on failure.
+inline int RegisterFastRpcBuffer(const RpcMemApi& api, void* buf, size_t size, int attr) {
+  api.register_buf(buf, size, /*fd*/ 0, attr);
+  return api.to_fd(buf);
+}
+
+// Undoes RegisterFastRpcBuffer. Returns true if the buffer is no longer mapped.
+inline bool DeregisterFastRpcBuffer(const RpcMemApi& api, void* buf, size_t size, int attr) {
+  api.register_buf(buf, size, /*fd*/ -1, attr);
+  return api.to_fd(buf) == -1;
+}
 
 // Loads and provides access to the RPCMEM API functions from a dynamically loaded library.
 class RpcMemLibrary {
  public:
   RpcMemLibrary();
+  explicit RpcMemLibrary(RpcMemApi api) : api_(api) {}
 
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(RpcMemLibrary);
 
@@ -82,6 +100,18 @@ class RpcMemLibrary {
  private:
   UniqueDynamicLibraryHandle library_handle_;
   RpcMemApi api_;
+};
+
+class RpcMemLibraryManager {
+ public:
+  // Returns the process-wide RPCMEM library instance, creating it on first use.
+  // Returns nullptr and sets error_message if the library cannot be loaded.
+  static std::shared_ptr<RpcMemLibrary> GetOrCreate(std::string& error_message);
+
+ private:
+  RpcMemLibraryManager() = delete;
+
+  static const std::shared_ptr<RpcMemLibrary>& GetInstance();
 };
 
 }  // namespace onnxruntime::qnn

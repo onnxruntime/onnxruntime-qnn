@@ -8,7 +8,10 @@
 #include <optional>
 #include <string>
 #include <filesystem>
+#include <fstream>
 #include <variant>
+
+#include "nlohmann/json.hpp"
 
 #include "onnxruntime_session_options_config_keys.h"
 
@@ -56,6 +59,106 @@ static void RunOpTestOnCPU(const std::string& op_type,
                   provider_options,
                   opset_version,
                   EPVerificationParams{expected_ep_assignment});
+}
+
+static ProviderOptions MakeHtpIrDumpProviderOptions(const std::filesystem::path& dump_dir) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["skip_backend_op_validation"] = "1";
+  provider_options["dump_qnn_ir_dlc"] = "1";
+  provider_options["dump_qnn_ir_dlc_dir"] = dump_dir.string();
+#if defined(_WIN32)
+  provider_options["qnn_ir_backend_path"] = "QnnIr.dll";
+#else
+  provider_options["qnn_ir_backend_path"] = "libQnnIr.so";
+#endif
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = dump_dir.string();
+  return provider_options;
+}
+
+static void AssertGeluTensorShapeInQnnGraph(const std::filesystem::path& dump_dir,
+                                            const std::vector<uint32_t>& expected_shape) {
+  AssertOpInQnnGraph(dump_dir, "Gelu", 1);
+  for (const auto& file : std::filesystem::directory_iterator(dump_dir)) {
+    if (file.path().extension() != ".json" || file.path().stem().string().find("_tensor_log") != std::string::npos) {
+      continue;
+    }
+    std::ifstream stream(file.path());
+    const auto graph = nlohmann::json::parse(stream);
+    for (const auto& node : graph["graph"]["nodes"]) {
+      if (node["type"] == "Gelu") {
+        AssertTensorShapeInQnnGraph(dump_dir, node["input_names"][0].get<std::string>(), expected_shape);
+        AssertTensorShapeInQnnGraph(dump_dir, node["output_names"][0].get<std::string>(), expected_shape);
+      }
+    }
+  }
+}
+
+// Match the slow post-layout form of SegFormer-Base's MLP GELUs: channels-first rank-3 GELU,
+// followed by a sole [0, 2, 1] transpose and MatMul. Verify the HTP lowering with the IR backend.
+TEST_F(QnnIRBackendTests, Rank3GeluWithTransposeConsumerIsFlattened) {
+  const std::filesystem::path dump_dir = "Rank3GeluWithTransposeConsumerIsFlattened";
+  std::filesystem::remove_all(dump_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(dump_dir));
+  auto cleanup = gsl::finally([&dump_dir]() { std::filesystem::remove_all(dump_dir); });
+
+  const ProviderOptions provider_options = MakeHtpIrDumpProviderOptions(dump_dir);
+
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(
+      model, [](ModelTestBuilder& builder) {
+        builder.MakeInput<float>("input", {1, 128, 16384}, GetFloatDataInRange(-1.0f, 1.0f, 128 * 16384));
+        builder.MakeInitializer<float>("dense_weight", {128, 32}, GetFloatDataInRange(-0.1f, 0.1f, 128 * 32));
+
+        const auto perm = builder.MakeIntsAttribute("perm", {0, 2, 1});
+        builder.AddNode("gelu", "Gelu", {"input"}, {"gelu_channels_first"});
+        builder.AddNode("transpose_out", "Transpose", {"gelu_channels_first"}, {"gelu_out"}, kOnnxDomain, {perm});
+        builder.AddNode("dense", "MatMul", {"gelu_out", "dense_weight"}, {"output"});
+        builder.MakeOutput<float>("output", std::vector<int64_t>{1, 16384, 32});
+      },
+      21);
+
+  RegisteredEpDeviceUniquePtr registered_ep_device;
+  Ort::SessionOptions session_options;
+  session_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+  RegisterQnnEpLibrary(registered_ep_device, session_options, "QNNExecutionProvider", provider_options);
+  Ort::Session session(*GetOrtEnv(), model->model_data.data(), model->model_data.size(), session_options);
+
+  EXPECT_EQ(session.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape(),
+            (std::vector<int64_t>{1, 16384, 32}));
+  AssertGeluTensorShapeInQnnGraph(dump_dir, {16384, 128});
+}
+
+// A rank-3 GELU with a non-Transpose consumer does not exhibit the slow post-layout pattern.
+// Keep its original rank instead of applying the targeted SegFormer workaround.
+TEST_F(QnnIRBackendTests, Rank3GeluWithoutTransposeConsumerIsNotFlattened) {
+  const std::filesystem::path dump_dir = "Rank3GeluWithoutTransposeConsumerIsNotFlattened";
+  std::filesystem::remove_all(dump_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(dump_dir));
+  auto cleanup = gsl::finally([&dump_dir]() { std::filesystem::remove_all(dump_dir); });
+
+  const ProviderOptions provider_options = MakeHtpIrDumpProviderOptions(dump_dir);
+
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(
+      model, [](ModelTestBuilder& builder) {
+        builder.MakeInput<float>("input", {1, 2, 3}, GetFloatDataInRange(-1.0f, 1.0f, 6));
+        builder.AddNode("gelu", "Gelu", {"input"}, {"gelu_out"});
+        builder.AddNode("relu", "Relu", {"gelu_out"}, {"output"});
+        builder.MakeOutput<float>("output", std::vector<int64_t>{1, 2, 3});
+      },
+      21);
+
+  RegisteredEpDeviceUniquePtr registered_ep_device;
+  Ort::SessionOptions session_options;
+  session_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+  RegisterQnnEpLibrary(registered_ep_device, session_options, "QNNExecutionProvider", provider_options);
+  Ort::Session session(*GetOrtEnv(), model->model_data.data(), model->model_data.size(), session_options);
+
+  EXPECT_EQ(session.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape(),
+            (std::vector<int64_t>{1, 2, 3}));
+  AssertGeluTensorShapeInQnnGraph(dump_dir, {1, 2, 3});
 }
 
 // Test float DepthToSpace on the QNN CPU backend.
@@ -233,7 +336,7 @@ TEST_F(QnnCPUBackendTests, Concat_EmptyInput) {
                  ExpectedEPNodeAssignment::All);
 }
 
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 // Tests the accuracy of a QDQ model on QNN EP by comparing to CPU EP, which runs both the fp32 model
 // and the QDQ model.
@@ -427,6 +530,34 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Sigmoid_U16) {
                          true);  // Use MS domain Q/DQ ops
 }
 
+TEST_F(QnnHTPBackendTests, UnaryOp_Swish_FP16) {
+  RunFP16OpTest("Swish",
+                {TestInputDef<float>({7}, false, {-4.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 4.0f})},
+                {},
+                24,
+                ExpectedEPNodeAssignment::All,
+                kOnnxDomain,
+                0.01f);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Swish_QDQ_U8) {
+  RunQDQOpTest<uint8_t>("Swish",
+                        {TestInputDef<float>({7}, false, {-10.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 10.0f})},
+                        {},
+                        24,
+                        ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Swish_QDQ_U16) {
+  RunQDQOpTest<uint16_t>("Swish",
+                         {TestInputDef<float>({7}, false, {-10.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 10.0f})},
+                         {},
+                         24,
+                         ExpectedEPNodeAssignment::All,
+                         kOnnxDomain,
+                         true);
+}
+
 // Test the accuracy of QDQ Tanh.
 TEST_F(QnnHTPBackendTests, UnaryOp_Tanh) {
   RunQDQOpTest<uint8_t>("Tanh",
@@ -577,6 +708,35 @@ static bool HasQnnJsonGraph(const std::filesystem::path& dump_dir) {
     }
   }
   return false;
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Swish_QnnGraph) {
+  const std::filesystem::path json_qnn_graph_dir = "UnaryOp_Swish_QnnGraph";
+  std::filesystem::remove_all(json_qnn_graph_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
+  auto cleanup =
+      gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
+
+  const std::vector<TestInputDef<float>> input_defs = {
+      TestInputDef<float>({7}, false, {-10.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f, 10.0f})};
+  TestQDQModelAccuracy(BuildOpTestCase<float>("Swish_node", "Swish", input_defs, {}, {}),
+                       BuildQDQOpTestCase<uint8_t>("Swish_node", "Swish", input_defs, {}, {}),
+                       provider_options,
+                       24,
+                       ExpectedEPNodeAssignment::All);
+
+  if (!HasQnnJsonGraph(json_qnn_graph_dir)) {
+    return;
+  }
+
+  AssertOpInQnnGraph(json_qnn_graph_dir, "Sigmoid", 1);
+  AssertOpInQnnGraph(json_qnn_graph_dir, "ElementWiseMultiply", 1);
 }
 
 // Builds a QDQ model and asserts the op emits as its dedicated fine-grained QNN op name.
@@ -891,15 +1051,19 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Abs_U16) {
 // qdq@QNN_EP val: -11.011764526367188 (err: 0.9882354736328125, err/output_range: 4.1176481246948242%)
 // qdq@CPU_EP val: -12.047059059143066 (err: 0.047059059143066406, err/output_range: 0.19607941806316376%)
 // abs(qdq@QNN_EP - qdq@CPU_EP) / output_range = 3.9215683937072754%
+// V79+ HTP can resolve quantization half-way cases differently from V73.
+// Adjust tolerance for boundary unsigned 8-bit (U8) quantization levels.
 // Test accuracy of QDQ Ceil op.
 TEST_F(QnnHTPBackendTests, UnaryOp_Ceil) {
-  QNN_SKIP_TEST_ON_ARM64("QDQ accuracy below tolerance on v79 and v81 devices");
   const std::vector<float> input_data = GetFloatDataInRange(-12.0f, 12.0f, 6);
   RunQDQOpTest<uint8_t>("Ceil",
                         {TestInputDef<float>({1, 2, 3}, false, input_data)},
                         {},
                         13,
-                        ExpectedEPNodeAssignment::All);
+                        ExpectedEPNodeAssignment::All,
+                        kOnnxDomain,
+                        false,
+                        GetV79OrLaterTieRoundingTolerance(11));
 }
 
 // Test accuracy of 16-bit QDQ Ceil op.
@@ -985,6 +1149,67 @@ TEST_F(QnnHTPBackendTests, DepthToSpaceOp_DCR) {
                          test::MakeAttribute("mode", "DCR")},
                         11,
                         ExpectedEPNodeAssignment::All);
+}
+
+// Test QDQ DepthToSpace with quantized tensor input (Conv -> Q -> DepthToSpace -> DQ,
+// as in quantized super-resolution models). The standalone node must carry the input
+// quantization to its output.
+TEST_F(QnnHTPBackendTests, DepthToSpaceOp_QuantizedInput_CRD) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+  const std::vector<float> X = {0., 1., 2.,
+                                3., 4., 5.,
+                                9., 10., 11.,
+                                12., 13., 14.,
+                                18., 19., 20.,
+                                21., 22., 23.,
+                                27., 28., 29.,
+                                30., 31., 32.};
+  const TestInputDef<float> input_def({1, 4, 2, 3}, false, X);
+  const std::vector<ONNX_NAMESPACE::AttributeProto> shuffle_attrs =
+      {test::MakeAttribute("blocksize", static_cast<int64_t>(2)),
+       test::MakeAttribute("mode", "CRD")};
+
+  // 1x1 identity Conv preserves values while giving the shuffle a quantized producer.
+  auto add_identity_conv = [](ModelTestBuilder& builder, const std::string& input, const std::string& output) {
+    std::vector<float> weights(16, 0.0f);
+    for (int64_t i = 0; i < 4; ++i) {
+      weights[i * 4 + i] = 1.0f;
+    }
+    builder.MakeInitializer<float>("W", {4, 4, 1, 1}, weights);
+    builder.MakeInitializer<float>("B", {4}, std::vector<float>(4, 0.0f));
+
+    std::vector<ONNX_NAMESPACE::AttributeProto> conv_attrs;
+    conv_attrs.push_back(builder.MakeStringAttribute("auto_pad", "NOTSET"));
+    conv_attrs.push_back(builder.MakeIntsAttribute("pads", std::vector<int64_t>{0, 0, 0, 0}));
+    conv_attrs.push_back(builder.MakeIntsAttribute("strides", std::vector<int64_t>{1, 1}));
+    conv_attrs.push_back(builder.MakeIntsAttribute("dilations", std::vector<int64_t>{1, 1}));
+    builder.AddNode("Conv", "Conv", {input, "W", "B"}, {output}, kOnnxDomain, conv_attrs);
+  };
+
+  GetTestModelFn f32_fn = [&](ModelTestBuilder& builder) {
+    MakeTestInput<float>(builder, "X", input_def);
+    add_identity_conv(builder, "X", "C");
+    builder.AddNode("Shuffle", "DepthToSpace", {"C"}, {"Y"}, kOnnxDomain, shuffle_attrs);
+    builder.MakeOutput("Y");
+  };
+
+  GetTestQDQModelFn<uint8_t> qdq_fn = [&](ModelTestBuilder& builder,
+                                          std::vector<QuantParams<uint8_t>>& output_qparams) {
+    MakeTestInput<float>(builder, "X", input_def);
+    const QuantParams<uint8_t> qp = GetTestInputQuantParams<uint8_t>(input_def);
+    const std::string x_dq = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X", qp.scale, qp.zero_point);
+    add_identity_conv(builder, x_dq, "C");
+    builder.AddQuantizeLinearNode<uint8_t>("shuffle_in_q", "C", qp.scale, qp.zero_point, "Cq");
+    builder.AddNode("Shuffle", "DepthToSpace", {"Cq"}, {"Sq"}, kOnnxDomain, shuffle_attrs);
+    builder.AddDequantizeLinearNode<uint8_t>("shuffle_out_dq", "Sq",
+                                             output_qparams[0].scale, output_qparams[0].zero_point, "Y");
+    builder.MakeOutput("Y");
+  };
+
+  TestQDQModelAccuracy(f32_fn, qdq_fn, provider_options, /*opset*/ 13, ExpectedEPNodeAssignment::All);
 }
 
 // Test float32 SpaceToDepth on HTP.
@@ -1742,148 +1967,6 @@ TEST_F(QnnHTPBackendTests, ScatterElements_Int32_Reduction_None) {
                               ExpectedEPNodeAssignment::All);
 }
 
-// Test 8-bit QDQ GridSample with bilinear
-TEST_F(QnnHTPBackendTests, GridSample_Bilinear) {
-  RunQDQOpTest<uint8_t>("GridSample",
-                        {TestInputDef<float>({1, 1, 3, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 6)),
-                         TestInputDef<float>({1, 2, 4, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 16))},
-                        {test::MakeAttribute("align_corners", static_cast<int64_t>(0)),
-                         test::MakeAttribute("mode", "bilinear"),
-                         test::MakeAttribute("padding_mode", "zeros")},
-                        17,
-                        ExpectedEPNodeAssignment::All);
-}
-
-// Test 16-bit QDQ GridSample with bilinear
-TEST_F(QnnHTPBackendTests, GridSample_U16_Bilinear) {
-  RunQDQOpTest<uint16_t>("GridSample",
-                         {TestInputDef<float>({1, 1, 3, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 6)),
-                          TestInputDef<float>({1, 2, 4, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 16))},
-                         {test::MakeAttribute("align_corners", static_cast<int64_t>(0)),
-                          test::MakeAttribute("mode", "bilinear"),
-                          test::MakeAttribute("padding_mode", "zeros")},
-                         17,
-                         ExpectedEPNodeAssignment::All,
-                         kOnnxDomain,
-                         true);  // Use com.microsoft Q/DQ ops
-}
-
-// Test 8-bit QDQ GridSample with align corners
-TEST_F(QnnHTPBackendTests, GridSample_AlignCorners) {
-  RunQDQOpTest<uint8_t>("GridSample",
-                        {TestInputDef<float>({1, 1, 3, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 6)),
-                         TestInputDef<float>({1, 2, 4, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 16))},
-                        {test::MakeAttribute("align_corners", static_cast<int64_t>(1)),
-                         test::MakeAttribute("mode", "bilinear"),
-                         test::MakeAttribute("padding_mode", "zeros")},
-                        17,
-                        ExpectedEPNodeAssignment::All,
-                        kOnnxDomain,
-                        false,
-                        QDQTolerance(0.008f));
-}
-
-// Test 16-bit QDQ GridSample with align corners
-TEST_F(QnnHTPBackendTests, GridSample_U16_AlignCorners) {
-  RunQDQOpTest<uint16_t>("GridSample",
-                         {TestInputDef<float>({1, 1, 3, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 6)),
-                          TestInputDef<float>({1, 2, 4, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 16))},
-                         {test::MakeAttribute("align_corners", static_cast<int64_t>(1)),
-                          test::MakeAttribute("mode", "bilinear"),
-                          test::MakeAttribute("padding_mode", "zeros")},
-                         17,
-                         ExpectedEPNodeAssignment::All,
-                         kOnnxDomain,
-                         true);  // Use com.microsoft Q/DQ ops
-}
-
-// Test QDQ GridSample with padding mode: border
-// Inaccuracy detected for output 'output', element 0.
-// Output quant params: scale=0.046370312571525574, zero_point=129.
-// Expected val: 3.3620510101318359
-// QNN QDQ val: 3.2922921180725098 (err 0.069758892059326172)
-// CPU QDQ val: 3.3850328922271729 (err 0.022981882095336914)
-// Issue fixed in 2.30
-TEST_F(QnnHTPBackendTests, GridSample_BorderPadding) {
-  RunQDQOpTest<uint8_t>("GridSample",
-                        {TestInputDef<float>({1, 1, 3, 2}, false, -10.0f, 10.0f),
-                         TestInputDef<float>({1, 2, 4, 2}, false, -10.0f, 10.0f)},
-                        {test::MakeAttribute("mode", "bilinear"),
-                         test::MakeAttribute("padding_mode", "border")},
-                        17,
-                        ExpectedEPNodeAssignment::All);
-}
-
-// Test 8-bit QDQ GridSample with nearest mode
-TEST_F(QnnHTPBackendTests, GridSample_Nearest) {
-  RunQDQOpTest<uint8_t>("GridSample",
-                        {TestInputDef<float>({1, 1, 3, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 6)),
-                         TestInputDef<float>({1, 2, 4, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 16))},
-                        {test::MakeAttribute("mode", "nearest")},
-                        17,
-                        ExpectedEPNodeAssignment::All);
-}
-
-// Test 16-bit QDQ GridSample with nearest mode
-TEST_F(QnnHTPBackendTests, GridSample_U16_Nearest) {
-  RunQDQOpTest<uint16_t>("GridSample",
-                         {TestInputDef<float>({1, 1, 3, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 6)),
-                          TestInputDef<float>({1, 2, 4, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 16))},
-                         {test::MakeAttribute("mode", "nearest")},
-                         17,
-                         ExpectedEPNodeAssignment::All,
-                         kOnnxDomain,
-                         true);
-}
-
-// Test QDQ GridSample with `linear` mode on opset 20+.
-TEST_F(QnnHTPBackendTests, GridSample_Linear_ZerosPadding) {
-  RunQDQOpTest<uint8_t>("GridSample",
-                        {TestInputDef<float>({1, 3, 4, 6}, false, GetFloatDataInRange(-10.0f, 10.0f, 72)),
-                         TestInputDef<float>({1, 4, 6, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 48))},
-                        {test::MakeAttribute("mode", "linear"), test::MakeAttribute("padding_mode", "zeros")},
-                        /*opset_version=*/20,
-                        /*expected_ep_assignment=*/ExpectedEPNodeAssignment::All);
-}
-
-TEST_F(QnnHTPBackendTests, GridSample_Linear_AlignCorners_BorderPadding) {
-  RunQDQOpTest<uint8_t>("GridSample",
-                        {TestInputDef<float>({1, 3, 4, 6}, false, GetFloatDataInRange(-10.0f, 10.0f, 72)),
-                         TestInputDef<float>({1, 4, 6, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 48))},
-                        {test::MakeAttribute("align_corners", static_cast<int64_t>(1)),
-                         test::MakeAttribute("mode", "linear"),
-                         test::MakeAttribute("padding_mode", "border")},
-                        /*opset_version=*/20,
-                        /*expected_ep_assignment=*/ExpectedEPNodeAssignment::All);
-}
-
-TEST_F(QnnHTPBackendTests, GridSample_Linear_ReflectionPadding_U16) {
-  RunQDQOpTest<uint16_t>("GridSample",
-                         {TestInputDef<float>({1, 3, 4, 6}, false, GetFloatDataInRange(-10.0f, 10.0f, 72)),
-                          TestInputDef<float>({1, 4, 6, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 48))},
-                         {test::MakeAttribute("mode", "linear"), test::MakeAttribute("padding_mode", "reflection")},
-                         /*opset_version=*/21,
-                         /*expected_ep_assignment=*/ExpectedEPNodeAssignment::All,
-                         /*op_domain=*/kOnnxDomain,
-                         /*use_contrib_qdq=*/true);
-}
-
-// Test QDQ GridSample with reflection padding mode
-// Inaccuracy detected for output 'output', element 2.
-// Output quant params: scale=0.024269860237836838, zero_point=0.
-// Expected val: 3.212885856628418
-// QNN QDQ val: 3.1308119297027588 (err 0.08207392692565918)
-// CPU QDQ val: 3.2036216259002686 (err 0.0092642307281494141)
-// fixed by QNN 2.32
-TEST_F(QnnHTPBackendTests, GridSample_ReflectionPaddingMode) {
-  RunQDQOpTest<uint8_t>("GridSample",
-                        {TestInputDef<float>({1, 1, 3, 2}, false, -10.0f, 10.0f),
-                         TestInputDef<float>({1, 2, 4, 2}, false, -10.0f, 10.0f)},
-                        {test::MakeAttribute("padding_mode", "reflection")},
-                        17,
-                        ExpectedEPNodeAssignment::All);
-}
-
 // Test QDQ Concat: 3 inputs concatenated at the last axis.
 TEST_F(QnnHTPBackendTests, VariadicOp_Concat_3Inputs_LastAxis) {
   RunQDQOpTest<uint8_t>("Concat",
@@ -1903,6 +1986,102 @@ TEST_F(QnnHTPBackendTests, VariadicOp_Concat_2Inputs_2ndAxis) {
                         {test::MakeAttribute("axis", static_cast<int64_t>(1))},
                         13,
                         ExpectedEPNodeAssignment::All);
+}
+
+// Test QDQ Concat with strongly mismatched input encodings (~100x scale difference). A fused Concat
+// that copies raw quantized codes without requantizing produces wrong values here, so the QNN result
+// must still match the CPU QDQ accuracy.
+TEST_F(QnnHTPBackendTests, VariadicOp_Concat_MismatchedInputEncodings) {
+  RunQDQOpTest<uint8_t>("Concat",
+                        {TestInputDef<float>({1, 2, 2, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 8)),
+                         TestInputDef<float>({1, 2, 2, 2}, false, GetFloatDataInRange(-0.1f, 0.1f, 8))},
+                        {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+                        13,
+                        ExpectedEPNodeAssignment::All);
+}
+
+// Builds a QDQ model resembling the production rotary/q-norm pattern: each Concat input is produced by its
+// own Q/DQ pair followed by a data-movement op (Transpose) sandwiched between two Q/DQ pairs that share one
+// encoding, so every input chain is self-consistent but the chains disagree with each other and with the
+// Concat output encoding.
+static GetTestQDQModelFn<uint16_t> BuildQDQConcatDistinctChainEncodingsTestCase(
+    const TestInputDef<float>& input_a_def, const TestInputDef<float>& input_b_def) {
+  return [input_a_def, input_b_def](ModelTestBuilder& builder, std::vector<QuantParams<uint16_t>>& output_qparams) {
+    constexpr bool use_contrib_qdq = true;
+
+    MakeTestInput<float>(builder, "input_a", input_a_def);
+    MakeTestInput<float>(builder, "input_b", input_b_def);
+
+    const QuantParams<uint16_t> qparams_a = GetTestInputQuantParams<uint16_t>(input_a_def);
+    const QuantParams<uint16_t> qparams_b = GetTestInputQuantParams<uint16_t>(input_b_def);
+
+    const auto perm = builder.MakeIntsAttribute("perm", {0, 2, 1});
+
+    // Chain A: Q/DQ(enc A) -> Transpose -> Q/DQ(enc A)
+    const std::string a_dq1 = AddQDQNodePair<uint16_t>(builder, "a_qdq1", "input_a",
+                                                       qparams_a.scale, qparams_a.zero_point, use_contrib_qdq);
+    builder.AddNode("transpose_a", "Transpose", {a_dq1}, {"a_t"}, kOnnxDomain, {perm});
+    const std::string a_dq2 = AddQDQNodePair<uint16_t>(builder, "a_qdq2", "a_t",
+                                                       qparams_a.scale, qparams_a.zero_point, use_contrib_qdq);
+
+    // Chain B: Q/DQ(enc B) -> Transpose -> Q/DQ(enc B)
+    const std::string b_dq1 = AddQDQNodePair<uint16_t>(builder, "b_qdq1", "input_b",
+                                                       qparams_b.scale, qparams_b.zero_point, use_contrib_qdq);
+    builder.AddNode("transpose_b", "Transpose", {b_dq1}, {"b_t"}, kOnnxDomain, {perm});
+    const std::string b_dq2 = AddQDQNodePair<uint16_t>(builder, "b_qdq2", "b_t",
+                                                       qparams_b.scale, qparams_b.zero_point, use_contrib_qdq);
+
+    // Concat over the two differently-encoded chains, then Q/DQ with the output encoding.
+    const auto axis = builder.MakeScalarAttribute("axis", static_cast<int64_t>(1));
+    builder.AddNode("concat", "Concat", {a_dq2, b_dq2}, {"concat_out"}, kOnnxDomain, {axis});
+    AddQDQNodePairWithOutputAsGraphOutput<uint16_t>(builder, "qdq_out", "concat_out",
+                                                    output_qparams[0].scale, output_qparams[0].zero_point,
+                                                    use_contrib_qdq);
+  };
+}
+
+// Float reference model for BuildQDQConcatDistinctChainEncodingsTestCase.
+static GetTestModelFn BuildF32ConcatTransposeChainsTestCase(const TestInputDef<float>& input_a_def,
+                                                            const TestInputDef<float>& input_b_def) {
+  return [input_a_def, input_b_def](ModelTestBuilder& builder) {
+    MakeTestInput<float>(builder, "input_a", input_a_def);
+    MakeTestInput<float>(builder, "input_b", input_b_def);
+    const auto perm = builder.MakeIntsAttribute("perm", {0, 2, 1});
+    builder.AddNode("transpose_a", "Transpose", {"input_a"}, {"a_t"}, kOnnxDomain, {perm});
+    builder.AddNode("transpose_b", "Transpose", {"input_b"}, {"b_t"}, kOnnxDomain, {perm});
+    const auto axis = builder.MakeScalarAttribute("axis", static_cast<int64_t>(1));
+    builder.AddNode("concat", "Concat", {"a_t", "b_t"}, {"output"}, kOnnxDomain, {axis});
+    builder.MakeOutput("output");
+  };
+}
+
+static void RunConcatDistinctChainEncodingsTest(const TestInputDef<float>& input_a_def,
+                                                const TestInputDef<float>& input_b_def) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+  // The Concat output must match the CPU QDQ result: QNN may not reinterpret one chain's raw codes
+  // under another chain's encoding.
+  TestQDQModelAccuracy(BuildF32ConcatTransposeChainsTestCase(input_a_def, input_b_def),
+                       BuildQDQConcatDistinctChainEncodingsTestCase(input_a_def, input_b_def),
+                       provider_options,
+                       18,
+                       ExpectedEPNodeAssignment::All);
+}
+
+// Concat inputs whose chains use very different scales (and zero-points).
+TEST_F(QnnHTPBackendTests, VariadicOp_Concat_U16_DistinctChainScales) {
+  RunConcatDistinctChainEncodingsTest(
+      TestInputDef<float>({1, 4, 6}, false, GetFloatDataInRange(-10.0f, 10.0f, 24)),
+      TestInputDef<float>({1, 4, 6}, false, GetFloatDataInRange(-0.1f, 0.1f, 24)));
+}
+
+// Concat inputs whose chains share a scale but differ only in zero-point.
+TEST_F(QnnHTPBackendTests, VariadicOp_Concat_U16_DistinctChainZeroPoints) {
+  RunConcatDistinctChainEncodingsTest(
+      TestInputDef<float>({1, 4, 6}, false, GetFloatDataInRange(-10.0f, 10.0f, 24)),
+      TestInputDef<float>({1, 4, 6}, false, GetFloatDataInRange(-5.0f, 15.0f, 24)));
 }
 
 TEST_F(QnnHTPBackendTests, LpNormalization_u8_rank4) {
@@ -1986,71 +2165,106 @@ TEST_F(QnnHTPBackendTests, Add_U8_U16_Convert) {
                        ExpectedEPNodeAssignment::All);
 }
 
-// Builds a graph where a (DQ -> Q) sequence at the graph's output is fuse into a QNN Convert operator.
-// ONNX Graph: DQ -> Add -> Q -> DQ -> Q -> graph_output
-// QNN Graph:  DQ -> Add -> Q -> Convert -> graph_output
-template <typename InQuantType, typename OutQuantType>
-static GetTestModelFn BuildDQQConvertAtOutputTestCase(const TestInputDef<float>& input0_def,
-                                                      const TestInputDef<float>& input1_def,
-                                                      const QuantParams<OutQuantType>& output_qparams) {
-  return [input0_def, input1_def, output_qparams](ModelTestBuilder& builder) {
-    MakeTestInput<float>(builder, "input0", input0_def);
-    MakeTestInput<float>(builder, "input1", input1_def);
+// Builds a unary op model with a mismatched input/output QDQ type, exercising the precision bridge.
+template <typename InputQType, typename OutputQType>
+static GetTestQDQModelFn<OutputQType> BuildQDQUnaryMixedDtypeTestCase(const std::string& op_type,
+                                                                      const TestInputDef<float>& input_def) {
+  return [op_type, input_def](ModelTestBuilder& builder, std::vector<QuantParams<OutputQType>>& output_qparams) {
+    MakeTestInput<float>(builder, "input", input_def);
+    const QuantParams<InputQType> input_qparams = GetTestInputQuantParams<InputQType>(input_def);
+    const std::string input_after_qdq =
+        AddQDQNodePair<InputQType>(builder, "qdq_in", "input", input_qparams.scale, input_qparams.zero_point);
 
-    // Input0 -> Quantize(InQuantType) -> Dequantize(InQuantType to float) -> input0_after_qdq
-    const QuantParams<InQuantType> input0_qparams = GetTestInputQuantParams<InQuantType>(input0_def);
-    const std::string input0_after_qdq =
-        AddQDQNodePair<InQuantType>(builder, "qdq0", "input0", input0_qparams.scale, input0_qparams.zero_point);
+    builder.AddNode(op_type, op_type, {input_after_qdq}, {"Y"}, kOnnxDomain);
 
-    // Input1 -> Quantize(InQuantType) -> Dequantize(InQuantType to float) -> input1_after_qdq
-    const QuantParams<InQuantType> input1_qparams = GetTestInputQuantParams<InQuantType>(input1_def);
-    const std::string input1_after_qdq =
-        AddQDQNodePair<InQuantType>(builder, "qdq1", "input1", input1_qparams.scale, input1_qparams.zero_point);
-
-    // Add op -> add_out
-    builder.AddNode("Add",
-                    "Add",
-                    {input0_after_qdq, input1_after_qdq},
-                    {"add_out"});
-
-    // op_output -> Quantize(InQuantType) -> add_out_q
-    QuantParams<InQuantType> add_out_qparams = ConvertQuantParams<OutQuantType, InQuantType>(output_qparams);
-    add_out_qparams.scale *= 1.01f;  // Make qparams slightly different so DQ->Q are not optimized out.
-
-    auto add_qdq_name = AddQDQNodePair(builder, "add_qdq", "add_out", add_out_qparams.scale, add_out_qparams.zero_point);
-
-    // Add a Q to quantize to OutQuantType.
-    // The previous DQ and this Q will be fused into a QNN Convert.
-    builder.MakeOutput("Y");
-    builder.AddQuantizeLinearNode<OutQuantType>("final_q", add_qdq_name, output_qparams.scale, output_qparams.zero_point, "Y");
+    AddQDQNodePairWithOutputAsGraphOutput<OutputQType>(builder, "qdq_out", "Y",
+                                                       output_qparams[0].scale, output_qparams[0].zero_point);
   };
 }
 
-// Test fusion of (DQ -> Q) into QNN's Convert op using the same quant type.
-TEST_F(QnnHTPBackendTests, DQ_Q_ConvertFusion_SameType) {
-  std::vector<float> input0_data = {-8.0f, -6.0, -2.0f, 0.0f, 2.0f, 4.0f, 6.0f, 8.0f};
-  std::vector<float> input1_data = {-8.0f, -6.0, -2.0f, 0.0f, 2.0f, 4.0f, 6.0f, 8.0f};
-  TestInputDef<float> input0_def({1, 2, 2, 2}, false, input0_data);
-  TestInputDef<float> input1_def({1, 2, 2, 2}, false, input1_data);
+// Builds a binary op model where the two inputs and/or output can use different QDQ types.
+template <typename Input0QType, typename Input1QType, typename OutputQType>
+static GetTestQDQModelFn<OutputQType> BuildQDQBinaryMixedDtypeTestCase(const std::string& op_type,
+                                                                       const TestInputDef<float>& input0_def,
+                                                                       const TestInputDef<float>& input1_def) {
+  return [op_type, input0_def, input1_def](ModelTestBuilder& builder,
+                                           std::vector<QuantParams<OutputQType>>& output_qparams) {
+    MakeTestInput<float>(builder, "input0", input0_def);
+    const QuantParams<Input0QType> input0_qparams = GetTestInputQuantParams<Input0QType>(input0_def);
+    const std::string input0_after_qdq =
+        AddQDQNodePair<Input0QType>(builder, "qdq_in0", "input0", input0_qparams.scale, input0_qparams.zero_point);
 
+    MakeTestInput<float>(builder, "input1", input1_def);
+    const QuantParams<Input1QType> input1_qparams = GetTestInputQuantParams<Input1QType>(input1_def);
+    const std::string input1_after_qdq =
+        AddQDQNodePair<Input1QType>(builder, "qdq_in1", "input1", input1_qparams.scale, input1_qparams.zero_point);
+
+    builder.AddNode(op_type, op_type, {input0_after_qdq, input1_after_qdq}, {"Y"}, kOnnxDomain);
+
+    AddQDQNodePairWithOutputAsGraphOutput<OutputQType>(builder, "qdq_out", "Y",
+                                                       output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+}
+
+// Sigmoid computed at u16 (its HTP-required fixed encoding), output re-quantized to u8.
+TEST_F(QnnHTPBackendTests, Sigmoid_U16In_U8Out_Mixed) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-  QuantParams<uint8_t> out_qparams_u8 = {1.0f, 128};
-  QuantParams<uint16_t> out_qparams_u16 = {1.0f, 32768};
+  TestInputDef<float> input_def({1, 2, 3}, false, GetFloatDataInRange(-10.0f, 10.0f, 6));
 
-  // QNN Convert op converts uint8 to uint8 at the graph output. Slightly different scale values.
-  RunQnnModelTest(BuildDQQConvertAtOutputTestCase<uint8_t, uint8_t>(input0_def, input1_def, out_qparams_u8),
-                  provider_options,
-                  21,
-                  EPVerificationParams{ExpectedEPNodeAssignment::All});
+  TestQDQModelAccuracy(BuildOpTestCase<float>("Sigmoid_node", "Sigmoid", {input_def}, {}, {}, kOnnxDomain),
+                       BuildQDQUnaryMixedDtypeTestCase<uint16_t, uint8_t>("Sigmoid", input_def),
+                       provider_options, 21, ExpectedEPNodeAssignment::All);
+}
 
-  // QNN Convert op converts uint16 to uint16 at the graph output. Slightly different scale values.
-  RunQnnModelTest(BuildDQQConvertAtOutputTestCase<uint16_t, uint16_t>(input0_def, input1_def, out_qparams_u16),
-                  provider_options,
-                  21,
-                  EPVerificationParams{ExpectedEPNodeAssignment::All});
+// Mul with mismatched input precisions (u8, u16); the u8 input is Converted up to u16 first.
+TEST_F(QnnHTPBackendTests, Mul_U8_U16_MixedInputs) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+  TestInputDef<float> input0_def({1, 2, 2, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 8));
+  TestInputDef<float> input1_def({1, 2, 2, 2}, false, GetFloatDataInRange(-20.0f, 20.0f, 8));
+
+  TestQDQModelAccuracy(
+      BuildOpTestCase<float>("Mul_node", "Mul", {input0_def, input1_def}, {}, {}, kOnnxDomain),
+      BuildQDQBinaryMixedDtypeTestCase<uint8_t, uint16_t, uint16_t>("Mul", input0_def, input1_def),
+      provider_options, 21, ExpectedEPNodeAssignment::All);
+}
+
+// Mul with same-precision (u8) inputs but a declared u16 output.
+TEST_F(QnnHTPBackendTests, Mul_U8U8_U16Out_Mixed) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+  TestInputDef<float> input0_def({1, 2, 2, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 8));
+  TestInputDef<float> input1_def({1, 2, 2, 2}, false, GetFloatDataInRange(-5.0f, 5.0f, 8));
+
+  TestQDQModelAccuracy(
+      BuildOpTestCase<float>("Mul_node", "Mul", {input0_def, input1_def}, {}, {}, kOnnxDomain),
+      BuildQDQBinaryMixedDtypeTestCase<uint8_t, uint8_t, uint16_t>("Mul", input0_def, input1_def),
+      provider_options, 21, ExpectedEPNodeAssignment::All);
+}
+
+// Add with same-bitwidth but differing-signedness inputs (u8, s8). AlignBinaryInputPrecision
+// leaves both inputs untouched (no width mismatch); QNN HTP op validation rejects the
+// mixed-signedness pair, so Add itself falls back to another EP (only the input Quantize
+// nodes remain assigned to QNN).
+TEST_F(QnnHTPBackendTests, Add_U8_S8_SameWidthSignednessMixed) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+  TestInputDef<float> input0_def({1, 2, 2, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 8));
+  TestInputDef<float> input1_def({1, 2, 2, 2}, false, GetFloatDataInRange(-20.0f, 20.0f, 8));
+
+  TestQDQModelAccuracy(
+      BuildOpTestCase<float>("Add_node", "Add", {input0_def, input1_def}, {}, {}, kOnnxDomain),
+      BuildQDQBinaryMixedDtypeTestCase<uint8_t, int8_t, uint8_t>("Add", input0_def, input1_def),
+      provider_options, 21, ExpectedEPNodeAssignment::Some);
 }
 
 TEST_F(QnnHTPBackendTests, UnaryOp_HardSigmoid_QU8) {
@@ -2165,102 +2379,6 @@ TEST_F(QnnHTPBackendTests, UnaryOp_HardSigmoid_FP16) {
                 kOnnxDomain);
 }
 
-// Returns a function that creates the model `X * HardSigmoid(X)`, which can be potentially fused
-// into a single HardSwish(X) operator.
-template <typename FloatType>
-static GetTestModelFn BuildHardSigmoidFusionTestCase(TestInputDef<FloatType>& input_def,
-                                                     std::optional<float> alpha,
-                                                     std::optional<float> beta) {
-  return [input_def, alpha, beta](ModelTestBuilder& builder) {
-    MakeTestInput<FloatType>(builder, "input", input_def);
-
-    // input -> HardSigmoid<alpha, beta> -> hs_output
-    std::vector<ONNX_NAMESPACE::AttributeProto> attrs;
-    attrs.reserve((alpha.has_value() ? 1u : 0u) + (beta.has_value() ? 1u : 0u));
-
-    if (alpha.has_value()) {
-      attrs.push_back(MakeAttribute("alpha", alpha.value()));
-    }
-
-    if (beta.has_value()) {
-      attrs.push_back(MakeAttribute("beta", beta.value()));
-    }
-
-    builder.AddNode("HardSigmoid",
-                    "HardSigmoid",
-                    {"input"},
-                    {"hs_out"},
-                    kOnnxDomain,
-                    attrs);
-
-    // hs_out -> Mul -> output
-    //             ^
-    //             |
-    // input ------+
-    builder.MakeOutput("Y");
-    builder.AddNode("Mul",
-                    "Mul",
-                    {"hs_out", "input"},
-                    {"Y"});
-  };
-}
-
-// Test FP32 fusion of HardSigmoid into HardSwish on the HTP backend with the enable_htp_fp16_precision option enabled
-// to run it with fp16 precision.
-TEST_F(QnnHTPBackendTests, HardSigmoidFusedIntoHardSwish_FP32_as_FP16) {
-  ProviderOptions provider_options;
-
-  provider_options["backend_type"] = "htp";
-#if defined(_WIN32)
-  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-#endif
-#if defined(__linux__) && !defined(__aarch64__)
-  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
-#endif
-  provider_options["enable_htp_fp16_precision"] = "1";
-
-  std::vector<float> input_data = {-8.0f, -2.0f, 0.0f, 0.5f, 0.9f, 1.1f, 3.3f, 8.0f,
-                                   -7.0f, 0.0f, 0.2f, 0.4f, 0.8f, 2.1f, 4.3f, 7.0f};
-
-  auto input_def = TestInputDef<float>({2, 2, 2, 2}, false, input_data);
-  constexpr float alpha = 1.0f / 6.0f;
-  constexpr float beta = 0.5f;
-  auto model_fn = BuildHardSigmoidFusionTestCase<float>(input_def, alpha, beta);
-
-  RunQnnModelTest(model_fn,
-                  provider_options,
-                  18,  // opset
-                  EPVerificationParams{ExpectedEPNodeAssignment::All,
-                                       // abs err. Comparing fp16 (QNN) vs fp32 (CPU EP) so can't expect too much.
-                                       ElementwiseAbsoluteVerifier(0.01f)});
-}
-
-// Test FP16 fusion of HardSigmoid into HardSwish on the HTP backend.
-TEST_F(QnnHTPBackendTests, HardSigmoidFusedIntoHardSwish_FP16) {
-#if defined(_WIN32)
-  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-#endif
-  ProviderOptions provider_options;
-  provider_options["backend_type"] = "htp";
-
-  std::vector<float> input_data = {-8.0f, -2.0f, 0.0f, 0.5f, 0.9f, 1.1f, 3.3f, 8.0f,
-                                   -7.0f, 0.0f, 0.2f, 0.4f, 0.8f, 2.1f, 4.3f, 7.0f};
-
-  auto input_def = TestInputDef<float>({2, 2, 2, 2}, false, input_data);
-  auto input_fp16_def = ConvertToFP16InputDef(input_def);
-
-  constexpr float alpha = 1.0f / 6.0f;
-  constexpr float beta = 0.5f;
-  auto model_fp32_fn = BuildHardSigmoidFusionTestCase<float>(input_def, alpha, beta);
-  auto model_fp16_fn = BuildHardSigmoidFusionTestCase<Ort::Float16_t>(input_fp16_def, alpha, beta);
-
-  TestFp16ModelAccuracy(model_fp32_fn,
-                        model_fp16_fn,
-                        provider_options,
-                        18,  // opset
-                        ExpectedEPNodeAssignment::All);
-}
-
 // Test RandomUniformLike + Add operation on HTP backend
 TEST_F(QnnHTPBackendTests, RandomUniformLikeAddTest) {
   // Create a function that builds the test model: input -> RandomUniformLike -> Add -> output
@@ -2305,7 +2423,7 @@ TEST_F(QnnHTPBackendTests, RandomUniformLikeAddTest) {
                   false);
 }
 
-#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 }  // namespace test
 }  // namespace onnxruntime

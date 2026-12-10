@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/reshape_transpose_fusion.h"
 
 #include <gsl/gsl>
@@ -105,15 +106,6 @@ bool ComputeFusedPerm(const OrtNodeUnit& reshape_node_unit,
   return true;
 }
 
-bool IsIdentityPerm(const std::vector<int64_t>& perm) {
-  for (size_t i = 0; i < perm.size(); ++i) {
-    if (perm[i] != static_cast<int64_t>(i)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qnn_model_wrapper,
                                   const OrtNodeUnit& reshape_node_unit,
                                   const OrtNodeUnit& transpose_node_unit,
@@ -130,7 +122,7 @@ Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qnn_model_wrapper,
                   "[ReshapeTransposeFusion] Failed to add input tensor wrapper");
   }
 
-  if (IsIdentityPerm(fused_perm)) {
+  if (utils::IsIdentityPerm(gsl::span<const int64_t>(fused_perm))) {
     // Identity composed perm => Reshape input and Transpose output shapes coincide.
     // Emit a noop Reshape so downstream consumers see the expected tensor name.
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
@@ -165,7 +157,7 @@ Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qnn_model_wrapper,
   QnnQuantParamsWrapper quant_param = output_wrapper.GetQnnQuantParams();
 
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
-              ("[ReshapeTransposeFusion] Emitting single Transpose " + reshape_input.name +
+              ("[ReshapeTransposeFusion] Emitting fused op " + reshape_input.name +
                " -> " + transpose_output.name)
                   .c_str());
 
@@ -190,12 +182,12 @@ std::unique_ptr<IQnnNodeGroup> ReshapeTransposeFusion::TryFusion(
     const MapNodeToNodeUnit& node_to_node_unit,
     const MapNodeUnitToGroup& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
-  if (reshape_node_unit.OpType() != "Reshape") {
+  if (reshape_node_unit.OpType() != kOpReshape) {
     return nullptr;
   }
 
   const OrtNodeUnit* transpose_node_unit = GetChildNodeUnitAllowQdq(
-      qnn_model_wrapper, reshape_node_unit, "Transpose",
+      qnn_model_wrapper, reshape_node_unit, kOpTranspose,
       node_to_node_unit, node_unit_to_qnn_node_group);
   if (transpose_node_unit == nullptr) {
     return nullptr;
@@ -224,7 +216,7 @@ std::unique_ptr<IQnnNodeGroup> ReshapeTransposeFusion::TryFusion(
     return nullptr;
   }
 
-  const char* kind = IsIdentityPerm(fused_perm) ? "noop Reshape" : "single Transpose";
+  const char* kind = utils::IsIdentityPerm(gsl::span<const int64_t>(fused_perm)) ? "noop Reshape" : "single fused op";
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_INFO,
               ("[ReshapeTransposeFusion] Collapsing Reshape (" + reshape_node_unit.Name() +
                ") -> Transpose (" + transpose_node_unit->Name() + ") to " + kind)

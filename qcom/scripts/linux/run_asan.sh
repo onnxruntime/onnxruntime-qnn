@@ -95,31 +95,19 @@ log_info "config    : ${config}"
 # directly here to feed it through asan_filter_leaks.sh.
 # ---------------------------------------------------------------------------
 export LD_LIBRARY_PATH="${PWD}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-export ASAN_OPTIONS="halt_on_error=1:detect_leaks=1:print_stats=0"
+# GCC 11's sanitizer can record invalid dynamic TLS ranges when backend
+# libraries are loaded/unloaded, crashing LSan's tracer at process exit.
+# Work around the DTLS interceptor bug while retaining ASan and leak checks:
+# https://github.com/google/sanitizers/issues/1322
+# Dynamic TLS is no longer tracked as a leak root, so allocations reachable
+# only through it may be reported as leaks. Remove after upgrading the CI
+# sanitizer runtime to one with the glibc >= 2.25 TLS fix.
+export ASAN_OPTIONS="halt_on_error=1:detect_leaks=1:print_stats=0:intercept_tls_get_addr=0"
 export LSAN_OPTIONS="exitcode=1:suppressions=${REPO_ROOT}/tools/ci_build/lsan_suppressions.txt:print_suppressions=0"
 
 # ---------------------------------------------------------------------------
 # Run the test binary through asan_filter_leaks.sh
-#
-# QnnCPUBackendTests.UDO_Op_MyAdd is excluded under ASan. It dlopens a
-# generated libMyAddOpPackage_cpu.so whose REGISTER_OP macro registers
-# a global OpRegistrationReceiver. The receiver's ctor heap-allocates
-# 8 bytes (a CustomOpRegistrationFunction_t) via std::unique_ptr; pop()
-# transfers ownership to the caller via release(), and neither the
-# receiver's dtor nor the caller in CustomOpPackage.hpp's REGISTER_PACKAGE_OP
-# macro ever frees it. The leak fires from call_init (elf/dl-init.c) at
-# .so load time, with all in-package frames showing "<unknown module>"
-# (LSan cannot resolve them, so lsan_suppressions.txt patterns also miss).
-#
-# This is an upstream QAIRT SDK bug in
-# share/QNN/OpPackageGenerator/CustomOp/CustomOpRegister.hpp. The HTP
-# variant of UDO_Op_MyAdd does not exhibit this leak (host-side boilerplate
-# differs), so only the CPU test is filtered out.
-#
-# Re-enable once the QAIRT fix lands and asan_filter_leaks.sh gains
-# attribution-by-source-path so 3rd-party leaks no longer block CI.
 # ---------------------------------------------------------------------------
 log_info "--- Running onnxruntime_provider_test under ASan ---"
 "${REPO_ROOT}/qcom/scripts/linux/asan_filter_leaks.sh" \
-    "./onnxruntime_provider_test" \
-    "--gtest_filter=-QnnCPUBackendTests.UDO_Op_MyAdd"
+    "./onnxruntime_provider_test"

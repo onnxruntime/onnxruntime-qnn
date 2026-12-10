@@ -7,6 +7,7 @@
 #include <cmath>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -145,6 +146,14 @@ void VerifyOutput(const std::string& output_name,
       }
       break;
     }
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16: {
+      const int16_t* expected_data = expected_value.GetTensorData<int16_t>();
+      const int16_t* actual_data = actual_value.GetTensorData<int16_t>();
+      for (size_t i = 0; i < element_count; ++i) {
+        EXPECT_EQ(expected_data[i], actual_data[i]) << "Element " << i << " mismatch for " << output_name;
+      }
+      break;
+    }
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8: {
       const int8_t* expected_data = expected_value.GetTensorData<int8_t>();
       const int8_t* actual_data = actual_value.GetTensorData<int8_t>();
@@ -225,6 +234,24 @@ void VerifyEPNodeAssignment(const Ort::Session& current_session, const std::stri
   }
 }
 
+std::function<void(const Ort::Session&)> CreateEPNodeAssignmentVerifier(std::string provider_type,
+                                                                        std::vector<std::string> expected_node_names) {
+  return [provider_type = std::move(provider_type),
+          expected_node_names = std::move(expected_node_names)](const Ort::Session& session) {
+    std::vector<std::string> actual_node_names;
+    for (const auto& subgraph : session.GetEpGraphAssignmentInfo()) {
+      if (subgraph.GetEpName() == provider_type) {
+        for (const auto& node : subgraph.GetNodes()) {
+          actual_node_names.push_back(node.GetName());
+        }
+      }
+    }
+
+    EXPECT_THAT(actual_node_names, ::testing::UnorderedElementsAreArray(expected_node_names))
+        << "Unexpected node assignment to " << provider_type;
+  };
+}
+
 static gsl::span<const std::byte> GetModelBytes(ModelPathOrBytes model_path_or_bytes,
                                                 std::vector<std::byte>& byte_buffer_out) {
   if (const auto* model_bytes = std::get_if<gsl::span<const std::byte>>(&model_path_or_bytes);
@@ -297,30 +324,32 @@ void RunAndVerifyOutputsWithEP(ModelPathOrBytes model_path_or_bytes,
   const auto model_data = GetModelBytes(model_path_or_bytes, model_data_buffer);
 
   //
-  // get expected output from CPU EP using public API
+  // get expected output from CPU EP using public API — only needed when verify_outputs is true.
+  // When verify_outputs is false (e.g. custom-domain nodes whose CPU kernel is absent), skip the
+  // CPU reference session so its construction cannot fail on an unregistered custom domain.
   //
-  Ort::SessionOptions cpu_so;
-  if (custom_op_domain != nullptr) {
-    cpu_so.Add(*custom_op_domain);
-  }
-  Ort::Session cpu_session(*GetOrtEnv(), model_data.data(), static_cast<int>(model_data.size()), cpu_so);
-
-  // fetch all outputs using public API
-  std::vector<std::string> output_names;
-  size_t output_count = cpu_session.GetOutputCount();
-  output_names.reserve(output_count);
-
-  Ort::AllocatorWithDefaultOptions allocator;
-  for (size_t i = 0; i < output_count; ++i) {
-    auto output_name = cpu_session.GetOutputNameAllocated(i, allocator);
-    output_names.push_back(output_name.get());
-  }
-
-  Ort::RunOptions cpu_run_options;
-  cpu_run_options.SetRunTag(log_id.data());
-
   std::vector<Ort::Value> expected_fetches;
-  RunWithEP(cpu_session, cpu_run_options, feeds, expected_fetches);
+  std::vector<std::string> output_names;
+  if (verify_outputs) {
+    Ort::SessionOptions cpu_so;
+    if (custom_op_domain != nullptr) {
+      cpu_so.Add(*custom_op_domain);
+    }
+    Ort::Session cpu_session(*GetOrtEnv(), model_data.data(), static_cast<int>(model_data.size()), cpu_so);
+
+    size_t output_count = cpu_session.GetOutputCount();
+    output_names.reserve(output_count);
+
+    Ort::AllocatorWithDefaultOptions allocator;
+    for (size_t i = 0; i < output_count; ++i) {
+      auto output_name = cpu_session.GetOutputNameAllocated(i, allocator);
+      output_names.push_back(output_name.get());
+    }
+
+    Ort::RunOptions cpu_run_options;
+    cpu_run_options.SetRunTag(log_id.data());
+    RunWithEP(cpu_session, cpu_run_options, feeds, expected_fetches);
+  }
 
   if (params.graph_verifier) {
     ort_so.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");

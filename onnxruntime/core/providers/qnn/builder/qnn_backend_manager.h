@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #endif
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "CPU/QnnCpuCommon.h"
+#include "HTP/QnnHtpContext.h"
 #include "HTP/QnnHtpDevice.h"
 #include "GPU/QnnGpuBackend.h"
 #include "QnnCommon.h"
@@ -33,10 +35,12 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/op_package/op_package.h"
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing_types.h"
+#include "core/providers/qnn/builder/qnn_configs_helper.h"
 #include "core/providers/qnn/builder/qnn_context_mem_handle_manager.h"
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_htp_power_config_manager.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
+#include "core/providers/qnn/builder/qnn_backend_profiling_manager.h"
 #include "core/providers/qnn/builder/qnn_profile_serializer.h"
 #include "core/providers/qnn/ort_api.h"
 #include "core/providers/qnn/rpcmem_library.h"
@@ -127,6 +131,7 @@ struct QnnBackendManagerConfig {
   ContextPriority context_priority;
   std::shared_ptr<QnnSerializerConfig> qnn_serializer_config;
   uint32_t device_id;
+  uint32_t htp_num_cores = 0;
   QnnHtpDevice_Arch_t htp_arch;
   uint32_t soc_model;
   std::vector<OpPackage> op_packages;
@@ -137,6 +142,10 @@ struct QnnBackendManagerConfig {
   // remains constant for the manager's lifetime.
   bool enable_framework_op_trace = false;
   bool skip_backend_op_validation = false;
+  // Caps the reused IO buffer size at context load. 0 = SDK default.
+  uint64_t reused_io_limit_mb = 0;
+  bool configure_host_mode = false;
+  bool htp_context_init_acceleration = false;
 };
 
 class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager> {
@@ -150,7 +159,9 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   static std::shared_ptr<QnnBackendManager> Create(const QnnBackendManagerConfig& config,
                                                    const ApiPtrs& api_ptrs,
                                                    const Ort::Logger& logger) {
-    return std::make_shared<QnnBackendManager>(config, api_ptrs, logger, PrivateConstructorTag{});
+    auto backend_manager = std::make_shared<QnnBackendManager>(config, api_ptrs, logger, PrivateConstructorTag{});
+    backend_manager->InitializeProfilingManager(config);
+    return backend_manager;
   }
 
   // Note: Creation should be done via Create(). This constructor is public so that it can be called from
@@ -160,22 +171,21 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
                     const Ort::Logger& logger,
                     PrivateConstructorTag)
       : backend_path_(config.backend_path),
-        profiling_level_etw_(config.profiling_level_etw),
-        profiling_level_(config.profiling_level),
-        profiling_file_path_(config.profiling_file_path),
-        enable_framework_op_trace_(config.enable_framework_op_trace),
+        reused_io_limit_mb_(config.reused_io_limit_mb),
+        htp_context_init_acceleration_(config.htp_context_init_acceleration),
         context_priority_(config.context_priority),
         qnn_serializer_config_(config.qnn_serializer_config),
         device_id_(config.device_id),
+        htp_num_cores_(config.htp_num_cores),
         htp_arch_(config.htp_arch),
         soc_model_(config.soc_model),
         op_packages_(config.op_packages),
         skip_qnn_version_check_(config.skip_qnn_version_check),
         skip_backend_op_validation_(config.skip_backend_op_validation),
+        configure_host_mode_(config.configure_host_mode),
         htp_power_config_manager_(power::HtpPowerConfigManager()),
         api_ptrs_(api_ptrs),
-        logger_ptr_(&logger) {
-  }
+        logger_ptr_(&logger) {}
 
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnBackendManager);
 
@@ -204,11 +214,41 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
 
   // Reads a context binary file into a buffer. Validates the file exists and is non-empty.
   // Shared between LoadCachedQnnContextFromBuffer and RecoverFromSSR to avoid duplicating
-  // file I/O logic. If io_dispatch is non-null and carries a read callback, the
-  // callback is dispatched instead of reading from disk.
+  // native file I/O logic. Callback output is owned separately by the caller.
   Ort::Status ReadContextBinIfValid(const std::string& context_bin_filepath,
-                                    std::vector<char>& buffer,
-                                    const qnn::EpContextIoDispatch& io_dispatch);
+                                    std::vector<char>& buffer);
+
+  // Reloads a QNN context from its binary file after an SSR event. Handles both file-mapped
+  // and direct-read paths to match initial-load behavior. Always starts a new spill-fill
+  // group (firstGroupHandle = 0x0) since SSR invalidates all prior context handles.
+  // The new context handle is registered via AddQnnContextHandle on success.
+  Ort::Status ReloadContextForSSR(const std::string& context_bin_filepath,
+                                  int64_t max_spill_fill_size,
+                                  Qnn_ContextHandle_t& new_context,
+                                  const qnn::EpContextIoDispatch& io_dispatch = qnn::EpContextIoDispatch());
+
+  // Builds the common context configs (priority + optional HTP configs) used by both binary-load paths.
+  // first_group_handle: 0x0 for SSR (always a new group); GetQnnContext(0) for initial multi-
+  // context load (joins the existing spill-fill group).
+  // Adding a new config here propagates to both LoadCachedQnnContextFromBuffer and ReloadContextForSSR.
+  Ort::Status BuildContextBinaryConfigs(
+      int64_t max_spill_fill_size,
+      Qnn_ContextHandle_t first_group_handle,
+      QnnConfigsBuilder<QnnContext_Config_t, QnnHtpContext_CustomConfig_t>& configs_builder);
+
+  // Shared dispatch helper used by ReloadContextForSSR and LoadCachedQnnContextFromBuffer.
+  // Attempts contextCreateFromBinaryWithCallback when use_file_mapping is true; falls back to
+  // contextCreateFromBinary on failure or when file mapping is disabled/unavailable.
+  // bin_buffer: pre-acquired mapped or pre-read buffer; pass nullptr to read from context_bin_filepath.
+  // Does NOT call AddQnnContextHandle — callers are responsible for registering the handle.
+  Ort::Status CreateContextHandleFromBinary(void* bin_buffer,
+                                            uint64_t buffer_length,
+                                            bool use_file_mapping,
+                                            const QnnContext_Config_t** context_configs,
+                                            const std::string& context_bin_filepath,
+                                            const qnn::EpContextIoDispatch& io_dispatch,
+                                            Qnn_ProfileHandle_t profile_handle,
+                                            Qnn_ContextHandle_t& context);
 
   // Returns true if the given context handle is still tracked (not yet freed).
   bool HasContextHandle(Qnn_ContextHandle_t context_handle) const {
@@ -224,26 +264,31 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
       bool load_from_cached_context,
       bool need_load_system_lib,
       bool share_ep_contexts,
-      int htp_share_resource_optimization,
+      uint8_t htp_share_resource_optimization,
       bool enable_file_mapped_weights,
       std::shared_ptr<qnn::RpcMemLibrary> rpcmem_library,
       std::unordered_map<std::string, std::unique_ptr<std::vector<std::string>>>& context_bin_map,
       // Defaults to a no-callback dispatch so callers that have nothing to do with EPContext
       // encryption (e.g. compatibility probes) don't have to construct and pass a dummy.
-      const qnn::EpContextIoDispatch& io_dispatch = qnn::EpContextIoDispatch(nullptr),
+      const qnn::EpContextIoDispatch& io_dispatch = qnn::EpContextIoDispatch(),
       bool enable_htp_extended_udma_mode = false,
       bool enable_htp_prepare_only = false,
-      bool enable_htp_graph_splitting = false);
+      bool enable_htp_graph_splitting = false,
+      uint32_t htp_graph_splitting_num_prepare_threads = UINT32_MAX);
 
   // Below functions are especially for multi-SoC EP context scenarios.
   Ort::Status SetupBackendExceptDeviceAndContext();
 
-  Ort::Status SetupDeviceAndContext(QnnHtpDevice_Arch_t htp_arch,
-                                    uint32_t soc_model,
-                                    bool enable_htp_extended_udma_mode = false,
-                                    bool enable_htp_prepare_only = false,
-                                    bool enable_htp_ref_weight_sharing = false,
-                                    bool enable_htp_graph_splitting = false);
+  Ort::Status SetupDevicesAndContexts(const std::vector<QnnHtpDevice_Arch_t>& htp_archs,
+                                      const std::vector<uint32_t>& soc_models,
+                                      bool enable_htp_weight_sharing = false,
+                                      bool enable_htp_extended_udma_mode = false,
+                                      bool enable_htp_prepare_only = false,
+                                      bool enable_htp_ref_weight_sharing = false,
+                                      bool enable_htp_graph_splitting = false,
+                                      uint32_t htp_graph_splitting_num_prepare_threads = UINT32_MAX);
+
+  Ort::Status SetActiveSoc(int32_t soc_idx);
 
   void ReleaseDeviceAndContext();
 
@@ -270,13 +315,28 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
 
   void RemovePerThreadHtpPowerConfigMapping(const std::thread::id& thread_id);
 
-  const QNN_INTERFACE_VER_TYPE& GetQnnInterface() { return qnn_interface_; }
+  const QNN_INTERFACE_VER_TYPE& GetQnnInterface() const { return qnn_interface_; }
 
-  const QNN_INTERFACE_VER_TYPE& GetQnnValidatorInterface() { return qnn_validator_interface_; }
+  const QNN_INTERFACE_VER_TYPE& GetQnnValidatorInterface() const { return qnn_validator_interface_; }
 
-  const QNN_SYSTEM_INTERFACE_VER_TYPE& GetQnnSystemInterface() { return qnn_sys_interface_; }
+  const QNN_SYSTEM_INTERFACE_VER_TYPE& GetQnnSystemInterface() const { return qnn_sys_interface_; }
 
   const Qnn_ContextHandle_t& GetQnnContext(int index = 0) {
+    if (!soc_records_.empty()) {
+      if (active_soc_idx_ == -1) {
+        ORT_CXX_API_THROW("Unexpected usage of getting QNN context without active SoC set.", ORT_EP_FAIL);
+      }
+      if (index != 0) {
+        ORT_CXX_API_THROW("Unexpected usage of getting QNN context with non zero index while active SoC is set.",
+                          ORT_EP_FAIL);
+      }
+      if (soc_records_[active_soc_idx_].device_handle == nullptr ||
+          soc_records_[active_soc_idx_].context_handle == nullptr) {
+        ORT_CXX_API_THROW("Unexpected usage of getting QNN context from an already released device.", ORT_EP_FAIL);
+      }
+      return soc_records_[active_soc_idx_].context_handle;
+    }
+
     if (!((contexts_.size() > 0) && (static_cast<size_t>(index) < contexts_.size()))) {
       ORT_CXX_API_THROW("No valid QNN context!", ORT_EP_FAIL);
     }
@@ -287,53 +347,21 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
     return contexts_.size();
   }
 
-  const Qnn_BackendHandle_t& GetQnnBackendHandle() { return backend_handle_; }
+  const Qnn_BackendHandle_t& GetQnnBackendHandle() const { return backend_handle_; }
 
-  const Qnn_BackendHandle_t& GetQnnValidatorBackendHandle() { return validator_backend_handle_; }
+  const Qnn_BackendHandle_t& GetQnnValidatorBackendHandle() const { return validator_backend_handle_; }
 
-  const Qnn_DeviceHandle_t& GetQnnDeviceHandle() { return device_handle_; }
-
-  const Qnn_ProfileHandle_t& GetQnnProfileHandle() { return profile_backend_handle_; }
+  const Qnn_DeviceHandle_t& GetQnnDeviceHandle() const { return device_handle_; }
 
   // Resets the QNN log level to the given ORT log level or to the default log level if the argument is
   // std::nullopt.
   // NOTE: This function locks the internal `logger_recursive_mutex_`.
   Ort::Status ResetQnnLogLevel(std::optional<OrtLoggingLevel> ort_log_level = std::nullopt);
 
-  Ort::Status ExtractBackendProfilingInfo(profile::ProfilingInfo& profiling_info);
-
-  // Framework op tracing: profiling enrichment lookup, shared across all
-  // QnnModels in this session. Populated by:
-  //   - JIT path:  ComposeGraph() merges each per-graph lookup via
-  //                MergeOpTraceLookup() after the trace collector finalizes.
-  //   - AOT path:  CompileContextModel() loads the sidecar JSON via
-  //                SetOpTraceLookup() before any context binary is loaded.
-  // Self-attached to the local ProfilingInfo inside ExtractBackendProfilingInfo
-  // when profiling is at DETAILED/OPTRACE level (per-NODE events) and op
-  // tracing is enabled.
-  void SetOpTraceLookup(OpTraceLookup&& lookup) { op_trace_lookup_ = std::move(lookup); }
-  // Merges `other` into the session-wide lookup. On key collision the entry
-  // from `other` wins (last-write-wins), matching the operator[] semantics
-  // already used by OpTraceCollector::Finalize and LoadTraceLookupFromFile
-  // when they populate a lookup. `other` is consumed.
-  void MergeOpTraceLookup(OpTraceLookup&& other) {
-    for (auto& kv : other) {
-      op_trace_lookup_[kv.first] = std::move(kv.second);
-    }
-  }
-
-  Ort::Status ExtractProfilingSubEvents(QnnProfile_EventId_t profile_event_id, profile::Serializer& profile_writer,
-                                        bool backendSupportsExtendedEventData);
-
-  Ort::Status ExtractProfilingEvent(QnnProfile_EventId_t profile_event_id, const std::string& eventLevel,
-                                    profile::Serializer& profile_writer, bool backendSupportsExtendedEventData);
-
-  Ort::Status SetProfilingLevelETW(ProfilingLevel profiling_level_etw_param);
-
   uint32_t GetBackendId() { return backend_id_; }
 
   void SetQnnBackendType(uint32_t backend_id);
-  QnnBackendType GetQnnBackendType() { return qnn_backend_type_; }
+  QnnBackendType GetQnnBackendType() const { return qnn_backend_type_; }
 
   void SetQnnAllocatorType(QnnAllocatorType allocator_type) { qnn_allocator_type_ = allocator_type; }
   QnnAllocatorType GetQnnAllocatorType() const { return qnn_allocator_type_; }
@@ -342,9 +370,13 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
 
   const std::string& GetSdkVersion() { return sdk_build_version_; }
 
-  QnnHtpDevice_Arch_t GetHtpArch() const { return htp_arch_internal_; }
+  QnnHtpDevice_Arch_t GetHtpArch() const {
+    return active_soc_idx_ == -1 ? htp_arch_internal_ : soc_records_[active_soc_idx_].htp_arch;
+  }
 
-  uint32_t GetSocModel() const { return soc_model_; }
+  uint32_t GetSocModel() const {
+    return active_soc_idx_ == -1 ? soc_model_ : soc_records_[active_soc_idx_].soc_model;
+  }
 
   uint32_t GetVtcmSize() const { return vtcm_size_internal_; }
 
@@ -375,25 +407,32 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
 
   QnnSerializerConfig* GetQnnSerializerConfig();
 
-  // Handler to be called upon successful context creation via contextCreateFromBinaryListAsync()
-  // This handler is expected to be called in the callback ContextCreateAsyncCallback() in the .cc file
-  // Takes in the context and the notifyParam objects received by the callback function
-  // notifyParam is expected to be a pointer to a vector of node names associated with that context handle
-  // For each node name, a mapping to the context handle will be created
-  void ProcessContextFromBinListAsync(Qnn_ContextHandle_t handle, void* notifyParam);
+  // Handler called for a successful context initialization notification.
+  void ProcessContextFromBinListAsync(Qnn_ContextHandle_t handle,
+                                      gsl::span<const std::string> ep_node_names);
 
   // Sets the context priority to the given value, if valid
   Ort::Status SetContextPriority(ContextPriority context_priority);
   // Resets the context priority to the session default as defined by context_priority_
   Ort::Status ResetContextPriority();
 
-#ifdef QNN_SYSTEM_PROFILE_API_ENABLED
-  bool ProfilingEnabled() { return profiling_enabled_; }
-#endif
-
+  QnnBackendProfilingManager& GetProfilingManager() { return *profiling_manager_; }
+  const QnnBackendProfilingManager& GetProfilingManager() const { return *profiling_manager_; }
   bool IsBackendSetup() { return backend_setup_completed_; }
+
   bool FileMappingIsEnabled() {
-    return file_mapped_weights_enabled_;
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+    return file_mapped_weights_enabled_ && file_mapper_ != nullptr;
+#else
+    return false;
+#endif
+  }
+
+  // Note that whether in host mode is meaningless if not on device.
+  bool IsBackendHostMode() const { return configure_host_mode_; }
+
+  void SetHostBackendAnchor(const std::shared_ptr<QnnBackendManager>& manager) {
+    host_backend_anchor_ = manager;
   }
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
@@ -425,6 +464,10 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
     logger_ptr_ = &logger;
   }
 
+  // Release the current QNN context handles (frees HW resources).
+  // Idempotent — safe to call even if no context is active.
+  Ort::Status ReleaseContext();
+
   bool IsDx12SharedMemoryAllocatorSupported();
 
   power::HtpPowerConfigManager& GetHtpPowerConfigManager() {
@@ -433,6 +476,8 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
 
  private:
   Ort::Status LoadBackend();
+
+  Ort::Status SetGlobalConfig();
 
   // Shared implementation for InitializeBackend / InitializeValidatorBackend.
   Ort::Status InitializeBackendCommon(const QNN_INTERFACE_VER_TYPE& interface,
@@ -451,9 +496,10 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   // with no real hardware to enumerate, so it always passes false.
   Ort::Status CreateDeviceCommon(const QNN_INTERFACE_VER_TYPE& interface,
                                  Qnn_LogHandle_t log_handle,
-                                 Qnn_DeviceHandle_t& device_handle,
-                                 bool& device_created_flag,
-                                 bool allow_hw_device_enumeration);
+                                 uint32_t soc_model,
+                                 QnnHtpDevice_Arch_t htp_arch,
+                                 bool allow_hw_device_enumeration,
+                                 /*out*/ Qnn_DeviceHandle_t& device_handle);
 
   Ort::Status CreateSystemDlcPlugin();
 
@@ -464,9 +510,7 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   Ort::Status CreateValidatorDevice();
 
   // Shared implementation for ReleaseDevice / ReleaseValidatorDevice.
-  Ort::Status ReleaseDeviceCommon(const QNN_INTERFACE_VER_TYPE& interface,
-                                  Qnn_DeviceHandle_t& device_handle,
-                                  bool& device_created_flag);
+  Ort::Status ReleaseDeviceCommon(const QNN_INTERFACE_VER_TYPE& interface, Qnn_DeviceHandle_t& device_handle);
 
   Ort::Status ReleaseDevice();
 
@@ -482,22 +526,31 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
 
   Ort::Status ShutdownValidatorBackend();
 
-  Ort::Status InitializeProfiling();
-
-  Ort::Status ReleaseProfilehandle();
+  Ort::Status CreateContextForDevice(Qnn_DeviceHandle_t device,
+                                     bool enable_htp_weight_sharing,
+                                     bool enable_htp_extended_udma_mode,
+                                     bool enable_htp_prepare_only,
+                                     bool enable_htp_ref_weight_sharing,
+                                     bool enable_htp_graph_splitting,
+                                     uint32_t htp_graph_splitting_num_prepare_threads,
+                                     /*out*/ Qnn_ContextHandle_t& context);
 
   Ort::Status CreateContext(bool enable_htp_weight_sharing,
                             bool enable_htp_extended_udma_mode,
                             bool enable_htp_prepare_only,
                             bool enable_htp_ref_weight_sharing,
-                            bool enable_htp_graph_splitting = false);
+                            bool enable_htp_graph_splitting = false,
+                            uint32_t htp_graph_splitting_num_prepare_threads = UINT32_MAX);
 
   Ort::Status GetFileSizeIfValid(const std::string& filepath, size_t& file_size);
 
+  Ort::Status ReadContextBinFromCallback(const std::string& context_bin_filepath,
+                                         qnn::EpContextBuffer& buffer,
+                                         const qnn::EpContextIoDispatch& io_dispatch);
+
   Ort::Status CreateContextVtcmBackupBufferSharingEnabled(std::unordered_map<std::string,
                                                                              std::unique_ptr<std::vector<std::string>>>& context_bin_map,
-                                                          const qnn::EpContextIoDispatch& io_dispatch,
-                                                          bool enable_htp_graph_splitting = false);
+                                                          const qnn::EpContextIoDispatch& io_dispatch);
 
   Ort::Status CreateContextFromListAsync(const QnnContext_Config_t** configs,
                                          std::unordered_map<std::string,
@@ -510,7 +563,8 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
                                                                         std::unique_ptr<std::vector<std::string>>>& context_bin_map);
 #endif
 
-  Ort::Status ReleaseContext();
+  // Callback function for QNN logging.
+  static void QnnLogging(const char* format, QnnLog_Level_t level, uint64_t timestamp, va_list argument_parameter);
 
   // Shared implementation for InitializeQnnLog / InitializeQnnValidatorLog.
   Ort::Status InitializeQnnLogCommon(const QNN_INTERFACE_VER_TYPE& interface,
@@ -579,13 +633,6 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
     return (backend_build_id == nullptr ? std::string("") : std::string(backend_build_id));
   }
 
-  Ort::Status ExtractProfilingEventBasic(QnnProfile_EventId_t profile_event_id, const std::string& eventLevel,
-                                         profile::Serializer& profile_writer);
-
-  Ort::Status ExtractProfilingEventExtended(QnnProfile_EventId_t profile_event_id, const std::string& eventLevel,
-                                            profile::Serializer& profile_writer);
-
-  const char* QnnProfileErrorToString(QnnProfile_Error_t error);
   std::string QnnErrorHandleToString(Qnn_ErrorHandle_t error);
   QnnLog_Level_t MapOrtSeverityToQNNLogLevel(OrtLoggingLevel ort_log_level);
 
@@ -605,83 +652,14 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
     std::unique_ptr<QnnContextMemHandleManager> mem_handles;
   };
 
-  Ort::Status LoadOpPackage() {
-    // assume op_packages passed in represented in
-    // op_packages|<OpTpye>:<PackagePath>:<InterfaceSymbolName>:<OptionalTarget>,<OpTpye2>:<PackagePath2>:<InterfaceSymbolName2>:<OptionalTarget2>
-    for (const auto& op_package : op_packages_) {
-      RETURN_IF(nullptr == qnn_interface_.backendRegisterOpPackage, "backendRegisterOpPackageFnHandle is nullptr.");
+  struct QnnSocRecord {
+    uint32_t soc_model = QNN_SOC_MODEL_UNKNOWN;
+    QnnHtpDevice_Arch_t htp_arch = QNN_HTP_DEVICE_ARCH_NONE;
+    Qnn_DeviceHandle_t device_handle = nullptr;
+    Qnn_ContextHandle_t context_handle = nullptr;  // Unowned, reference to context_map_.
+  };
 
-      Qnn_ErrorHandle_t result = qnn_interface_.backendRegisterOpPackage(
-          backend_handle_,
-          op_package.path.c_str(),
-          op_package.interface.c_str(),
-          op_package.target.c_str());
-
-      if (result != QNN_SUCCESS) {
-        switch (result) {
-          case QNN_BACKEND_ERROR_INVALID_ARGUMENT:
-            ORT_CXX_LOG_PTR(logger_ptr_,
-                            ORT_LOGGING_LEVEL_ERROR,
-                            "Invalid argument, please check if op package path or interface provider is NULL.");
-            break;
-          case QNN_BACKEND_ERROR_OP_PACKAGE_NOT_FOUND:
-            ORT_CXX_LOG_PTR(logger_ptr_,
-                            ORT_LOGGING_LEVEL_ERROR,
-                            ("Could not open op package path. op_pack_path: " + op_package.path).c_str());
-            break;
-          case QNN_BACKEND_ERROR_OP_PACKAGE_IF_PROVIDER_NOT_FOUND:
-            ORT_CXX_LOG_PTR(logger_ptr_,
-                            ORT_LOGGING_LEVEL_ERROR,
-                            "Could not find interfaceProvider symbol in op package library.");
-            break;
-          case QNN_BACKEND_ERROR_OP_PACKAGE_REGISTRATION_FAILED:
-            ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "Op package registration failed.");
-            break;
-          case QNN_BACKEND_ERROR_OP_PACKAGE_UNSUPPORTED_VERSION:
-            ORT_CXX_LOG_PTR(logger_ptr_,
-                            ORT_LOGGING_LEVEL_ERROR,
-                            "Op package has interface version not supported by this backend.");
-            break;
-          case QNN_BACKEND_ERROR_NOT_SUPPORTED:
-            ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "Op package registration is not supported.");
-            break;
-          case QNN_BACKEND_ERROR_INVALID_HANDLE:
-            ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "backend is not a valid handle.");
-            break;
-          case QNN_BACKEND_ERROR_OP_PACKAGE_DUPLICATE:
-            ORT_CXX_LOG_PTR(logger_ptr_,
-                            ORT_LOGGING_LEVEL_ERROR,
-                            "OpPackageName+OpName must be unique. Op package content information can be be obtained with"
-                            "QnnOpPackage interface. Indicates that an Op with the same package name and op name was"
-                            "already registered.");
-            break;
-          case QNN_COMMON_ERROR_SYSTEM_COMMUNICATION:
-            ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "SSR occurrence (successful recovery).");
-            break;
-          case QNN_COMMON_ERROR_SYSTEM_COMMUNICATION_FATAL:
-            ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "SSR occurrence (unsuccessful recovery).");
-            break;
-          default:
-            ORT_CXX_LOG_PTR(logger_ptr_,
-                            ORT_LOGGING_LEVEL_ERROR,
-                            "Unknown error occurred while initializing logging in the QNN backend.");
-            break;
-        }
-      }
-      RETURN_IF(QNN_SUCCESS != result,
-                ("Failed to register op package to backend. Error: " + QnnErrorHandleToString(result)).c_str());
-      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "Successfully register the op package.");
-      std::string op_package_for_registration = op_package.interface;
-      std::string suffix = "InterfaceProvider";
-      if (op_package_for_registration.size() >= suffix.size() &&
-          op_package_for_registration.compare(op_package_for_registration.size() - suffix.size(), suffix.size(), suffix) == 0) {
-        op_package_for_registration.erase(op_package_for_registration.size() - suffix.size());
-      }
-      registerUDO(op_package.op_type, op_package_for_registration);
-    }
-
-    return Ort::Status();
-  }
+  Ort::Status LoadOpPackage();
 
   std::unique_ptr<void, std::function<void(void*)>> GetSystemContextHandle();
 
@@ -691,6 +669,10 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
                                         Qnn_Version_t& blob_version,
                                         uint32_t& graph_count,
                                         QnnSystemContext_GraphInfo_t** graphs_info);
+
+  void InitializeProfilingManager(const QnnBackendManagerConfig& config);
+
+  void DeallocateMappedDmaBuffers();
 
   // Checks if act_ver is >= min_ver. An act_ver of 0.0.0 is considered invalid.
   static bool MinVersionMet(const Qnn_Version_t& act_ver, const Qnn_Version_t& min_ver) {
@@ -747,29 +729,8 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   // Vector of Qnn_ContextHandle_t. The context handles are owned by context_map_.
   std::vector<Qnn_ContextHandle_t> contexts_;
 
-  ProfilingLevel profiling_level_etw_;
-  ProfilingLevel profiling_level_;
-  ProfilingLevel profiling_level_merge_;
-  const std::string profiling_file_path_;
   bool backend_lib_loaded_ = false;
   bool system_lib_loaded_ = false;
-
-  // ----------------------------------------------------------------------
-  // Framework op tracing (profiling CSV enrichment).
-  //
-  // Session-scoped state used to annotate the profiling CSV's `ONNX Source Ops`
-  // column. Read by ExtractBackendProfilingInfo() via &op_trace_lookup_.
-  //   - enable_framework_op_trace_: fixed at construction so the CSV header
-  //     and per-NODE rows agree across every graph's events.
-  //   - op_trace_lookup_: populated by SetOpTraceLookup (AOT sidecar) /
-  //     MergeOpTraceLookup (JIT, per-graph). See those accessor comments.
-  // ----------------------------------------------------------------------
-  const bool enable_framework_op_trace_ = false;
-  OpTraceLookup op_trace_lookup_;
-
-#ifdef QNN_SYSTEM_PROFILE_API_ENABLED
-  bool profiling_enabled_ = false;
-#endif
 
   bool backend_initialized_ = false;
   bool validator_backend_initialized_ = false;
@@ -777,8 +738,10 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   bool validator_device_created_ = false;
   bool context_created_ = false;
   bool backend_setup_completed_ = false;
-  bool backend_partial_setup_completed_ = false;  // For SetupBackendExceptDeviceAndContext and SetupDeviceAndContext.
-  int htp_share_resource_optimization_ = -1;
+  bool backend_partial_setup_completed_ = false;  // For SetupBackendExceptDeviceAndContext and SetupDevicesAndContexts.
+  uint8_t htp_share_resource_optimization_ = 0;
+  uint64_t reused_io_limit_mb_ = 0;
+  bool htp_context_init_acceleration_ = false;
 
   uint32_t backend_id_ = QNN_BACKEND_ID_CPU;
   Qnn_Version_t core_api_version_ = QNN_VERSION_INIT;
@@ -796,7 +759,7 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   QnnBackendType qnn_backend_type_ = QnnBackendType::CPU;
   QnnAllocatorType qnn_allocator_type_ = QnnAllocatorType::NONE;
   std::optional<bool> dx12_shared_memory_allocator_supported_ = std::nullopt;
-  Qnn_ProfileHandle_t profile_backend_handle_ = nullptr;
+  std::unique_ptr<QnnBackendProfilingManager> profiling_manager_;
   ContextPriority context_priority_;
   std::string sdk_build_version_ = "";
 #ifdef _WIN32
@@ -804,6 +767,7 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
 #endif
   const std::shared_ptr<QnnSerializerConfig> qnn_serializer_config_;
   uint32_t device_id_ = 0;
+  uint32_t htp_num_cores_ = 0;
   QnnHtpDevice_Arch_t htp_arch_ = QNN_HTP_DEVICE_ARCH_NONE;
   uint32_t soc_model_ = QNN_SOC_MODEL_UNKNOWN;
   const std::vector<OpPackage> op_packages_;
@@ -811,6 +775,9 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   // When true, skip wiring up the target-backend validator during DLC dump so that
   // op validation falls back to the serializer's generic checks (see SetupBackend).
   bool skip_backend_op_validation_ = false;
+  bool configure_host_mode_ = false;
+  // Keeps the initialized HOST backend alive while later managers use its global config.
+  std::shared_ptr<QnnBackendManager> host_backend_anchor_;
 
   power::HtpPowerConfigManager htp_power_config_manager_;
 
@@ -826,10 +793,16 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
 
   // File mapping.
   std::shared_ptr<RpcMemLibrary> rpcmem_library_ = nullptr;
+  std::mutex mapped_fastrpc_buffers_mutex_;
+  std::vector<std::pair<void*, uint64_t>> mapped_fastrpc_buffers_;
 
   // Backend plugin for system DLC APIs.
   bool system_dlc_created_ = false;
   std::shared_ptr<QnnBackendSystemDlcPlugin> system_dlc_plugin_ = nullptr;
+
+  // SoC resource collection, especially for multi-SoC binary usage.
+  std::vector<QnnSocRecord> soc_records_;
+  int32_t active_soc_idx_ = -1;
 
   const ApiPtrs api_ptrs_;
   const Ort::Logger* logger_ptr_;

@@ -4,11 +4,13 @@
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <string>
 
 #include <gsl/gsl>
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
+#include "core/providers/qnn/builder/opbuilder/mixed_precision_convert_utils.h"
 #include "core/providers/qnn/builder/qnn_bq_utils.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
@@ -83,6 +85,16 @@ Ort::Status CheckInputs(const QnnModelWrapper& qnn_model_wrapper, const OrtNodeU
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input_def_0, input_info_0));
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input_def_1, input_info_1));
 
+  // V68 HTP does not support 16-bit x 16-bit fixed-point MatMul (a16w16 requires HTP arch >= V73). Reject here so
+  // the EP doesn't claim the node in GetCapability and only fail later in QNN graph validation / context binary
+  // generation. The HTP arch is only set for the HTP backend; for other backends (e.g. GPU) or an unset arch (NONE)
+  // it is not V68, so this check doesn't apply and the node is left to backend validation.
+  const bool is_v68_htp = qnn_model_wrapper.GetHtpArch() == QNN_HTP_DEVICE_ARCH_V68;
+  const bool is_a16w16 = utils::IsQuant16bit(input_info_0.qnn_data_type) &&
+                         utils::IsQuant16bit(input_info_1.qnn_data_type);
+  RETURN_IF(is_v68_htp && is_a16w16,
+            "QNN EP: MatMul with two 16-bit quantized inputs (a16w16) is not supported on V68 HTP.");
+
   // LPBQ weights require Conv2D lowering (1x1 filters) on NPU backends.
   // QNN Conv2D supports LPBQ (blockwise expansion) on the filter channel axis (axis 3 in HWCN format).
   // This check must come before the FullyConnected logic so that LPBQ weights are never routed to FC.
@@ -93,6 +105,12 @@ Ort::Status CheckInputs(const QnnModelWrapper& qnn_model_wrapper, const OrtNodeU
                input_info_1.is_initializer &&
                input_info_0.shape.size() >= 2 &&
                utils::IsQuant16bit(input_info_0.qnn_data_type);
+
+  // Suppress FullyConnected lowering if disabled by session options.
+  if (qnn_model_wrapper.GetModelSettings().use_native_matmul) {
+    use_fully_connected = false;
+    return Ort::Status();
+  }
 
 #if QNN_API_VERSION_MAJOR >= 2 && QNN_API_VERSION_MINOR <= 20
   // Validation crashes if use QNN FullyConnected in QNN SDK versions 2.26 - 2.27
@@ -136,7 +154,7 @@ Ort::Status ProcessInput0(QnnModelWrapper& qnn_model_wrapper,
                           bool use_fully_connected,
                           const std::vector<uint32_t>* target_shape = nullptr) {
   // use_fully_connected and target_shape (conv2d path) are mutually exclusive
-  assert(!(use_fully_connected && target_shape != nullptr));
+  RETURN_IF(use_fully_connected && target_shape != nullptr, "use_fully_connected and target_shape (conv2d path) are mutually exclusive");
   const bool is_rank1 = input_0_info.shape.size() == 1;
   const bool shape_mismatch = (target_shape != nullptr && input_0_info.shape != *target_shape);
   const bool reshape_input_0 = is_rank1 || shape_mismatch || (use_fully_connected && input_0_info.shape.size() > 2);
@@ -306,6 +324,14 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
   RETURN_IF_ERROR(ProcessInput0(qnn_model_wrapper, input_info_0, org_input_0_name, input_names,
                                 logger, do_op_validation, /*use_fully_connected=*/false));
 
+  // A U16 RHS requires a U16 activation regardless of the declared output precision.
+  if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
+      input_info_0.qnn_data_type == QNN_DATATYPE_UFIXED_POINT_8 &&
+      input_info_1.qnn_data_type == QNN_DATATYPE_UFIXED_POINT_16) {
+    RETURN_IF_ERROR(utils::ConvertInputToPrecision(qnn_model_wrapper, node_unit, input_names[0],
+                                                   QNN_DATATYPE_UFIXED_POINT_16, do_op_validation));
+  }
+
   // Process input 1.
   const std::string& org_input_1_name = inputs[1].name;
   std::string input_1_name = org_input_1_name;
@@ -346,26 +372,37 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
 
   // Inserts a QNN Convert op before uint16 input[1] to avoid QNN HTP validation failure.
   //
+  // Gated on the NPU backend: the constraints worked around here (input[1] must be symmetric, and
+  // must be per-tensor quantized) are imposed by the HTP backend, not by the QNN API, and HTP has
+  // relaxed them across releases. The DLC/Saver serializer flows still report their intended
+  // backend here (see QnnBackendManager::LoadQnnSerializerBackend), so a serialized HTP graph
+  // keeps the workaround.
+  //
   // QNN graph that fails validation:
   //     input_0_uint16 ---> MatMul ---> output_uint16
   //                         ^
   //                         |
   //     input_1_uint16 -----+
   //
-  // For dynamic weights, QNN graph that passes validation:
-  //     input_0_uint16 ---------------------------> MatMul ---> output_uint16
-  //                                                   ^
-  //                                                   |
-  //     input_1_uint16_asym --> Convert(uint16_sym) --+
+  // Dynamic asymmetric U16 input[1] is converted to U8 by default, or to symmetric U16 when
+  // force_symmetric_uint16_on_matmul is enabled on HTP v73 or newer:
+  //     input_0_uint16 ----------------------------------> MatMul ---> output_uint16
+  //                                                        ^
+  //                                                        |
+  //     input_1_uint16 (default) --> Convert(uint8_asym) -+
+  //     input_1_uint16 (option on, requires v73+) --> Convert(uint16_sym) -+
   //
   // For static weights, QNN graph that passes validation:
   //     input_0_uint16 ---------------------> MatMul ---> output_uint16
   //                                             ^
   //                                             |
   //     input_1_uint16 --> Convert(int16_sym) --+
-  if (!input_info_0.is_initializer &&
-      input_info_0.qnn_data_type == input_info_1.qnn_data_type &&
-      input_info_0.qnn_data_type == QNN_DATATYPE_UFIXED_POINT_16) {
+  const Qnn_DataType_t activation_dtype =
+      qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]).GetTensorDataType();
+  if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
+      !input_info_0.is_initializer &&
+      activation_dtype == input_info_1.qnn_data_type &&
+      activation_dtype == QNN_DATATYPE_UFIXED_POINT_16) {
     RETURN_IF_NOT(input_info_1.quant_param.IsPerTensor(),
                   "MatMul's activation inputs only support per-tensor quantization");
     const Qnn_QuantizeParams_t& quant_param = input_info_1.quant_param.Get();
@@ -378,17 +415,33 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
       input_1_shape = {input_info_1.shape[0], 1};
     }
     if (!input_info_1.is_initializer) {
-      // Only insert Convert for asymmetric quantization (i.e., offset != 2^(16-1)).
-      if (quant_param.scaleOffsetEncoding.offset != 32768) {
+      // QNN offsets negate ONNX zero points, so symmetric uint16 uses -32768.
+      constexpr int32_t kSymmetricU16Offset = -32768;
+      if (quant_param.scaleOffsetEncoding.offset != kSymmetricU16Offset) {
+        const auto htp_arch = qnn_model_wrapper.GetHtpArch();
+        const bool supports_symmetric_u16 = htp_arch >= QNN_HTP_DEVICE_ARCH_V73;
+        const bool symmetric_u16_requested = qnn_model_wrapper.GetModelSettings().force_symmetric_uint16_on_matmul;
+        if (symmetric_u16_requested && !supports_symmetric_u16) {
+          const std::string arch_name = htp_arch == QNN_HTP_DEVICE_ARCH_NONE
+                                            ? "unknown"
+                                            : "v" + std::to_string(htp_arch);
+          ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                      ("force_symmetric_uint16_on_matmul requires HTP v73 or newer, but the resolved HTP architecture is " +
+                       arch_name + ". Ignoring the option and using uint8 conversion for MatMul input '" +
+                       convert_input_name + "'.")
+                          .c_str());
+        }
+        const bool use_symmetric_u16 = symmetric_u16_requested && supports_symmetric_u16;
         RETURN_IF_ERROR(utils::InsertConvertOp(qnn_model_wrapper,
                                                convert_input_name,
                                                convert_output_name,
                                                input_info_1.qnn_data_type,
-                                               QNN_DATATYPE_UFIXED_POINT_16,
+                                               use_symmetric_u16 ? QNN_DATATYPE_UFIXED_POINT_16
+                                                                 : QNN_DATATYPE_UFIXED_POINT_8,
                                                quant_param.scaleOffsetEncoding.offset,
                                                quant_param.scaleOffsetEncoding.scale,
                                                input_1_shape,
-                                               true,  // symmetric
+                                               use_symmetric_u16,
                                                do_op_validation));
         input_names.push_back(convert_output_name);
       } else {
@@ -455,7 +508,8 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnFullyConnected(QnnModelWrapper& 
                                                    original_shape_copy,  // Will be modified to new shape (unnecessary)
                                                    input_info_1.initializer_tensor,
                                                    unpacked_tensor,
-                                                   logger));
+                                                   logger,
+                                                   do_op_validation));
     } else {
       RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(input_info_1.initializer_tensor, unpacked_tensor));
     }
@@ -473,7 +527,8 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnFullyConnected(QnnModelWrapper& 
   input_names.emplace_back(input_1_name);
 
   // Workaround that inserts a QNN Convert op before input[1] (converts from quantized uint16 to signed symmetric int16)
-  // to avoid a QNN validation failure.
+  // to avoid a QNN HTP validation failure. Gated on the NPU backend for the same reason as the
+  // uint16 workaround in ProcessInputsForQnnMatMul().
   //
   // QNN graph WITHOUT workaround (fails validation):
   //     input_0_uint16 ---> FC ---> output_uint16
@@ -490,7 +545,8 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnFullyConnected(QnnModelWrapper& 
   std::string weight_input_name = input_names.back();
   const auto& weight_tensor_wrapper = qnn_model_wrapper.GetQnnTensorWrapper(weight_input_name);
 
-  if (weight_tensor_wrapper.GetTensorDataType() == QNN_DATATYPE_UFIXED_POINT_16) {
+  if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
+      weight_tensor_wrapper.GetTensorDataType() == QNN_DATATYPE_UFIXED_POINT_16) {
     const auto& quant_param_wrapper = weight_tensor_wrapper.GetQnnQuantParams();
     const Qnn_QuantizeParams_t& quant_param = quant_param_wrapper.Get();
     const auto& transformed_input1_shape = weight_tensor_wrapper.GetTensorDims();
@@ -557,47 +613,18 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnConv2D(QnnModelWrapper& qnn_mode
                                   logger, do_op_validation, /*use_fully_connected=*/false, &conv_input_shape));
   }
 
-  // Unsqueeze input[1] [K, N] -> [1, 1, K, N] (HWCN)
-  // The LPBQ encoding axis is on the N (output-channel) dimension:
-  // Axis 1 in [K, N]  ->  axis 3 in [1, 1, K, N]
+  // Register LPBQ weight as [1, 1, K, N] (HWCN 1×1 filter) via shared helper.
+  // The helper unsqueezes [K, N] → [1, 1, K, N] and updates the LPBQ quant axis (1 → 3).
   {
-    // CheckInputs already checks the rank for input[1] for Conv2D. This check is just for any future refactoring guard.
-    RETURN_IF_NOT(input_info_1.shape.size() == 2, "LPBQ Conv2D lowering requires weight to be rank-2 [K, N]");
-    const uint32_t K = input_info_1.shape[0];
-    const uint32_t N = input_info_1.shape[1];
-
-    std::vector<uint32_t> conv_weight_shape = {1, 1, K, N};
-    QnnQuantParamsWrapper conv_weight_quant = input_info_1.quant_param.Copy();
-    RETURN_IF_ERROR(conv_weight_quant.HandleUnsqueeze<uint32_t>(input_info_1.shape, conv_weight_shape));
-
-    const std::string conv_weight_name = utils::UniqueNameGenerator().New(org_input_1_name, "_reshape");
-
     RETURN_IF_NOT(input_info_1.is_initializer, "LPBQ Conv2D lowering requires weight to be static initializer");
     std::vector<uint8_t> unpacked_tensor;
     RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(input_info_1.initializer_tensor, unpacked_tensor));
-
-    Qnn_TensorType_t tensor_type = qnn_model_wrapper.GetTensorType(org_input_1_name);
-    QnnTensorWrapper weight_tensorwrapper(conv_weight_name, tensor_type, input_info_1.qnn_data_type,
-                                          std::move(conv_weight_quant), std::move(conv_weight_shape),
-                                          std::move(unpacked_tensor));
-    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(weight_tensorwrapper)),
-                  "Failed to add Conv2D weight tensor.");
-    input_names.emplace_back(conv_weight_name);
+    RETURN_IF_ERROR(bq::RegisterLPBQWeightAsConv1x1Filter(qnn_model_wrapper, org_input_1_name, input_info_1,
+                                                          std::move(unpacked_tensor), input_names));
   }
 
-#if QNN_API_VERSION_MAJOR == 2 && (QNN_API_VERSION_MINOR >= 16 && QNN_API_VERSION_MINOR <= 18)
-  if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType())) {
-    // Bias is implicit. QNN SDK 2.23/2.24/2.25 (QNN API version 2.16/2.17/2.18) has a validation bug for
-    // implicit bias inputs, so provide an explicit bias of all 0 (quantized int32).
-
-    if (input_info_0.quant_param.IsPerTensor(/*include_bw*/ true) && input_info_1.quant_param.IsQuantized()) {
-      const std::string bias_name = qnn::utils::UniqueNameGenerator().New(node_unit, "_implicit_bias");
-      std::vector<uint32_t> bias_shape = {input_info_1.shape[0]};
-      RETURN_IF_ERROR(AddZeroBiasInput(qnn_model_wrapper, input_info_0.quant_param, input_info_1.quant_param,
-                                       std::move(bias_shape), bias_name, logger, input_names));
-    }
-  }
-#endif
+  // Note: The explicit zero-bias workaround has been removed as part of cleanup
+  // since it targeted obsolete QNN SDK 2.23/2.24/2.25 (QNN API version 2.16/2.17/2.18)
 
   return Ort::Status();
 }
@@ -739,7 +766,6 @@ Ort::Status MatMulOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
   TensorInfo input_info_1{};
   bool use_fully_connected = false;
   bool use_conv2d = false;
-  std::string qnn_op_type;
   RETURN_IF_ERROR(
       CheckInputs(qnn_model_wrapper, inputs[0], inputs[1], input_info_0, input_info_1,
                   use_fully_connected, use_conv2d));
@@ -753,36 +779,7 @@ Ort::Status MatMulOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
 
   bool reshape_input_0 = input_info_0.shape.size() == 1;
   bool reshape_input_1 = input_info_1.shape.size() == 1;
-  bool reshape_output = reshape_input_0 || reshape_input_1 || (use_fully_connected && input_info_0.shape.size() > 2) ||
-                        (use_conv2d && input_info_0.shape.size() < 4);
-
-  std::vector<std::string> param_tensor_names;
-  if (use_conv2d) {
-    qnn_op_type = QNN_OP_CONV_2D;
-    // Conv2D params: stride=[1,1], pad_amount=[[0,0],[0,0]], dilation=[1,1], group=1
-    QnnParamWrapper stride_param(node_unit.Index(), node_unit.Name(), QNN_OP_CONV_2D_PARAM_STRIDE, {2}, {1, 1});
-    param_tensor_names.push_back(stride_param.GetParamTensorName());
-    qnn_model_wrapper.AddParamWrapper(std::move(stride_param));
-
-    QnnParamWrapper pad_param(node_unit.Index(), node_unit.Name(), QNN_OP_CONV_2D_PARAM_PAD_AMOUNT, {2, 2}, {0, 0, 0, 0});
-    param_tensor_names.push_back(pad_param.GetParamTensorName());
-    qnn_model_wrapper.AddParamWrapper(std::move(pad_param));
-
-    QnnParamWrapper dilation_param(node_unit.Index(), node_unit.Name(), QNN_OP_CONV_2D_PARAM_DILATION, {2}, {1, 1});
-    param_tensor_names.push_back(dilation_param.GetParamTensorName());
-    qnn_model_wrapper.AddParamWrapper(std::move(dilation_param));
-
-    RETURN_IF_ERROR(AddQnnScalar<uint32_t>(qnn_model_wrapper, node_unit.Index(), node_unit.Name(), 1,
-                                           QNN_OP_CONV_2D_PARAM_GROUP, param_tensor_names));
-  } else if (use_fully_connected) {
-    qnn_op_type = QNN_OP_FULLY_CONNECTED;
-  } else {
-    qnn_op_type = QNN_OP_MAT_MUL;
-    RETURN_IF_ERROR(AddQnnScalar<bool>(qnn_model_wrapper, node_unit.Index(), node_unit.Name(), false,
-                                       QNN_OP_MAT_MUL_PARAM_TRANSPOSE_IN0, param_tensor_names));
-    RETURN_IF_ERROR(AddQnnScalar<bool>(qnn_model_wrapper, node_unit.Index(), node_unit.Name(), false,
-                                       QNN_OP_MAT_MUL_PARAM_TRANSPOSE_IN1, param_tensor_names));
-  }
+  bool reshape_output = reshape_input_0 || reshape_input_1 || (use_fully_connected && input_info_0.shape.size() > 2) || (use_conv2d && input_info_0.shape.size() < 4);
 
   const std::string& org_output_name = node_unit.Outputs()[0].name;
   std::string op_output_name = org_output_name;
@@ -793,9 +790,12 @@ Ort::Status MatMulOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
   if (reshape_output) {
     op_output_name = utils::UniqueNameGenerator().New(org_output_name, "_reshape");
     if (use_conv2d) {
-      op_output_shape.insert(op_output_shape.end() - 2, 1);
+      // Insert height=1 dim before [M, N] to produce the 4D Conv2D output shape.
+      // 2D [M, N]    → [1, 1, M, N]
+      // 3D [B, M, N] → [B, 1, M, N]
+      op_output_shape.insert(op_output_shape.end() - 2, 1u);
       if (op_output_shape.size() < 4)
-        op_output_shape.insert(op_output_shape.begin(), 1);
+        op_output_shape.insert(op_output_shape.begin(), 1u);
       RETURN_IF_ERROR(op_output_quant_param.HandleUnsqueeze<uint32_t>(output_info.shape, op_output_shape));
     } else if (use_fully_connected && input_info_0.shape.size() > 2) {
       uint32_t batch = 0;
@@ -828,6 +828,22 @@ Ort::Status MatMulOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
     is_bq_matmul = qnn_model_wrapper.GetQnnTensorWrapper(input_names[1]).GetQnnQuantParams().IsBlockQuantized();
   }
 
+  std::string qnn_op_type;
+  std::vector<std::string> param_tensor_names;
+  if (use_conv2d) {
+    // LPBQ path: Conv2D with 1×1 filters.
+    qnn_op_type = QNN_OP_CONV_2D;
+    RETURN_IF_ERROR(bq::BuildConv2DParamsForBQLowering(qnn_model_wrapper, node_unit, param_tensor_names));
+  } else if (use_fully_connected) {
+    qnn_op_type = QNN_OP_FULLY_CONNECTED;
+  } else {
+    qnn_op_type = QNN_OP_MAT_MUL;
+    RETURN_IF_ERROR(AddQnnScalar<bool>(qnn_model_wrapper, node_unit.Index(), node_unit.Name(), false,
+                                       QNN_OP_MAT_MUL_PARAM_TRANSPOSE_IN0, param_tensor_names));
+    RETURN_IF_ERROR(AddQnnScalar<bool>(qnn_model_wrapper, node_unit.Index(), node_unit.Name(), false,
+                                       QNN_OP_MAT_MUL_PARAM_TRANSPOSE_IN1, param_tensor_names));
+  }
+
   if (is_bq_matmul) {
     // The QNN HTP BQ MatMul runs on 4-D tensors and outputs FP16.
     // Pipeline: MatMul (4-D FP16 [batch,1,M,N]) → Reshape (to ONNX [...,M,N] FP16)
@@ -847,7 +863,7 @@ Ort::Status MatMulOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
     RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(matmul_4d_wrapper)),
                   "Failed to add 4-D FP16 BQ MatMul output tensor.");
     RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(utils::UniqueNameGenerator().New(node_unit),
-                                                  QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_MAT_MUL,
+                                                  QNN_OP_PACKAGE_NAME_QTI_AISW, qnn_op_type,
                                                   std::move(input_names), {matmul_4d_out},
                                                   std::move(param_tensor_names), do_op_validation),
                   "Failed to add BQ MatMul node.");
@@ -867,15 +883,19 @@ Ort::Status MatMulOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
                                                      op_output_quant_param.Copy(),
                                                      op_output_shape, do_op_validation));
   } else {
-    QnnTensorWrapper op_output_tensor_wrapper(op_output_name, op_output_tensor_type, output_info.qnn_data_type,
-                                              op_output_quant_param.Copy(), std::vector<uint32_t>(op_output_shape));
-    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(op_output_tensor_wrapper)),
-                  "Failed to add output tensor.");
-    RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(utils::UniqueNameGenerator().New(node_unit),
-                                                  QNN_OP_PACKAGE_NAME_QTI_AISW, qnn_op_type,
-                                                  std::move(input_names), {op_output_name},
-                                                  std::move(param_tensor_names), do_op_validation),
-                  "Failed to add fused Matmul node.");
+    if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType())) {
+      RETURN_IF_ERROR(utils::ConvertInputToPrecision(qnn_model_wrapper, node_unit, input_names[0],
+                                                     output_info.qnn_data_type, do_op_validation));
+    }
+    const Qnn_DataType_t activation_qnn_data_type =
+        qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]).GetTensorDataType();
+    RETURN_IF_ERROR(utils::AddOpWithQuantizedOutput(qnn_model_wrapper, utils::UniqueNameGenerator().New(node_unit),
+                                                    qnn_op_type, std::move(input_names),
+                                                    std::move(param_tensor_names), op_output_name,
+                                                    op_output_tensor_type, output_info.qnn_data_type,
+                                                    op_output_quant_param.Copy(),
+                                                    std::vector<uint32_t>(op_output_shape),
+                                                    activation_qnn_data_type, do_op_validation));
   }
 
   if (reshape_output) {

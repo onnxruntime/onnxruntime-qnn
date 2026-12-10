@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -29,39 +32,6 @@ namespace test {
 namespace fs = std::filesystem;
 
 // ===================== Test Helpers =====================
-
-class ScopedTempDir {
- public:
-  ScopedTempDir() {
-    auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    auto sanitize = [](std::string s) {
-      for (char& c : s) {
-        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
-            c == '"' || c == '<' || c == '>' || c == '|') {
-          c = '_';
-        }
-      }
-      return s;
-    };
-    path_ = fs::temp_directory_path() /
-            (sanitize(info->test_suite_name()) + "_" + sanitize(info->name()));
-    // Remove any stale state left by a previous crashed test run before
-    // creating a fresh directory.
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-    fs::create_directories(path_);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  const fs::path& path() const { return path_; }
-
- private:
-  fs::path path_;
-};
 
 static fs::path FindTraceFile(const fs::path& dir) {
   if (!fs::exists(dir)) return {};
@@ -471,7 +441,7 @@ TEST_F(QnnFrameworkOpTraceUnit, DeriveTracePathFromContextModel_Basic) {
 // These tests exercise every TraceLoadStatus branch and the OP/TENSOR type decode
 // without linking the EP library or needing a backend.
 TEST_F(QnnFrameworkOpTraceUnit, ParseTraceLookupFromFile_CannotOpen) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   qnn::OpTraceLookup lookup;
   EXPECT_EQ(qnn::ParseTraceLookupFromFile(tmp.path() / "does_not_exist.json", lookup),
             qnn::TraceLoadStatus::kCannotOpen);
@@ -479,7 +449,7 @@ TEST_F(QnnFrameworkOpTraceUnit, ParseTraceLookupFromFile_CannotOpen) {
 }
 
 TEST_F(QnnFrameworkOpTraceUnit, ParseTraceLookupFromFile_ParseError) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path p = tmp.path() / "malformed.json";
   {
     std::ofstream ofs(p);
@@ -491,7 +461,7 @@ TEST_F(QnnFrameworkOpTraceUnit, ParseTraceLookupFromFile_ParseError) {
 }
 
 TEST_F(QnnFrameworkOpTraceUnit, ParseTraceLookupFromFile_MissingSubgraphTraces) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path p = tmp.path() / "no_key.json";
   {
     std::ofstream ofs(p);
@@ -504,7 +474,7 @@ TEST_F(QnnFrameworkOpTraceUnit, ParseTraceLookupFromFile_MissingSubgraphTraces) 
 }
 
 TEST_F(QnnFrameworkOpTraceUnit, ParseTraceLookupFromFile_OkWithOpAndTensorSources) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path p = tmp.path() / "trace.json";
   {
     // dst "qnn_add" has one OP source and one TENSOR source; dst "qnn_mul"
@@ -547,7 +517,7 @@ TEST_F(QnnFrameworkOpTraceUnit, ParseTraceLookupFromFile_OkWithOpAndTensorSource
 }
 
 TEST_F(QnnFrameworkOpTraceUnit, ParseTraceLookupFromFile_SkipsMalformedEntries) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path p = tmp.path() / "trace.json";
   {
     // One subgraph lacks op_mappings (skipped); entries with empty/absent
@@ -577,7 +547,7 @@ TEST_F(QnnFrameworkOpTraceUnit, ParseTraceLookupFromFile_SkipsMalformedEntries) 
 
 // Test trace disabled by default — even with a trace dir set, no file should be written.
 TEST_F(QnnCPUBackendTests, FrameworkOpTrace_DisabledByDefault) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   ProviderOptions opts;
   opts["backend_type"] = "cpu";
   opts["offload_graph_io_quantization"] = "0";
@@ -596,7 +566,7 @@ TEST_F(QnnCPUBackendTests, FrameworkOpTrace_DisabledByDefault) {
 
 // Test single op 1:1 mapping.
 TEST_F(QnnCPUBackendTests, FrameworkOpTrace_SingleOp_OneToOne) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
   auto j = RunModelWithTracing(
       BuildOpTestCase<float>("add_node", "Add",
@@ -626,7 +596,7 @@ TEST_F(QnnCPUBackendTests, FrameworkOpTrace_SingleOp_OneToOne) {
 
 // Test unsupported op recorded with reason.
 TEST_F(QnnCPUBackendTests, FrameworkOpTrace_UnsupportedNodeReport) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   auto build_model = [](ModelTestBuilder& builder) {
     builder.MakeInput<float>("input", {1, 2, 3}, GetFloatDataInRange(-1.0f, 1.0f, 6));
     builder.AddNode("abs_node", "Abs", {"input"}, {"abs_out"});
@@ -661,7 +631,7 @@ TEST_F(QnnCPUBackendTests, FrameworkOpTrace_UnsupportedNodeReport) {
 // from the GetCapability path; otherwise the unsupported list is silently
 // discarded.
 TEST_F(QnnCPUBackendTests, FrameworkOpTrace_AllUnsupportedModel_StillWritesTrace) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   // NonZero is unsupported on QNN CPU; build a model containing only NonZero
   // so QNN reports zero supported nodes.
   auto build_model = [](ModelTestBuilder& builder) {
@@ -703,7 +673,7 @@ TEST_F(QnnCPUBackendTests, FrameworkOpTrace_AllUnsupportedModel_StillWritesTrace
 
 // Test tensor mappings recorded.
 TEST_F(QnnCPUBackendTests, FrameworkOpTrace_TensorMappings) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
   auto j = RunModelWithTracing(
       BuildOpTestCase<float>("add_node", "Add",
@@ -729,7 +699,7 @@ TEST_F(QnnCPUBackendTests, FrameworkOpTrace_TensorMappings) {
 
 // Test multiple QNN subgraphs.
 TEST_F(QnnCPUBackendTests, FrameworkOpTrace_MultipleSubgraphs) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   auto build_model = [](ModelTestBuilder& builder) {
     builder.MakeInput<float>("in0", {1, 2, 3}, GetFloatDataInRange(-1.0f, 1.0f, 6));
     builder.MakeInput<float>("in1", {1, 2, 3}, GetFloatDataInRange(-1.0f, 1.0f, 6));
@@ -794,7 +764,7 @@ static GetTestModelFn BuildOffloadFanoutQDQModelForTrace() {
 //     offload_graph_io_quantization), the entry's sources contain exactly one
 //     element whose name equals the dst_name (the canonical ONNX name).
 TEST_F(QnnCPUBackendTests, FrameworkOpTrace_OffloadGraphIoQuantization_FanoutQDQ) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
 
   ProviderOptions opts;
   opts["backend_type"] = "cpu";
@@ -848,7 +818,7 @@ TEST_F(QnnCPUBackendTests, FrameworkOpTrace_OffloadGraphIoQuantization_FanoutQDQ
 
 // Test custom output directory.
 TEST_F(QnnCPUBackendTests, FrameworkOpTrace_CustomOutputDir) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path custom_dir = tmp.path() / "nested" / "custom_trace";
   ASSERT_FALSE(fs::exists(custom_dir));
 
@@ -870,7 +840,7 @@ TEST_F(QnnCPUBackendTests, FrameworkOpTrace_CustomOutputDir) {
 // subsumes the former FrameworkOpTrace_CompilationTargetMetadata (same
 // Add-on-CPU model, strict superset of its assertions).
 TEST_F(QnnCPUBackendTests, FrameworkOpTrace_SingleSoc_NewSchema) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
   auto j = RunModelWithTracing(
       BuildOpTestCase<float>("add_node", "Add",
@@ -914,7 +884,7 @@ TEST_F(QnnCPUBackendTests, FrameworkOpTrace_SingleSoc_NewSchema) {
 
 // Test explicit output directory (simulates Android non-writable CWD).
 TEST_F(QnnCPUBackendTests, FrameworkOpTrace_ExplicitOutputDir_NonWritableCWD) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path explicit_dir = tmp.path() / "explicit_output";
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
   RunModelWithTracing(
@@ -930,7 +900,7 @@ TEST_F(QnnCPUBackendTests, FrameworkOpTrace_ExplicitOutputDir_NonWritableCWD) {
 
 // Test HTP backend basic trace.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_BasicHTP) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
   auto j = RunModelWithTracing(
       BuildOpTestCase<float>("add_node", "Add",
@@ -945,7 +915,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_BasicHTP) {
 
 // Test QDQ fusion N:1 mapping on HTP.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_QDQFusion_ManyToOne) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
 
   auto build_qdq_conv = [](ModelTestBuilder& builder) {
     // Use uint8 input directly so DequantizeLinear receives a quantized tensor.
@@ -991,10 +961,10 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_QDQFusion_ManyToOne) {
 
 // Test Gelu fusion on HTP.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_GeluFusion) {
-#if defined(_WIN32) && !defined(_M_ARM64)
+#if defined(_WIN32) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
   GTEST_SKIP() << "GeluFusion not supported on Windows x86 HTP simulation";
 #else
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   // Use the ONNX Gelu decomposition pattern (Mul/Div/Erf/Add) so the
   // GeluFusion node group fires. kMSDomain Gelu fails to finalize on HTP.
   auto build_gelu = [](ModelTestBuilder& builder) {
@@ -1040,7 +1010,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_GeluFusion) {
 
 // Test 1:N mapping on HTP.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_OneToMany) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   auto build_split = [](ModelTestBuilder& builder) {
     builder.MakeInput<float>("input", {1, 6, 2}, GetFloatDataInRange(-1.0f, 1.0f, 12));
     builder.MakeOutput("Y0");
@@ -1060,7 +1030,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_OneToMany) {
 
 // Test HTP compilation_target metadata. New schema: lives under soc_traces[0].
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_HTP_CompilationTarget) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
   auto j = RunModelWithTracing(
       BuildOpTestCase<float>("relu_node", "Relu",
@@ -1098,7 +1068,7 @@ static std::string BuildModelData(const GetTestModelFn& build_fn, int opset_vers
 // Test AOT Phase 1 — trace JSON written to framework_op_trace_dir.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase1_TraceWritten) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path trace_dir = tmp.path() / "trace";
   fs::path ctx_file = tmp.path() / "model_ctx.onnx";
 
@@ -1141,7 +1111,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase1_TraceWritten) {
 // Test AOT Phase 1 — no trace output when tracing disabled.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase1_DisabledNoTrace) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path trace_dir = tmp.path() / "trace";
   fs::path ctx_file = tmp.path() / "model_ctx.onnx";
 
@@ -1176,7 +1146,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase1_DisabledNoTrace) {
 // Test AOT Phase 1 trace content matches JIT trace content for same model.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase1_MatchesJIT) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path jit_trace_dir = tmp.path() / "jit";
   fs::path aot_trace_dir = tmp.path() / "aot";
   fs::path ctx_file = tmp.path() / "model_ctx.onnx";
@@ -1238,7 +1208,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase1_MatchesJIT) {
 // Phase 2 loads it into op_trace_lookup_ without crashing.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase2_SidecarDiscovery) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path ctx_file = tmp.path() / "model_ctx.onnx";
   // DeriveTracePathFromContextModel returns {parent}/qnn_op_trace.json — use the
   // production filename so CompileContextModel actually finds the sidecar.
@@ -1308,7 +1278,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase2_SidecarDiscovery) {
 // Test AOT Phase 2 with tracing enabled but NO sidecar file — should work fine (no crash).
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase2_NoSidecar_StillWorks) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path ctx_file = tmp.path() / "model_ctx.onnx";
 
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
@@ -1359,7 +1329,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase2_NoSidecar_StillWorks) {
 // unsupported_nodes contains the ops that become non-EPContext.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_MixedEPContext_Phase1UnsupportedNodesCaptured) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path trace_dir = tmp.path() / "trace";
   fs::path ctx_file = tmp.path() / "mixed_ctx.onnx";
 
@@ -1408,7 +1378,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_MixedEPContext_Phase1UnsupportedNode
 // Test mixed EPContext model Phase 2 — no new trace file produced.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_MixedEPContext_NoTraceInPhase2) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path ctx_file = tmp.path() / "mixed_ctx.onnx";
 
   // Phase 1: Generate context model from mixed model
@@ -1463,7 +1433,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_MixedEPContext_NoTraceInPhase2) {
 // Test mixed EPContext model Phase 2 — inference succeeds with tracing enabled.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_MixedEPContext_Phase2InferenceSucceeds) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path ctx_file = tmp.path() / "mixed_ctx.onnx";
 
   // Phase 1: Generate context model from a simple supported-only model
@@ -1561,7 +1531,7 @@ static GetTestModelFn BuildHTPMixedModel() {
 
 // Test (HTP): Phase 1 trace captures unsupported FusedGemm with reason.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_MixedEPContext_HTP_Phase1UnsupportedNodesCaptured) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path trace_dir = tmp.path() / "trace";
   fs::path ctx_file = tmp.path() / "mixed_ctx.onnx";
 
@@ -1602,7 +1572,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_MixedEPContext_HTP_Phase1Unsupported
 
 // Test (HTP): Mixed EPContext model Phase 2 — no trace file produced.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_MixedEPContext_HTP_NoTraceInPhase2) {
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path ctx_file = tmp.path() / "mixed_ctx.onnx";
 
   std::string model_data = BuildModelData(BuildHTPMixedModel());
@@ -1649,7 +1619,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_MixedEPContext_HTP_NoTraceInPhase2) 
 // Test (HTP): Mixed EPContext model Phase 2 — inference succeeds with tracing enabled.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_MixedEPContext_HTP_Phase2InferenceSucceeds) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path ctx_file = tmp.path() / "mixed_ctx.onnx";
 
   // Phase 1: Use a simple all-supported HTP model for inference verification
@@ -1719,10 +1689,10 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_MixedEPContext_HTP_Phase2InferenceSu
 // Test N:1 fusion — multiple ONNX nodes → single QNN Gelu op sharing same source chain.
 // Uses ONNX Gelu decomposition pattern (Mul/Div/Erf/Add) which gets fused by GeluFusion on HTP.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_NtoM_GeluFusion) {
-#if defined(_WIN32) && !defined(_M_ARM64)
+#if defined(_WIN32) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
   GTEST_SKIP() << "GeluFusion not supported on Windows x86 HTP simulation";
 #else
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   // ONNX Gelu decomposition pattern: GeluFusion maps 5 ONNX ops → 1 QNN Gelu op.
   auto build_gelu = [](ModelTestBuilder& builder) {
     constexpr float sqrt_2 = 1.4142135381698608f;
@@ -1793,11 +1763,11 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_NtoM_GeluFusion) {
 // Each QNN op entry in op_mappings should share the same 3 ONNX op sources, proving
 // that the trace correctly records the N:M relationship.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_NtoM_ReshapeEinsumReshape) {
-#if defined(_WIN32) && !defined(_M_ARM64)
+#if defined(_WIN32) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
   GTEST_SKIP() << "ReshapeEinsumReshape fusion not supported on Windows x86 HTP simulation";
 #else
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
 
   // Reshape(1024,32)→(1,32,32,2,2,8) + Einsum("nhwpqc->nchpwq") + Reshape→(1,8,64,64)
   // This pattern triggers ReshapeEinsumReshapeNodeGroup which emits 3 QNN ops:
@@ -1930,7 +1900,7 @@ static std::vector<std::string> CollectOnnxSourcesFromNodeRows(const fs::path& c
 // Expect: CSV header includes "ONNX Source Ops" field.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_Profiling_Detailed_With_Trace) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path csv_path = tmp.path() / "profiling.csv";
 
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
@@ -1965,7 +1935,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_Profiling_Detailed_With_Trace) {
 // Expect: CSV header has no "ONNX Source Ops" field — basic has no NODE events.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_Profiling_Basic_With_Trace) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path csv_path = tmp.path() / "profiling.csv";
 
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
@@ -2000,7 +1970,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_Profiling_Basic_With_Trace) {
 // Expect: CSV header has no "ONNX Source Ops" field — tracing disabled.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_Profiling_Detailed_Without_Trace) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path csv_path = tmp.path() / "profiling.csv";
 
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
@@ -2035,7 +2005,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_Profiling_Detailed_Without_Trace) {
 // This verifies the end-to-end join: trace op name == profiling event identifier.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_Profiling_Detailed_With_Trace_NodeRowsAnnotated) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path csv_path = tmp.path() / "profiling.csv";
 
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
@@ -2079,7 +2049,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_Profiling_Detailed_With_Trace_NodeRo
 // optrace is the highest-value profiling level: hardware-level cycles/bandwidth per op.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_Profiling_OpTrace_With_Trace) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path csv_path = tmp.path() / "profiling.csv";
 
   std::vector<float> data = GetFloatDataInRange(-10.0f, 10.0f, 6);
@@ -2129,7 +2099,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_Profiling_OpTrace_With_Trace) {
 // test asserts the loaded sidecar annotates the NODE rows with ONNX sources.
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase2_SidecarAnnotatesProfiling) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path ctx_file = tmp.path() / "model_ctx.onnx";
   fs::path csv_path = tmp.path() / "phase2_profiling.csv";
 
@@ -2228,7 +2198,7 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase2_SidecarAnnotatesProfiling
 // distinguishing "trace requested but no source data" from "trace not requested".
 TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase2_NoSidecar_EmitsEmptyColumn) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ScopedTempDir tmp;
+  QnnScopedTempDir tmp;
   fs::path ctx_file = tmp.path() / "model_ctx.onnx";
   fs::path csv_path = tmp.path() / "phase2_no_sidecar_profiling.csv";
 
@@ -2309,10 +2279,206 @@ TEST_F(QnnHTPBackendTests, FrameworkOpTrace_AOT_Phase2_NoSidecar_EmitsEmptyColum
       << "got " << annotated.size() << " non-empty annotations";
 }
 
+static ProviderOptions MakeHtpTraceProviderOptions(const fs::path& trace_dir) {
+  ProviderOptions opts;
+  opts["backend_type"] = "htp";
+  opts["offload_graph_io_quantization"] = "0";
+  opts["enable_framework_op_trace"] = "1";
+  opts["framework_op_trace_dir"] = trace_dir.string();
+#if defined(__linux__) && !defined(__aarch64__)
+  opts["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+#endif
+  return opts;
+}
+
+// With a Conv prefix, layout transformation runs and the dynamic Reshape remains
+// unsupported in pass 2. Without it, no nodes are supported and Compile is skipped.
+static void RunFrameworkOpTraceCpuFallbackFailure(bool add_supported_conv,
+                                                  const ProviderOptions& opts,
+                                                  Ort::SessionOptions& so,
+                                                  const std::vector<std::string>& expected_arches = {}) {
+  auto build_model = [add_supported_conv](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("input", {2, 2, 4, 4}, GetFloatDataInRange(-1.0f, 1.0f, 64));
+    builder.MakeInput<int64_t>("shape", {4}, std::vector<int64_t>{2, 8, 2, 2});
+    std::string reshape_input = "input";
+    if (add_supported_conv) {
+      builder.MakeInitializer<float>("weight", {2, 2, 1, 1}, -1.0f, 1.0f);
+      builder.AddNode("conv", "Conv", {"input", "weight"}, {"conv_out"});
+      reshape_input = "conv_out";
+    }
+    builder.AddNode("dynamic_reshape", "Reshape", {reshape_input, "shape"}, {"Y"});
+    builder.MakeOutput("Y");
+  };
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(model, build_model);
+  so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+
+  RegisteredEpDeviceUniquePtr registered_ep_device;
+  ASSERT_NO_FATAL_FAILURE(RegisterQnnEpLibrary(registered_ep_device, so, kQnnExecutionProvider, opts));
+  try {
+    ScopedOrtSession scoped(std::move(registered_ep_device),
+                            Ort::Session(*ort_env, model->model_data.data(), model->model_data.size(), so));
+    FAIL() << "Session initialization should fail with CPU fallback disabled";
+  } catch (const Ort::Exception& ex) {
+    EXPECT_EQ(ex.GetOrtErrorCode(), add_supported_conv ? ORT_EP_FAIL : ORT_FAIL);
+    const char* expected_error = add_supported_conv
+                                     ? "User disabled CPU EP fallback but not all nodes are supported by QNN-EP."
+                                     : "This session contains graph nodes that are assigned to the default CPU EP, "
+                                       "but fallback to CPU EP has been explicitly disabled by the user.";
+    EXPECT_NE(std::string(ex.what()).find(expected_error), std::string::npos) << ex.what();
+  }
+
+  const auto trace_file = FindTraceFile(opts.at("framework_op_trace_dir"));
+  ASSERT_FALSE(trace_file.empty()) << "Rejections must be written even though compilation did not run";
+  const auto j = ReadTraceJson(trace_file);
+  ASSERT_TRUE(j.is_object());
+  EXPECT_EQ(j.at("backend_type"), "htp");
+  ASSERT_EQ(j.at("unsupported_nodes").size(), 1u) << "Passes and SoCs must not duplicate rejections";
+  const auto& rejected = j.at("unsupported_nodes")[0];
+  EXPECT_EQ(rejected.at("node_name"), "dynamic_reshape");
+  EXPECT_EQ(rejected.at("op_type"), "Reshape");
+  const auto reason = rejected.at("reason").get<std::string>();
+  EXPECT_FALSE(reason.empty());
+
+  // No ComposeGraph call occurred, so supported nodes have no compiled mappings.
+  EXPECT_TRUE(j.at("subgraph_traces").empty());
+  EXPECT_EQ(j.at("summary").at("qnn_subgraphs"), 0u);
+  EXPECT_EQ(j.at("summary").at("total_qnn_ops"), 0u);
+  EXPECT_EQ(j.at("summary").at("supported_nodes"), 0u);
+  EXPECT_EQ(j.at("summary").at("unsupported_nodes"), 1u);
+  const size_t num_socs = expected_arches.empty() ? 1u : expected_arches.size();
+  ASSERT_EQ(j.at("soc_traces").size(), num_socs);
+  EXPECT_EQ(j.at("summary").at("total_socs"), num_socs);
+  for (const auto& soc : j.at("soc_traces")) {
+    EXPECT_TRUE(soc.at("compilation_target").contains("device_id"));
+  }
+  for (size_t i = 0; i < expected_arches.size(); ++i) {
+    const auto arch = "V" + expected_arches[i];
+    EXPECT_EQ(j.at("soc_traces")[i].at("compilation_target").at("htp_arch"), arch);
+    EXPECT_NE(reason.find(arch), std::string::npos) << "Missing rejection reason for " << arch;
+  }
+}
+
+TEST_F(QnnHTPBackendTests, FrameworkOpTrace_CpuFallbackDisabled_CompileEarlyFailure) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  QnnScopedTempDir tmp;
+  Ort::SessionOptions so;
+  ASSERT_NO_FATAL_FAILURE(RunFrameworkOpTraceCpuFallbackFailure(
+      /*add_supported_conv=*/true, MakeHtpTraceProviderOptions(tmp.path()), so));
+}
+
+TEST_F(QnnHTPBackendTests, FrameworkOpTrace_CpuFallbackDisabled_AllUnsupported) {
+  QnnScopedTempDir tmp;
+  Ort::SessionOptions so;
+  ASSERT_NO_FATAL_FAILURE(RunFrameworkOpTraceCpuFallbackFailure(
+      /*add_supported_conv=*/false, MakeHtpTraceProviderOptions(tmp.path()), so));
+}
+
+namespace {
+
+struct FrameworkOpTraceCapabilityLog {
+  std::mutex mutex;
+  bool saw_first_pass = false;
+  bool saw_second_pass = false;
+  bool rejected_before_second_pass = false;
+  bool rejected_after_second_pass = false;
+
+  static void ORT_API_CALL Capture(void* param, OrtLoggingLevel, const char*, const char*, const char*,
+                                   const char* message) {
+    auto& capture = *static_cast<FrameworkOpTraceCapabilityLog*>(param);
+    std::lock_guard<std::mutex> lock(capture.mutex);
+    const std::string_view text(message);
+    if (text.find("GetCapability pass 1") != std::string_view::npos) {
+      capture.saw_first_pass = true;
+    } else if (text.find("GetCapability pass 2") != std::string_view::npos) {
+      capture.saw_second_pass = true;
+    } else if (text.find("Unsupported nodes in QNN EP:") != std::string_view::npos) {
+      if (capture.saw_second_pass) {
+        capture.rejected_after_second_pass = true;
+      } else if (capture.saw_first_pass && text.find("Transpose") != std::string_view::npos) {
+        capture.rejected_before_second_pass = true;
+      }
+    }
+  }
+};
+
+}  // namespace
+
+TEST_F(QnnHTPBackendTests, FrameworkOpTrace_CpuFallbackDisabled_SecondPassSupportsAllNodes) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  QnnScopedTempDir tmp;
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("input", {2, 2, 4, 4}, GetFloatDataInRange(-1.0f, 1.0f, 64));
+    builder.MakeInitializer<float>("conv1_weight", {2, 2, 1, 1}, -1.0f, 1.0f);
+    builder.AddNode("Conv1", "Conv", {"input", "conv1_weight"}, {"conv1_out"});
+
+    // Bare SpaceToDepth is deferred until pass 2. No unit dimensions and the DCR
+    // permutation prevent Rank6ToRank5Fusion from claiming this pattern in pass 1.
+    builder.Make1DInitializer<int64_t>("reshape1_shape", {2, 2, 2, 2, 2, 2});
+    builder.AddNode("Reshape1", "Reshape", {"conv1_out", "reshape1_shape"}, {"reshape1_out"});
+    builder.AddNode("Transpose", "Transpose", {"reshape1_out"}, {"transpose_out"}, kOnnxDomain,
+                    {builder.MakeIntsAttribute("perm", {0, 3, 5, 1, 2, 4})});
+    builder.Make1DInitializer<int64_t>("reshape2_shape", {2, 8, 2, 2});
+    builder.AddNode("Reshape2", "Reshape", {"transpose_out", "reshape2_shape"}, {"reshape2_out"});
+
+    // The Conv nodes trigger layout transformation and the second capability pass.
+    builder.MakeInitializer<float>("conv2_weight", {8, 8, 1, 1}, -1.0f, 1.0f);
+    builder.AddNode("Conv2", "Conv", {"reshape2_out", "conv2_weight"}, {"Y"});
+    builder.MakeOutput("Y");
+  };
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(model, build_model);
+  FrameworkOpTraceCapabilityLog capture;
+  Ort::SessionOptions so;
+  so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+  so.SetLogSeverityLevel(ORT_LOGGING_LEVEL_VERBOSE);
+  Ort::ThrowOnError(Ort::GetApi().SetUserLoggingFunction(so, FrameworkOpTraceCapabilityLog::Capture, &capture));
+
+  RegisteredEpDeviceUniquePtr registered_ep_device;
+  ASSERT_NO_FATAL_FAILURE(RegisterQnnEpLibrary(registered_ep_device, so, kQnnExecutionProvider,
+                                               MakeHtpTraceProviderOptions(tmp.path())));
+  // Initialization alone exercises trace generation; DCR inference accuracy is unrelated.
+  ASSERT_NO_THROW(ScopedOrtSession scoped(std::move(registered_ep_device),
+                                          Ort::Session(*ort_env,
+                                                       model->model_data.data(),
+                                                       model->model_data.size(),
+                                                       so)));
+  {
+    std::lock_guard<std::mutex> lock(capture.mutex);
+    EXPECT_TRUE(capture.saw_first_pass);
+    EXPECT_TRUE(capture.saw_second_pass);
+    EXPECT_TRUE(capture.rejected_before_second_pass) << "The model must exercise the stale-flag regression";
+    EXPECT_FALSE(capture.rejected_after_second_pass);
+  }
+
+  const auto trace_file = FindTraceFile(tmp.path());
+  ASSERT_FALSE(trace_file.empty());
+  const auto j = ReadTraceJson(trace_file);
+  ASSERT_NO_FATAL_FAILURE(ValidateTraceStructure(j));
+  EXPECT_TRUE(j.at("unsupported_nodes").empty()) << "First-pass rejections must be cleared";
+  EXPECT_EQ(j.at("summary").at("unsupported_nodes"), 0u);
+
+  std::unordered_set<std::string> fused_sources;
+  for (const auto& subgraph : j.at("subgraph_traces")) {
+    for (const auto& mapping : subgraph.at("op_mappings")) {
+      if (mapping.contains("node_group_type") && mapping.at("node_group_type") == "SpaceToDepthFusion") {
+        for (const auto& source : mapping.at("sources")) {
+          if (source.at("type") == "OP") {
+            fused_sources.insert(source.at("name").get<std::string>());
+          }
+        }
+      }
+    }
+  }
+  for (const auto* name : {"Reshape1", "Transpose", "Reshape2"}) {
+    EXPECT_EQ(fused_sources.count(name), 1u) << name << " must be mapped by SpaceToDepthFusion";
+  }
+}
+
 // ================= FCB multi-SoC framework op trace (x86-only) =================
 // Multi-SoC FCB EP-context compilation is an x86 offline-preparation feature
 // (the EP rejects it on aarch64), so these E2E tests are x86-only.
-#if !defined(__aarch64__) && !defined(_M_ARM64)
+#if !defined(__aarch64__) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
 
 namespace {
 
@@ -2379,6 +2545,37 @@ void AssertFcbTraceInvariants(const nlohmann::json& j, size_t num_socs) {
 }
 
 }  // namespace
+
+// Early failures must preserve every configured SoC even without graph compilation.
+TEST_F(QnnHTPBackendTests, EPContextMultiSoc_FrameworkOpTrace_CpuFallbackDisabled_CompileEarlyFailure) {
+  QnnScopedTempDir tmp;
+  const auto ctx_file = tmp.path() / "model_ctx.onnx";
+  Ort::SessionOptions so;
+  so.AddConfigEntry(kOrtSessionOptionEpContextEnable, "1");
+  so.AddConfigEntry(kOrtSessionOptionEpContextEmbedMode, "1");
+  so.AddConfigEntry(kOrtSessionOptionEpContextFilePath, ctx_file.string().c_str());
+
+  ASSERT_NO_FATAL_FAILURE(RunFrameworkOpTraceCpuFallbackFailure(/*add_supported_conv=*/true,
+                                                                MakeFcbTraceProviderOptions(tmp.path().string()),
+                                                                so,
+                                                                FcbTraceTestConfig::TargetArches()));
+  EXPECT_FALSE(fs::exists(ctx_file)) << "Early failure must not generate an EPContext model";
+}
+
+TEST_F(QnnHTPBackendTests, EPContextMultiSoc_FrameworkOpTrace_CpuFallbackDisabled_AllUnsupported) {
+  QnnScopedTempDir tmp;
+  const auto ctx_file = tmp.path() / "model_ctx.onnx";
+  Ort::SessionOptions so;
+  so.AddConfigEntry(kOrtSessionOptionEpContextEnable, "1");
+  so.AddConfigEntry(kOrtSessionOptionEpContextEmbedMode, "1");
+  so.AddConfigEntry(kOrtSessionOptionEpContextFilePath, ctx_file.string().c_str());
+
+  ASSERT_NO_FATAL_FAILURE(RunFrameworkOpTraceCpuFallbackFailure(/*add_supported_conv=*/false,
+                                                                MakeFcbTraceProviderOptions(tmp.path().string()),
+                                                                so,
+                                                                FcbTraceTestConfig::TargetArches()));
+  EXPECT_FALSE(fs::exists(ctx_file));
+}
 
 // FCB multi-SoC framework op trace E2E test: exercises GetCapabilityImpl ->
 // GetMultiSocSupportedNodes -> CompileMultiSocOnnxModel with tracing enabled.
@@ -2503,7 +2700,7 @@ TEST_F(QnnHTPBackendTests, EPContextMultiSoc_FrameworkOpTrace_Mixed) {
   fs::remove_all(trace_dir);
 }
 
-#endif  // !defined(__aarch64__) && !defined(_M_ARM64)
+#endif  // !defined(__aarch64__) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
 
 }  // namespace test
 }  // namespace onnxruntime

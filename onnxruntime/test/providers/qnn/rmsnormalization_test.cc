@@ -12,7 +12,7 @@
 
 namespace onnxruntime {
 namespace test {
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 static void RunRMSNormCpuTest(const TestInputDef<float>& input_def,
                               const TestInputDef<float>& scale_def,
@@ -54,6 +54,23 @@ TEST_F(QnnCPUBackendTests, RMSNorm3D) {
                     TestInputDef<float>({1, 2, 3, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 18)),
                     {test::MakeAttribute("axis", static_cast<int64_t>(0))},
                     ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, RMSNormBroadcastScale) {
+  // HTP computes in fp16; this also covers the f16 ones-gamma path.
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  auto input_def = TestInputDef<float>({2, 4, 8}, false, GetFloatDataInRange(0.0f, 4.0f, 64));
+  auto scale_def = TestInputDef<float>({2, 1, 8}, false, GetFloatDataInRange(0.9f, 1.1f, 16));
+  auto attrs = {test::MakeAttribute("axis", static_cast<int64_t>(-1))};
+  TestFp16ModelAccuracy(
+      BuildOpTestCase<float>("rms_norm", "RMSNormalization", {input_def, scale_def}, {}, attrs),
+      BuildOpTestCase<Ort::Float16_t>("rms_norm", "RMSNormalization",
+                                      {ConvertToFP16InputDef(input_def), ConvertToFP16InputDef(scale_def)}, {}, attrs),
+      provider_options,
+      23,
+      ExpectedEPNodeAssignment::All);
 }
 
 template <typename InputQType, typename ScaleQType>
@@ -154,6 +171,27 @@ TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AU16_WU8) {
                                        true);
 }
 
+// A nonnegative INT16 gamma quantizes to a nonzero QNN offset, which HTP rejects. A static one is
+// re-encoded as UINT16 and still runs on QNN.
+TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_StaticScale_AU16_WS16Shifted) {
+  RunRMSNormQDQTest<uint16_t, int16_t>(TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
+                                       TestInputDef<float>({3}, true, GetFloatDataInRange(0.0f, 1.0f, 3)),
+                                       {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+                                       ExpectedEPNodeAssignment::All,
+                                       true);
+}
+
+// The same shifted INT16 gamma computed in-graph has no data to re-encode, so the RMSNorm node unit
+// is rejected and falls back to CPU. The rejection must stay soft: the surrounding QDQ nodes are
+// still claimed by QNN, the session initializes, and the results stay correct.
+TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_DynamicScale_AU16_WS16Shifted) {
+  RunRMSNormQDQTest<uint16_t, int16_t>(TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
+                                       TestInputDef<float>({3}, false, GetFloatDataInRange(0.0f, 1.0f, 3)),
+                                       {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+                                       ExpectedEPNodeAssignment::Some,
+                                       true);
+}
+
 TEST_F(QnnHTPBackendTests, RMSNormU8U8_4D_LastAxis) {
   RunRMSNormQDQTest<uint8_t, uint8_t>(TestInputDef<float>({1, 2, 3, 3}, false, GetFloatDataInRange(-10.0f, 10.0f, 18)),
                                       TestInputDef<float>({3}, true, GetFloatDataInRange(-2.0f, 2.0f, 3)),
@@ -169,8 +207,8 @@ TEST_F(QnnHTPBackendTests, RMSNorm1D_LastAxis_DynamicScale) {
 }
 
 // ONNX RMSNormalization allows `scale` to be any shape unidirectionally broadcastable to X, but
-// QNN's RmsNorm OpDef requires rank(gamma) == size(axes). The builder squeezes leading 1-dims to
-// bridge the two; the tests below cover the shapes that squeeze is responsible for.
+// QNN RmsNorm requires gamma to match the normalized dimensions. The builder squeezes leading 1-dims
+// to bridge the two; the tests below cover the shapes that squeeze is responsible for.
 //
 // The rank-3 scale shape comes from Pi05ActionExpert (tetracode issue #20549), which normalizes
 // X [1, 50, 1024] with a scale of shape [1, 1, 1024]. Dims are scaled down here for speed; the
@@ -229,6 +267,50 @@ TEST_F(QnnHTPBackendTests, RMSNorm_Rank4Scale_LeadingOnes) {
                      ExpectedEPNodeAssignment::All);
 }
 
+// FP32 model at FP16 precision: covers the FLOAT_32 ones-gamma that the FP16-model test does not.
+TEST_F(QnnHTPBackendTests, RMSNormBroadcastScale_FP32_StaticScale) {
+  for (const auto& scale_shape : {std::vector<int64_t>{2, 1, 8}, std::vector<int64_t>{1}}) {
+    RunRMSNormFp32Test(TestInputDef<float>({2, 4, 8}, false, GetFloatDataInRange(0.0f, 4.0f, 64)),
+                       TestInputDef<float>(scale_shape, true, GetFloatDataInRange(0.9f, 1.1f, SizeOfShape(scale_shape))),
+                       {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+                       ExpectedEPNodeAssignment::All);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, RMSNormBroadcastScale_FP32_DynamicScale) {
+  for (const auto& scale_shape : {std::vector<int64_t>{2, 1, 8}, std::vector<int64_t>{1}}) {
+    RunRMSNormFp32Test(TestInputDef<float>({2, 4, 8}, false, GetFloatDataInRange(0.0f, 4.0f, 64)),
+                       TestInputDef<float>(scale_shape, false, GetFloatDataInRange(0.9f, 1.1f, SizeOfShape(scale_shape))),
+                       {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+                       ExpectedEPNodeAssignment::All);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, RMSNorm_MultipleAxes) {
+  for (int64_t axis : {1, -2}) {
+    RunRMSNormFp32Test(TestInputDef<float>({2, 3, 4}, false, GetFloatDataInRange(-2.0f, 2.0f, 24)),
+                       TestInputDef<float>({2, 1, 4}, false, GetFloatDataInRange(0.5f, 1.5f, 8)),
+                       {test::MakeAttribute("axis", axis), test::MakeAttribute("epsilon", 0.1f)},
+                       ExpectedEPNodeAssignment::All);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, RMSNorm_Rank5) {
+  RunRMSNormFp32Test(TestInputDef<float>({1, 2, 3, 4, 8}, false, GetFloatDataInRange(-2.0f, 2.0f, 192)),
+                     TestInputDef<float>({8}, true, GetFloatDataInRange(0.5f, 1.5f, 8)),
+                     {},
+                     ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, RMSNorm_Decomposition_QuantizedNotSupported) {
+  for (int64_t axis : {1, -1}) {
+    RunRMSNormQDQTest<uint8_t, uint8_t>(TestInputDef<float>({2, 3, 4}, false, 0.0f, 4.0f),
+                                        TestInputDef<float>({axis == 1 ? 4 : 1}, true, 0.5f, 1.5f),
+                                        {test::MakeAttribute("axis", axis)},
+                                        ExpectedEPNodeAssignment::None);
+  }
+}
+
 // Quantized squeeze: exercises the scale's quant params being carried onto the squeezed tensor and
 // the dummy beta (SDK < 2.49) inheriting the post-squeeze rank.
 TEST_F(QnnHTPBackendTests, RMSNorm_Rank3Scale_LeadingOnes_QDQ_StaticScale) {
@@ -246,7 +328,7 @@ TEST_F(QnnHTPBackendTests, RMSNorm_Rank3Scale_LeadingOnes_QDQ_DynamicScale) {
 }
 
 // axis=1 over X {2, 3, 4} normalizes 2 axes, so the scale squeezes to rank 2 rather than rank 1.
-// Uses the CPU backend because the HTP path requires the last axis only.
+// CPU uses the native multi-axis RMSNorm kernel.
 TEST_F(QnnCPUBackendTests, RMSNorm_Rank3Scale_LeadingOne_MultipleAxes) {
   RunRMSNormCpuTest(TestInputDef<float>({2, 3, 4}, false, GetFloatDataInRange(0.0f, 10.0f, 24)),
                     TestInputDef<float>({1, 3, 4}, false, GetFloatDataInRange(0.0f, 10.0f, 12)),
@@ -254,7 +336,7 @@ TEST_F(QnnCPUBackendTests, RMSNorm_Rank3Scale_LeadingOne_MultipleAxes) {
                     ExpectedEPNodeAssignment::All);
 }
 
-#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 }  // namespace test
 }  // namespace onnxruntime

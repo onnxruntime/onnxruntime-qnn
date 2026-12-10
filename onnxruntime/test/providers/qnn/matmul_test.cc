@@ -4,9 +4,12 @@
 #include "qnn_test_utils.h"
 #if !defined(ORT_MINIMAL_BUILD)
 
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
+#include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 
 #include "gtest/gtest.h"
@@ -306,11 +309,27 @@ static void RunQDQBlockQuantMatMulOpTest(
     QDQTolerance tolerance = QDQTolerance(),
     ExpectedEPNodeAssignment expected_ep_assignment = ExpectedEPNodeAssignment::All,
     int opset = 21,
-    bool use_contrib_qdq = false) {
+    bool use_contrib_qdq = false,
+    const char* graph_test_name = nullptr) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
   provider_options["enable_block_quant_weight_optimization"] = "1";
+
+  std::filesystem::path graph_dir;
+  auto cleanup = gsl::finally([&graph_dir]() {
+    if (!graph_dir.empty()) {
+      std::filesystem::remove_all(graph_dir);
+    }
+  });
+  if (graph_test_name != nullptr) {
+    graph_dir = std::filesystem::temp_directory_path() /
+                (std::string("MatMulOp_QDQ_BlockQuant_") + graph_test_name);
+    std::filesystem::remove_all(graph_dir);
+    ASSERT_TRUE(std::filesystem::create_directories(graph_dir));
+    provider_options["dump_json_qnn_graph"] = "1";
+    provider_options["json_qnn_graph_dir"] = graph_dir.string();
+  }
 
   const size_t num_input_elems = static_cast<size_t>(
       std::accumulate(shape_input.begin(), shape_input.end(), static_cast<int64_t>(1), std::multiplies<int64_t>()));
@@ -325,6 +344,13 @@ static void RunQDQBlockQuantMatMulOpTest(
       BuildQDQBlockQuantMatMulTestCase<InputQType, WeightQType, OutputQType>(
           input_def, weight_def, block_size, weight_quant_axis, use_contrib_qdq),
       provider_options, opset, expected_ep_assignment, tolerance);
+
+  if (!graph_dir.empty() && !::testing::Test::IsSkipped()) {
+    AssertOpInQnnGraph(graph_dir, "Convert", 1);
+    AssertConvertOutputDataType(graph_dir,
+                                std::is_same_v<OutputQType, uint8_t> ? QNN_DATATYPE_UFIXED_POINT_8
+                                                                     : QNN_DATATYPE_SFIXED_POINT_8);
+  }
 }
 
 //
@@ -362,7 +388,110 @@ TEST_F(QnnCPUBackendTests, MatMulOp) {
   // RunMatMulOpTest({2, 3, 3, 3}, {3, 2}, true, false);
 }
 
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+// Tests for the `use_native_matmul` session config option.
+// When set to "1", the QNN EP routes rank-2 static-weight MatMul to QNN_OP_MAT_MUL instead
+// of QNN_OP_FULLY_CONNECTED. The tests use the JSON graph dump to assert the exact op type
+// present in the compiled QNN graph.
+
+// Rank-2 static weight: verify the QNN graph emits MatMul (not FullyConnected) when the
+// use_native_matmul flag is set.
+TEST_F(QnnHTPBackendTests, MatMulDisableFC_2D_StaticWeight) {
+  namespace fs = std::filesystem;
+
+  const fs::path graph_dir = fs::temp_directory_path() / "MatMulDisableFC_2D_StaticWeight";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["use_native_matmul"] = "1";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+
+  // A: [4, 8] dynamic;  B: [8, 3] static initializer.
+  RunQnnModelTest(
+      BuildMatMulOpTestCase(
+          TestInputDef<float>({4, 8}, false, GetSequentialFloatData({4, 8}, 0.01f, 0.02f)),
+          TestInputDef<float>({8, 3}, true, GetSequentialFloatData({8, 3}, 0.02f, 0.02f))),
+      provider_options,
+      /*opset=*/18,
+      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-3f)});
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "MatMul", 1);
+  AssertOpInQnnGraph(graph_dir, "FullyConnected", 0);
+}
+
+// Rank-3 activation, rank-2 static weight: verify MatMul (not FullyConnected) when the
+// use_native_matmul flag is set.
+TEST_F(QnnHTPBackendTests, MatMulDisableFC_3D_StaticWeight) {
+  namespace fs = std::filesystem;
+
+  const fs::path graph_dir = fs::temp_directory_path() / "MatMulDisableFC_3D_StaticWeight";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["use_native_matmul"] = "1";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+
+  // A: [2, 4, 8] dynamic;  B: [8, 3] static initializer.
+  RunQnnModelTest(
+      BuildMatMulOpTestCase(
+          TestInputDef<float>({2, 4, 8}, false, GetSequentialFloatData({2, 4, 8}, 0.01f, 0.02f)),
+          TestInputDef<float>({8, 3}, true, GetSequentialFloatData({8, 3}, 0.02f, 0.02f))),
+      provider_options,
+      /*opset=*/18,
+      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-3f)});
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "MatMul", 1);
+  AssertOpInQnnGraph(graph_dir, "FullyConnected", 0);
+}
+
+// Regression guard: without the flag, the default behaviour (FullyConnected) is preserved.
+TEST_F(QnnHTPBackendTests, MatMulDefaultUsesFC) {
+  namespace fs = std::filesystem;
+
+  const fs::path graph_dir = fs::temp_directory_path() / "MatMulDefaultUsesFC";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  // use_native_matmul is intentionally NOT set; default is false (FullyConnected).
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+
+  // Same shapes as MatMulDisableFC_2D_StaticWeight.
+  RunQnnModelTest(
+      BuildMatMulOpTestCase(
+          TestInputDef<float>({4, 8}, false, GetSequentialFloatData({4, 8}, 0.01f, 0.02f)),
+          TestInputDef<float>({8, 3}, true, GetSequentialFloatData({8, 3}, 0.02f, 0.02f))),
+      provider_options,
+      /*opset=*/18,
+      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-3f)});
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "FullyConnected", 1);
+  AssertOpInQnnGraph(graph_dir, "MatMul", 0);
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 //
 // HTP tests:
@@ -712,6 +841,458 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_Regression_uint16_dynamic_inputs) {
   }
 }
 
+static ProviderOptions GetQDQMatMulProviderOptions(const std::filesystem::path& graph_dir) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+#ifdef __linux__
+  provider_options["htp_arch"] = "73";
+#endif
+  return provider_options;
+}
+
+template <typename ActivationQType = uint16_t, typename OutputQType = uint16_t>
+static void RunDynamicInput1QuantErrorTest(const char* test_name,
+                                           float input1_min,
+                                           float input1_max,
+                                           Qnn_DataType_t expected_convert_type,
+                                           size_t expected_convert_count = 1,
+                                           const char* symmetric_u16_option = nullptr,
+                                           const std::vector<int64_t>& shape_0 = {2, 3},
+                                           const std::vector<int64_t>& shape_1 = {3, 2}) {
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = fs::temp_directory_path() /
+                             (std::string("MatMulOp_QDQ_U16DynamicInput1_") + test_name);
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options = GetQDQMatMulProviderOptions(graph_dir);
+  if (symmetric_u16_option) {
+    provider_options["force_symmetric_uint16_on_matmul"] = symmetric_u16_option;
+  }
+
+  TestInputDef<float> input0_def(shape_0, false, GetFloatDataInRange(-0.1f, 0.1f, SizeOfShape(shape_0)));
+  TestInputDef<float> input1_def(shape_1, false, GetFloatDataInRange(input1_min, input1_max, SizeOfShape(shape_1)));
+
+  const auto f32_model = BuildMatMulOpTestCase(input0_def, input1_def);
+  const auto qdq_model = BuildMatMulOpQDQTestCase<ActivationQType, uint16_t, OutputQType>(input0_def, input1_def, false);
+  TestQDQModelAccuracy(f32_model, qdq_model, provider_options, 21,
+                       ExpectedEPNodeAssignment::All, QDQTolerance());
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "Convert", expected_convert_count);
+  if (expected_convert_count != 0) {
+    const std::string expected_output_name =
+        shape_1.size() == 1 ? "qdq_in1_q_out_reshape_convert" : "qdq_in1_q_out_convert";
+    AssertOpOutputInQnnGraph(graph_dir, "Convert", expected_convert_type,
+                             std::nullopt, expected_output_name);
+  }
+}
+
+// A mismatched activation/output precision stays in one node unit via a Convert.
+template <typename ActivationQType, typename WeightQType, typename OutputQType>
+static void RunMixedPrecisionOutputTest(const char* test_name, bool weight_is_initializer,
+                                        Qnn_DataType_t expected_convert_type) {
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = fs::temp_directory_path() / (std::string("MatMulOp_QDQ_MixedPrecisionOutput_") + test_name);
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options = GetQDQMatMulProviderOptions(graph_dir);
+
+  TestInputDef<float> input0_def({2, 16}, false, GetFloatDataInRange(-1.0f, 1.0f, 32));
+  TestInputDef<float> input1_def({16, 8}, weight_is_initializer, GetFloatDataInRange(-0.5f, 0.5f, 128));
+
+  const auto f32_model = BuildMatMulOpTestCase(input0_def, input1_def);
+  const auto qdq_model =
+      BuildMatMulOpQDQTestCase<ActivationQType, WeightQType, OutputQType>(input0_def, input1_def, true);
+  TestQDQModelAccuracy(f32_model, qdq_model, provider_options, 21, ExpectedEPNodeAssignment::All, QDQTolerance());
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "Convert", 1);
+  AssertConvertOutputDataType(graph_dir, expected_convert_type);
+  if constexpr (std::is_same_v<ActivationQType, uint8_t> && std::is_same_v<WeightQType, uint8_t> &&
+                std::is_same_v<OutputQType, uint16_t>) {
+    const std::string qnn_op = weight_is_initializer ? "FullyConnected" : "MatMul";
+    const QuantParams<uint8_t> weight_encoding = GetTestInputQuantParams<uint8_t>(input1_def);
+    AssertOpInputInQnnGraph(graph_dir, qnn_op, 0, QNN_DATATYPE_UFIXED_POINT_16);
+    AssertOpInputInQnnGraph(graph_dir, qnn_op, 1, QNN_DATATYPE_UFIXED_POINT_8,
+                            std::make_pair(weight_encoding.scale, -static_cast<int32_t>(weight_encoding.zero_point)));
+    AssertOpOutputInQnnGraph(graph_dir, qnn_op, QNN_DATATYPE_UFIXED_POINT_16);
+  }
+}
+
+// V68 HTP does not support a16 x a16 MatMul (requires HTP arch >= V73). Both inputs are dynamic uint16 here
+// (attention-style Q x K^T). The EP must reject the node up front rather than fail in QNN validation.
+// See matmul_op_builder.cc (CheckInputs).
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16xU16_RejectedOnV68) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8350);
+#else
+  if (!HasPlatformAttributes() || GetPlatformAttributes().htp_arch != QNN_HTP_DEVICE_ARCH_V68) {
+    GTEST_SKIP() << "Test requires V68 HTP.";
+  }
+#endif
+
+  TestInputDef<float> input0_def({1, 2, 8, 4}, false, GetFloatDataInRange(-5.0f, 5.0f, 64));
+  TestInputDef<float> input1_def({1, 2, 4, 8}, false, GetFloatDataInRange(-6.0f, 7.0f, 64));
+
+  // Standalone Q/DQ nodes around the rejected MatMul may still be claimed by the EP, so asserting
+  // ExpectedEPNodeAssignment::None is too strict. Instead verify that the MatMul itself is not assigned to QNN EP.
+  std::function<void(const Ort::Session&)> check_matmul_not_on_qnn = [](const Ort::Session& session) {
+    bool found_matmul = false;
+    for (const auto& subgraph : session.GetEpGraphAssignmentInfo()) {
+      for (const auto& node : subgraph.GetNodes()) {
+        if (node.GetName() == "MatMul") {
+          found_matmul = true;
+          EXPECT_NE(subgraph.GetEpName(), kQnnExecutionProvider)
+              << "a16xa16 MatMul should fall back to CPU on V68.";
+        }
+      }
+    }
+    EXPECT_TRUE(found_matmul) << "MatMul node not found in EP assignment info.";
+  };
+
+  TestQDQModelAccuracy(BuildMatMulOpTestCase(input0_def, input1_def),
+                       BuildMatMulOpQDQTestCase<uint16_t, uint16_t, uint16_t>(input0_def, input1_def, false),
+                       provider_options, 21, ExpectedEPNodeAssignment::Some, QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_matmul_not_on_qnn);
+}
+
+// Regression guard: a16 x a8 MatMul must still be accepted on V68; only a16 x a16 is rejected.
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16xU8_AcceptedOnV68) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8350);
+#else
+  if (!HasPlatformAttributes() || GetPlatformAttributes().htp_arch != QNN_HTP_DEVICE_ARCH_V68) {
+    GTEST_SKIP() << "Test requires V68 HTP.";
+  }
+#endif
+
+  TestInputDef<float> input0_def({1, 2, 8, 4}, false, GetFloatDataInRange(-5.0f, 5.0f, 64));
+  TestInputDef<float> input1_def({1, 2, 4, 8}, false, GetFloatDataInRange(-6.0f, 7.0f, 64));
+
+  TestQDQModelAccuracy(BuildMatMulOpTestCase(input0_def, input1_def),
+                       BuildMatMulOpQDQTestCase<uint16_t, uint8_t, uint16_t>(input0_def, input1_def, false),
+                       provider_options, 21, ExpectedEPNodeAssignment::All, QDQTolerance());
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16ActivationU8Output_StaticWeight) {
+  RunMixedPrecisionOutputTest<uint16_t, uint8_t, uint8_t>("u16_u8_static", /*weight_is_initializer=*/true,
+                                                          QNN_DATATYPE_UFIXED_POINT_8);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16ActivationU8Output_DynamicInput1) {
+  RunMixedPrecisionOutputTest<uint16_t, uint8_t, uint8_t>("u16_u8_dynamic", /*weight_is_initializer=*/false,
+                                                          QNN_DATATYPE_UFIXED_POINT_8);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16ActivationS8Output_StaticWeight) {
+  RunMixedPrecisionOutputTest<uint16_t, uint8_t, int8_t>("u16_s8_static", /*weight_is_initializer=*/true,
+                                                         QNN_DATATYPE_SFIXED_POINT_8);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_S16ActivationS8Output_StaticWeight) {
+  RunMixedPrecisionOutputTest<int16_t, int8_t, int8_t>("s16_s8_static", /*weight_is_initializer=*/true,
+                                                       QNN_DATATYPE_SFIXED_POINT_8);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U8ActivationU16Output_StaticWeight) {
+  RunMixedPrecisionOutputTest<uint8_t, uint8_t, uint16_t>("u8_u16_static", /*weight_is_initializer=*/true,
+                                                          QNN_DATATYPE_UFIXED_POINT_16);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U8ActivationU16Output_DynamicInput1) {
+  RunMixedPrecisionOutputTest<uint8_t, uint8_t, uint16_t>("u8_u16_dynamic", /*weight_is_initializer=*/false,
+                                                          QNN_DATATYPE_UFIXED_POINT_16);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOpQdqU16ActivationU8RhsU16OutputPreservesPrecision) {
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = fs::temp_directory_path() / "MatMulOpQdqU16U8U16PreservesPrecision";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  const TestInputDef<float> input0_def({2, 16}, false, GetFloatDataInRange(-1.0f, 1.0f, 32));
+  const TestInputDef<float> input1_def({16, 8}, false, GetFloatDataInRange(-0.5f, 0.5f, 128));
+  const QuantParams<uint16_t> input0_encoding = GetTestInputQuantParams<uint16_t>(input0_def);
+  const QuantParams<uint8_t> input1_encoding = GetTestInputQuantParams<uint8_t>(input1_def);
+  TestQDQModelAccuracy(BuildMatMulOpTestCase(input0_def, input1_def),
+                       BuildMatMulOpQDQTestCase<uint16_t, uint8_t, uint16_t>(input0_def, input1_def, true),
+                       GetQDQMatMulProviderOptions(graph_dir), 21, ExpectedEPNodeAssignment::All, QDQTolerance());
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+
+  AssertOpInQnnGraph(graph_dir, "Convert", 0);
+  AssertOpInputInQnnGraph(graph_dir, "MatMul", 0, QNN_DATATYPE_UFIXED_POINT_16,
+                          std::make_pair(input0_encoding.scale, -static_cast<int32_t>(input0_encoding.zero_point)));
+  AssertOpInputInQnnGraph(graph_dir, "MatMul", 1, QNN_DATATYPE_UFIXED_POINT_8,
+                          std::make_pair(input1_encoding.scale, -static_cast<int32_t>(input1_encoding.zero_point)));
+  AssertOpOutputInQnnGraph(graph_dir, "MatMul", QNN_DATATYPE_UFIXED_POINT_16);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_S8ActivationS16Output_StaticWeight) {
+  RunMixedPrecisionOutputTest<int8_t, int8_t, int16_t>("s8_s16_static", /*weight_is_initializer=*/true,
+                                                       QNN_DATATYPE_SFIXED_POINT_16);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U8ActivationU16Output_U16Weight_DynamicInput1) {
+  RunMixedPrecisionOutputTest<uint8_t, uint16_t, uint16_t>("u8_u16w_u16_dynamic", /*weight_is_initializer=*/false,
+                                                           QNN_DATATYPE_UFIXED_POINT_16);
+}
+
+// A dynamic U16 RHS requires a U16 activation even when the declared output is U8.
+TEST_F(QnnHTPBackendTests, MatMulOpQdqU8ActivationU8OutputU16WeightDynamicInput1) {
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = fs::temp_directory_path() / "MatMulOp_QDQ_U8U16U8";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  const TestInputDef<float> input0_def({1, 2, 4, 16}, false, GetFloatDataInRange(-1.0f, 1.0f, 128));
+  const TestInputDef<float> input1_def({1, 2, 16, 8}, false, GetFloatDataInRange(-0.5f, 0.5f, 256));
+  const QuantParams<uint8_t> input0_encoding = GetTestInputQuantParams<uint8_t>(input0_def);
+  const QuantParams<uint8_t> output_encoding{0.06856115907430649f, 137};
+  const auto build_f32 = BuildMatMulOpTestCase(input0_def, input1_def);
+  const GetTestModelFn f32_model = [build_f32](ModelTestBuilder& builder) {
+    build_f32(builder);
+    builder.MakeOutput("shared_output");
+    builder.AddNode("shared_identity", "Identity", {"input0"}, {"shared_output"}, kOnnxDomain);
+  };
+  const auto build_qdq = BuildMatMulOpQDQTestCase<uint8_t, uint16_t, uint8_t>(input0_def, input1_def, true);
+  const GetTestQDQModelFn<uint8_t> qdq_model = [build_qdq, input0_encoding, output_encoding](
+                                                   ModelTestBuilder& builder,
+                                                   std::vector<QuantParams<uint8_t>>& output_qparams) {
+    output_qparams[0] = output_encoding;
+    output_qparams[1] = input0_encoding;
+    build_qdq(builder, output_qparams);
+    builder.MakeOutput("shared_output");
+    builder.AddDequantizeLinearNode<uint8_t>("shared_dq", "qdq_in0_q_out", input0_encoding.scale,
+                                             input0_encoding.zero_point, "shared_output");
+  };
+
+  TestQDQModelAccuracy(f32_model, qdq_model,
+                       GetQDQMatMulProviderOptions(graph_dir), 21, ExpectedEPNodeAssignment::All, QDQTolerance());
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "MatMul", 1);
+  AssertOpInQnnGraph(graph_dir, "Convert", 2);
+  AssertOpInputInQnnGraph(graph_dir, "MatMul", 0, QNN_DATATYPE_UFIXED_POINT_16);
+  const QuantParams<uint16_t> input1_encoding = GetTestInputQuantParams<uint16_t>(input1_def);
+  AssertOpInputInQnnGraph(graph_dir, "MatMul", 1, QNN_DATATYPE_UFIXED_POINT_16,
+                          std::make_pair(input1_encoding.scale, -static_cast<int32_t>(input1_encoding.zero_point)));
+  AssertOpOutputInQnnGraph(graph_dir, "MatMul", QNN_DATATYPE_UFIXED_POINT_16);
+  AssertOpOutputInQnnGraph(graph_dir, "Quantize", QNN_DATATYPE_UFIXED_POINT_8,
+                           std::make_pair(input0_encoding.scale, -static_cast<int32_t>(input0_encoding.zero_point)),
+                           "qdq_in0_q_out");
+  AssertOpOutputInQnnGraph(graph_dir, "Convert", QNN_DATATYPE_UFIXED_POINT_8,
+                           std::make_pair(output_encoding.scale, -static_cast<int32_t>(output_encoding.zero_point)),
+                           "qdq_out_q_out");
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U8ActivationS8Output_StaticWeight) {
+  RunMixedPrecisionOutputTest<uint8_t, uint8_t, int8_t>("u8_s8_static", /*weight_is_initializer=*/true,
+                                                        QNN_DATATYPE_SFIXED_POINT_8);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16ActivationS16Output_StaticWeight) {
+  RunMixedPrecisionOutputTest<uint16_t, int8_t, int16_t>("u16_s16_static", /*weight_is_initializer=*/true,
+                                                         QNN_DATATYPE_SFIXED_POINT_16);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_LowQuantErrorUsesAsymmetricU8) {
+  RunDynamicInput1QuantErrorTest("low_error", 0.0f, 60.0f, QNN_DATATYPE_UFIXED_POINT_8);
+}
+
+// Symmetric U16 is no longer chosen automatically; it requires force_symmetric_uint16_on_matmul.
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_HighQuantErrorUsesSymmetricU16) {
+  RunDynamicInput1QuantErrorTest("high_error", 0.0f, 80.0f, QNN_DATATYPE_UFIXED_POINT_16, 1, "1");
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOpQdqU8ActivationU16DynamicInput1LowQuantErrorUsesAsymmetricU8) {
+  RunDynamicInput1QuantErrorTest<uint8_t, uint8_t>("u8U8LowError", 0.0f, 60.0f,
+                                                   QNN_DATATYPE_UFIXED_POINT_8, /*expected_convert_count=*/3);
+  RunDynamicInput1QuantErrorTest<uint8_t, uint16_t>("u8U16LowError", 0.0f, 60.0f,
+                                                    QNN_DATATYPE_UFIXED_POINT_8, /*expected_convert_count=*/2);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOpQdqU8ActivationU16DynamicInput1HighQuantErrorUsesSymmetricU16) {
+  RunDynamicInput1QuantErrorTest<uint8_t, uint8_t>("u8U8HighError", 0.0f, 80.0f,
+                                                   QNN_DATATYPE_UFIXED_POINT_16, /*expected_convert_count=*/3, "1");
+  RunDynamicInput1QuantErrorTest<uint8_t, uint16_t>("u8U16HighError", 0.0f, 80.0f,
+                                                    QNN_DATATYPE_UFIXED_POINT_16, /*expected_convert_count=*/2, "1");
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16SymmetricDynamicInput1_PassesThrough) {
+  RunDynamicInput1QuantErrorTest("symmetric_input", -0.1f, 0.1f, QNN_DATATYPE_UFIXED_POINT_16,
+                                 /*expected_convert_count=*/0);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_LowRange) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
+  RunDynamicInput1QuantErrorTest("opt_in_low_range", 0.0f, 60.0f, QNN_DATATYPE_UFIXED_POINT_16, 1, "1");
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_Disabled) {
+  RunDynamicInput1QuantErrorTest("opt_in_disabled", 0.0f, 60.0f, QNN_DATATYPE_UFIXED_POINT_8, 1, "0");
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_SymmetricPassThrough) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
+  RunDynamicInput1QuantErrorTest("opt_in_symmetric", -0.1f, 0.1f, QNN_DATATYPE_UFIXED_POINT_16, 0, "1");
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_Rank1) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
+  RunDynamicInput1QuantErrorTest("opt_in_rank1", 0.0f, 60.0f, QNN_DATATYPE_UFIXED_POINT_16, 1, "1", {2, 3}, {3});
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_Rank4) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
+  RunDynamicInput1QuantErrorTest("opt_in_rank4", 0.0f, 60.0f, QNN_DATATYPE_UFIXED_POINT_16, 1, "1",
+                                 {1, 2, 2, 3}, {1, 2, 3, 2});
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_DotProductAccuracy) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = fs::temp_directory_path() / "MatMulOp_QDQ_U16SymmetricOptIn_Accuracy";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options = GetQDQMatMulProviderOptions(graph_dir);
+  provider_options["force_symmetric_uint16_on_matmul"] = "1";
+
+  constexpr size_t kHeadSize = 128;
+  std::vector<float> rhs(kHeadSize * 2);
+  for (size_t i = 0; i < kHeadSize; ++i) {
+    rhs[i * 2] = 0.017f;
+    rhs[i * 2 + 1] = 0.008f;
+  }
+  // Outliers fix the asymmetric grid; U8 rounding loses the other 127 rows before reduction.
+  rhs[0] = -5.0f;
+  rhs[1] = 4.99f;
+  TestInputDef<float> input0_def({1, 1, 1, 128}, false, std::vector<float>(kHeadSize, 0.35f));
+  TestInputDef<float> input1_def({1, 1, 128, 2}, false, rhs);
+  ASSERT_NE(GetTestInputQuantParams<uint16_t>(input1_def).zero_point, 32768);
+
+  TestQDQModelAccuracy(
+      BuildMatMulOpTestCase(input0_def, input1_def),
+      BuildMatMulOpQDQTestCase<uint16_t, uint16_t, uint16_t>(input0_def, input1_def, false),
+      provider_options, 21, ExpectedEPNodeAssignment::All, QDQTolerance());
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "Convert", 1);
+  AssertConvertOutputDataType(graph_dir, QNN_DATATYPE_UFIXED_POINT_16);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_NonU16Input1DoesNotUseU16ConversionGate) {
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = fs::temp_directory_path() / "MatMulOp_QDQ_NonU16Input1";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options = GetQDQMatMulProviderOptions(graph_dir);
+  provider_options["force_symmetric_uint16_on_matmul"] = "1";
+
+  TestInputDef<float> input0_def({2, 3}, false, GetFloatDataInRange(-0.1f, 0.1f, 6));
+  TestInputDef<float> input1_def({3, 2}, false, GetFloatDataInRange(0.0f, 100.0f, 6));
+  TestQDQModelAccuracy(
+      BuildMatMulOpTestCase(input0_def, input1_def),
+      BuildMatMulOpQDQTestCase<uint16_t, uint8_t, uint16_t>(input0_def, input1_def, false),
+      provider_options, 21, ExpectedEPNodeAssignment::All, QDQTolerance());
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "Convert", 0);
+}
+
+// Float MatMul whose only QDQ node is a per-channel DQ on a constant weight, as in weight-only quantized LLMs.
+template <typename WeightQType>
+static void RunPerChannelWeightOnlyTest(const char* test_name) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V75);
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = fs::temp_directory_path() / (std::string("MatMulOp_PerChannelWeightOnly_") + test_name);
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["enable_htp_fp16_precision"] = "1";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+#endif
+
+  TestInputDef<float> input_def({2, 16}, false, GetFloatDataInRange(-1.0f, 1.0f, 32));
+  TestInputDef<float> weight_def({16, 8}, true, GetFloatDataInRange(-0.5f, 0.5f, 128));
+  const std::vector<int64_t>& weight_shape = weight_def.GetShape();
+  constexpr int64_t kAxis = 1;
+
+  auto build_model = [&](ModelTestBuilder& builder) {
+    MakeTestInput<float>(builder, "input", input_def);
+
+    std::vector<float> scales;
+    std::vector<WeightQType> zero_points;
+    GetTestInputQuantParamsPerChannel<WeightQType>(weight_def, scales, zero_points, kAxis, true);
+
+    size_t num_storage_elems = SizeOfShape(weight_shape);
+    if constexpr (std::is_same_v<WeightQType, Int4x2>) {
+      num_storage_elems = Int4x2::CalcNumInt4Pairs(num_storage_elems);
+    }
+    std::vector<WeightQType> quantized(num_storage_elems);
+    QuantizeValues<float, WeightQType>(weight_def.GetRawData(), quantized, weight_shape, scales, zero_points, kAxis);
+    builder.MakeInitializer<WeightQType>("weight_quant", weight_shape, quantized);
+    builder.AddDequantizeLinearNode<WeightQType>("weight_dq", "weight_quant", scales, zero_points, "weight_dq_out",
+                                                 {builder.MakeScalarAttribute("axis", kAxis)});
+
+    builder.MakeOutput("Y");
+    builder.AddNode("MatMul", "MatMul", {"input", "weight_dq_out"}, {"Y"}, kOnnxDomain);
+  };
+
+  RunQnnModelTest(build_model, provider_options, 21,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.01f)});
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "FullyConnected", 1);
+  AssertOpInQnnGraph(graph_dir, "Dequantize", 0);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_F32S8_PerChannelWeightOnly) {
+  RunPerChannelWeightOnlyTest<int8_t>("s8");
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_F32S4_PerChannelWeightOnly) {
+  RunPerChannelWeightOnlyTest<Int4x2>("s4");
+}
+
 // Tests MatMul with two uint16 (quantized) inputs with weight as static.
 // This exercises a workaround in QNN EP that inserts a QNN Convert op before input[1] (converts from uint16 to sint16).
 // This workaround prevents a validation error for this specific MatMul configuration.
@@ -768,12 +1349,7 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_Regression_uint16_static_weight) {
   }
 }
 
-#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
-
-#if defined(__linux__)
-
 // Tests MatMul with ONNX block-quantized (BQ) weight using the BQ -> QNN LPBQ conversion path.
-// Currently BQ -> LPBQ conversion is only supported on Linux. It will be later enabled for windows as well.
 TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_BlockQuant) {
   RunQDQBlockQuantMatMulOpTest<uint16_t, Int4x2, uint16_t>({4, 16}, {16, 8}, 8, 0, QDQTolerance(0.05f));
   RunQDQBlockQuantMatMulOpTest<int16_t, Int4x2, int16_t>({4, 128}, {128, 64}, 32, 0, QDQTolerance(0.05f));
@@ -782,9 +1358,15 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_BlockQuant) {
   RunQDQBlockQuantMatMulOpTest<uint16_t, Int4x2, uint16_t>({2, 3, 4, 16}, {16, 8}, 8, 0, QDQTolerance(0.05f));
 }
 
-#endif  // defined(__linux__)
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_BlockQuant_U16ActivationU8Output) {
+  RunQDQBlockQuantMatMulOpTest<uint16_t, Int4x2, uint8_t>(
+      {4, 16}, {16, 8}, 8, 0, QDQTolerance(0.05f), ExpectedEPNodeAssignment::All, 21, false,
+      "u16_u8");
+}
 
-#if defined(_M_ARM64)
+#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
+
+#if (defined(_M_ARM64) || defined(_M_ARM64EC))
 //
 // GPU tests:
 //
@@ -843,7 +1425,7 @@ TEST_F(QnnGPUBackendTests, MatMulOp_rank1) {
   RunMatMulOpTest({2, 3, 3, 3}, {3}, false, false, ExpectedEPNodeAssignment::All, "gpu");
 }
 
-#endif  // defined(_M_ARM64) GPU tests
+#endif  // (defined(_M_ARM64) || defined(_M_ARM64EC)) GPU tests
 
 }  // namespace test
 }  // namespace onnxruntime

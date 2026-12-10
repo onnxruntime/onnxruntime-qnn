@@ -61,6 +61,7 @@ typedef OrtStatus*(ORT_API_CALL* OrtReadNamedBufferFunc)(void* state, const char
 #include "core/providers/qnn/common/int2.h"
 #include "core/providers/qnn/common/int4.h"
 #include "core/providers/qnn/common/qnn_safeint.h"
+#include "core/providers/qnn/ort_api_runtime_capabilities.h"
 
 namespace onnxruntime {
 
@@ -76,6 +77,12 @@ namespace onnxruntime {
 
 #define MAKE_FAIL(msg) Ort::Status(msg, ORT_FAIL)
 #define MAKE_EP_FAIL(msg) Ort::Status(msg, ORT_EP_FAIL)
+
+#if ORT_API_VERSION >= 25
+#define QNN_ORT_EP_PROFILING_API_ENABLED 1
+#else
+#define QNN_ORT_EP_PROFILING_API_ENABLED 0
+#endif
 
 // ORT_DEVICE_RESET (added in ORT 1.28 / API 28) lets callers distinguish an unrecoverable
 // SSR from other EP errors; fall back to ORT_ENGINE_ERROR for older prebuilt ORT headers.
@@ -181,6 +188,8 @@ inline bool IsNullLogger(const Ort::Logger& logger) {
 #define ORT_UNUSED_PARAMETER(x) (void)(x)
 #endif
 
+#define ORT_IGNORE_RETURN_VALUE(x) (void)(x)
+
 // Macros to disable the copy and/or move ctor and assignment methods
 // These are usually placed in the private: declarations for a class.
 #define ORT_DISALLOW_COPY(TypeName) TypeName(const TypeName&) = delete
@@ -244,6 +253,7 @@ struct ApiPtrs {
   const OrtApi& ort_api;
   const OrtEpApi& ep_api;
   const OrtModelEditorApi& model_editor_api;
+  OrtApiRuntimeCapabilities runtime_capabilities{OrtApiRuntimeCapabilities::Unavailable()};
 };
 
 // Helper to release Ort one or more objects obtained from the public C API at the end of their scope.

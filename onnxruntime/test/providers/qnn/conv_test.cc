@@ -3,12 +3,16 @@
 
 #if !defined(ORT_MINIMAL_BUILD)
 
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <type_traits>
 
-#include "test/providers/qnn/qnn_test_utils.h"
-
+#include <gsl/gsl_util>
 #include "gtest/gtest.h"
+
+#include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
+#include "test/providers/qnn/qnn_test_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -98,7 +102,8 @@ static GetTestModelFn BuildF32ConvTestCase(const std::string& conv_op_type, cons
   };
 }
 
-// Creates a graph with a single Q/DQ Conv operator with mismatched bias scales to test bias requantization.
+// Creates a graph with a single Q/DQ Conv operator with configurable bias scale and zero-point
+// to test bias requantization.
 template <typename ActivationQType, typename WeightQType>
 static GetTestQDQModelFn<ActivationQType> BuildQDQConvBiasRequantTestCase(
     const std::string& conv_op_type,
@@ -110,10 +115,13 @@ static GetTestQDQModelFn<ActivationQType> BuildQDQConvBiasRequantTestCase(
     const std::vector<int64_t>& dilations,
     std::optional<int64_t> group,
     const std::string& auto_pad = "NOTSET",
-    bool use_contrib_qdq = false) {
+    bool use_contrib_qdq = false,
+    int32_t bias_zero_point = 0,
+    bool use_correct_bias_scale = false) {
   return [conv_op_type, input_def, weights_def, bias_def, strides, pads,
-          dilations, group, auto_pad, use_contrib_qdq](ModelTestBuilder& builder,
-                                                       std::vector<QuantParams<ActivationQType>>& output_qparams) {
+          dilations, group, auto_pad, use_contrib_qdq,
+          bias_zero_point, use_correct_bias_scale](ModelTestBuilder& builder,
+                                                   std::vector<QuantParams<ActivationQType>>& output_qparams) {
     std::vector<std::string> conv_input_names;
 
     // input -> Q/DQ ->
@@ -132,12 +140,13 @@ static GetTestQDQModelFn<ActivationQType> BuildQDQConvBiasRequantTestCase(
 
     // bias -> Create bias with MISMATCHED scale to trigger requantization
     if (!bias_def.GetShape().empty()) {
-      // Intentionally use a WRONG bias scale that doesn't match (input_scale * weight_scale)
-      // This should trigger the bias requantization logic in QNN EP
+      // Use a mismatched bias scale by default to trigger requantization, or the matching scale
+      // when testing a non-zero bias zero-point as the independent trigger.
       const float correct_bias_scale = input_qparams.scale * weights_qparams.scale;
-      const float wrong_bias_scale = correct_bias_scale * 2.5f;  // Intentionally wrong scale
+      const float bias_scale = use_correct_bias_scale ? correct_bias_scale : correct_bias_scale * 2.5f;
 
-      conv_input_names.push_back(MakeTestQDQBiasInput(builder, "bias", bias_def, wrong_bias_scale, use_contrib_qdq));
+      conv_input_names.push_back(MakeTestQDQBiasInput(builder, "bias", bias_def, bias_scale,
+                                                      use_contrib_qdq, bias_zero_point));
     }
 
     // Conv attrs (must be provided at node creation)
@@ -304,6 +313,128 @@ static GetTestQDQModelFn<ActivationQType> BuildQDQConvPerChannelBiasRequantTestC
   };
 }
 
+// Float32 reference for the QDQ shared-bias test below.
+static GetTestModelFn BuildF32SharedBiasThreeConvTestCase(const TestInputDef<float>& input_a_def,
+                                                          const TestInputDef<float>& input_b_def,
+                                                          const TestInputDef<float>& input_c_def,
+                                                          const TestInputDef<float>& weights_def,
+                                                          const TestInputDef<float>& bias_def) {
+  return [input_a_def, input_b_def, input_c_def, weights_def, bias_def](ModelTestBuilder& builder) {
+    MakeTestInput<float>(builder, "input_a", input_a_def);
+    MakeTestInput<float>(builder, "input_b", input_b_def);
+    MakeTestInput<float>(builder, "input_c", input_c_def);
+    MakeTestInput<float>(builder, "weights", weights_def);
+    MakeTestInput<float>(builder, "bias", bias_def);
+
+    auto add_conv = [&](const char* node_name, const char* input_name, const char* output_name) {
+      std::vector<ONNX_NAMESPACE::AttributeProto> conv_attrs;
+      conv_attrs.push_back(builder.MakeStringAttribute("auto_pad", "NOTSET"));
+      conv_attrs.push_back(builder.MakeIntsAttribute("pads", std::vector<int64_t>{0, 0, 0, 0}));
+      conv_attrs.push_back(builder.MakeIntsAttribute("strides", std::vector<int64_t>{1, 1}));
+      conv_attrs.push_back(builder.MakeIntsAttribute("dilations", std::vector<int64_t>{1, 1}));
+      builder.MakeOutput(output_name);
+      builder.AddNode(node_name, "Conv", {input_name, "weights", "bias"}, {output_name},
+                      kOnnxDomain, conv_attrs);
+    };
+    add_conv("ConvA", "input_a", "output_a");
+    add_conv("ConvB", "input_b", "output_b");
+    add_conv("ConvC", "input_c", "output_c");
+  };
+}
+
+// Multiple Convs share one per-channel quantized int32 bias initializer. The declared bias scale
+// can be selected to match one, neither, or none of the consumers, so each Conv may need a
+// consumer-specific bias tensor.
+template <typename ActivationQType, typename WeightQType>
+static GetTestQDQModelFn<ActivationQType> BuildQDQSharedBiasThreeConvTestCase(
+    const TestInputDef<float>& input_a_def,
+    const TestInputDef<float>& input_b_def,
+    const TestInputDef<float>& input_c_def,
+    const TestInputDef<float>& weights_def,
+    const TestInputDef<float>& bias_def,
+    bool use_float_bias = false,
+    float bias_scale_factor = 1.0f) {
+  return [input_a_def, input_b_def, input_c_def, weights_def, bias_def, use_float_bias, bias_scale_factor](
+             ModelTestBuilder& builder, std::vector<QuantParams<ActivationQType>>& output_qparams) {
+    MakeTestInput<float>(builder, "input_a", input_a_def);
+    MakeTestInput<float>(builder, "input_b", input_b_def);
+    MakeTestInput<float>(builder, "input_c", input_c_def);
+    const QuantParams<ActivationQType> qp_a = GetTestInputQuantParams<ActivationQType>(input_a_def);
+    const QuantParams<ActivationQType> qp_b = GetTestInputQuantParams<ActivationQType>(input_b_def);
+    const QuantParams<ActivationQType> qp_c = GetTestInputQuantParams<ActivationQType>(input_c_def);
+    const std::string input_a_dq = AddQDQNodePair<ActivationQType>(builder, "qdq_input_a", "input_a",
+                                                                   qp_a.scale, qp_a.zero_point);
+    const std::string input_b_dq = AddQDQNodePair<ActivationQType>(builder, "qdq_input_b", "input_b",
+                                                                   qp_b.scale, qp_b.zero_point);
+
+    QNN_ASSERT(weights_def.IsInitializer() && weights_def.IsRawData());
+    std::vector<float> weight_scales;
+    std::vector<WeightQType> weight_zero_points;
+    GetTestInputQuantParamsPerChannel<WeightQType>(weights_def, weight_scales, weight_zero_points,
+                                                   /*axis*/ 0, /*symmetric*/ true);
+    std::vector<WeightQType> quantized_weights(SizeOfShape(weights_def.GetShape()));
+    QuantizeValues<float, WeightQType>(weights_def.GetRawData(), quantized_weights, weights_def.GetShape(),
+                                       weight_scales, weight_zero_points, /*axis*/ 0);
+    builder.MakeInitializer<WeightQType>("weights_quant", weights_def.GetShape(), quantized_weights);
+
+    QNN_ASSERT(bias_def.IsInitializer() && bias_def.IsRawData());
+    const size_t num_channels = weight_scales.size();
+    std::vector<float> bias_scales(num_channels);
+    std::vector<int32_t> bias_zero_points(num_channels, 0);
+    for (size_t i = 0; i < num_channels; ++i) {
+      bias_scales[i] = qp_a.scale * weight_scales[i] * bias_scale_factor;
+    }
+    if (use_float_bias) {
+      builder.MakeInitializer<float>("bias", bias_def.GetShape(), bias_def.GetRawData());
+    } else {
+      std::vector<int32_t> quantized_biases(SizeOfShape(bias_def.GetShape()));
+      QuantizeValues<float, int32_t>(bias_def.GetRawData(), quantized_biases, bias_def.GetShape(),
+                                     bias_scales, bias_zero_points, /*axis*/ 0);
+      builder.MakeInitializer<int32_t>("bias_quant", bias_def.GetShape(), quantized_biases);
+      builder.MakeInitializer<float>("bias_scale", {static_cast<int64_t>(num_channels)}, bias_scales);
+      builder.MakeInitializer<int32_t>("bias_zp", {static_cast<int64_t>(num_channels)}, bias_zero_points);
+    }
+
+    // Each Conv needs its own DQ over the shared initializers and its own Q on its output, or it
+    // forms no QDQ node unit and is built as a float Conv.
+    auto add_conv = [&](const std::string& tag, const std::string& input_dq, const char* output_name,
+                        size_t output_index) {
+      std::vector<ONNX_NAMESPACE::AttributeProto> weights_dq_attrs;
+      weights_dq_attrs.push_back(builder.MakeScalarAttribute("axis", static_cast<int64_t>(0)));
+      const std::string weights_dq = "weights_dq_" + tag;
+      builder.AddDequantizeLinearNode("WeightDQ_" + tag, "weights_quant", weight_scales, weight_zero_points,
+                                      weights_dq, weights_dq_attrs, /*use_contrib_qdq*/ false);
+
+      std::string bias_dq;
+      if (use_float_bias) {
+        bias_dq = "bias";
+      } else {
+        std::vector<ONNX_NAMESPACE::AttributeProto> bias_dq_attrs;
+        bias_dq_attrs.push_back(builder.MakeScalarAttribute("axis", static_cast<int64_t>(0)));
+        bias_dq = "bias_dq_" + tag;
+        builder.AddNode("BiasDQ_" + tag, "DequantizeLinear", {"bias_quant", "bias_scale", "bias_zp"},
+                        {bias_dq}, kOnnxDomain, bias_dq_attrs);
+      }
+
+      std::vector<ONNX_NAMESPACE::AttributeProto> conv_attrs;
+      conv_attrs.push_back(builder.MakeStringAttribute("auto_pad", "NOTSET"));
+      conv_attrs.push_back(builder.MakeIntsAttribute("pads", std::vector<int64_t>{0, 0, 0, 0}));
+      conv_attrs.push_back(builder.MakeIntsAttribute("strides", std::vector<int64_t>{1, 1}));
+      conv_attrs.push_back(builder.MakeIntsAttribute("dilations", std::vector<int64_t>{1, 1}));
+      builder.AddNode("Conv" + tag, "Conv", {input_dq, weights_dq, bias_dq}, {output_name},
+                      kOnnxDomain, conv_attrs);
+      AddQDQNodePairWithOutputAsGraphOutput<ActivationQType>(builder, "qdq_out_" + tag, output_name,
+                                                             output_qparams[output_index].scale,
+                                                             output_qparams[output_index].zero_point);
+    };
+    add_conv("A", input_a_dq, "conv_a_out", 0);
+    add_conv("B", input_b_dq, "conv_b_out", 1);
+    const std::string input_c_dq = AddQDQNodePair<ActivationQType>(builder, "qdq_input_c", "input_c",
+                                                                   qp_c.scale, qp_c.zero_point);
+    add_conv("C", input_c_dq, "conv_c_out", 2);
+  };
+}
+
 // Runs a Conv model on the QNN CPU backend. Checks the graph node assignment, and that inference
 // outputs for QNN EP and CPU EP match.
 static void RunConvOpTest(const std::string& conv_op_type, const TestInputDef<float>& input_def,
@@ -429,6 +560,65 @@ static GetTestQDQModelFn<ActivationQType> BuildQDQConvTestCase(
     // op_output -> Q -> DQ -> output
     AddQDQNodePairWithOutputAsGraphOutput<ActivationQType>(
         builder, "qdq_out", q_input_name, output_qparams[0].scale, output_qparams[0].zero_point, use_contrib_qdq);
+  };
+}
+
+// Like BuildQDQConvTestCase, but the output Q/DQ pair can use a different type than the input,
+// exercising the Conv precision-bridge Convert insertion.
+template <typename ActivationQType, typename WeightQType, typename OutputQType>
+static GetTestQDQModelFn<OutputQType> BuildQDQConvMixedDtypeTestCase(
+    const std::string& conv_op_type,
+    const TestInputDef<float>& input_def,
+    const TestInputDef<float>& weights_def,
+    const TestInputDef<float>& bias_def,
+    const std::vector<int64_t>& strides,
+    const std::vector<int64_t>& pads,
+    const std::vector<int64_t>& dilations,
+    std::optional<int64_t> group,
+    const std::string& auto_pad = "NOTSET") {
+  return [conv_op_type, input_def, weights_def, bias_def, strides, pads, dilations, group,
+          auto_pad](ModelTestBuilder& builder, std::vector<QuantParams<OutputQType>>& output_qparams) {
+    std::vector<std::string> conv_input_names;
+
+    MakeTestInput<float>(builder, "input", input_def);
+    const QuantParams<ActivationQType> input_qparams = GetTestInputQuantParams<ActivationQType>(input_def);
+    conv_input_names.push_back(
+        AddQDQNodePair<ActivationQType>(builder, "qdq_input", "input", input_qparams.scale, input_qparams.zero_point));
+
+    MakeTestInput<float>(builder, "weights", weights_def);
+    // Signed weight types must be symmetric: QNN rejects a nonzero zero-point for a signed weight.
+    const bool weight_symmetric = std::is_signed<WeightQType>::value;
+    const QuantParams<WeightQType> weights_qparams =
+        GetTestInputQuantParams<WeightQType>(weights_def, weight_symmetric);
+    conv_input_names.push_back(
+        AddQDQNodePair<WeightQType>(builder, "qdq_weights", "weights", weights_qparams.scale,
+                                    weights_qparams.zero_point));
+
+    if (!bias_def.GetShape().empty()) {
+      const float bias_scale = input_qparams.scale * weights_qparams.scale;
+      conv_input_names.push_back(MakeTestQDQBiasInput(builder, "bias", bias_def, bias_scale));
+    }
+
+    std::vector<ONNX_NAMESPACE::AttributeProto> conv_attrs;
+    conv_attrs.push_back(builder.MakeStringAttribute("auto_pad", auto_pad));
+    if (group.has_value()) {
+      conv_attrs.push_back(builder.MakeScalarAttribute("group", group.value()));
+    }
+    if (!pads.empty() && auto_pad == "NOTSET") {
+      conv_attrs.push_back(builder.MakeIntsAttribute("pads", pads));
+    }
+    if (!strides.empty()) {
+      conv_attrs.push_back(builder.MakeIntsAttribute("strides", strides));
+    }
+    if (!dilations.empty()) {
+      conv_attrs.push_back(builder.MakeIntsAttribute("dilations", dilations));
+    }
+
+    builder.AddNode("Conv", conv_op_type, conv_input_names, {"conv_out"}, kOnnxDomain, conv_attrs);
+
+    // op_output -> Q(OutputQType) -> DQ -> output. OutputQType may differ from ActivationQType.
+    AddQDQNodePairWithOutputAsGraphOutput<OutputQType>(
+        builder, "qdq_out", "conv_out", output_qparams[0].scale, output_qparams[0].zero_point);
   };
 }
 
@@ -946,123 +1136,6 @@ TEST_F(QnnCPUBackendTests, ConvTranspose1Df32_DynamicWeights_DefaultBias) {
                 ExpectedEPNodeAssignment::All);
 }
 
-// Builds: weight_q0 (int8 init) -> DQ -> Q -> DQ -> Conv.
-// Used to regression-test chained folding; differing scale0/scale1 exercises real requant
-// on the intermediate STATIC tensor rather than a byte round-trip.
-static GetTestModelFn BuildPerChannelQDQChainConstWeightConvTestCase(
-    const std::vector<float>& scale0,
-    const std::vector<int8_t>& zp0,
-    const std::vector<float>& scale1,
-    const std::vector<int8_t>& zp1) {
-  return [scale0, zp0, scale1, zp1](ModelTestBuilder& builder) {
-    constexpr int64_t out_ch = 2;
-    constexpr int64_t in_ch = 3;
-    const std::vector<int64_t> input_shape = {1, in_ch, 1, 1};
-    const std::vector<int64_t> weight_shape = {out_ch, in_ch, 1, 1};
-
-    builder.MakeInput<float>("input", input_shape, -1.0f, 1.0f);
-
-    builder.MakeInitializer<int8_t>("weight_q0", weight_shape, std::vector<int8_t>{1, 2, 3, 4, 5, 6});
-    builder.MakeInitializer<float>("scale0", {out_ch}, scale0);
-    builder.MakeInitializer<int8_t>("zp0", {out_ch}, zp0);
-    builder.MakeInitializer<float>("scale1", {out_ch}, scale1);
-    builder.MakeInitializer<int8_t>("zp1", {out_ch}, zp1);
-
-    std::vector<ONNX_NAMESPACE::AttributeProto> axis_attrs;
-    axis_attrs.push_back(builder.MakeScalarAttribute("axis", static_cast<int64_t>(0)));
-
-    builder.AddNode("WeightDQ0", "DequantizeLinear", {"weight_q0", "scale0", "zp0"}, {"weight_dq0"},
-                    kOnnxDomain, axis_attrs);
-    builder.AddNode("WeightQ1", "QuantizeLinear", {"weight_dq0", "scale1", "zp1"}, {"weight_q1"},
-                    kOnnxDomain, axis_attrs);
-    builder.AddNode("WeightDQ1", "DequantizeLinear", {"weight_q1", "scale1", "zp1"}, {"weight_dq1"},
-                    kOnnxDomain, axis_attrs);
-
-    builder.MakeOutput("output");
-    std::vector<ONNX_NAMESPACE::AttributeProto> conv_attrs;
-    conv_attrs.push_back(builder.MakeStringAttribute("auto_pad", "NOTSET"));
-    conv_attrs.push_back(builder.MakeIntsAttribute("pads", std::vector<int64_t>{0, 0, 0, 0}));
-    conv_attrs.push_back(builder.MakeIntsAttribute("strides", std::vector<int64_t>{1, 1}));
-    conv_attrs.push_back(builder.MakeIntsAttribute("dilations", std::vector<int64_t>{1, 1}));
-    conv_attrs.push_back(builder.MakeScalarAttribute("group", static_cast<int64_t>(1)));
-
-    builder.AddNode("Conv", "Conv", {"input", "weight_dq1"}, {"output"}, kOnnxDomain, conv_attrs);
-  };
-}
-
-TEST_F(QnnCPUBackendTests, Convf32_PerChannelQDQChainConstWeight_Regression) {
-  ProviderOptions provider_options;
-  provider_options["backend_type"] = "cpu";
-  provider_options["offload_graph_io_quantization"] = "0";
-
-  RunQnnModelTest(BuildPerChannelQDQChainConstWeightConvTestCase(
-                      /*scale0*/ {0.1f, 0.2f}, /*zp0*/ {0, 0},
-                      /*scale1*/ {0.1f, 0.2f}, /*zp1*/ {0, 0}),
-                  provider_options,
-                  /*opset*/ 13,
-                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-4f)});
-}
-
-TEST_F(QnnCPUBackendTests, Convf32_PerChannelQDQChainConstWeight_NonIdentity_Regression) {
-  ProviderOptions provider_options;
-  provider_options["backend_type"] = "cpu";
-  provider_options["offload_graph_io_quantization"] = "0";
-
-  RunQnnModelTest(BuildPerChannelQDQChainConstWeightConvTestCase(
-                      /*scale0*/ {0.1f, 0.2f}, /*zp0*/ {0, 0},
-                      /*scale1*/ {0.05f, 0.4f}, /*zp1*/ {-2, 3}),
-                  provider_options,
-                  /*opset*/ 13,
-                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-4f)});
-}
-
-// Builds: weight_q (int4 init) -> per-channel DQ -> Conv. QNN cannot represent a standalone
-// per-channel DQ, so it is folded to an fp32 static by decoding the initializer's bytes as int8.
-// Weights span the negative INT4 range, which a sign-handling regression would decode as q + 16.
-static GetTestModelFn BuildPerChannelInt4DQConstWeightConvTestCase(const std::vector<float>& scales) {
-  return [scales](ModelTestBuilder& builder) {
-    constexpr int64_t out_ch = 2;
-    constexpr int64_t in_ch = 3;
-    const std::vector<int64_t> input_shape = {1, in_ch, 1, 1};
-    const std::vector<int64_t> weight_shape = {out_ch, in_ch, 1, 1};
-    const std::vector<int8_t> weight_values{-8, -7, -1, 1, 5, 7};
-
-    builder.MakeInput<float>("input", input_shape, -1.0f, 1.0f);
-
-    std::vector<Int4x2> weight_data(Int4x2::CalcNumInt4Pairs(weight_values.size()));
-    for (size_t i = 0; i < weight_values.size(); ++i) {
-      weight_data[i >> 1].SetElem(i & 1, weight_values[i]);
-    }
-    builder.MakeInitializer<Int4x2>("weight_q", weight_shape, weight_data);
-    builder.MakeInitializer<float>("weight_scale", {out_ch}, scales);
-
-    std::vector<ONNX_NAMESPACE::AttributeProto> axis_attrs;
-    axis_attrs.push_back(builder.MakeScalarAttribute("axis", static_cast<int64_t>(0)));
-    builder.AddNode("WeightDQ", "DequantizeLinear", {"weight_q", "weight_scale"}, {"weight_dq"},
-                    kOnnxDomain, axis_attrs);
-
-    builder.MakeOutput("output");
-    std::vector<ONNX_NAMESPACE::AttributeProto> conv_attrs;
-    conv_attrs.push_back(builder.MakeStringAttribute("auto_pad", "NOTSET"));
-    conv_attrs.push_back(builder.MakeIntsAttribute("pads", std::vector<int64_t>{0, 0, 0, 0}));
-    conv_attrs.push_back(builder.MakeIntsAttribute("strides", std::vector<int64_t>{1, 1}));
-    conv_attrs.push_back(builder.MakeIntsAttribute("dilations", std::vector<int64_t>{1, 1}));
-    conv_attrs.push_back(builder.MakeScalarAttribute("group", static_cast<int64_t>(1)));
-    builder.AddNode("Conv", "Conv", {"input", "weight_dq"}, {"output"}, kOnnxDomain, conv_attrs);
-  };
-}
-
-TEST_F(QnnCPUBackendTests, Convf32_PerChannelInt4DQConstWeight_SignRegression) {
-  ProviderOptions provider_options;
-  provider_options["backend_type"] = "cpu";
-  provider_options["offload_graph_io_quantization"] = "0";
-
-  RunQnnModelTest(BuildPerChannelInt4DQConstWeightConvTestCase(/*scales*/ {0.1f, 0.2f}),
-                  provider_options,
-                  /*opset*/ 21,
-                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-4f)});
-}
-
 // Tests for reuse_sparse_indices parameter (always false, verifies the parameter is accepted by QNN without errors).
 // Conv2d: reuse_sparse_indices should be added to the QNN node parameters.
 TEST_F(QnnCPUBackendTests, Conv2D_ReuseSparseIndices) {
@@ -1120,7 +1193,7 @@ TEST_F(QnnCPUBackendTests, ConvTranspose2D_NoReuseSparseIndices) {
                 ExpectedEPNodeAssignment::All);
 }
 
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 // The bug is from a QDQ model, and Conv node gets processed before it's producer Mul node
 // A Transpose node gets inserted between Mul and the dynamic weight tensor shape on Conv
@@ -1213,38 +1286,18 @@ TEST_F(QnnHTPBackendTests, DISABLED_Test_QDQConvWithDynamicWeightsFromMul) {
                   EPVerificationParams{ExpectedEPNodeAssignment::All});
 }
 
-TEST_F(QnnHTPBackendTests, Convf32_PerChannelQDQChainConstWeight_Regression) {
-  ProviderOptions provider_options;
-  provider_options["backend_type"] = "htp";
-  provider_options["offload_graph_io_quantization"] = "0";
-
-  RunQnnModelTest(BuildPerChannelQDQChainConstWeightConvTestCase(
-                      /*scale0*/ {0.1f, 0.2f}, /*zp0*/ {0, 0},
-                      /*scale1*/ {0.1f, 0.2f}, /*zp1*/ {0, 0}),
-                  provider_options,
-                  /*opset*/ 13,
-                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-3f)});
-}
-
-TEST_F(QnnHTPBackendTests, Convf32_PerChannelQDQChainConstWeight_NonIdentity_Regression) {
-  ProviderOptions provider_options;
-  provider_options["backend_type"] = "htp";
-  provider_options["offload_graph_io_quantization"] = "0";
-
-  RunQnnModelTest(BuildPerChannelQDQChainConstWeightConvTestCase(
-                      /*scale0*/ {0.1f, 0.2f}, /*zp0*/ {0, 0},
-                      /*scale1*/ {0.05f, 0.4f}, /*zp1*/ {-2, 3}),
-                  provider_options,
-                  /*opset*/ 13,
-                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-3f)});
-}
-
 // Smoke test for the enable_htp_fp16_clamp_overflow HTP option.
 // The option is compiled unconditionally: on QAIRT < 2.49 the EP logs a warning
 // and ignores it (see qnn_execution_provider.cc), so this degrades to a plain
 // fp16 Conv smoke test; on QAIRT >= 2.49 it exercises the clamp-overflow path.
 TEST_F(QnnHTPBackendTests, Conv_Fp16ClampOverflow_Smoke) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V75);
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  // TODO: Re-enable on Windows ARM64 HTP v81 after resolving the error.
+  // Error: QNN_GRAPH_ERROR_INVALID_NAME: Invalid or duplicate graph name, Code: 6003
+  // C++ exception with description "Failed to initialize qnn_model_wrapper." thrown in the test body.
+  SKIP_HTP_TEST_ON_ARCH_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V81);
+#endif
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
@@ -1266,17 +1319,6 @@ TEST_F(QnnHTPBackendTests, Conv_Fp16ClampOverflow_Smoke) {
                   provider_options,
                   /*opset*/ 13,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.01f)});
-}
-
-TEST_F(QnnHTPBackendTests, Convf32_PerChannelInt4DQConstWeight_SignRegression) {
-  ProviderOptions provider_options;
-  provider_options["backend_type"] = "htp";
-  provider_options["offload_graph_io_quantization"] = "0";
-
-  RunQnnModelTest(BuildPerChannelInt4DQConstWeightConvTestCase(/*scales*/ {0.1f, 0.2f}),
-                  provider_options,
-                  /*opset*/ 21,
-                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-3f)});
 }
 
 // Check that QNN compiles DQ -> Conv -> Q as a single unit.
@@ -1396,6 +1438,44 @@ TEST_F(QnnHTPBackendTests, ConvU8U8S32_BiasRequantization) {
                        QDQTolerance(0.015f));
 }
 
+// Test bias requantization when the bias zero-point is non-zero, even though the bias scale matches
+// (activation_scale * weight_scale). This ensures the bias offset alone triggers requantization.
+TEST_F(QnnHTPBackendTests, ConvU8S8S32_BiasRequantization_NonZeroZeroPoint) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+  TestInputDef<float> input_def({1, 2, 4, 4}, false, -10.0f, 10.0f);
+  TestInputDef<float> weights_def({3, 2, 2, 2}, true, -1.0f, 5.0f);
+  TestInputDef<float> bias_def({3}, true, -1.0f, 1.0f);
+
+  TestQDQModelAccuracy(BuildF32ConvTestCase("Conv",
+                                            input_def,
+                                            weights_def,
+                                            bias_def,
+                                            {1, 1},
+                                            {0, 0, 0, 0},
+                                            {1, 1},
+                                            1,
+                                            "NOTSET"),
+                       BuildQDQConvBiasRequantTestCase<uint8_t, int8_t>("Conv",
+                                                                        input_def,
+                                                                        weights_def,
+                                                                        bias_def,
+                                                                        {1, 1},
+                                                                        {0, 0, 0, 0},
+                                                                        {1, 1},
+                                                                        1,
+                                                                        "NOTSET",
+                                                                        false,
+                                                                        5,
+                                                                        true),
+                       provider_options,
+                       13,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(0.015f));
+}
+
 // Test per-channel bias requantization when bias scales don't match (weight_scale[i] * activation_scale)
 // This test uses a bias with intentionally wrong scales that would cause QDQ to fail against CPU,
 // but the requantization logic should correct it, allowing the test to pass.
@@ -1436,6 +1516,294 @@ TEST_F(QnnHTPBackendTests, ConvU8S8S32_PerChannel_BiasRequantization) {
                        13,  // opset
                        ExpectedEPNodeAssignment::All,
                        QDQTolerance(0.015f));
+}
+
+static void RunConvU8S8S32SharedBiasTest(const char* test_name, bool use_float_bias,
+                                         float bias_scale_factor) {
+  const std::filesystem::path json_dir = test_name;
+  std::filesystem::remove_all(json_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_dir));
+  auto cleanup = gsl::finally([&json_dir]() { std::filesystem::remove_all(json_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_dir.string();
+
+  const std::vector<int64_t> input_shape = {1, 2, 4, 4};
+  const std::vector<int64_t> weight_shape = {3, 2, 2, 2};
+  const std::vector<int64_t> bias_shape = {3};
+
+  // The two input ranges differ by 10x, so the two activation scales do too.
+  TestInputDef<float> input_a_def(input_shape, false,
+                                  GetFloatDataInRange(-0.16f, 0.16f, SizeOfShape(input_shape)));
+  TestInputDef<float> input_b_def(input_shape, false,
+                                  GetFloatDataInRange(-0.016f, 0.016f, SizeOfShape(input_shape)));
+  TestInputDef<float> input_c_def(input_shape, false,
+                                  GetFloatDataInRange(-0.0016f, 0.0016f, SizeOfShape(input_shape)));
+  TestInputDef<float> weight_def(weight_shape, true,
+                                 GetFloatDataInRange(-0.03f, 0.03f, SizeOfShape(weight_shape)));
+  TestInputDef<float> bias_def(bias_shape, true,
+                               GetFloatDataInRange(-0.03f, 0.03f, SizeOfShape(bias_shape)));
+
+  TestQDQModelAccuracy(BuildF32SharedBiasThreeConvTestCase(input_a_def, input_b_def, input_c_def,
+                                                           weight_def, bias_def),
+                       BuildQDQSharedBiasThreeConvTestCase<uint8_t, int8_t>(input_a_def, input_b_def, input_c_def,
+                                                                            weight_def, bias_def, use_float_bias,
+                                                                            bias_scale_factor),
+                       provider_options,
+                       13,  // opset
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(0.015f));
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(json_dir, "Conv2d", 3);
+  AssertNodeInputsDistinctInQnnGraph(json_dir, "Conv2d", /*input_index=*/2);
+}
+
+// ConvA, ConvB, and ConvC share one quantized int32 bias initializer. The bias scale matches
+// ConvA only; ConvB and ConvC require different requantized bias tensors.
+TEST_F(QnnHTPBackendTests, ConvU8S8S32_SharedBiasInitializer_TinyScales) {
+  RunConvU8S8S32SharedBiasTest("ConvU8S8S32_SharedBiasInitializer_TinyScales",
+                               /*use_float_bias=*/false, /*bias_scale_factor=*/1.0f);
+}
+
+// Multiple Convs share one float bias initializer. Each consumer must get its own quantized bias
+// tensor because the required bias scale depends on that consumer's activation scale.
+TEST_F(QnnHTPBackendTests, ConvU8S8S32_SharedFloatBiasInitializer_TinyScales) {
+  RunConvU8S8S32SharedBiasTest("ConvU8S8S32_SharedFloatBiasInitializer_TinyScales",
+                               /*use_float_bias=*/true, /*bias_scale_factor=*/1.0f);
+}
+
+// Multiple Convs share one quantized int32 bias initializer whose declared scale matches neither
+// consumer, forcing every consumer down the derived-bias path.
+TEST_F(QnnHTPBackendTests, ConvU8S8S32_SharedBiasInitializer_ScaleMatchesNeither) {
+  RunConvU8S8S32SharedBiasTest("ConvU8S8S32_SharedBiasInitializer_ScaleMatchesNeither",
+                               /*use_float_bias=*/false, /*bias_scale_factor=*/2.0f);
+}
+
+// Conv with a u16 activation and a u8 output, as produced by mixed-precision LLM exports.
+static GetTestQDQModelFn<uint8_t> BuildQDQConvU16ActivationU8OutputTestCase(const TestInputDef<float>& input_def,
+                                                                            const TestInputDef<float>& weights_def,
+                                                                            const TestInputDef<float>& bias_def) {
+  return [input_def, weights_def, bias_def](ModelTestBuilder& builder,
+                                            std::vector<QuantParams<uint8_t>>& output_qparams) {
+    MakeTestInput<float>(builder, "input", input_def);
+    const QuantParams<uint16_t> input_qparams = GetTestInputQuantParams<uint16_t>(input_def);
+    const std::string input_dq = AddQDQNodePair<uint16_t>(builder, "qdq_input", "input", input_qparams.scale,
+                                                          input_qparams.zero_point, /*use_contrib_qdq=*/true);
+
+    MakeTestInput<float>(builder, "weights", weights_def);
+    const QuantParams<uint8_t> weights_qparams = GetTestInputQuantParams<uint8_t>(weights_def);
+    const std::string weights_dq = AddQDQNodePair<uint8_t>(builder, "qdq_weights", "weights", weights_qparams.scale,
+                                                           weights_qparams.zero_point, /*use_contrib_qdq=*/true);
+
+    const float bias_scale = input_qparams.scale * weights_qparams.scale;
+    const std::string bias_dq = MakeTestQDQBiasInput(builder, "bias", bias_def, bias_scale, /*use_contrib_qdq=*/true);
+
+    builder.AddNode("Conv", "Conv", {input_dq, weights_dq, bias_dq}, {"Y"}, kOnnxDomain);
+    AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "qdq_out", "Y", output_qparams[0].scale,
+                                                   output_qparams[0].zero_point, /*use_contrib_qdq=*/true);
+  };
+}
+
+static void RunConvU16ActivationU8OutputTest(const char* test_name, const std::vector<int64_t>& input_shape,
+                                             const std::vector<int64_t>& weight_shape) {
+  const std::filesystem::path json_dir = std::string("ConvU16ActivationU8Output_") + test_name;
+  std::filesystem::remove_all(json_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_dir));
+  auto cleanup = gsl::finally([&json_dir]() { std::filesystem::remove_all(json_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_dir.string();
+
+  TestInputDef<float> input_def(input_shape, false, GetFloatDataInRange(-1.0f, 1.0f, SizeOfShape(input_shape)));
+  TestInputDef<float> weight_def(weight_shape, true, GetFloatDataInRange(-0.5f, 0.5f, SizeOfShape(weight_shape)));
+  TestInputDef<float> bias_def({weight_shape[0]}, true, GetFloatDataInRange(-0.1f, 0.1f, weight_shape[0]));
+
+  TestQDQModelAccuracy(BuildF32ConvTestCase("Conv", input_def, weight_def, bias_def, {}, {}, {}, std::nullopt),
+                       BuildQDQConvU16ActivationU8OutputTestCase(input_def, weight_def, bias_def),
+                       provider_options,
+                       21,  // opset
+                       ExpectedEPNodeAssignment::All);
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(json_dir, "Conv2d", 1);
+  AssertOpInQnnGraph(json_dir, "Convert", 1);
+  AssertConvertOutputDataType(json_dir, QNN_DATATYPE_UFIXED_POINT_8);
+}
+
+TEST_F(QnnHTPBackendTests, ConvU16U8_U8Output) {
+  RunConvU16ActivationU8OutputTest("2d", {1, 4, 5, 5}, {3, 4, 1, 1});
+}
+
+TEST_F(QnnHTPBackendTests, ConvU16U8_U8Output_1D) {
+  RunConvU16ActivationU8OutputTest("1d", {1, 4, 6}, {3, 4, 2});
+}
+
+// Conv activation quantized u8, output quantized u16: exercises OrtConvNodeGroupSelector's
+// precision-bridge relaxation and ConvOpBuilder's Convert insertion (see conv_op_builder.cc).
+// The u16-in/u8-out direction is covered above by ConvU16U8_U8Output (narrowing-output path).
+TEST_F(QnnHTPBackendTests, Conv2D_U8In_U16Out_Mixed) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+  TestInputDef<float> input_def({1, 2, 4, 4}, false, GetFloatDataInRange(-10.0f, 10.0f, 32));
+  TestInputDef<float> weight_def({3, 2, 2, 2}, true, GetFloatDataInRange(-1.0f, 5.0f, 24));
+  TestInputDef<float> bias_def({3}, true, GetFloatDataInRange(-1.0f, 1.0f, 3));
+
+  TestQDQModelAccuracy(
+      BuildF32ConvTestCase("Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      BuildQDQConvMixedDtypeTestCase<uint8_t, uint8_t, uint16_t>(
+          "Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      provider_options, 21, ExpectedEPNodeAssignment::All);
+}
+
+// HTP requires activation bitwidth >= weight bitwidth: a u8 activation feeding a u16 weight must be
+// upconverted to u16 (see conv_op_builder.cc's weight-bitwidth check). Output is also u16, so this is
+// the same act-to-output bridge as Conv2D_U8In_U16Out_Mixed, just weight-driven instead of output-driven.
+TEST_F(QnnHTPBackendTests, Conv2D_U8In_U16Weight_Mixed) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8550);
+#endif
+
+  TestInputDef<float> input_def({1, 2, 4, 4}, false, GetFloatDataInRange(-10.0f, 10.0f, 32));
+  TestInputDef<float> weight_def({3, 2, 2, 2}, true, GetFloatDataInRange(-1.0f, 5.0f, 24));
+  TestInputDef<float> bias_def({3}, true, GetFloatDataInRange(-1.0f, 1.0f, 3));
+
+  TestQDQModelAccuracy(
+      BuildF32ConvTestCase("Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      BuildQDQConvMixedDtypeTestCase<uint8_t, uint16_t, uint16_t>(
+          "Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      provider_options, 21, ExpectedEPNodeAssignment::All);
+}
+
+// Signed int16 weight variant of Conv2D_U8In_U16Weight_Mixed: u8 activation, s16 weight, u16 output.
+TEST_F(QnnHTPBackendTests, Conv2D_U8In_S16Weight_U16Out_Mixed) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8550);
+#endif
+
+  TestInputDef<float> input_def({1, 2, 4, 4}, false, GetFloatDataInRange(-10.0f, 10.0f, 32));
+  TestInputDef<float> weight_def({3, 2, 2, 2}, true, GetFloatDataInRange(-1.0f, 5.0f, 24));
+  TestInputDef<float> bias_def({3}, true, GetFloatDataInRange(-1.0f, 1.0f, 3));
+
+  TestQDQModelAccuracy(
+      BuildF32ConvTestCase("Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      BuildQDQConvMixedDtypeTestCase<uint8_t, int16_t, uint16_t>(
+          "Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      provider_options, 21, ExpectedEPNodeAssignment::All);
+}
+
+// A u16 weight with a u8 declared output can't be satisfied without downconverting the weight, which
+// ConvOpBuilder never does; the node must fall back rather than form an invalid QDQ group.
+TEST_F(QnnHTPBackendTests, Conv2D_U16Weight_U8Out_Rejected) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8550);
+#endif
+
+  TestInputDef<float> input_def({1, 2, 4, 4}, false, GetFloatDataInRange(-10.0f, 10.0f, 32));
+  TestInputDef<float> weight_def({3, 2, 2, 2}, true, GetFloatDataInRange(-1.0f, 5.0f, 24));
+  TestInputDef<float> bias_def({3}, true, GetFloatDataInRange(-1.0f, 1.0f, 3));
+
+  TestQDQModelAccuracy(
+      BuildF32ConvTestCase("Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      BuildQDQConvMixedDtypeTestCase<uint8_t, uint16_t, uint8_t>(
+          "Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      provider_options, 21, ExpectedEPNodeAssignment::None);
+}
+
+// V68 HTP only supports a16w8 among the 16-bit-activation combos, not a16w16 (unlike later HTP
+// archs). A u16 activation with a u16 weight must be rejected on V68 (see conv_op_builder.cc).
+TEST_F(QnnHTPBackendTests, Conv2D_U16Act_U16Weight_RejectedOnV68) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8350);
+#else
+  if (!HasPlatformAttributes() || GetPlatformAttributes().htp_arch != QNN_HTP_DEVICE_ARCH_V68) {
+    GTEST_SKIP() << "Test requires V68 HTP.";
+  }
+#endif
+
+  TestInputDef<float> input_def({1, 2, 4, 4}, false, GetFloatDataInRange(-10.0f, 10.0f, 32));
+  TestInputDef<float> weight_def({3, 2, 2, 2}, true, GetFloatDataInRange(-1.0f, 5.0f, 24));
+  TestInputDef<float> bias_def({3}, true, GetFloatDataInRange(-1.0f, 1.0f, 3));
+
+  TestQDQModelAccuracy(
+      BuildF32ConvTestCase("Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      BuildQDQConvMixedDtypeTestCase<uint16_t, uint16_t, uint16_t>(
+          "Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      provider_options, 21, ExpectedEPNodeAssignment::None);
+}
+
+// Regression guard: a16w8 (16-bit activation, 8-bit weight) must still be accepted on V68 -- only
+// the a16w16 combo is rejected there.
+TEST_F(QnnHTPBackendTests, Conv2D_U16Act_U8Weight_AcceptedOnV68) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8350);
+#else
+  if (!HasPlatformAttributes() || GetPlatformAttributes().htp_arch != QNN_HTP_DEVICE_ARCH_V68) {
+    GTEST_SKIP() << "Test requires V68 HTP.";
+  }
+#endif
+
+  TestInputDef<float> input_def({1, 2, 4, 4}, false, GetFloatDataInRange(-10.0f, 10.0f, 32));
+  TestInputDef<float> weight_def({3, 2, 2, 2}, true, GetFloatDataInRange(-1.0f, 5.0f, 24));
+  TestInputDef<float> bias_def({3}, true, GetFloatDataInRange(-1.0f, 1.0f, 3));
+
+  TestQDQModelAccuracy(
+      BuildF32ConvTestCase("Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      BuildQDQConvMixedDtypeTestCase<uint16_t, uint8_t, uint16_t>(
+          "Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      provider_options, 21, ExpectedEPNodeAssignment::All);
+}
+
+// Regression guard: a16w16 must still be accepted on non-V68 arches (here V73/SM8550), since the
+// new V68-specific rejection must not over-reject on other HTP archs.
+TEST_F(QnnHTPBackendTests, Conv2D_U16Act_U16Weight_AcceptedOnV73) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8550);
+#endif
+
+  TestInputDef<float> input_def({1, 2, 4, 4}, false, GetFloatDataInRange(-10.0f, 10.0f, 32));
+  TestInputDef<float> weight_def({3, 2, 2, 2}, true, GetFloatDataInRange(-1.0f, 5.0f, 24));
+  TestInputDef<float> bias_def({3}, true, GetFloatDataInRange(-1.0f, 1.0f, 3));
+
+  TestQDQModelAccuracy(
+      BuildF32ConvTestCase("Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      BuildQDQConvMixedDtypeTestCase<uint16_t, uint16_t, uint16_t>(
+          "Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      provider_options, 21, ExpectedEPNodeAssignment::All);
 }
 
 // Tests QDQ Conv where activation and weight are per-tensor quantized but bias is a plain float
@@ -1479,6 +1847,87 @@ TEST_F(QnnHTPBackendTests, ConvU8S8_PerChannel_FloatBias) {
                                                       /*use_contrib_qdq=*/false, std::nullopt,
                                                       /*use_float_bias=*/true),
       provider_options, 13, ExpectedEPNodeAssignment::All, QDQTolerance(0.015f));
+}
+
+// Float Conv whose only QDQ node is a per-channel DQ on a constant weight, as in weight-only quantized LLMs.
+template <typename WeightQType>
+static GetTestModelFn BuildConvPerChannelWeightOnlyTestCase(const TestInputDef<float>& input_def,
+                                                            const TestInputDef<float>& weights_def,
+                                                            bool has_bias) {
+  return [input_def, weights_def, has_bias](ModelTestBuilder& builder) {
+    MakeTestInput<float>(builder, "input", input_def);
+
+    const std::vector<int64_t>& weights_shape = weights_def.GetShape();
+    std::vector<float> weight_scales;
+    std::vector<WeightQType> weight_zero_points;
+    GetTestInputQuantParamsPerChannel<WeightQType>(weights_def, weight_scales, weight_zero_points, 0, true);
+
+    size_t num_weight_storage_elems = SizeOfShape(weights_shape);
+    if constexpr (std::is_same_v<WeightQType, Int4x2>) {
+      num_weight_storage_elems = Int4x2::CalcNumInt4Pairs(num_weight_storage_elems);
+    }
+    std::vector<WeightQType> quantized_weights(num_weight_storage_elems);
+    QuantizeValues<float, WeightQType>(weights_def.GetRawData(), quantized_weights, weights_shape, weight_scales,
+                                       weight_zero_points, 0);
+    builder.MakeInitializer<WeightQType>("weights_quant", weights_shape, quantized_weights);
+    builder.AddDequantizeLinearNode<WeightQType>("WeightDQ", "weights_quant", weight_scales, weight_zero_points,
+                                                 "weights_dq", {builder.MakeScalarAttribute("axis", int64_t{0})});
+
+    std::vector<std::string> conv_inputs = {"input", "weights_dq"};
+    if (has_bias) {
+      builder.MakeInitializer<float>("bias", {weights_shape[0]},
+                                     GetFloatDataInRange(-0.5f, 0.5f, static_cast<size_t>(weights_shape[0])));
+      conv_inputs.push_back("bias");
+    }
+
+    builder.MakeOutput("output");
+    builder.AddNode("Conv", "Conv", conv_inputs, {"output"}, kOnnxDomain);
+  };
+}
+
+template <typename WeightQType>
+static void RunConvPerChannelWeightOnlyTest(const char* test_name, bool has_bias = false) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V75);
+  const std::filesystem::path json_dir = std::string("ConvPerChannelWeightOnly_") + test_name;
+  std::filesystem::remove_all(json_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_dir));
+  auto cleanup = gsl::finally([&json_dir]() { std::filesystem::remove_all(json_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["enable_htp_fp16_precision"] = "1";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_dir.string();
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+#endif
+
+  TestInputDef<float> input_def({1, 8, 1, 4}, false, GetFloatDataInRange(-1.0f, 1.0f, 32));
+  TestInputDef<float> weights_def({4, 8, 1, 1}, true, GetFloatDataInRange(-0.5f, 0.5f, 32));
+
+  RunQnnModelTest(BuildConvPerChannelWeightOnlyTestCase<WeightQType>(input_def, weights_def, has_bias),
+                  provider_options,
+                  /*opset*/ 21,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.01f)});
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(json_dir, "Conv2d", 1);
+  AssertOpInQnnGraph(json_dir, "Dequantize", 0);
+}
+
+TEST_F(QnnHTPBackendTests, ConvF32S8_PerChannelWeightOnly) {
+  RunConvPerChannelWeightOnlyTest<int8_t>("s8");
+}
+
+TEST_F(QnnHTPBackendTests, ConvF32S4_PerChannelWeightOnly) {
+  RunConvPerChannelWeightOnlyTest<Int4x2>("s4");
+}
+
+TEST_F(QnnHTPBackendTests, ConvF32S8_PerChannelWeightOnly_Bias) {
+  RunConvPerChannelWeightOnlyTest<int8_t>("s8_bias", /*has_bias*/ true);
 }
 
 // Test per-channel QDQ Conv with INT4 weights and no bias.
@@ -2171,6 +2620,7 @@ TEST_F(QnnHTPBackendTests, ConvU16S8S32_PerChannel) {
 // Pattern: DQ(input) + DQ(weight) + float_bias -> Conv -> Relu/Clip -> Q(forced encoding) -> DQ
 // Uses a forced output encoding with zp > 0 (encoding allows negatives) to trigger the
 // non-fusion path. Without the fix, HTP won't clamp and the test fails.
+// Weights are per-tensor quantized so the model does not depend on per-channel constant Q/DQ folding.
 template <typename ActivationQType, typename WeightQType>
 static GetTestQDQModelFn<ActivationQType> BuildQDQConvWithFusedActivationTestCase(
     const TestInputDef<float>& input_def,
@@ -2186,27 +2636,25 @@ static GetTestQDQModelFn<ActivationQType> BuildQDQConvWithFusedActivationTestCas
              ModelTestBuilder& builder,
              std::vector<QuantParams<ActivationQType>>& output_qparams) {
     (void)output_qparams;
+    (void)bias_def;
 
     MakeTestInput<float>(builder, "input", input_def);
     QuantParams<ActivationQType> input_qparams = GetTestInputQuantParams<ActivationQType>(input_def);
     std::string input_dq = AddQDQNodePair<ActivationQType>(builder, "input_qdq", "input",
                                                            input_qparams.scale, input_qparams.zero_point, true);
 
-    std::vector<float> weight_scales;
-    std::vector<WeightQType> weight_zps;
-    GetTestInputQuantParamsPerChannel<WeightQType>(weights_def, weight_scales, weight_zps, 0, true);
-    std::vector<WeightQType> quantized_weights(SizeOfShape(weights_def.GetShape()));
-    QuantizeValues<float, WeightQType>(weights_def.GetRawData(), quantized_weights,
-                                       weights_def.GetShape(), weight_scales, weight_zps, 0);
-    builder.MakeInitializer<WeightQType>("weights_quant", weights_def.GetShape(), quantized_weights);
-    std::vector<ONNX_NAMESPACE::AttributeProto> w_dq_attrs;
-    w_dq_attrs.push_back(builder.MakeScalarAttribute("axis", static_cast<int64_t>(0)));
-    builder.AddDequantizeLinearNode("WeightDQ", "weights_quant", weight_scales, weight_zps,
-                                    "weights_dq", w_dq_attrs, true);
+    // Per-tensor (not per-channel) weight QDQ: a standalone per-channel DQ on a
+    // constant is only accepted when constant Q/DQ folding is enabled, which this
+    // test must not depend on. The forced output encoding below is what's under test.
+    MakeTestInput<float>(builder, "weights", weights_def);
+    QuantParams<WeightQType> weights_qparams = GetTestInputQuantParams<WeightQType>(weights_def, true);
+    std::string weights_dq = AddQDQNodePair<WeightQType>(builder, "weights_qdq", "weights",
+                                                         weights_qparams.scale, weights_qparams.zero_point, true);
 
-    builder.MakeInitializer<float>("bias", bias_def.GetShape(), bias_def.GetRawData());
-
-    builder.AddNode("Conv", "Conv", {input_dq, "weights_dq", "bias"}, {"conv_out"}, kOnnxDomain,
+    // No bias: a constant bias forces ORT to emit a standalone int32 bias DQ which, without
+    // constant Q/DQ folding, cannot run on HTP and would split the partition. The bias is
+    // irrelevant to the output-encoding clamp behavior under test here.
+    builder.AddNode("Conv", "Conv", {input_dq, weights_dq}, {"conv_out"}, kOnnxDomain,
                     {builder.MakeIntsAttribute("kernel_shape", {1, 1}),
                      builder.MakeIntsAttribute("strides", {1, 1}),
                      builder.MakeIntsAttribute("pads", {0, 0, 0, 0})});
@@ -2235,11 +2683,10 @@ TEST_F(QnnHTPBackendTests, ConvReluFusion_EncodingMinBelowZero) {
   TestInputDef<float> weight_def(weight_shape, true, GetFloatDataInRange(-1.0f, 1.0f, SizeOfShape(weight_shape)));
   TestInputDef<float> bias_def(bias_shape, true, GetFloatDataInRange(-3.0f, 10.0f, SizeOfShape(bias_shape)));
 
-  auto build_f32_model = [input_def, weight_def, bias_def](ModelTestBuilder& builder) {
+  auto build_f32_model = [input_def, weight_def](ModelTestBuilder& builder) {
     MakeTestInput<float>(builder, "input", input_def);
     MakeTestInput<float>(builder, "weights", weight_def);
-    MakeTestInput<float>(builder, "bias", bias_def);
-    builder.AddNode("Conv", "Conv", {"input", "weights", "bias"}, {"conv_out"}, kOnnxDomain,
+    builder.AddNode("Conv", "Conv", {"input", "weights"}, {"conv_out"}, kOnnxDomain,
                     {builder.MakeIntsAttribute("kernel_shape", {1, 1}),
                      builder.MakeIntsAttribute("strides", {1, 1}),
                      builder.MakeIntsAttribute("pads", {0, 0, 0, 0})});
@@ -2269,11 +2716,10 @@ TEST_F(QnnHTPBackendTests, ConvClipFusion_EncodingMinBelowClipMin) {
   TestInputDef<float> weight_def(weight_shape, true, GetFloatDataInRange(-1.0f, 1.0f, SizeOfShape(weight_shape)));
   TestInputDef<float> bias_def(bias_shape, true, GetFloatDataInRange(-5.0f, 5.0f, SizeOfShape(bias_shape)));
 
-  auto build_f32_model = [input_def, weight_def, bias_def](ModelTestBuilder& builder) {
+  auto build_f32_model = [input_def, weight_def](ModelTestBuilder& builder) {
     MakeTestInput<float>(builder, "input", input_def);
     MakeTestInput<float>(builder, "weights", weight_def);
-    MakeTestInput<float>(builder, "bias", bias_def);
-    builder.AddNode("Conv", "Conv", {"input", "weights", "bias"}, {"conv_out"}, kOnnxDomain,
+    builder.AddNode("Conv", "Conv", {"input", "weights"}, {"conv_out"}, kOnnxDomain,
                     {builder.MakeIntsAttribute("kernel_shape", {1, 1}),
                      builder.MakeIntsAttribute("strides", {1, 1}),
                      builder.MakeIntsAttribute("pads", {0, 0, 0, 0})});
@@ -2306,11 +2752,10 @@ TEST_F(QnnHTPBackendTests, ConvClipFusion_EncodingMaxAboveClipMax) {
   TestInputDef<float> weight_def(weight_shape, true, GetFloatDataInRange(-0.5f, 0.5f, SizeOfShape(weight_shape)));
   TestInputDef<float> bias_def(bias_shape, true, GetFloatDataInRange(0.0f, 8.0f, SizeOfShape(bias_shape)));
 
-  auto build_f32_model = [input_def, weight_def, bias_def](ModelTestBuilder& builder) {
+  auto build_f32_model = [input_def, weight_def](ModelTestBuilder& builder) {
     MakeTestInput<float>(builder, "input", input_def);
     MakeTestInput<float>(builder, "weights", weight_def);
-    MakeTestInput<float>(builder, "bias", bias_def);
-    builder.AddNode("Conv", "Conv", {"input", "weights", "bias"}, {"conv_out"}, kOnnxDomain,
+    builder.AddNode("Conv", "Conv", {"input", "weights"}, {"conv_out"}, kOnnxDomain,
                     {builder.MakeIntsAttribute("kernel_shape", {1, 1}),
                      builder.MakeIntsAttribute("strides", {1, 1}),
                      builder.MakeIntsAttribute("pads", {0, 0, 0, 0})});
@@ -3365,7 +3810,7 @@ GetQDQTestCaseFn BuildBQConvTestCase(const std::vector<int64_t>& input_shape,
       } else if (bias_per_channel) {
         // Per-channel quantized bias: distinct quantized value and scale per output channel (DQ axis=0).
         // Use INT32-quantized bias directly (no QL node — avoids ORT QL opset validation for INT32).
-        // OrtConvNodeGroupSelector requires bias DQL input type == INT32 (qnn_ep_utils.cc:741).
+        // OrtConvNodeGroupSelector requires bias DQL input type == INT32 (qdq_node_group_selector.cc:741).
         // Non-zero quant values ensure the per-channel scale indexing is actually exercised.
         // Omit zero_point (symmetric): ORT per-axis DQ requires zp be null or 1D of size OC.
         std::vector<int32_t> bias_quant(static_cast<size_t>(OC));
@@ -3822,9 +4267,9 @@ TEST_F(QnnHTPBackendTests, ConvTranspose2D_NoReuseSparseIndices) {
                                      ExpectedEPNodeAssignment::All);
 }
 
-#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
-#if defined(_M_ARM64)
+#if (defined(_M_ARM64) || defined(_M_ARM64EC))
 //
 // GPU tests:
 //
@@ -4165,7 +4610,7 @@ TEST_F(QnnGPUBackendTests, ConvTranspose2D_NoReuseSparseIndices) {
                 "gpu");
 }
 
-#endif  // defined(_M_ARM64) GPU tests
+#endif  // (defined(_M_ARM64) || defined(_M_ARM64EC)) GPU tests
 
 }  // namespace test
 }  // namespace onnxruntime

@@ -4,8 +4,10 @@
 #if !defined(ORT_MINIMAL_BUILD)
 
 #include <cassert>
+#include <filesystem>
 #include <string>
 
+#include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 
 #include "gtest/gtest.h"
@@ -253,7 +255,7 @@ TEST_F(QnnCPUBackendTests, ReshapeGemmFusion) {
 #endif
 }
 
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 //
 // HTP tests:
 //
@@ -287,8 +289,17 @@ inline GetTestQDQModelFn<InputAQType> BuildQDQGemmTestCase(const std::vector<Tes
     gemm_inputs.push_back(a_qdq);
     gemm_inputs.push_back(b_qdq);
 
+    // Check if beta=0.0 (bias is ignored)
+    float beta = 1.0f;
+    for (const auto& attr : attrs) {
+      if (attr.name() == "beta") {
+        beta = attr.f();
+        break;
+      }
+    }
+
     // Bias (optional): int32 -> DQ
-    if (num_inputs == 3) {
+    if (num_inputs == 3 && beta != 0.0f) {
       const std::string bias_dq = MakeTestQDQBiasInput(
           builder, "C", input_defs[2], a_qparams.scale * b_qparams.scale, use_contrib_qdq);
       gemm_inputs.push_back(bias_dq);
@@ -325,6 +336,249 @@ static void RunQDQGemmTestOnHTP(const std::vector<TestInputDef<float>>& input_de
                                     opset,
                                     expected_ep_assignment,
                                     tolerance);
+}
+
+// Keep per-channel weight/bias DQ nodes inside the group; HTP cannot execute them standalone.
+template <typename ActivationQType, typename WeightQType, typename OutputQType>
+static GetTestQDQModelFn<OutputQType> BuildQDQGemmPerChannelTestCase(
+    const std::vector<TestInputDef<float>>& input_defs,
+    const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs) {
+  return [input_defs, attrs](ModelTestBuilder& builder,
+                             std::vector<QuantParams<OutputQType>>& output_qparams) {
+    const size_t num_inputs = input_defs.size();
+    QNN_ASSERT(num_inputs == 2 || num_inputs == 3);
+
+    MakeTestInput(builder, "A", input_defs[0]);
+    const QuantParams<ActivationQType> a_qparams = GetTestInputQuantParams<ActivationQType>(input_defs[0]);
+    const std::string a_qdq = AddQDQNodePair<ActivationQType>(builder, "qdq_a", "A", a_qparams.scale,
+                                                              a_qparams.zero_point);
+
+    // B is [K, N], so output-channel quantization uses axis 1.
+    const auto weight_shape = input_defs[1].GetShape();
+    std::vector<float> weight_scales;
+    std::vector<WeightQType> weight_zero_points;
+    GetTestInputQuantParamsPerChannel<WeightQType>(input_defs[1], weight_scales, weight_zero_points,
+                                                   /*axis=*/1, /*symmetric=*/true);
+    std::vector<WeightQType> quantized_weights(SizeOfShape(weight_shape));
+    QuantizeValues<float, WeightQType>(input_defs[1].GetRawData(), quantized_weights, weight_shape,
+                                       weight_scales, weight_zero_points, /*axis=*/1);
+    builder.MakeInitializer<WeightQType>("B_q", weight_shape, quantized_weights);
+    builder.AddDequantizeLinearNode<WeightQType>("B_dq", "B_q", weight_scales, weight_zero_points, "B",
+                                                 {test::MakeAttribute("axis", static_cast<int64_t>(1))});
+
+    std::vector<std::string> gemm_inputs{a_qdq, "B"};
+
+    if (num_inputs == 3) {
+      const auto bias_shape = input_defs[2].GetShape();
+      const size_t num_channels = static_cast<size_t>(bias_shape.back());
+      std::vector<float> bias_scales(num_channels);
+      for (size_t c = 0; c < num_channels; ++c) {
+        const float weight_scale = c < weight_scales.size() ? weight_scales[c] : weight_scales[0];
+        bias_scales[c] = a_qparams.scale * weight_scale;
+      }
+      std::vector<int32_t> bias_zero_points(num_channels, 0);
+      std::vector<int32_t> quantized_bias(SizeOfShape(bias_shape));
+      QuantizeValues<float, int32_t>(input_defs[2].GetRawData(), quantized_bias, bias_shape, bias_scales,
+                                     bias_zero_points, /*axis=*/0);
+      builder.MakeInitializer<int32_t>("C_q", bias_shape, quantized_bias);
+      builder.AddDequantizeLinearNode<int32_t>("C_dq", "C_q", bias_scales, bias_zero_points, "C",
+                                               {test::MakeAttribute("axis", static_cast<int64_t>(0))});
+      gemm_inputs.push_back("C");
+    }
+
+    builder.AddNode("gemm", "Gemm", gemm_inputs, {"Y"}, "", attrs);
+
+    AddQDQNodePairWithOutputAsGraphOutput<OutputQType>(
+        builder, "qdq_out", "Y", output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+}
+
+template <typename ActivationQType, typename WeightQType, typename OutputQType>
+static void RunQDQGemmMixedPrecisionTest(const char* test_name, bool with_bias,
+                                         Qnn_DataType_t expected_convert_type) {
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = fs::temp_directory_path() / (std::string("GemmMixedPrecision_") + test_name);
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+#ifdef __linux__
+  provider_options["htp_arch"] = "73";
+#endif
+
+  std::vector<TestInputDef<float>> input_defs{TestInputDef<float>({2, 16}, false, GetFloatDataInRange(-1.0f, 1.0f, 32)),
+                                              TestInputDef<float>({16, 8}, true, GetFloatDataInRange(-0.5f, 0.5f, 128))};
+  if (with_bias) {
+    input_defs.push_back(TestInputDef<float>({8}, true, GetFloatDataInRange(-0.5f, 0.5f, 8)));
+  }
+
+  const std::vector<ONNX_NAMESPACE::AttributeProto> attrs;
+
+  TestQDQModelAccuracy(BuildOpTestCase<float>("gemm_node", "Gemm", input_defs, {}, attrs),
+                       BuildQDQGemmPerChannelTestCase<ActivationQType, WeightQType, OutputQType>(
+                           input_defs, attrs),
+                       provider_options,
+                       /*opset=*/21,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance());
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "FullyConnected", 1);
+  AssertOpInQnnGraph(graph_dir, "Convert", 1);
+  AssertConvertOutputDataType(graph_dir, expected_convert_type);
+  AssertQnnGraphInputCount(graph_dir, 1);
+}
+
+TEST_F(QnnHTPBackendTests, GemmMixedPrecisionU16ActivationU8Output) {
+  RunQDQGemmMixedPrecisionTest<uint16_t, uint8_t, uint8_t>("U16ActivationU8Output", /*with_bias=*/false,
+                                                           QNN_DATATYPE_UFIXED_POINT_8);
+}
+
+TEST_F(QnnHTPBackendTests, GemmMixedPrecisionU16ActivationU8OutputBias) {
+  RunQDQGemmMixedPrecisionTest<uint16_t, uint8_t, uint8_t>("U16ActivationU8OutputBias", /*with_bias=*/true,
+                                                           QNN_DATATYPE_UFIXED_POINT_8);
+}
+
+TEST_F(QnnHTPBackendTests, GemmMixedPrecisionU8ActivationU16Output) {
+  RunQDQGemmMixedPrecisionTest<uint8_t, uint8_t, uint16_t>("U8ActivationU16Output", /*with_bias=*/false,
+                                                           QNN_DATATYPE_UFIXED_POINT_16);
+}
+
+TEST_F(QnnHTPBackendTests, GemmMixedPrecisionU8ActivationU16OutputBias) {
+  RunQDQGemmMixedPrecisionTest<uint8_t, uint8_t, uint16_t>("U8ActivationU16OutputBias", /*with_bias=*/true,
+                                                           QNN_DATATYPE_UFIXED_POINT_16);
+}
+
+// Builds Gemm(A, DQ(B), C) -> Q -> DQ where A is a float graph input (not quantized) and B is a constant
+// weight with per-channel quantization along the output-channel axis. A is not quantized, so this is a
+// weight-only pattern rather than a full QDQ Gemm. With `with_weight_q`, B is a float initializer followed by a
+// per-channel Q and DQ, which ORT constant-folds to an initializer before QNN EP sees it.
+template <typename WeightQType, typename OutputQType>
+static GetTestQDQModelFn<OutputQType> BuildFloatAPerChannelDQWeightGemmTestCase(
+    const std::vector<TestInputDef<float>>& input_defs,
+    const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
+    bool trans_b,
+    bool with_weight_q) {
+  return [input_defs, attrs, trans_b, with_weight_q](ModelTestBuilder& builder,
+                                                     std::vector<QuantParams<OutputQType>>& output_qparams) {
+    MakeTestInput(builder, "A", input_defs[0]);
+
+    // Output channels are N: axis 1 of B [K, N] (transB=0), or axis 0 of B [N, K] (transB=1).
+    const int64_t axis = trans_b ? 0 : 1;
+    const auto weight_shape = input_defs[1].GetShape();
+    std::vector<float> weight_scales;
+    std::vector<WeightQType> weight_zero_points;
+    GetTestInputQuantParamsPerChannel<WeightQType>(input_defs[1], weight_scales, weight_zero_points, axis,
+                                                   /*symmetric=*/true);
+    const std::vector<ONNX_NAMESPACE::AttributeProto> axis_attr{test::MakeAttribute("axis", axis)};
+
+    if (with_weight_q) {
+      builder.MakeInitializer<float>("B_fp32", weight_shape, input_defs[1].GetRawData());
+      builder.AddQuantizeLinearNode<WeightQType>("B_q_node", "B_fp32", weight_scales, weight_zero_points, "B_q",
+                                                 axis_attr);
+    } else {
+      std::vector<WeightQType> quantized_weights(SizeOfShape(weight_shape));
+      QuantizeValues<float, WeightQType>(input_defs[1].GetRawData(), quantized_weights, weight_shape,
+                                         weight_scales, weight_zero_points, axis);
+      builder.MakeInitializer<WeightQType>("B_q", weight_shape, quantized_weights);
+    }
+    builder.AddDequantizeLinearNode<WeightQType>("B_dq", "B_q", weight_scales, weight_zero_points, "B",
+                                                 axis_attr);
+
+    MakeTestInput(builder, "C", input_defs[2]);
+    builder.AddNode("gemm", "Gemm", {"A", "B", "C"}, {"Y"}, "", attrs);
+
+    AddQDQNodePairWithOutputAsGraphOutput<OutputQType>(builder, "qdq_out", "Y", output_qparams[0].scale,
+                                                       output_qparams[0].zero_point);
+  };
+}
+
+// The Gemm and its per-channel weight DQ form one weight-only node unit: B stays a STATIC quantized tensor and
+// FullyConnected runs in float16 between Casts; the output Q is a standalone node unit. Before the fix the weight
+// DQ ran on CPU and its output became an extra QNN graph input. With alpha != 1 the Gemm is unsupported, so the
+// Gemm and its weight DQ must stay on CPU together rather than leave the weight as a graph input.
+static void RunFloatAPerChannelDQWeightGemmTest(const char* test_name, bool trans_b, bool with_weight_q,
+                                                float alpha = 1.0f) {
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = fs::temp_directory_path() / (std::string("GemmFloatAPerChannelDQ_") + test_name);
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+#ifdef __linux__
+  provider_options["htp_arch"] = "73";
+#endif
+
+  // transA=1: A is [K, M]. B is [K, N] (transB=0) or [N, K] (transB=1). K=16, M=4, N=8.
+  const std::vector<int64_t> weight_shape = trans_b ? std::vector<int64_t>{8, 16} : std::vector<int64_t>{16, 8};
+  const std::vector<TestInputDef<float>> input_defs{
+      TestInputDef<float>({16, 4}, false, GetFloatDataInRange(-1.0f, 1.0f, 64)),
+      TestInputDef<float>(weight_shape, true, GetFloatDataInRange(-0.5f, 0.5f, 128)),
+      TestInputDef<float>({8}, true, GetFloatDataInRange(-0.5f, 0.5f, 8))};
+  std::vector<ONNX_NAMESPACE::AttributeProto> attrs{
+      test::MakeAttribute("transA", static_cast<int64_t>(1)),
+      test::MakeAttribute("transB", static_cast<int64_t>(trans_b ? 1 : 0))};
+  const bool is_supported = alpha == 1.0f;
+  if (!is_supported) {
+    attrs.push_back(test::MakeAttribute("alpha", alpha));
+  }
+
+  TestQDQModelAccuracy(BuildOpTestCase<float>("gemm_node", "Gemm", input_defs, {}, attrs),
+                       BuildFloatAPerChannelDQWeightGemmTestCase<int8_t, uint16_t>(input_defs, attrs, trans_b,
+                                                                                   with_weight_q),
+                       provider_options,
+                       /*opset=*/21,
+                       is_supported ? ExpectedEPNodeAssignment::All : ExpectedEPNodeAssignment::Some,
+                       QDQTolerance());
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  if (!is_supported) {
+    // Only the output Q/DQ run on QNN; their single input is the CPU Gemm output, not the weight.
+    AssertQnnGraphInputCount(graph_dir, 1);
+    AssertOpInQnnGraph(graph_dir, "FullyConnected", 0);
+    AssertOpInQnnGraph(graph_dir, "Quantize", 1);
+    return;
+  }
+  AssertQnnGraphInputCount(graph_dir, 1);
+  AssertOpInQnnGraph(graph_dir, "FullyConnected", 1);
+  AssertOpInQnnGraph(graph_dir, "Cast", 3);        // A and bias to float16, FullyConnected output back to float32.
+  AssertOpInQnnGraph(graph_dir, "Quantize", 1);    // Standalone output Q.
+  AssertOpInQnnGraph(graph_dir, "Dequantize", 1);  // Output DQ only; no runtime weight DQ.
+  AssertOpInputInQnnGraph(graph_dir, "FullyConnected", /*input_index=*/0, QNN_DATATYPE_FLOAT_16);
+  AssertOpInputInQnnGraph(graph_dir, "FullyConnected", /*input_index=*/1, QNN_DATATYPE_SFIXED_POINT_8);
+  AssertOpInputQuantizationEncodingInQnnGraph(graph_dir, "FullyConnected", /*input_index=*/1,
+                                              static_cast<uint32_t>(QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET));
+}
+
+TEST_F(QnnHTPBackendTests, Gemm_FloatA_PerChannelDQWeight_WeightOnly) {
+  RunFloatAPerChannelDQWeightGemmTest("WeightOnly", /*trans_b=*/false, /*with_weight_q=*/false);
+}
+
+TEST_F(QnnHTPBackendTests, Gemm_FloatA_PerChannelDQWeight_TransB_WeightOnly) {
+  RunFloatAPerChannelDQWeightGemmTest("TransB_WeightOnly", /*trans_b=*/true, /*with_weight_q=*/false);
+}
+
+TEST_F(QnnHTPBackendTests, Gemm_FloatA_PerChannelDQWeight_WithWeightQ_WeightOnly) {
+  RunFloatAPerChannelDQWeightGemmTest("WithWeightQ_WeightOnly", /*trans_b=*/false, /*with_weight_q=*/true);
+}
+
+TEST_F(QnnHTPBackendTests, Gemm_FloatA_PerChannelDQWeight_Alpha2_StaysOnCpu) {
+  RunFloatAPerChannelDQWeightGemmTest("Alpha2_StaysOnCpu", /*trans_b=*/false, /*with_weight_q=*/false,
+                                      /*alpha=*/2.0f);
 }
 
 // Test 8-bit QDQ Gemm with dynamic inputs A and Bias. The B input is an initializer.
@@ -496,9 +750,10 @@ TEST_F(QnnHTPBackendTests, Gemm_ZeroBeta_Static_B_And_Bias_U8) {
 // qdq@QNN_EP val: 28.229671478271484 (err: 1.2051048278808594, err/output_range: 3.8336660861968994%)
 // qdq@CPU_EP val: 29.092588424682617 (err: 0.34218788146972656, err/output_range: 1.0885642766952515%)
 // abs(qdq@QNN_EP - qdq@CPU_EP) / output_range = 2.7451016902923584%
+// V79+ HTP can resolve quantization half-way cases differently from V73.
+// Adjust tolerance for boundary unsigned 8-bit (U8) quantization levels.
 // Test 8-bit QDQ Gemm with transposed A/B and static B and Bias inputs.
 TEST_F(QnnHTPBackendTests, Gemm_TransAB_Static_B_And_Bias_U8) {
-  QNN_SKIP_TEST_ON_ARM64("QDQ accuracy below tolerance on v79 and v81 devices");
   std::vector<float> input_a_data = GetFloatDataInRange(-10.0f, 10.0f, 6);
   std::vector<float> input_b_data = GetFloatDataInRange(-5.0f, 5.0f, 24);
   std::vector<float> input_c_data = GetFloatDataInRange(-1.0f, 1.0f, 4);
@@ -507,7 +762,10 @@ TEST_F(QnnHTPBackendTests, Gemm_TransAB_Static_B_And_Bias_U8) {
                                          TestInputDef<float>({1, 4}, true, input_c_data)},
                                         {test::MakeAttribute("transA", static_cast<int64_t>(1)),
                                          test::MakeAttribute("transB", static_cast<int64_t>(1))},
-                                        ExpectedEPNodeAssignment::All);
+                                        ExpectedEPNodeAssignment::All,
+                                        13,
+                                        false,
+                                        GetV79OrLaterTieRoundingTolerance(7));
 }
 
 // Test QDQ Gemm (16bit activation, 8bit weight) with transposed A/B and static B and Bias inputs.
@@ -532,9 +790,10 @@ TEST_F(QnnHTPBackendTests, Gemm_TransAB_Static_B_And_Bias_U16Act_U8Weight) {
 // qdq@QNN_EP val: 28.229671478271484 (err: 1.2051048278808594, err/output_range: 3.8336660861968994%)
 // qdq@CPU_EP val: 29.092588424682617 (err: 0.34218788146972656, err/output_range: 1.0885642766952515%)
 // abs(qdq@QNN_EP - qdq@CPU_EP) / output_range = 2.7451016902923584%
+// V79+ HTP can resolve quantization half-way cases differently from V73.
+// Adjust tolerance for boundary unsigned 8-bit (U8) quantization levels.
 // Test QDQ Gemm with transposed A/B and dynamic (i.e., not initializer) B and Bias inputs.
 TEST_F(QnnHTPBackendTests, Gemm_TransAB_Dynamic_B_And_Bias) {
-  QNN_SKIP_TEST_ON_ARM64("QDQ accuracy below tolerance on v79 and v81 devices");
   std::vector<float> input_a_data = GetFloatDataInRange(-10.0f, 10.0f, 6);
   std::vector<float> input_b_data = GetFloatDataInRange(-5.0f, 5.0f, 24);
   std::vector<float> input_c_data = GetFloatDataInRange(-1.0f, 1.0f, 4);
@@ -543,7 +802,10 @@ TEST_F(QnnHTPBackendTests, Gemm_TransAB_Dynamic_B_And_Bias) {
                                          TestInputDef<float>({1, 4}, false, input_c_data)},
                                         {test::MakeAttribute("transA", static_cast<int64_t>(1)),
                                          test::MakeAttribute("transB", static_cast<int64_t>(1))},
-                                        ExpectedEPNodeAssignment::All);
+                                        ExpectedEPNodeAssignment::All,
+                                        13,
+                                        false,
+                                        GetV79OrLaterTieRoundingTolerance(7));
 }
 
 // Reproduces the CLIP text projection averaging pattern where ORT's MatMulAddFusion
@@ -652,9 +914,13 @@ namespace {
 GetQDQTestCaseFn BuildBQGemmTestCase(int64_t M, int64_t K, int64_t N, int64_t block_size,
                                      int64_t trans_b = 0, bool include_bias = false,
                                      int weight_bits = 4, bool weight_is_unsigned = false,
-                                     int64_t trans_a = 0) {
+                                     int64_t trans_a = 0,
+                                     bool use_rank2_bias = false,
+                                     bool use_per_channel_bias = false,
+                                     bool use_uint8_output = false) {
   return [M, K, N, block_size, trans_b, include_bias, weight_bits,
-          weight_is_unsigned, trans_a](ModelTestBuilder& builder) -> void {
+          weight_is_unsigned, trans_a, use_rank2_bias, use_per_channel_bias,
+          use_uint8_output](ModelTestBuilder& builder) -> void {
     const int64_t num_blocks = K / block_size;  // caller ensures K % block_size == 0
 
     // ── Activation A: float → Q(uint16) → DQ ─────────────────────────────────
@@ -708,21 +974,46 @@ GetQDQTestCaseFn BuildBQGemmTestCase(int64_t M, int64_t K, int64_t N, int64_t bl
       gemm_attrs.push_back(builder.MakeScalarAttribute("transA", trans_a));
     }
     if (include_bias) {
-      // INT32-quantized bias (per-tensor scale). Matches Conv BQ bias pattern.
+      // INT32-quantized bias. Matches Conv BQ bias pattern.
       const float bias_scale = act_scale * 0.03f;
-      builder.MakeScalarInitializer<float>("bias_scale", bias_scale);
-      builder.MakeScalarInitializer<int32_t>("bias_zp", 0);
-      builder.Make1DInitializer<int32_t>("bias_quant", std::vector<int32_t>(static_cast<size_t>(N), 0));
+      const std::vector<int64_t> bias_shape = use_rank2_bias ? std::vector<int64_t>{1, N}
+                                                             : std::vector<int64_t>{N};
+      std::vector<ONNX_NAMESPACE::AttributeProto> bias_dq_attrs;
+      if (use_per_channel_bias) {
+        std::vector<float> bias_scales(static_cast<size_t>(N));
+        std::vector<int32_t> bias_zero_points(static_cast<size_t>(N), 0);
+        for (size_t i = 0; i < bias_scales.size(); ++i) {
+          bias_scales[i] = bias_scale * static_cast<float>(i + 1);
+        }
+        builder.MakeInitializer<float>("bias_scale", {N}, bias_scales);
+        builder.MakeInitializer<int32_t>("bias_zp", {N}, bias_zero_points);
+        bias_dq_attrs.push_back(builder.MakeScalarAttribute("axis", static_cast<int64_t>(1)));
+      } else {
+        builder.MakeScalarInitializer<float>("bias_scale", bias_scale);
+        builder.MakeScalarInitializer<int32_t>("bias_zp", 0);
+      }
+      std::vector<int32_t> bias_values(SizeOfShape(bias_shape));
+      for (size_t i = 0; i < bias_values.size(); ++i) {
+        const int32_t magnitude = static_cast<int32_t>((i + 1) * 1000);
+        bias_values[i] = i % 2 == 0 ? magnitude : -magnitude;
+      }
+      builder.MakeInitializer<int32_t>("bias_quant", bias_shape, bias_values);
       builder.AddNode("bias_dql", "DequantizeLinear",
-                      {"bias_quant", "bias_scale", "bias_zp"}, {"bias_dql_out"});
+                      {"bias_quant", "bias_scale", "bias_zp"}, {"bias_dql_out"}, "", bias_dq_attrs);
       gemm_inputs.push_back("bias_dql_out");
     }
     builder.AddNode("gemm", "Gemm", gemm_inputs, {"gemm_out"}, kOnnxDomain, gemm_attrs);
 
     // ── Output: Gemm → Q(uint16) → DQ → graph output ─────────────────────────
-    const float out_scale = 4.0f / 65534.0f;
-    const uint16_t out_zp = 32767;
-    AddQDQNodePairWithOutputAsGraphOutput<uint16_t>(builder, "out", "gemm_out", out_scale, out_zp);
+    if (use_uint8_output) {
+      const float out_scale = 4.0f / 254.0f;
+      const uint8_t out_zp = 127;
+      AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "out", "gemm_out", out_scale, out_zp);
+    } else {
+      const float out_scale = 4.0f / 65534.0f;
+      const uint16_t out_zp = 32767;
+      AddQDQNodePairWithOutputAsGraphOutput<uint16_t>(builder, "out", "gemm_out", out_scale, out_zp);
+    }
   };
 }
 
@@ -816,6 +1107,176 @@ TEST_F(QnnHTPBackendTests, DISABLED_GemmBQ_U16Int2_TransB0_BlockSize16) {
                                       /*include_bias=*/false, /*weight_bits=*/2),
                   GetBQGemmProviderOptions(), /*opset=*/21,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(2e-2f)});
+}
+
+// ─── LPBQ Gemm tests ──────────────────────────────────────────────────────────────────────────
+// Same model as BQ Gemm but with enable_block_quant_weight_optimization=1.
+// The QNN EP converts the BQ INT4 weight to LPBQ (BLOCKWISE_EXPANSION) encoding and lowers
+// the Gemm to a QNN Conv2D with 1x1 filters.
+// LPBQ requires: INT4 weight, symmetric zero-points (all zero), INT16 activation.
+
+namespace {
+enum class GemmLPBQExpectedPath {
+  LPBQ,
+  BQ,
+  CpuFallback,
+};
+
+ProviderOptions GetLPBQGemmProviderOptions(const std::filesystem::path& graph_dir,
+                                           const std::string& backend_type = "htp") {
+  ProviderOptions opts;
+  opts["backend_type"] = backend_type;
+  opts["offload_graph_io_quantization"] = "0";
+  opts["enable_block_quant_weight_optimization"] = "1";
+  opts["dump_json_qnn_graph"] = "1";
+  opts["json_qnn_graph_dir"] = graph_dir.string();
+#if defined(__linux__) && !defined(__aarch64__)
+  if (backend_type == "htp") {
+    opts["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+  }
+#endif
+  return opts;
+}
+
+void RunLPBQGemmGraphTest(GetQDQTestCaseFn test_case, GemmLPBQExpectedPath expected_path,
+                          const std::string& backend_type = "htp") {
+  namespace fs = std::filesystem;
+  const std::string test_name = ::testing::UnitTest::GetInstance()->current_test_info()->name();
+  const fs::path graph_dir = fs::temp_directory_path() / ("GemmLPBQ_" + test_name);
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  const bool is_cpu_fallback = expected_path == GemmLPBQExpectedPath::CpuFallback;
+  const ExpectedEPNodeAssignment expected_assignment = is_cpu_fallback ? ExpectedEPNodeAssignment::None
+                                                                       : ExpectedEPNodeAssignment::All;
+  RunQnnModelTest(test_case, GetLPBQGemmProviderOptions(graph_dir, backend_type), /*opset=*/21,
+                  EPVerificationParams{expected_assignment, ElementwiseAbsoluteVerifier(2e-2f)});
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  if (is_cpu_fallback) {
+    return;  // CPU fallback may produce no QNN graph JSON to inspect.
+  }
+
+  AssertOpInQnnGraph(graph_dir, "Conv2d",
+                     expected_path == GemmLPBQExpectedPath::LPBQ ? /*count=*/1 : /*count=*/0);
+  AssertOpInQnnGraph(graph_dir, "FullyConnected",
+                     expected_path == GemmLPBQExpectedPath::BQ ? /*count=*/1 : /*count=*/0);
+  if (expected_path == GemmLPBQExpectedPath::LPBQ) {
+    AssertOpInputQuantizationEncodingInQnnGraph(
+        graph_dir, "Conv2d", /*input_index=*/1,
+        static_cast<uint32_t>(QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION));
+  } else if (expected_path == GemmLPBQExpectedPath::BQ) {
+    AssertOpInputQuantizationEncodingInQnnGraph(
+        graph_dir, "FullyConnected", /*input_index=*/1,
+        static_cast<uint32_t>(QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK));
+  }
+}
+
+void RunLPBQGemmTest(GetQDQTestCaseFn test_case) {
+  RunLPBQGemmGraphTest(std::move(test_case), GemmLPBQExpectedPath::LPBQ);
+}
+
+void RunLPBQGemmFallbackTest(GetQDQTestCaseFn test_case) {
+  RunLPBQGemmGraphTest(std::move(test_case), GemmLPBQExpectedPath::BQ);
+}
+
+void RunLPBQGemmCpuFallbackTest(GetQDQTestCaseFn test_case, const std::string& backend_type = "htp") {
+  RunLPBQGemmGraphTest(std::move(test_case), GemmLPBQExpectedPath::CpuFallback, backend_type);
+}
+}  // namespace
+
+// INT4 weight transB=0, [K,N]=[16,4], block_size=8, no bias.
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16Int4_TransB0_NoBias) {
+  RunLPBQGemmTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/8, /*transB=*/0));
+}
+
+// INT4 weight transB=1, [N,K]=[4,16], block_size=8, no bias.
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16Int4_TransB1_NoBias) {
+  RunLPBQGemmTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/8, /*transB=*/1));
+}
+
+// transA=1: ONNX activation is [K, M];
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16Int4_TransA1_TransB0) {
+  RunLPBQGemmTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/8, /*transB=*/0,
+                                      /*include_bias=*/false, /*weight_bits=*/4,
+                                      /*weight_is_unsigned=*/false, /*transA=*/1));
+}
+
+// transA=1 with transB=1: both A and B transposed.
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16Int4_TransA1_TransB1) {
+  RunLPBQGemmTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/8, /*transB=*/1,
+                                      /*include_bias=*/false, /*weight_bits=*/4,
+                                      /*weight_is_unsigned=*/false, /*transA=*/1));
+}
+
+// INT4 transB=0 with INT32-quantized bias (per-tensor scale).
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16Int4_TransB0_WithBias) {
+  RunLPBQGemmTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/8, /*transB=*/0,
+                                      /*include_bias=*/true, /*weight_bits=*/4,
+                                      /*weight_is_unsigned=*/false, /*transA=*/0));
+}
+
+// INT4 transB=1 with INT32-quantized bias.
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16Int4_TransB1_WithBias) {
+  RunLPBQGemmTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/8, /*transB=*/1,
+                                      /*include_bias=*/true, /*weight_bits=*/4,
+                                      /*weight_is_unsigned=*/false, /*transA=*/0));
+}
+
+// INT4 transB=0 with an INT32-quantized rank-2 [1, N] bias.
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16Int4_TransB0_WithRank2Bias) {
+  RunLPBQGemmTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/8, /*transB=*/0,
+                                      /*include_bias=*/true, /*weight_bits=*/4,
+                                      /*weight_is_unsigned=*/false, /*transA=*/0,
+                                      /*use_rank2_bias=*/true));
+}
+
+// INT4 transB=0 with rank-2 [1, N] bias and per-channel INT32 quantization.
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16Int4_TransB0_WithRank2PerChannelBias) {
+  RunLPBQGemmTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/8, /*transB=*/0,
+                                      /*include_bias=*/true, /*weight_bits=*/4,
+                                      /*weight_is_unsigned=*/false, /*transA=*/0,
+                                      /*use_rank2_bias=*/true, /*use_per_channel_bias=*/true,
+                                      /*use_uint8_output=*/false));
+}
+
+// INT4 transB=0, larger K with multiple blocks.
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16Int4_TransB0_MultiBlock) {
+  RunLPBQGemmTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/32, /*N=*/8, /*block_size=*/8, /*transB=*/0));
+}
+
+// LPBQ conversion supports INT4 only; INT8 block quantization must retain the standard BQ FC path.
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16Int8Weight_UsesBQFullyConnected) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  RunLPBQGemmFallbackTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/4, /*transB=*/0,
+                                              /*include_bias=*/false, /*weight_bits=*/8));
+}
+
+// UINT4 weights are not LPBQ eligible; use the BQ BW_FLOAT_BLOCK FC path.
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16UInt4Weight_UsesBQFullyConnected) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  RunLPBQGemmFallbackTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/8, /*transB=*/0,
+                                              /*include_bias=*/false, /*weight_bits=*/4,
+                                              /*weight_is_unsigned=*/true));
+}
+
+// The LPBQ Conv2D lowering requires a 16-bit quantized output as well as a 16-bit activation.
+TEST_F(QnnHTPBackendTests, GemmLPBQ_U16ActivationU8Output_FallsBackToCpu) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  RunLPBQGemmCpuFallbackTest(BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/8, /*transB=*/0,
+                                                 /*include_bias=*/false, /*weight_bits=*/4,
+                                                 /*weight_is_unsigned=*/false, /*transA=*/0,
+                                                 /*use_rank2_bias=*/false,
+                                                 /*use_per_channel_bias=*/false,
+                                                 /*use_uint8_output=*/true));
+}
+
+// LPBQ is HTP-only. With the CPU backend selected, the block-quantized Gemm must remain on CPU.
+TEST_F(QnnCPUBackendTests, GemmLPBQ_NonHtpBackend_FallsBackToCpu) {
+  RunLPBQGemmCpuFallbackTest(
+      BuildBQGemmTestCase(/*M=*/2, /*K=*/16, /*N=*/4, /*block_size=*/8, /*transB=*/0), /*backend_type=*/"cpu");
 }
 
 // MatMulAddFusion (Gemm sandwiched by Reshapes) supergroup tests. The QDQ selector absorbs
@@ -927,15 +1388,20 @@ struct DirectGemmReshapeQConfig {
   int64_t M = 4;
   int64_t K = 8;
   int64_t N = 6;
-  int64_t trans_b = 0;                  // 0 → weight [K,N]; 1 → weight [N,K]
-  bool include_bias = true;             // rank-1 bias by default
-  bool bias_from_intermediate = false;  // if true, bias is produced by an intermediate MatMul (NATIVE bias)
+  int64_t trans_a = 0;
+  int64_t trans_b = 0;       // 0 → weight [K,N]; 1 → weight [N,K]
+  bool include_bias = true;  // rank-1 bias by default
+  bool bias_is_initializer = true;
+  bool bias_is_overridable_initializer = false;  // bias initializer also declared as a graph input (IR>=4)
+  bool bias_from_intermediate = false;           // if true, bias is produced by an intermediate MatMul (NATIVE bias)
   std::optional<std::vector<int64_t>> bias_shape;
 };
 
 GetTestModelFn BuildDirectGemmReshapeQTestCase(const DirectGemmReshapeQConfig& cfg) {
   return [cfg](ModelTestBuilder& builder) {
-    const std::vector<int64_t> act_shape{cfg.M, cfg.K};
+    const std::vector<int64_t> act_shape = cfg.trans_a == 0
+                                               ? std::vector<int64_t>{cfg.M, cfg.K}
+                                               : std::vector<int64_t>{cfg.K, cfg.M};
     const std::vector<int64_t> weight_shape = cfg.trans_b == 0
                                                   ? std::vector<int64_t>{cfg.K, cfg.N}
                                                   : std::vector<int64_t>{cfg.N, cfg.K};
@@ -972,9 +1438,24 @@ GetTestModelFn BuildDirectGemmReshapeQTestCase(const DirectGemmReshapeQConfig& c
                                                                   act_qp.zero_point, /*use_contrib_qdq=*/true);
         builder.AddNode("bias_mm", "MatMul", {bias_mm_dq_a, "bias_mm_w"}, {"bias_native"}, kOnnxDomain);
         gemm_inputs.push_back("bias_native");
+      } else if (cfg.bias_is_overridable_initializer) {
+        // Build an overridable initializer: the same tensor name appears as both a graph input and
+        // an initializer. The runtime feed, not the initializer default, must determine the bias.
+        const std::vector<int64_t> bias_shape = cfg.bias_shape.value_or(std::vector<int64_t>{cfg.N});
+        const size_t num_bias_elems = SizeOfShape(bias_shape);
+        const std::vector<int32_t> default_bias(num_bias_elems, 0);
+        std::vector<int32_t> override_bias(num_bias_elems);
+        for (size_t i = 0; i < num_bias_elems; ++i) {
+          override_bias[i] = static_cast<int32_t>(1000 + i);
+        }
+        builder.MakeInitializer<int32_t>("bias", bias_shape, default_bias);
+        builder.MakeInput<int32_t>("bias", bias_shape, override_bias);
+        builder.AddDequantizeLinearNode<int32_t>("bias_dq", "bias", act_qp.scale * wt_qp.scale, 0,
+                                                 "bias_dq_out", /*use_contrib_qdq=*/true);
+        gemm_inputs.push_back("bias_dq_out");
       } else {
         const std::vector<int64_t> bias_shape = cfg.bias_shape.value_or(std::vector<int64_t>{cfg.N});
-        TestInputDef<float> bias_def(bias_shape, /*is_initializer=*/true,
+        TestInputDef<float> bias_def(bias_shape, cfg.bias_is_initializer,
                                      GetFloatDataInRange(-0.2f, 0.2f, SizeOfShape(bias_shape)));
         const std::string bias_dq = MakeTestQDQBiasInput(builder, "bias", bias_def,
                                                          act_qp.scale * wt_qp.scale, /*use_contrib_qdq=*/true);
@@ -983,6 +1464,7 @@ GetTestModelFn BuildDirectGemmReshapeQTestCase(const DirectGemmReshapeQConfig& c
     }
 
     std::vector<ONNX_NAMESPACE::AttributeProto> gemm_attrs;
+    gemm_attrs.push_back(test::MakeAttribute("transA", cfg.trans_a));
     gemm_attrs.push_back(test::MakeAttribute("transB", cfg.trans_b));
     builder.AddNode("gemm", "Gemm", gemm_inputs, {"gemm_out"}, kOnnxDomain, gemm_attrs);
 
@@ -1036,6 +1518,42 @@ TEST_F(QnnHTPBackendTests, GemmReshapeQ_Direct_NativeBias_NotAbsorbed) {
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(2e-2f)});
 }
 
+TEST_F(QnnHTPBackendTests, GemmReshapeQDirectFcCompatibleNativeBiasNotAbsorbed) {
+  DirectGemmReshapeQConfig cfg;
+  cfg.M = 1;
+  cfg.bias_from_intermediate = true;
+  RunQnnModelTest(BuildDirectGemmReshapeQTestCase(cfg), GetHtpProviderOptions(), /*opset=*/21,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(2e-2f)});
+}
+
+// Negative gate (M-3): direct Gemm with a dynamic QDQ bias must NOT be absorbed
+// as FullyConnected bias. The regular QDQ Gemm path can still handle the graph.
+TEST_F(QnnHTPBackendTests, GemmReshapeQ_Direct_DynamicQDQBias_NotAbsorbed) {
+  DirectGemmReshapeQConfig cfg;
+  cfg.bias_is_initializer = false;
+  RunQnnModelTest(BuildDirectGemmReshapeQTestCase(cfg), GetHtpProviderOptions(), /*opset=*/21,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(2e-2f)});
+}
+
+// Negative gate: direct Gemm with an overridable QDQ bias must NOT be absorbed as
+// FullyConnected bias. Although the bias has an initializer default, its matching graph
+// input can override the value at runtime. The regular QDQ Gemm path can still handle it.
+TEST_F(QnnHTPBackendTests, GemmReshapeQ_Direct_OverridableQDQBias_NotAbsorbed) {
+  DirectGemmReshapeQConfig cfg;
+  cfg.bias_is_overridable_initializer = true;
+  RunQnnModelTest(BuildDirectGemmReshapeQTestCase(cfg), GetHtpProviderOptions(), /*opset=*/21,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(2e-2f)});
+}
+
+// Negative gate: direct Gemm(transA=1) -> Reshape -> Q must NOT be absorbed — the builder's
+// absorbed path hard-asserts transA=0. The graph still runs on QNN EP via the regular Gemm path.
+TEST_F(QnnHTPBackendTests, GemmReshapeQ_Direct_TransA1_NotAbsorbed) {
+  DirectGemmReshapeQConfig cfg;
+  cfg.trans_a = 1;
+  RunQnnModelTest(BuildDirectGemmReshapeQTestCase(cfg), GetHtpProviderOptions(), /*opset=*/21,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(2e-2f)});
+}
+
 // C=[M,1] and C=[1,1] broadcast in ONNX but are not FullyConnected bias vectors. Keep the
 // standalone Reshape so the builder emits FC + Add.
 TEST_F(QnnHTPBackendTests, GemmReshapeQ_Direct_IncompatibleBiasBroadcast_NotAbsorbed) {
@@ -1050,9 +1568,9 @@ TEST_F(QnnHTPBackendTests, GemmReshapeQ_Direct_IncompatibleBiasBroadcast_NotAbso
                   EPVerificationParams{ExpectedEPNodeAssignment::Some, ElementwiseAbsoluteVerifier(2e-2f)});
 }
 
-#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
-#if defined(_M_ARM64)
+#if (defined(_M_ARM64) || defined(_M_ARM64EC))
 //
 // GPU tests:
 //
@@ -1224,7 +1742,149 @@ TEST_F(QnnGPUBackendTests, ReshapeGemmFusion) {
                      "gpu");
 }
 
-#endif  // defined(_M_ARM64) GPU tests
+#endif  // (defined(_M_ARM64) || defined(_M_ARM64EC)) GPU tests
+
+// Tests for the `use_native_matmul` session config option.
+// When set to "1", the QNN EP routes float32 Gemm to QNN_OP_MAT_MUL (with transpose params)
+// instead of QNN_OP_FULLY_CONNECTED. Each test sets the flag and uses the JSON graph dump to
+// assert the exact op type in the compiled QNN graph.
+
+// Gemm, no bias, transB=0, static B [8,3]: verify MatMul replaces FullyConnected.
+TEST_F(QnnHTPBackendTests, GemmDisableFC_NoBias_TransB0) {
+  namespace fs = std::filesystem;
+
+  const fs::path graph_dir = fs::temp_directory_path() / "GemmDisableFC_NoBias_TransB0";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["use_native_matmul"] = "1";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+
+  // A: [4,8] dynamic;  B: [8,3] static initializer, no bias, transB=0.
+  RunQnnModelTest(
+      BuildOpTestCase<float>("Gemm_node", "Gemm",
+                             {TestInputDef<float>({4, 8}, false, GetFloatDataInRange(-10.0f, 10.0f, 32)),
+                              TestInputDef<float>({8, 3}, true, GetFloatDataInRange(-5.0f, 5.0f, 24))},
+                             {}, {}),
+      provider_options,
+      /*opset=*/13,
+      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(5e-2f)});
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "MatMul", 1);
+  AssertOpInQnnGraph(graph_dir, "FullyConnected", 0);
+}
+
+// Gemm, no bias, transB=1, static B [3,8]: the weight is pre-transposed; QNN MatMul
+// expresses the same computation via TRANSPOSE_IN1=true.
+TEST_F(QnnHTPBackendTests, GemmDisableFC_NoBias_TransB1) {
+  namespace fs = std::filesystem;
+
+  const fs::path graph_dir = fs::temp_directory_path() / "GemmDisableFC_NoBias_TransB1";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["use_native_matmul"] = "1";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+
+  // A: [4,8] dynamic;  B: [3,8] static initializer (transposed), transB=1.
+  RunQnnModelTest(
+      BuildOpTestCase<float>("Gemm_node", "Gemm",
+                             {TestInputDef<float>({4, 8}, false, GetFloatDataInRange(-10.0f, 10.0f, 32)),
+                              TestInputDef<float>({3, 8}, true, GetFloatDataInRange(-5.0f, 5.0f, 24))},
+                             {}, {test::MakeAttribute("transB", static_cast<int64_t>(1))}),
+      provider_options,
+      /*opset=*/13,
+      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(9e-2f)});
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "MatMul", 1);
+  AssertOpInQnnGraph(graph_dir, "FullyConnected", 0);
+}
+
+// Gemm with static bias [3], static B [8,3], transB=0: the bias is compatible with
+// QNN FC but with the flag set the EP must still emit MatMul + ElementWiseAdd.
+TEST_F(QnnHTPBackendTests, GemmDisableFC_WithBias) {
+  namespace fs = std::filesystem;
+
+  const fs::path graph_dir = fs::temp_directory_path() / "GemmDisableFC_WithBias";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["use_native_matmul"] = "1";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+
+  // A: [4,8] dynamic;  B: [8,3] static initializer;  C: [3] static bias, transB=0.
+  RunQnnModelTest(
+      BuildOpTestCase<float>("Gemm_node", "Gemm",
+                             {TestInputDef<float>({4, 8}, false, GetFloatDataInRange(-10.0f, 10.0f, 32)),
+                              TestInputDef<float>({8, 3}, true, GetFloatDataInRange(-5.0f, 5.0f, 24)),
+                              TestInputDef<float>({3}, true, GetFloatDataInRange(-1.0f, 1.0f, 3))},
+                             {}, {}),
+      provider_options,
+      /*opset=*/13,
+      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(5e-2f)});
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "MatMul", 1);
+  AssertOpInQnnGraph(graph_dir, "FullyConnected", 0);
+}
+
+// Gemm with transA=1: A is [K, M], transposed before matmul. With use_native_matmul,
+// transA is expressed via QNN_OP_MAT_MUL_PARAM_TRANSPOSE_IN0 (no host-side data transpose).
+TEST_F(QnnHTPBackendTests, GemmDisableFC_TransA1) {
+  namespace fs = std::filesystem;
+
+  const fs::path graph_dir = fs::temp_directory_path() / "GemmDisableFC_TransA1";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["use_native_matmul"] = "1";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+
+  // A: [8, 4] dynamic (transA=1 → treated as [4, 8]);  B: [8, 3] static initializer.
+  // Output shape: [4, 3].
+  RunQnnModelTest(
+      BuildOpTestCase<float>("Gemm_node", "Gemm",
+                             {TestInputDef<float>({8, 4}, false, GetFloatDataInRange(-10.0f, 10.0f, 32)),
+                              TestInputDef<float>({8, 3}, true, GetFloatDataInRange(-5.0f, 5.0f, 24))},
+                             {}, {test::MakeAttribute("transA", static_cast<int64_t>(1))}),
+      provider_options,
+      /*opset=*/13,
+      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-2f)});
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "MatMul", 1);
+  AssertOpInQnnGraph(graph_dir, "FullyConnected", 0);
+}
 
 }  // namespace test
 }  // namespace onnxruntime

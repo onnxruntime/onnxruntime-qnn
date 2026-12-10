@@ -3,6 +3,7 @@
 // Licensed under the MIT License.
 
 #include "core/providers/qnn/builder/qnn_backend_manager.h"
+#include "core/providers/qnn/builder/qnn_graph_emitter.h"
 
 #include <filesystem>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <gsl/gsl>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "CPU/QnnCpuCommon.h"
 #include "DSP/QnnDspCommon.h"
@@ -20,6 +22,7 @@
 #include "HTP/QnnHtpSystemContext.h"
 #include "IR/QnnIrCommon.h"
 #include "IR/QnnIrGraph.h"
+#include "QnnGlobalConfig.h"
 #include "QnnOpDef.h"
 #include "Saver/QnnSaver.h"
 #include "Saver/QnnSaverCommon.h"
@@ -30,12 +33,18 @@
 #include "core/providers/qnn/builder/qnn_model.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/ort_api.h"
+#include "core/providers/qnn/qnn_ep_profiler.h"
 #include "core/providers/qnn/qnn_allocator.h"
 #include "core/providers/qnn/qnn_telemetry.h"
-#include "core/providers/qnn/shared_context.h"
+#include "core/providers/qnn/qnn_external_resource_importer.h"
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
 #include "core/providers/qnn/builder/qnn_windows_file_mapper.h"
+#endif
+
+// Windows COM headers define interface as a macro; OpPackage uses it as a member name.
+#if defined(_WIN32) && defined(interface)
+#undef interface
 #endif
 
 // Flag to determine if Backend should do node validation for each opNode added
@@ -48,6 +57,21 @@ static_assert(QNN_API_VERSION_MAJOR > 2 ||
 
 namespace onnxruntime {
 namespace qnn {
+
+void QnnBackendManager::InitializeProfilingManager(const QnnBackendManagerConfig& config) {
+  profiling_manager_ = std::make_unique<QnnBackendProfilingManager>(
+      QnnBackendProfilingManagerDependencies{
+          qnn_interface_,
+          backend_handle_,
+          qnn_sys_interface_,
+          qnn_serializer_config_.get(),
+          backend_setup_completed_,
+          [this]() { return LoadQnnSystemLib(); }},
+      config.profiling_level,
+      config.profiling_level_etw,
+      config.profiling_file_path,
+      config.enable_framework_op_trace);
+}
 
 typedef Qnn_ErrorHandle_t (*QnnInterfaceGetProvidersFn_t)(const QnnInterface_t*** providerList,
                                                           uint32_t* numProviders);
@@ -193,15 +217,18 @@ Ort::Status QnnBackendManager::ParseLoraConfig(std::string lora_config_path) {
         Qnn_GraphHandle_t graph;
         bool graph_retrieve_success = false;
         for (size_t cIdx = 0; cIdx < contexts_.size(); cIdx++) {
-          auto graph_retrieve_rt = qnn_interface_.graphRetrieve(contexts_[cIdx], graph_name.c_str(), &graph);
+          auto graph_retrieve_rt =
+              QnnGraphEmitter::RetrieveGraphHandle(qnn_interface_, contexts_[cIdx], graph_name.c_str(), &graph);
           if (QNN_SUCCESS != graph_retrieve_rt) {
             continue;
           }
 
           graph_retrieve_success = true;
 
+          // LoRA application is intentionally excluded from QAIRT and ORT profiling.
           auto context_apply_binary_section_rt = qnn_interface_.contextApplyBinarySection(
-              contexts_[cIdx], graph, QNN_CONTEXT_SECTION_UPDATABLE, &contextBuffer, profile_backend_handle_, nullptr);
+              contexts_[cIdx], graph, QNN_CONTEXT_SECTION_UPDATABLE, &contextBuffer,
+              nullptr, nullptr);
           RETURN_IF(QNN_SUCCESS != context_apply_binary_section_rt,
                     ("Failed to apply binary section. " +
                      utils::FormatQnnError(qnn_interface_, context_apply_binary_section_rt))
@@ -469,10 +496,42 @@ Ort::Status QnnBackendManager::LoadQnnSystemLib() {
   return Ort::Status();
 }
 
-void QnnLogging(const char* format,
-                QnnLog_Level_t level,
-                uint64_t timestamp,
-                va_list argument_parameter) {
+Ort::Status QnnBackendManager::SetGlobalConfig() {
+  std::vector<const QnnGlobalConfig_t*> configs;
+
+#ifdef QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
+  QnnGlobalConfig_t machine_type_config = QNN_GLOBAL_CONFIG_INIT;
+  if (configure_host_mode_) {
+    // QNN forbids setting global config after backend creation. A retained HOST
+    // backend for this same loaded library already applied the only HTP global
+    // setting; each compilation still creates its own device and context.
+    if (host_backend_anchor_ && host_backend_anchor_->backend_initialized_ &&
+        host_backend_anchor_->configure_host_mode_ &&
+        host_backend_anchor_->backend_lib_handle_ == backend_lib_handle_) {
+      return Ort::Status();
+    }
+    machine_type_config.option = QNN_GLOBAL_CONFIG_OPTION_MACHINE_TYPE;
+    machine_type_config.machineType = QNN_GLOBAL_CONFIG_OPTION_MACHINE_TYPE_HOST;
+    configs.push_back(&machine_type_config);
+  }
+#endif
+
+  if (!configs.empty()) {
+    RETURN_IF(qnn_interface_.globalConfigSet == nullptr,
+              "Failed to set global config without QnnGlobalConfig_set API.");
+
+    configs.push_back(nullptr);
+    Qnn_ErrorHandle_t result = qnn_interface_.globalConfigSet(configs.data());
+    RETURN_IF(result != QNN_SUCCESS, ("Failed to set global config. Error: " + QnnErrorHandleToString(result)).c_str());
+  }
+
+  return Ort::Status();
+}
+
+void QnnBackendManager::QnnLogging(const char* format,
+                                   QnnLog_Level_t level,
+                                   uint64_t timestamp,
+                                   va_list argument_parameter) {
   ORT_UNUSED_PARAMETER(level);
   ORT_UNUSED_PARAMETER(timestamp);
 
@@ -766,9 +825,10 @@ std::pair<DevicePlatformInfoPtr, Qnn_ErrorHandle_t> GetDevicePlatformInfo(
 
 Ort::Status QnnBackendManager::CreateDeviceCommon(const QNN_INTERFACE_VER_TYPE& qnn_interface,
                                                   Qnn_LogHandle_t log_handle,
-                                                  Qnn_DeviceHandle_t& device_handle,
-                                                  bool& device_created_flag,
-                                                  bool allow_hw_device_enumeration) {
+                                                  uint32_t soc_model,
+                                                  QnnHtpDevice_Arch_t htp_arch,
+                                                  bool allow_hw_device_enumeration,
+                                                  Qnn_DeviceHandle_t& device_handle) {
   // Create device if its property supported
   if (!IsDevicePropertySupported(qnn_interface)) {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_INFO, "Skip to create device.");
@@ -778,18 +838,20 @@ Ort::Status QnnBackendManager::CreateDeviceCommon(const QNN_INTERFACE_VER_TYPE& 
   qnn::QnnConfigsBuilder<QnnDevice_Config_t, QnnHtpDevice_CustomConfig_t> device_configs_builder(QNN_DEVICE_CONFIG_INIT,
                                                                                                  {});
 
-  // These will hold device selection data when device_id_ != 0
+  // These hold device selection data until deviceCreate returns.
   DevicePlatformInfoPtr device_platform_info(nullptr, PlatformInfoDeleter(qnn_interface, log_handle));
+  std::vector<QnnDevice_CoreInfo_t> device_core_info_config;
+  std::unique_ptr<QnnDevice_HardwareDeviceInfo_t> device_hw_info_config;
   std::unique_ptr<QnnDevice_PlatformInfo_t> device_platform_info_config;
   std::unique_ptr<QnnDevice_Config_t> device_platform_info_std_config;
 
   if (qnn_backend_type_ == QnnBackendType::HTP) {
     // Set SoC Model. The *enum* Qnn_SocModel_t is deprecated and will not be updated in the future. Therefore,
     // must use the latest SDK documentation to get the SoC model of the latest HW.
-    if (soc_model_ != QNN_SOC_MODEL_UNKNOWN) {
+    if (soc_model != QNN_SOC_MODEL_UNKNOWN) {
       gsl::not_null<QnnHtpDevice_CustomConfig_t*> custom_config = device_configs_builder.PushCustomConfig();
       custom_config->option = QNN_HTP_DEVICE_CONFIG_OPTION_SOC;
-      custom_config->socModel = soc_model_;
+      custom_config->socModel = soc_model;
 
       gsl::not_null<QnnDevice_Config_t*> device_config = device_configs_builder.PushConfig();
       device_config->option = QNN_DEVICE_CONFIG_OPTION_CUSTOM;
@@ -797,10 +859,10 @@ Ort::Status QnnBackendManager::CreateDeviceCommon(const QNN_INTERFACE_VER_TYPE& 
     }
 
     // Set the minimum HTP architecture. The driver will use ops that are compatible with this minimum architecture.
-    if (htp_arch_ != QNN_HTP_DEVICE_ARCH_NONE) {
+    if (htp_arch != QNN_HTP_DEVICE_ARCH_NONE) {
       gsl::not_null<QnnHtpDevice_CustomConfig_t*> custom_config = device_configs_builder.PushCustomConfig();
       custom_config->option = QNN_HTP_DEVICE_CONFIG_OPTION_ARCH;
-      custom_config->arch.arch = htp_arch_;
+      custom_config->arch.arch = htp_arch;
       custom_config->arch.deviceId = device_id_;
 
       gsl::not_null<QnnDevice_Config_t*> device_config = device_configs_builder.PushConfig();
@@ -810,7 +872,7 @@ Ort::Status QnnBackendManager::CreateDeviceCommon(const QNN_INTERFACE_VER_TYPE& 
 
     QnnDevice_HardwareDeviceInfo_t* selected_device = nullptr;
 
-    if (allow_hw_device_enumeration && device_id_ != 0) {
+    if (allow_hw_device_enumeration && (device_id_ != 0 || htp_num_cores_ > 0)) {
       Qnn_ErrorHandle_t result;
       std::tie(device_platform_info, result) = GetDevicePlatformInfo(qnn_interface, log_handle);
       if (QNN_SUCCESS != result) {
@@ -836,11 +898,46 @@ Ort::Status QnnBackendManager::CreateDeviceCommon(const QNN_INTERFACE_VER_TYPE& 
       }
 
       device_platform_info_config = std::make_unique<QnnDevice_PlatformInfo_t>();
-      device_platform_info_config->version = QNN_DEVICE_PLATFORM_INFO_VERSION_1;
+      *device_platform_info_config = QNN_DEVICE_PLATFORM_INFO_INIT;
       device_platform_info_config->v1.numHwDevices = 1;
-      device_platform_info_config->v1.hwDevices = selected_device;
+
+      if (htp_num_cores_ > 0) {
+        if (htp_num_cores_ > selected_device->v1.numCores) {
+          return MAKE_EP_FAIL(("Requested " + std::to_string(htp_num_cores_) +
+                               " HTP cores for device ID " + std::to_string(device_id_) +
+                               ", but platform reports " + std::to_string(selected_device->v1.numCores) +
+                               " cores.")
+                                  .c_str());
+        }
+
+        device_core_info_config.reserve(htp_num_cores_);
+        std::string selected_core_ids;
+        for (uint32_t core_idx = 0; core_idx < htp_num_cores_; ++core_idx) {
+          device_core_info_config.push_back(selected_device->v1.cores[core_idx]);
+          if (!selected_core_ids.empty()) {
+            selected_core_ids += ",";
+          }
+          selected_core_ids += std::to_string(device_core_info_config.back().v1.coreId);
+        }
+
+        device_hw_info_config = std::make_unique<QnnDevice_HardwareDeviceInfo_t>(*selected_device);
+        device_hw_info_config->v1.numCores = htp_num_cores_;
+        device_hw_info_config->v1.cores = device_core_info_config.data();
+        device_platform_info_config->v1.hwDevices = device_hw_info_config.get();
+
+        ORT_CXX_LOG_PTR(logger_ptr_,
+                        ORT_LOGGING_LEVEL_INFO,
+                        ("Create device with platform info: device_id=" + std::to_string(selected_device->v1.deviceId) +
+                         " num_cores=" + std::to_string(htp_num_cores_) +
+                         " core_ids=[" + selected_core_ids + "]")
+                            .c_str());
+      } else {
+        // Preserve the existing device_id-only behavior and all backend-provided metadata.
+        device_platform_info_config->v1.hwDevices = selected_device;
+      }
 
       device_platform_info_std_config = std::make_unique<QnnDevice_Config_t>();
+      *device_platform_info_std_config = QNN_DEVICE_CONFIG_INIT;
       device_platform_info_std_config->option = QNN_DEVICE_CONFIG_OPTION_PLATFORM_INFO;
       device_platform_info_std_config->hardwareInfo = device_platform_info_config.get();
     }
@@ -875,7 +972,6 @@ Ort::Status QnnBackendManager::CreateDeviceCommon(const QNN_INTERFACE_VER_TYPE& 
       return MAKE_EP_FAIL(("Failed to create device. Error: " + QnnErrorHandleToString(result)).c_str());
     }
   }
-  device_created_flag = true;
 
   return Ort::Status();
 }
@@ -885,9 +981,25 @@ Ort::Status QnnBackendManager::CreateDevice() {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_INFO, "Device initialized already.");
     return Ort::Status();
   }
-  return CreateDeviceCommon(qnn_interface_, log_handle_,
-                            device_handle_, device_created_,
-                            /*allow_hw_device_enumeration=*/true);
+
+  // Offline HTP preparation on x86 targets a SoC/architecture but does not have
+  // physical device cores to enumerate. The requested core count is still sent
+  // as a graph config so it is compiled into the generated context binary.
+#if QNN_ARCH_ARM64
+  constexpr bool allow_hw_device_enumeration = true;
+#else
+  constexpr bool allow_hw_device_enumeration = false;
+#endif
+
+  RETURN_IF_ERROR(CreateDeviceCommon(qnn_interface_,
+                                     log_handle_,
+                                     soc_model_,
+                                     htp_arch_,
+                                     allow_hw_device_enumeration,
+                                     device_handle_));
+
+  device_created_ = true;
+  return Ort::Status();
 }
 
 Ort::Status QnnBackendManager::CreateValidatorDevice() {
@@ -899,14 +1011,19 @@ Ort::Status QnnBackendManager::CreateValidatorDevice() {
   // so device_id_ / platform-info handling is skipped. soc_model_ / htp_arch_
   // configs still flow through so that backendValidateOpConfig validates against
   // the user's intended HTP arch instead of the shim's default.
-  return CreateDeviceCommon(qnn_validator_interface_, validator_log_handle_,
-                            validator_device_handle_, validator_device_created_,
-                            /*allow_hw_device_enumeration=*/false);
+  RETURN_IF_ERROR(CreateDeviceCommon(qnn_validator_interface_,
+                                     validator_log_handle_,
+                                     soc_model_,
+                                     htp_arch_,
+                                     /*allow_hw_device_enumeration=*/false,
+                                     validator_device_handle_));
+
+  validator_device_created_ = true;
+  return Ort::Status();
 }
 
 Ort::Status QnnBackendManager::ReleaseDeviceCommon(const QNN_INTERFACE_VER_TYPE& qnn_interface,
-                                                   Qnn_DeviceHandle_t& device_handle,
-                                                   bool& device_created_flag) {
+                                                   Qnn_DeviceHandle_t& device_handle) {
   if (nullptr != qnn_interface.deviceFree) {
     Qnn_ErrorHandle_t result = qnn_interface.deviceFree(device_handle);
     if (QNN_SUCCESS != result) {
@@ -914,111 +1031,47 @@ Ort::Status QnnBackendManager::ReleaseDeviceCommon(const QNN_INTERFACE_VER_TYPE&
     }
   }
 
-  device_created_flag = false;
-
+  device_handle = nullptr;
   return Ort::Status();
 }
 
 Ort::Status QnnBackendManager::ReleaseDevice() {
-  if (!device_created_) {
-    return Ort::Status();
+  if (device_handle_ != nullptr) {
+    RETURN_IF_ERROR(ReleaseDeviceCommon(qnn_interface_, device_handle_));
   }
-  return ReleaseDeviceCommon(qnn_interface_, device_handle_, device_created_);
+
+  if (!soc_records_.empty()) {
+    active_soc_idx_ = -1;
+
+    bool all_freed = true;
+    for (auto& record : soc_records_) {
+      if (record.device_handle != nullptr) {
+        // Context is expected to be freed before device, and since this is an unowned handle, it should be directly
+        // invalidated here to avoid further access even if device release fails.
+        record.context_handle = nullptr;
+        if (Ort::Status status = ReleaseDeviceCommon(qnn_interface_, record.device_handle); !status.IsOK()) {
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, status.GetErrorMessage().c_str());
+          all_freed = false;
+        }
+      }
+    }
+
+    RETURN_IF_NOT(all_freed, "Failed to free all devices.");
+    soc_records_.clear();
+  }
+
+  device_created_ = false;
+  return Ort::Status();
 }
 
 Ort::Status QnnBackendManager::ReleaseValidatorDevice() {
   if (!validator_device_created_) {
     return Ort::Status();
   }
-  return ReleaseDeviceCommon(qnn_validator_interface_,
-                             validator_device_handle_, validator_device_created_);
-}
 
-Ort::Status QnnBackendManager::InitializeProfiling() {
-  profiling_level_merge_ = profiling_level_;
-  // Only honor ETW-driven profile escalation when the app has explicitly opted into profiling.
-  // If the app did not set profiling_level (default OFF), do not let ETW silently turn it on.
-  if (profiling_level_ != ProfilingLevel::OFF &&
-      profiling_level_etw_ != ProfilingLevel::INVALID &&
-      profiling_level_etw_ > profiling_level_) {
-    profiling_level_merge_ = profiling_level_etw_;
-  }
+  RETURN_IF_ERROR(ReleaseDeviceCommon(qnn_validator_interface_, validator_device_handle_));
 
-  if (ProfilingLevel::OFF == profiling_level_merge_ || ProfilingLevel::INVALID == profiling_level_merge_) {
-    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_INFO, "Profiling turned off.");
-    return Ort::Status();
-  }
-
-  QnnProfile_Level_t qnn_profile_level = QNN_PROFILE_LEVEL_BASIC;
-  bool enable_optrace = false;
-  if (ProfilingLevel::BASIC == profiling_level_merge_) {
-    qnn_profile_level = QNN_PROFILE_LEVEL_BASIC;
-    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Profiling level set to basic.");
-  } else if (ProfilingLevel::DETAILED == profiling_level_merge_) {
-    qnn_profile_level = QNN_PROFILE_LEVEL_DETAILED;
-    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Profiling level set to detailed.");
-  } else if (ProfilingLevel::OPTRACE == profiling_level_merge_) {
-    qnn_profile_level = QNN_PROFILE_LEVEL_DETAILED;
-    enable_optrace = true;
-    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Profiling level set to optrace.");
-  }
-
-  Qnn_ErrorHandle_t result = qnn_interface_.profileCreate(backend_handle_, qnn_profile_level, &profile_backend_handle_);
-  RETURN_IF(QNN_PROFILE_NO_ERROR != result,
-            ("Failed to create QNN profile! Error: " + QnnErrorHandleToString(result)).c_str());
-
-#ifdef QNN_SYSTEM_PROFILE_API_ENABLED
-  profiling_enabled_ = true;
-  RETURN_IF_ERROR(LoadQnnSystemLib());
-
-  if (enable_optrace) {
-    QnnProfile_Config_t optrace_config = QNN_PROFILE_CONFIG_INIT;
-    optrace_config.option = QNN_PROFILE_CONFIG_OPTION_ENABLE_OPTRACE;
-    optrace_config.enableOptrace = enable_optrace;
-
-    const QnnProfile_Config_t* profile_configs[] = {&optrace_config, nullptr};
-    result = qnn_interface_.profileSetConfig(profile_backend_handle_, profile_configs);
-
-    RETURN_IF(QNN_PROFILE_NO_ERROR != result,
-              ("Failed to enable op trace! Error: " + QnnErrorHandleToString(result)).c_str());
-  }
-#else
-  if (enable_optrace) {
-    ORT_CXX_LOG_PTR(logger_ptr_,
-                    ORT_LOGGING_LEVEL_WARNING,
-                    "Profiling level set to optrace, but QNN SDK Version is older than 2.29.0. "
-                    "Profiling level will be set to detailed instead.");
-  }
-#endif
-
-  return Ort::Status();
-}
-
-Ort::Status QnnBackendManager::ReleaseProfilehandle() {
-  // Free Profiling object if it was created
-  if (nullptr != profile_backend_handle_) {
-    RETURN_IF(QNN_PROFILE_NO_ERROR != qnn_interface_.profileFree(profile_backend_handle_),
-              "Could not free backend profile handle!");
-  }
-  profile_backend_handle_ = nullptr;
-
-  return Ort::Status();
-}
-
-Ort::Status QnnBackendManager::SetProfilingLevelETW(ProfilingLevel profiling_level_etw_param) {
-  if (profiling_level_etw_ != profiling_level_etw_param) {
-    profiling_level_etw_ = profiling_level_etw_param;
-
-    auto result = ReleaseProfilehandle();
-    if (!result.IsOK()) {
-      ORT_CXX_API_THROW("Failed to ReleaseProfilehandle for previous QNN profiling", ORT_EP_FAIL);
-    }
-
-    result = InitializeProfiling();
-    if (!result.IsOK()) {
-      ORT_CXX_API_THROW("Failed to Re-InitializeProfiling for QNN ETW profiling", ORT_EP_FAIL);
-    }
-  }
+  validator_device_created_ = false;
   return Ort::Status();
 }
 
@@ -1071,6 +1124,9 @@ Ort::Status SetQnnContextConfig(ContextPriority context_priority, QnnContext_Con
 // Callback required for allocating file mapping resources
 static Qnn_ErrorHandle_t MapDmaDataCallback(Qnn_ContextBinaryDataRequest_t request,
                                             Qnn_ContextBinaryDmaDataResponse_t* response, void* notify_param) {
+  if (response == nullptr) {
+    return QNN_CONTEXT_ERROR_INVALID_ARGUMENT;
+  }
   if (notify_param == nullptr) {
     ORT_CXX_LOG(OrtLoggingManager::GetDefaultLogger(), ORT_LOGGING_LEVEL_ERROR, "MapDmaDataCallback: notify_param is null");
     return QNN_CONTEXT_ERROR_INVALID_ARGUMENT;
@@ -1091,6 +1147,10 @@ Qnn_ErrorHandle_t QnnBackendManager::MapDmaData(Qnn_ContextBinaryDataRequest_t r
                                                 Qnn_ContextBinaryDmaDataResponse_t* response,
                                                 void* const mapped_base_ptr,
                                                 const size_t file_size) {
+  if (response == nullptr) {
+    return QNN_CONTEXT_ERROR_INVALID_ARGUMENT;
+  }
+
   if (!file_mapped_weights_enabled_) {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_WARNING,
                     "Attempting to map DMA data but file mapping has been disabled, possibly due to an error in a previous request.");
@@ -1124,14 +1184,21 @@ Qnn_ErrorHandle_t QnnBackendManager::MapDmaData(Qnn_ContextBinaryDataRequest_t r
     return QNN_CONTEXT_ERROR_INVALID_ARGUMENT;
   }
 
+  std::lock_guard<std::mutex> lock(mapped_fastrpc_buffers_mutex_);
+  if (!rpcmem_library_ || !rpcmem_library_->Api().register_buf || !rpcmem_library_->Api().to_fd) {
+    return QNN_CONTEXT_ERROR_MEM_ALLOC;
+  }
+
   void* unaligned_data_ptr = static_cast<char*>(mapped_base_ptr) + request.offset;
   rpcmem_library_->Api().register_buf(unaligned_data_ptr, size, NULL,
                                       rpcmem::RPCMEM_ATTR_IMPORT_BUFFER | rpcmem::RPCMEM_ATTR_READ_ONLY);
 
+  // register_buf does not return a status. Treat the buffer as registered and add it to
+  // the registration list only after rpcmem_to_fd verifies the registration succeeded.
   auto fd = rpcmem_library_->Api().to_fd(unaligned_data_ptr);
   if (fd == -1) {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "Failed to register DMA data mapping to RPCMEM");
-    return QNN_COMMON_ERROR_SYSTEM;
+    return QNN_CONTEXT_ERROR_MEM_ALLOC;
   }
 
   ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_INFO, ("Created DMA data mapping with address: " + utils::PtrToString(unaligned_data_ptr)).c_str());
@@ -1140,6 +1207,8 @@ Qnn_ErrorHandle_t QnnBackendManager::MapDmaData(Qnn_ContextBinaryDataRequest_t r
   response->dmaBuffer.data = unaligned_data_ptr;
   response->dataStartOffset = 0;
   response->alignedSize = size;
+
+  mapped_fastrpc_buffers_.emplace_back(unaligned_data_ptr, size);
 
   return QNN_SUCCESS;
 }
@@ -1179,6 +1248,18 @@ Qnn_ErrorHandle_t QnnBackendManager::ReleaseDmaData(Qnn_ContextBinaryDmaDataMem_
     return QNN_CONTEXT_ERROR_INVALID_ARGUMENT;
   }
 
+  std::lock_guard<std::mutex> lock(mapped_fastrpc_buffers_mutex_);
+  const auto mapping = std::find(mapped_fastrpc_buffers_.begin(), mapped_fastrpc_buffers_.end(),
+                                 std::make_pair(data_mem.dmaBuffer.data, static_cast<uint64_t>(data_mem.memSize)));
+  if (mapping == mapped_fastrpc_buffers_.end()) {
+    ORT_CXX_LOG(OrtLoggingManager::GetDefaultLogger(), ORT_LOGGING_LEVEL_ERROR,
+                "DMA data release request does not match a registered mapping");
+    return QNN_CONTEXT_ERROR_INVALID_ARGUMENT;
+  }
+  if (!rpcmem_library_ || !rpcmem_library_->Api().register_buf || !rpcmem_library_->Api().to_fd) {
+    return QNN_CONTEXT_ERROR_MEM_ALLOC;
+  }
+
   // Deregister file mapped data from NPU regardless of file_mapped_weights_enabled_
   // as there may be file mapped data registered to the NPU prior to any mapping error
   void* unaligned_data_ptr = data_mem.dmaBuffer.data;
@@ -1190,44 +1271,68 @@ Qnn_ErrorHandle_t QnnBackendManager::ReleaseDmaData(Qnn_ContextBinaryDmaDataMem_
     ORT_CXX_LOG(OrtLoggingManager::GetDefaultLogger(), ORT_LOGGING_LEVEL_ERROR, ("Failed to deregister buffer from RPCMEM: " + utils::PtrToString(unaligned_data_ptr)).c_str());
     return QNN_CONTEXT_ERROR_MEM_ALLOC;
   }
+
+  // Erase only this registration. QNN may request the same range more than once and
+  // each successful registration has a corresponding release callback.
+  mapped_fastrpc_buffers_.erase(mapping);
   return QNN_SUCCESS;
 }
 #endif  // QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
 
-// callback required to add context handles to class list
-// when using contextCreateFromBinaryListAsync()
+namespace {
+
+struct ContextCreateAsyncCallbackInfo {
+  // notify_param identifies the manager that initiated this specific request instead of resolving
+  // mutable process-wide shared state when the callback runs.
+  QnnBackendManager* backend_manager;
+  const std::vector<std::string>* ep_node_names;
+};
+
+// Per QnnContext.h, QnnContext_createFromBinaryListAsync blocks until every notification has fired,
+// so notify_param only needs to remain valid for the duration of that API call. The context handle
+// is consumed only for a successful CONTEXT_INIT notification; GRAPH_INIT notifications describe
+// individual graphs and may occur multiple times for one context binary.
 static void ContextCreateAsyncCallback(Qnn_ContextHandle_t context,
                                        Qnn_GraphHandle_t /* graph */,
                                        const char* /* graph_name */,
-                                       QnnContext_createFromBinaryAsyncNotifyType_t /* notify_type */,
+                                       QnnContext_createFromBinaryAsyncNotifyType_t notify_type,
                                        void* notify_param,
-                                       Qnn_ErrorHandle_t /* status */) {
-  auto qnn_backend_manager = SharedContext::GetInstance().GetSharedQnnBackendManager();
-
-  if (context) {
-    qnn_backend_manager->ProcessContextFromBinListAsync(context, notify_param);
-  }
-}
-
-void QnnBackendManager::ProcessContextFromBinListAsync(Qnn_ContextHandle_t context, void* notifyParam) {
-  std::ostringstream context_ss;
-  context_ss << context;
-
-  std::lock_guard<std::mutex> guard(ep_context_handle_map_mutex_);
-  if (!notifyParam) {
-    ORT_CXX_LOG_PTR(logger_ptr_,
-                    ORT_LOGGING_LEVEL_WARNING,
-                    ("No known node names associated with context handle: " + context_ss.str()).c_str());
+                                       Qnn_ErrorHandle_t status) {
+  if (notify_param == nullptr ||
+      notify_type != QNN_CONTEXT_NOTIFY_TYPE_CONTEXT_INIT ||
+      status != QNN_CONTEXT_NO_ERROR ||
+      context == nullptr) {
     return;
   }
 
-  std::vector<std::string>* ep_node_names = reinterpret_cast<std::vector<std::string>*>(notifyParam);
-  for (const auto& node_name : *ep_node_names) {
-    if (!(ep_context_handle_map_.emplace(node_name, context).second)) {
-      ORT_CXX_LOG_PTR(logger_ptr_,
-                      ORT_LOGGING_LEVEL_VERBOSE,
-                      ("Unable to map " + context_ss.str() + " to " + node_name).c_str());
+  const auto* callback_info = static_cast<const ContextCreateAsyncCallbackInfo*>(notify_param);
+  if (callback_info->backend_manager != nullptr && callback_info->ep_node_names != nullptr) {
+    callback_info->backend_manager->ProcessContextFromBinListAsync(context, *callback_info->ep_node_names);
+  }
+}
+
+}  // namespace
+
+void QnnBackendManager::ProcessContextFromBinListAsync(
+    Qnn_ContextHandle_t context,
+    gsl::span<const std::string> ep_node_names) {
+  std::ostringstream context_ss;
+  context_ss << context;
+
+  std::vector<std::string> unmapped_node_names;
+  {
+    std::lock_guard<std::mutex> guard(ep_context_handle_map_mutex_);
+    for (const auto& node_name : ep_node_names) {
+      if (!ep_context_handle_map_.emplace(node_name, context).second) {
+        unmapped_node_names.push_back(node_name);
+      }
     }
+  }
+
+  for (const auto& node_name : unmapped_node_names) {
+    ORT_CXX_LOG_PTR(logger_ptr_,
+                    ORT_LOGGING_LEVEL_VERBOSE,
+                    ("Unable to map " + context_ss.str() + " to " + node_name).c_str());
   }
 
   auto s = AddQnnContextHandle(context);
@@ -1255,18 +1360,7 @@ Ort::Status QnnBackendManager::GetFileSizeIfValid(const std::string& filepath,
 }
 
 Ort::Status QnnBackendManager::ReadContextBinIfValid(const std::string& context_bin_filepath,
-                                                     std::vector<char>& buffer,
-                                                     const qnn::EpContextIoDispatch& io_dispatch) {
-  if (io_dispatch.HasReadCallback()) {
-    const std::string filename = std::filesystem::path(context_bin_filepath).filename().string();
-    RETURN_IF_ERROR(io_dispatch.Read(filename, buffer));
-    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_INFO,
-                    ("EPContext binary decrypted via App read callback: " + filename +
-                     " (" + std::to_string(buffer.size()) + " bytes)")
-                        .c_str());
-    return Ort::Status();
-  }
-
+                                                     std::vector<char>& buffer) {
   size_t buffer_size;
   RETURN_IF_ERROR(GetFileSizeIfValid(context_bin_filepath, buffer_size));
 
@@ -1281,10 +1375,201 @@ Ort::Status QnnBackendManager::ReadContextBinIfValid(const std::string& context_
   return Ort::Status();
 }
 
+Ort::Status QnnBackendManager::ReadContextBinFromCallback(
+    const std::string& context_bin_filepath,
+    qnn::EpContextBuffer& buffer,
+    const qnn::EpContextIoDispatch& io_dispatch) {
+  const std::string filename = std::filesystem::path(context_bin_filepath).filename().string();
+  RETURN_IF_ERROR(io_dispatch.Read(filename, buffer));
+  ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_INFO,
+                  ("EPContext binary decrypted via App read callback: " + filename +
+                   " (" + std::to_string(buffer.size()) + " bytes)")
+                      .c_str());
+  return Ort::Status();
+}
+
+Ort::Status QnnBackendManager::BuildContextBinaryConfigs(
+    int64_t max_spill_fill_size,
+    Qnn_ContextHandle_t first_group_handle,
+    QnnConfigsBuilder<QnnContext_Config_t, QnnHtpContext_CustomConfig_t>& configs_builder) {
+  gsl::not_null<QnnContext_Config_t*> priority_cfg = configs_builder.PushConfig();
+  RETURN_IF_ERROR(SetQnnContextConfig(context_priority_, *priority_cfg));
+
+  if (max_spill_fill_size > 0) {
+    gsl::not_null<QnnHtpContext_CustomConfig_t*> spill_custom = configs_builder.PushCustomConfig();
+    spill_custom->option = QNN_HTP_CONTEXT_CONFIG_OPTION_REGISTER_MULTI_CONTEXTS;
+    spill_custom->groupRegistration.firstGroupHandle = first_group_handle;
+    spill_custom->groupRegistration.maxSpillFillBuffer = max_spill_fill_size;
+
+    gsl::not_null<QnnContext_Config_t*> spill_cfg = configs_builder.PushConfig();
+    spill_cfg->option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
+    spill_cfg->customConfig = spill_custom;
+  }
+
+#ifdef QNN_HTP_REUSED_IO_LIMIT_AVAILABLE
+  if (reused_io_limit_mb_ > 0) {
+    ORT_CXX_LOG_PTR(logger_ptr_,
+                    ORT_LOGGING_LEVEL_INFO,
+                    ("Applying reused_io_limit_mb: " + std::to_string(reused_io_limit_mb_)).c_str());
+    gsl::not_null<QnnHtpContext_CustomConfig_t*> reused_io_limit_custom_config =
+        configs_builder.PushCustomConfig();
+    reused_io_limit_custom_config->option = QNN_HTP_CONTEXT_CONFIG_OPTION_REUSED_IO_LIMIT;
+    reused_io_limit_custom_config->reusedIoLimitMb = reused_io_limit_mb_;
+
+    gsl::not_null<QnnContext_Config_t*> reused_io_limit_config = configs_builder.PushConfig();
+    reused_io_limit_config->option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
+    reused_io_limit_config->customConfig = reused_io_limit_custom_config;
+  }
+#endif
+
+#ifdef QNN_HTP_CONTEXT_INIT_ACCELERATION_AVAILABLE
+  if (htp_context_init_acceleration_) {
+    auto custom = configs_builder.PushCustomConfig();
+    custom->option = QNN_HTP_CONTEXT_CONFIG_OPTION_INIT_ACCELERATION;
+    custom->initAcceleration = true;
+
+    auto config = configs_builder.PushConfig();
+    config->option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
+    config->customConfig = custom;
+  }
+#endif
+
+  return Ort::Status();
+}
+
+Ort::Status QnnBackendManager::CreateContextHandleFromBinary(
+    void* bin_buffer,
+    uint64_t buffer_length,
+    bool use_file_mapping,
+    const QnnContext_Config_t** context_configs,
+    const std::string& context_bin_filepath,
+    const qnn::EpContextIoDispatch& io_dispatch,
+    Qnn_ProfileHandle_t profile_handle,
+    Qnn_ContextHandle_t& context) {
+  RETURN_IF(nullptr == qnn_interface_.contextCreateFromBinary,
+            "Invalid function pointer for contextCreateFromBinary.");
+
+  Qnn_ErrorHandle_t rt = QNN_SUCCESS;
+
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+  if (use_file_mapping && file_mapper_) {
+    RETURN_IF(nullptr == qnn_interface_.contextCreateFromBinaryWithCallback,
+              "Invalid function pointer for contextCreateFromBinaryWithCallback.");
+
+    auto notify_param_ptr = std::make_unique<FileMappingCallbackInfo_t>(bin_buffer, buffer_length, this);
+
+    Qnn_ContextBinaryCallback_t callbacks;
+    callbacks.type = QNN_CONTEXT_CALLBACK_DMA_BUFFER;
+    callbacks.dmaBufferCallback.version = QNN_CONTEXT_CALLBACK_DMA_BUFFER_VERSION_1;
+    callbacks.dmaBufferCallback.v1.dataProvide = MapDmaDataCallback;
+    callbacks.dmaBufferCallback.v1.dataRelease = ReleaseDmaDataCallback;
+    callbacks.dmaBufferCallback.v1.notifyParam = reinterpret_cast<void*>(notify_param_ptr.get());
+
+    file_mapping_notify_params_.push_back(std::move(notify_param_ptr));
+
+    rt = qnn_interface_.contextCreateFromBinaryWithCallback(backend_handle_,
+                                                            device_handle_,
+                                                            context_configs,
+                                                            &callbacks,
+                                                            bin_buffer,
+                                                            static_cast<Qnn_ContextBinarySize_t>(buffer_length),
+                                                            &context,
+                                                            profile_handle,
+                                                            NULL);
+    if (rt != QNN_SUCCESS) {
+      DeallocateMappedDmaBuffers();
+      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_WARNING,
+                      ("contextCreateFromBinaryWithCallback failed (" + QnnErrorHandleToString(rt) +
+                       "). Retrying with direct read.")
+                          .c_str());
+    }
+  }
+#endif
+
+  if (!use_file_mapping || rt != QNN_SUCCESS) {
+    if (bin_buffer == nullptr || rt != QNN_SUCCESS) {
+      if (io_dispatch.HasReadCallback()) {
+        qnn::EpContextBuffer callback_buffer;
+        RETURN_IF_ERROR(ReadContextBinFromCallback(context_bin_filepath, callback_buffer, io_dispatch));
+        rt = qnn_interface_.contextCreateFromBinary(
+            backend_handle_, device_handle_, context_configs, callback_buffer.data(),
+            static_cast<Qnn_ContextBinarySize_t>(callback_buffer.size()), &context, profile_handle);
+      } else {
+        std::vector<char> file_buffer;
+        RETURN_IF_ERROR(ReadContextBinIfValid(context_bin_filepath, file_buffer));
+        rt = qnn_interface_.contextCreateFromBinary(
+            backend_handle_, device_handle_, context_configs, file_buffer.data(),
+            static_cast<Qnn_ContextBinarySize_t>(file_buffer.size()), &context, profile_handle);
+      }
+    } else {
+      // Reuse caller-supplied pre-read/embedded data, or mapped bytes when only
+      // the binary-version check disabled mapping.
+      rt = qnn_interface_.contextCreateFromBinary(
+          backend_handle_, device_handle_, context_configs, bin_buffer,
+          static_cast<Qnn_ContextBinarySize_t>(buffer_length), &context, profile_handle);
+    }
+  }
+
+  RETURN_IF(QNN_SUCCESS != rt,
+            ("contextCreateFromBinary failed. Error: " + QnnErrorHandleToString(rt)).c_str());
+  return Ort::Status();
+}
+
+Ort::Status QnnBackendManager::ReloadContextForSSR(const std::string& context_bin_filepath,
+                                                   int64_t max_spill_fill_size,
+                                                   Qnn_ContextHandle_t& new_context,
+                                                   const qnn::EpContextIoDispatch& io_dispatch) {
+  QnnConfigsBuilder<QnnContext_Config_t, QnnHtpContext_CustomConfig_t> configs_builder(
+      QNN_CONTEXT_CONFIG_INIT, QnnHtpContext_CustomConfig_t{});
+  // SSR always starts a new spill-fill group (firstGroupHandle = 0x0): all prior handles are invalid.
+  RETURN_IF_ERROR(BuildContextBinaryConfigs(max_spill_fill_size, 0x0, configs_builder));
+
+  void* bin_buffer = nullptr;
+  uint64_t buffer_length = 0;
+  bool use_file_mapping = false;
+
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+  // Attempt file mapping first if enabled (matches initial load behavior).
+  if (!io_dispatch.HasReadCallback() && file_mapped_weights_enabled_ && file_mapper_) {
+    RETURN_IF_ERROR(GetFileSizeIfValid(context_bin_filepath, buffer_length));
+    RETURN_IF_ERROR(file_mapper_->GetContextBinMappedMemoryPtr(context_bin_filepath, &bin_buffer));
+
+    // Cannot use contextCreateFromBinaryWithCallback() unless context bin version is >= 3.3.3
+    auto sys_ctx_handle = GetSystemContextHandle();
+    RETURN_IF(sys_ctx_handle == nullptr, "System context handle is null.");
+    Qnn_Version_t blob_version = {0, 0, 0};
+    uint32_t graph_count = 0;
+    QnnSystemContext_GraphInfo_t* graphs_info = nullptr;
+    RETURN_IF_ERROR(GetGraphInfoAndBinVersion(sys_ctx_handle.get(),
+                                              bin_buffer,
+                                              static_cast<Qnn_ContextBinarySize_t>(buffer_length),
+                                              blob_version,
+                                              graph_count,
+                                              &graphs_info));
+    if (!MinVersionMet(blob_version, {3, 3, 3})) {
+      std::string version_str = std::to_string(blob_version.major) + "." +
+                                std::to_string(blob_version.minor) + "." +
+                                std::to_string(blob_version.patch);
+      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_WARNING,
+                      ("SSR recovery: context binary version " + version_str +
+                       " < 3.3.3, file mapping not supported. Falling back to direct read.")
+                          .c_str());
+    } else {
+      use_file_mapping = true;
+    }
+  }
+#endif
+
+  RETURN_IF_ERROR(CreateContextHandleFromBinary(bin_buffer, buffer_length, use_file_mapping,
+                                                configs_builder.GetQnnConfigs(),
+                                                context_bin_filepath, io_dispatch, nullptr, new_context));
+  RETURN_IF_ERROR(AddQnnContextHandle(new_context));
+  return Ort::Status();
+}
+
 Ort::Status QnnBackendManager::CreateContextVtcmBackupBufferSharingEnabled(
     std::unordered_map<std::string, std::unique_ptr<std::vector<std::string>>>& context_bin_map,
-    const qnn::EpContextIoDispatch& io_dispatch,
-    bool enable_htp_graph_splitting) {
+    const qnn::EpContextIoDispatch& io_dispatch) {
 #if QNN_API_VERSION_MAJOR == 2 && (QNN_API_VERSION_MINOR >= 26)
   QnnContext_Config_t context_config_resource_sharing = QNN_CONTEXT_CONFIG_INIT;
   QnnHtpContext_CustomConfig_t resource_sharing_custom_config;
@@ -1293,11 +1578,12 @@ Ort::Status QnnBackendManager::CreateContextVtcmBackupBufferSharingEnabled(
   context_config_resource_sharing.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
   context_config_resource_sharing.customConfig = &resource_sharing_custom_config;
 
-  // Set share resource optimization type to SEQUENTIAL_WITHOUT_VA_OPTIMIZATION
   // This is controlled by the htp_share_resource_optimization option
   QnnHtpContext_CustomConfig_t context_config_resource_sharing_opt_type;
   context_config_resource_sharing_opt_type.option = QNN_HTP_CONTEXT_CONFIG_OPTION_SHARE_RESOURCES_OPTIMIZATION_TYPE;
-  context_config_resource_sharing_opt_type.shareResOptType = SEQUENTIAL_WITHOUT_VA_OPTIMIZATION;
+  context_config_resource_sharing_opt_type.shareResOptType =
+      htp_share_resource_optimization_ == 2 ? SEQUENTIAL_WITH_VA_OPTIMIZATION
+                                            : SEQUENTIAL_WITHOUT_VA_OPTIMIZATION;
   QnnContext_Config_t resource_sharing_opt_type_config;
   resource_sharing_opt_type_config.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
   resource_sharing_opt_type_config.customConfig = &context_config_resource_sharing_opt_type;
@@ -1316,17 +1602,16 @@ Ort::Status QnnBackendManager::CreateContextVtcmBackupBufferSharingEnabled(
   QnnContext_Config_t context_priority_config = QNN_CONTEXT_CONFIG_INIT;
   RETURN_IF_ERROR(SetQnnContextConfig(context_priority_, context_priority_config));
 
-#ifdef QNN_HTP_GRAPH_SPLITTING_AVAILABLE
-  QnnContext_Config_t context_config_graph_splitting_vtcm = QNN_CONTEXT_CONFIG_INIT;
-  QnnHtpContext_CustomConfig_t graph_splitting_custom_config_vtcm;
-  if (enable_htp_graph_splitting) {
-    graph_splitting_custom_config_vtcm.option = QNN_HTP_CONTEXT_CONFIG_OPTION_GRAPH_SPLITTING_CONFIGS;
-    graph_splitting_custom_config_vtcm.graphSplittingConfigs.graphSplittingEnabled = true;
-    context_config_graph_splitting_vtcm.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
-    context_config_graph_splitting_vtcm.customConfig = &graph_splitting_custom_config_vtcm;
+  // Group-level property, shared by all contexts in the list.
+#ifdef QNN_HTP_REUSED_IO_LIMIT_AVAILABLE
+  QnnContext_Config_t reused_io_limit_config = QNN_CONTEXT_CONFIG_INIT;
+  QnnHtpContext_CustomConfig_t reused_io_limit_custom_config;
+  if (reused_io_limit_mb_ > 0) {
+    reused_io_limit_custom_config.option = QNN_HTP_CONTEXT_CONFIG_OPTION_REUSED_IO_LIMIT;
+    reused_io_limit_custom_config.reusedIoLimitMb = reused_io_limit_mb_;
+    reused_io_limit_config.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
+    reused_io_limit_config.customConfig = &reused_io_limit_custom_config;
   }
-#else
-  ORT_UNUSED_PARAMETER(enable_htp_graph_splitting);
 #endif
 
   std::vector<const QnnContext_Config_t*> configs_vec;
@@ -1336,19 +1621,21 @@ Ort::Status QnnBackendManager::CreateContextVtcmBackupBufferSharingEnabled(
   configs_vec.push_back(&resource_sharing_opt_type_config);
   configs_vec.push_back(&context_config_weight_sharing);
 #endif
-#ifdef QNN_HTP_GRAPH_SPLITTING_AVAILABLE
-  if (enable_htp_graph_splitting) {
-    configs_vec.push_back(&context_config_graph_splitting_vtcm);
+#ifdef QNN_HTP_REUSED_IO_LIMIT_AVAILABLE
+  if (reused_io_limit_mb_ > 0) {
+    configs_vec.push_back(&reused_io_limit_config);
   }
 #endif
   configs_vec.push_back(nullptr);
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
-  if (file_mapped_weights_enabled_ && file_mapper_) {
+  if (!io_dispatch.HasReadCallback() && file_mapped_weights_enabled_ && file_mapper_) {
     // Retry logic -- if context creation failed with file mapped weights, then retry with feature disabled
     auto res = CreateContextFromListAsyncWithCallback(configs_vec.data(), context_bin_map);
     if (!res.IsOK()) {
       ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_WARNING, (res.GetErrorMessage() + ". Retrying with feature disabled.").c_str());
+      // TODO: Roll back only contexts created by this failed request. Do not clear all context
+      // mappings because this manager may contain contexts used by earlier sharing sessions.
     } else {
       return Ort::Status();
     }
@@ -1361,61 +1648,65 @@ Ort::Status QnnBackendManager::CreateContextFromListAsync(const QnnContext_Confi
                                                           std::unordered_map<std::string,
                                                                              std::unique_ptr<std::vector<std::string>>>& context_bin_map,
                                                           const qnn::EpContextIoDispatch& io_dispatch) {
+  RETURN_IF(qnn_interface_.contextCreateFromBinaryListAsync == nullptr,
+            "Invalid function pointer for contextCreateFromBinaryListAsync.");
   std::vector<QnnContext_Params_t> context_params_list;
-  std::vector<QnnContext_ParamsV1_t> context_paramsv1_list;
   std::vector<const QnnContext_Params_t*> context_params_ptr_list;
-  std::vector<std::vector<char>> buffer_list;
+  std::vector<ContextCreateAsyncCallbackInfo> callback_infos;
 
   context_params_list.reserve(context_bin_map.size());
   context_params_ptr_list.reserve(context_bin_map.size() + 1);
+  callback_infos.reserve(context_bin_map.size());
 
-  for (auto& it : context_bin_map) {
-    auto context_bin_filepath = it.first;
+  auto create_contexts = [&](auto& buffers, auto read_context_bin, const auto&... read_args) -> Ort::Status {
+    size_t index = 0;
+    for (const auto& it : context_bin_map) {
+      auto& buffer = buffers[index++];
+      RETURN_IF_ERROR((this->*read_context_bin)(it.first, buffer, read_args...));
+      callback_infos.push_back({this, it.second.get()});
+      QnnContext_ParamsV1_t params = {nullptr, buffer.data(), buffer.size(), nullptr,
+                                      ContextCreateAsyncCallback, &callback_infos.back()};
+      context_params_list.push_back({QNN_CONTEXT_PARAMS_VERSION_1, {params}});
+      context_params_ptr_list.push_back(&context_params_list.back());
+    }
+    context_params_ptr_list.push_back(nullptr);
+    auto result = qnn_interface_.contextCreateFromBinaryListAsync(backend_handle_,
+                                                                  device_handle_,
+                                                                  context_params_ptr_list.data(),
+                                                                  configs,
+                                                                  nullptr);
+    RETURN_IF(QNN_CONTEXT_NO_ERROR != result, ("Failed to create context. Error: " + QnnErrorHandleToString(result) + ", Code:" + std::to_string(result)).c_str());
+    return Ort::Status();
+  };
 
-    std::vector<char> buffer;
-    RETURN_IF_ERROR(ReadContextBinIfValid(context_bin_filepath, buffer, io_dispatch));
-
-    size_t buffer_size = buffer.size();
-    buffer_list.push_back(std::move(buffer));
-
-    QnnContext_ParamsV1_t context_params_v1 = {nullptr,
-                                               buffer_list.back().data(),
-                                               buffer_size,
-                                               nullptr,
-                                               ContextCreateAsyncCallback,
-                                               it.second.get()};
-
-    QnnContext_Params_t context_params = {QnnContext_ParamsVersion_t::QNN_CONTEXT_PARAMS_VERSION_1,
-                                          {context_params_v1}};
-
-    context_params_list.push_back(std::move(context_params));
-    context_paramsv1_list.push_back(std::move(context_params_v1));
-    context_params_ptr_list.push_back(&context_params_list.back());
+  // Each branch owns its binaries through all notifications and the SDK return.
+  if (io_dispatch.HasReadCallback()) {
+    std::vector<qnn::EpContextBuffer> callback_buffers(context_bin_map.size());
+    return create_contexts(callback_buffers, &QnnBackendManager::ReadContextBinFromCallback, io_dispatch);
   }
-  context_params_ptr_list.push_back(nullptr);
-  auto result = qnn_interface_.contextCreateFromBinaryListAsync(backend_handle_,
-                                                                device_handle_,
-                                                                context_params_ptr_list.data(),
-                                                                configs,
-                                                                nullptr);
 
-  RETURN_IF(QNN_CONTEXT_NO_ERROR != result, ("Failed to create context. Error: " + QnnErrorHandleToString(result) + ", Code:" + std::to_string(result)).c_str());
-  return Ort::Status();
+  std::vector<std::vector<char>> buffer_list(context_bin_map.size());
+  return create_contexts(buffer_list, &QnnBackendManager::ReadContextBinIfValid);
 }
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
 Ort::Status QnnBackendManager::CreateContextFromListAsyncWithCallback(const QnnContext_Config_t** configs,
                                                                       std::unordered_map<std::string,
                                                                                          std::unique_ptr<std::vector<std::string>>>& context_bin_map) {
+  RETURN_IF(qnn_interface_.contextCreateFromBinaryListAsync == nullptr,
+            "Invalid function pointer for contextCreateFromBinaryListAsync.");
+  RETURN_IF(file_mapper_ == nullptr, "File mapper is unavailable.");
   std::vector<QnnContext_Params_t> context_params_list;
   std::vector<QnnContext_ParamsV2_t> context_paramsv2_list;
   std::vector<Qnn_ContextBinaryCallback_t> context_callbacks_list;
   std::vector<const QnnContext_Params_t*> context_params_ptr_list;
+  std::vector<ContextCreateAsyncCallbackInfo> callback_infos;
 
   context_params_list.reserve(context_bin_map.size());
   context_paramsv2_list.reserve(context_bin_map.size());
   context_callbacks_list.reserve(context_bin_map.size());
   context_params_ptr_list.reserve(context_bin_map.size() + 1);
+  callback_infos.reserve(context_bin_map.size());
 
   for (auto& it : context_bin_map) {
     auto context_bin_filepath = it.first;
@@ -1447,6 +1738,7 @@ Ort::Status QnnBackendManager::CreateContextFromListAsyncWithCallback(const QnnC
     }
 
     auto notify_param_ptr = std::make_unique<FileMappingCallbackInfo_t>(buffer, buffer_size, this);
+    callback_infos.push_back({this, it.second.get()});
 
     Qnn_ContextBinaryCallback_t context_file_map_callbacks;
     context_file_map_callbacks.type = QNN_CONTEXT_CALLBACK_DMA_BUFFER;
@@ -1464,7 +1756,7 @@ Ort::Status QnnBackendManager::CreateContextFromListAsyncWithCallback(const QnnC
                                                buffer_size,
                                                nullptr,
                                                ContextCreateAsyncCallback,
-                                               it.second.get(),
+                                               &callback_infos.back(),
                                                &context_callbacks_list.back()};
 
     QnnContext_Params_t context_params = {QnnContext_ParamsVersion_t::QNN_CONTEXT_PARAMS_VERSION_2,
@@ -1482,6 +1774,9 @@ Ort::Status QnnBackendManager::CreateContextFromListAsyncWithCallback(const QnnC
                                                                 context_params_ptr_list.data(),
                                                                 configs,
                                                                 nullptr);
+  if (QNN_CONTEXT_NO_ERROR != result) {
+    DeallocateMappedDmaBuffers();
+  }
 
   RETURN_IF(QNN_CONTEXT_NO_ERROR != result, ("Failed to create context with file mapping enabled. Error: " +
                                              QnnErrorHandleToString(result) + ", Code:" + std::to_string(result))
@@ -1507,16 +1802,15 @@ Ort::Status QnnBackendManager::ResetContextPriority() {
   return SetContextPriority(context_priority_);
 }
 
-Ort::Status QnnBackendManager::CreateContext(bool enable_htp_weight_sharing,
-                                             bool enable_htp_extended_udma_mode,
-                                             bool enable_htp_prepare_only,
-                                             bool enable_htp_ref_weight_sharing,
-                                             bool enable_htp_graph_splitting) {
-  if (true == context_created_) {
-    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_INFO, "Context created already.");
-    return Ort::Status();
-  }
-
+Ort::Status QnnBackendManager::CreateContextForDevice(Qnn_DeviceHandle_t device,
+                                                      bool enable_htp_weight_sharing,
+                                                      bool enable_htp_extended_udma_mode,
+                                                      bool enable_htp_prepare_only,
+                                                      bool enable_htp_ref_weight_sharing,
+                                                      bool enable_htp_graph_splitting,
+                                                      uint32_t htp_graph_splitting_num_prepare_threads,
+                                                      Qnn_ContextHandle_t& context) {
+  // Weight sharing.
   QnnContext_Config_t context_config_weight_sharing = QNN_CONTEXT_CONFIG_INIT;
   QnnHtpContext_CustomConfig_t custom_config;
   custom_config.option = QNN_HTP_CONTEXT_CONFIG_OPTION_WEIGHT_SHARING_ENABLED;
@@ -1524,9 +1818,11 @@ Ort::Status QnnBackendManager::CreateContext(bool enable_htp_weight_sharing,
   context_config_weight_sharing.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
   context_config_weight_sharing.customConfig = &custom_config;
 
+  // Context Priortiy.
   QnnContext_Config_t context_priority_config = QNN_CONTEXT_CONFIG_INIT;
   RETURN_IF_ERROR(SetQnnContextConfig(context_priority_, context_priority_config));
 
+  // Extended uDMA.
   QnnContext_Config_t context_config_extended_udma = QNN_CONTEXT_CONFIG_INIT;
   QnnHtpContext_CustomConfig_t udma_custom_config;
   udma_custom_config.option = QNN_HTP_CONTEXT_CONFIG_OPTION_USE_EXTENDED_UDMA;
@@ -1534,6 +1830,7 @@ Ort::Status QnnBackendManager::CreateContext(bool enable_htp_weight_sharing,
   context_config_extended_udma.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
   context_config_extended_udma.customConfig = &udma_custom_config;
 
+  // Prepare only.
   QnnContext_Config_t context_config_prepare_only = QNN_CONTEXT_CONFIG_INIT;
   QnnHtpContext_CustomConfig_t prepare_only_custom_config;
   prepare_only_custom_config.option = QNN_HTP_CONTEXT_CONFIG_OPTION_PREPARE_ONLY;
@@ -1541,6 +1838,7 @@ Ort::Status QnnBackendManager::CreateContext(bool enable_htp_weight_sharing,
   context_config_prepare_only.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
   context_config_prepare_only.customConfig = &prepare_only_custom_config;
 
+  // Reference weight sharing.
   QnnContext_Config_t context_config_ref_weight_sharing = QNN_CONTEXT_CONFIG_INIT;
   QnnHtpContext_CustomConfig_t ref_weight_sharing_custom_config;
 #if QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 33
@@ -1559,6 +1857,7 @@ Ort::Status QnnBackendManager::CreateContext(bool enable_htp_weight_sharing,
     enable_htp_ref_weight_sharing = false;
   }
 
+  // Graph splitting.
 #ifdef QNN_HTP_GRAPH_SPLITTING_AVAILABLE
   QnnContext_Config_t context_config_graph_splitting = QNN_CONTEXT_CONFIG_INIT;
   QnnHtpContext_CustomConfig_t graph_splitting_custom_config;
@@ -1572,6 +1871,19 @@ Ort::Status QnnBackendManager::CreateContext(bool enable_htp_weight_sharing,
   ORT_UNUSED_PARAMETER(enable_htp_graph_splitting);
 #endif
 
+#ifdef QNN_HTP_GRAPH_SPLITTING_NUM_THREADS_AVAILABLE
+  QnnContext_Config_t context_config_num_prepare_threads = QNN_CONTEXT_CONFIG_INIT;
+  QnnHtpContext_CustomConfig_t num_prepare_threads_custom_config;
+  if (enable_htp_graph_splitting) {
+    num_prepare_threads_custom_config.option = QNN_HTP_CONTEXT_CONFIG_OPTION_GRAPH_SPLITTING_NUM_PREPARE_THREADS;
+    num_prepare_threads_custom_config.numPrepareThreads = htp_graph_splitting_num_prepare_threads;
+    context_config_num_prepare_threads.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
+    context_config_num_prepare_threads.customConfig = &num_prepare_threads_custom_config;
+  }
+#else
+  ORT_UNUSED_PARAMETER(htp_graph_splitting_num_prepare_threads);
+#endif
+
   std::vector<const QnnContext_Config_t*> npu_context_configs_vec;
   npu_context_configs_vec.push_back(&context_priority_config);
   npu_context_configs_vec.push_back(&context_config_weight_sharing);
@@ -1583,6 +1895,11 @@ Ort::Status QnnBackendManager::CreateContext(bool enable_htp_weight_sharing,
 #ifdef QNN_HTP_GRAPH_SPLITTING_AVAILABLE
   if (enable_htp_graph_splitting) {
     npu_context_configs_vec.push_back(&context_config_graph_splitting);
+  }
+#endif
+#ifdef QNN_HTP_GRAPH_SPLITTING_NUM_THREADS_AVAILABLE
+  if (enable_htp_graph_splitting) {
+    npu_context_configs_vec.push_back(&context_config_num_prepare_threads);
   }
 #endif
   npu_context_configs_vec.push_back(nullptr);
@@ -1609,32 +1926,49 @@ Ort::Status QnnBackendManager::CreateContext(bool enable_htp_weight_sharing,
     configs = nullptr;
   }
 
-  Qnn_ContextHandle_t context = nullptr;
-  Qnn_ErrorHandle_t result = 0;
-
-  result = qnn_interface_.contextCreate(backend_handle_,
-                                        device_handle_,
-                                        configs,
-                                        &context);
-
+  Qnn_ErrorHandle_t result = qnn_interface_.contextCreate(backend_handle_, device, configs, &context);
   RETURN_IF(QNN_CONTEXT_NO_ERROR != result,
             ("Failed to create context. Error: " + QnnErrorHandleToString(result)).c_str());
-
   RETURN_IF_ERROR(AddQnnContextHandle(context));
+
+  return Ort::Status();
+}
+
+Ort::Status QnnBackendManager::CreateContext(bool enable_htp_weight_sharing,
+                                             bool enable_htp_extended_udma_mode,
+                                             bool enable_htp_prepare_only,
+                                             bool enable_htp_ref_weight_sharing,
+                                             bool enable_htp_graph_splitting,
+                                             uint32_t htp_graph_splitting_num_prepare_threads) {
+  if (context_created_) {
+    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_INFO, "Context created already.");
+    return Ort::Status();
+  }
+
+  Qnn_ContextHandle_t context = nullptr;
+  RETURN_IF_ERROR(CreateContextForDevice(device_handle_,
+                                         enable_htp_weight_sharing,
+                                         enable_htp_extended_udma_mode,
+                                         enable_htp_prepare_only,
+                                         enable_htp_ref_weight_sharing,
+                                         enable_htp_graph_splitting,
+                                         htp_graph_splitting_num_prepare_threads,
+                                         context));
 
   context_created_ = true;
   return Ort::Status();
 }
 
 Ort::Status QnnBackendManager::ReleaseContext() {
-  if (false == context_created_) {
-    return Ort::Status();
+  {
+    std::lock_guard<std::mutex> lock(ep_context_handle_map_mutex_);
+    ep_context_handle_map_.clear();
   }
 
-  // release QNN context handles
+  // Always clear owned handles because a partially failed setup may have registered
+  // contexts before context_created_ was set.
   contexts_.clear();
   context_map_.clear();
-  ep_context_handle_map_.clear();
 
   context_created_ = false;
   return Ort::Status();
@@ -1656,7 +1990,7 @@ Ort::Status QnnBackendManager::GetContextBinaryBuffer(bool is_multi_soc_buffer,
 
   uint64_t required_buffer_size = 0;
   // Generate all graphs in one single context
-  Qnn_ErrorHandle_t rt = qnn_interface_.contextGetBinarySize(contexts_[0], &required_buffer_size);
+  Qnn_ErrorHandle_t rt = qnn_interface_.contextGetBinarySize(GetQnnContext(), &required_buffer_size);
   RETURN_IF(rt != QNN_CONTEXT_NO_ERROR,
             ("Failed to get QNN context binary size. Error: " + QnnErrorHandleToString(rt)).c_str());
 
@@ -1664,7 +1998,7 @@ Ort::Status QnnBackendManager::GetContextBinaryBuffer(bool is_multi_soc_buffer,
   RETURN_IF(buffer == nullptr, "Failed to allocate buffer for context binary.");
 
   uint64_t written_buffer_size = 0;
-  rt = qnn_interface_.contextGetBinary(contexts_[0],
+  rt = qnn_interface_.contextGetBinary(GetQnnContext(),
                                        reinterpret_cast<void*>(buffer.get()),
                                        required_buffer_size,
                                        &written_buffer_size);
@@ -1711,6 +2045,7 @@ Ort::Status QnnBackendManager::GetMaxSpillFillBufferSize(unsigned char* buffer,
   for (uint32_t i = 0; i < graph_count; ++i) {
     if (graphs_info[i].version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3) {
       auto htp_graph_info = reinterpret_cast<QnnHtpSystemContext_GraphBlobInfo_t*>(graphs_info[i].graphInfoV3.graphBlobInfo);
+      RETURN_IF(htp_graph_info == nullptr, "Context binary HTP graph info is null.");
       if (htp_graph_info->version == QNN_SYSTEM_CONTEXT_HTP_GRAPH_INFO_BLOB_VERSION_V1) {
         auto spill_fill_buffer_size = htp_graph_info->contextBinaryGraphBlobInfoV1.spillFillBufferSize;
         max_spill_fill_buffer_size = spill_fill_buffer_size > max_spill_fill_buffer_size ? spill_fill_buffer_size : max_spill_fill_buffer_size;
@@ -1750,12 +2085,13 @@ Ort::Status QnnBackendManager::LoadCachedQnnContextFromBuffer(
   RETURN_IF(result, "Failed to get valid function pointer.");
 
   void* bin_buffer = nullptr;
-  bool use_file_mapping = file_mapped_weights_enabled_;
+  bool use_file_mapping = false;
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+  // A callback session can reuse a native manager. Keep its mapping flag intact
+  // so native sessions can still map on later loads, including SSR/VTCM.
+  use_file_mapping = !io_dispatch.HasReadCallback() && file_mapped_weights_enabled_ && file_mapper_;
   // A nonzero buffer length implies an embedded context
   if (use_file_mapping && buffer_length == 0) {
-    RETURN_IF(!file_mapper_, "Attempting to use File Mapping feature but file_mapper_ is uninitialized");
-
     RETURN_IF_ERROR(GetFileSizeIfValid(context_bin_filepath, buffer_length));
 
     RETURN_IF(buffer_length == 0, ("Context bin has a size of 0 bytes: " + context_bin_filepath).c_str());
@@ -1789,15 +2125,10 @@ Ort::Status QnnBackendManager::LoadCachedQnnContextFromBuffer(
                                               graph_count,
                                               &graphs_info));
   } else {
-    // `CreateSystemDlcPlugin` is not suitable here as it creates an empty DLC.
-    // Instead, `QnnBackendSystemDlcPlugin.GetDlcBinaryInfo` creates DLC from binary.
     auto system_dlc_plugin = std::make_unique<QnnBackendSystemDlcPlugin>(this);
-    RETURN_IF_ERROR(system_dlc_plugin->GetDlcBinaryInfo(sys_ctx_handle.get(),
-                                                        static_cast<const uint8_t*>(bin_buffer),
-                                                        buffer_length,
-                                                        blob_version,
-                                                        graph_count,
-                                                        &graphs_info));
+    RETURN_IF_ERROR(system_dlc_plugin->SetupDlcFromBinary(static_cast<const uint8_t*>(bin_buffer), buffer_length));
+    RETURN_IF_ERROR(system_dlc_plugin->GetDlcBinaryInfo(sys_ctx_handle.get(), blob_version, graph_count, &graphs_info));
+    RETURN_IF_ERROR(system_dlc_plugin->Release());
   }
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
@@ -1819,122 +2150,49 @@ Ort::Status QnnBackendManager::LoadCachedQnnContextFromBuffer(
 
   Qnn_ContextHandle_t context = nullptr;
 #if QNN_API_VERSION_MAJOR == 2 && (QNN_API_VERSION_MINOR >= 26)
-  if (htp_share_resource_optimization_ == 1) {
-    if (ep_context_handle_map_.find(node_name) != ep_context_handle_map_.end()) {
-      context = ep_context_handle_map_.at(node_name);
+  if (htp_share_resource_optimization_) {
+    {
+      std::lock_guard<std::mutex> lock(ep_context_handle_map_mutex_);
+      auto context_it = ep_context_handle_map_.find(node_name);
+      if (context_it != ep_context_handle_map_.end()) {
+        context = context_it->second;
+      }
     }
     RETURN_IF(nullptr == context, ("Failed to retrieve context for " + node_name).c_str());
 
   } else {
 #endif
-    QnnContext_Config_t qnn_context_config = QNN_CONTEXT_CONFIG_INIT;
-    RETURN_IF_ERROR(SetQnnContextConfig(context_priority_, qnn_context_config));
-
-    // Register spill fill buffer for multi context
-    QnnContext_Config_t spill_fill_config = QNN_CONTEXT_CONFIG_INIT;
-
-    // The spill fill buffer is available since 2.28, API version starts from 2.21
-#if QNN_API_VERSION_MAJOR == 2 && (QNN_API_VERSION_MINOR >= 21)
-    QnnHtpContext_CustomConfig_t custom_config;
-    custom_config.option = QNN_HTP_CONTEXT_CONFIG_OPTION_REGISTER_MULTI_CONTEXTS;
-    QnnHtpContext_GroupRegistration_t group_info;
+    // Join the existing spill-fill group if one exists; otherwise start a new one.
     size_t current_contexts_size = GetQnnContextSize();
-    // set to 0x0 (new group) if this is the first context, otherwise point to the first context handle
-    // note that we already move the context with max spill fill size to the beginning of the list
-    group_info.firstGroupHandle = (max_spill_fill_size > 0 && current_contexts_size > 0) ? GetQnnContext(0) : 0x0;
-    group_info.maxSpillFillBuffer = max_spill_fill_size;  // Max spill-fill buffer across contexts. Must be >0
-    custom_config.groupRegistration = group_info;
-    spill_fill_config.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
-    spill_fill_config.customConfig = &custom_config;
-
-#endif
-
-    QnnContext_Config_t* spill_fill_config_pointer = max_spill_fill_size > 0 ? &spill_fill_config : nullptr;
-    ORT_CXX_LOG_PTR(logger_ptr_,
-                    ORT_LOGGING_LEVEL_VERBOSE,
+    Qnn_ContextHandle_t first_group_handle =
+        (max_spill_fill_size > 0 && current_contexts_size > 0) ? GetQnnContext(0) : 0x0;
+    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE,
                     ("Max spill fill buffer size: " + std::to_string(max_spill_fill_size)).c_str());
 
-    const QnnContext_Config_t* context_configs[] = {&qnn_context_config, spill_fill_config_pointer, nullptr};
-
-    RETURN_IF(nullptr == qnn_interface_.contextCreateFromBinary,
-              "Invalid function pointer for contextCreateFromBinary.");
-
-    Qnn_ErrorHandle_t rt = QNN_SUCCESS;
-#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
-    Qnn_ContextBinaryCallback_t callbacks;
-    if (use_file_mapping && file_mapper_) {
-      RETURN_IF(nullptr == qnn_interface_.contextCreateFromBinaryWithCallback,
-                "Invalid function pointer for contextCreateFromBinaryWithCallback.");
-
-      auto notify_param_ptr = std::make_unique<FileMappingCallbackInfo_t>(bin_buffer, buffer_length, this);
-
-      callbacks.type = QNN_CONTEXT_CALLBACK_DMA_BUFFER;
-      callbacks.dmaBufferCallback.version = QNN_CONTEXT_CALLBACK_DMA_BUFFER_VERSION_1;
-      callbacks.dmaBufferCallback.v1.dataProvide = MapDmaDataCallback;
-      callbacks.dmaBufferCallback.v1.dataRelease = ReleaseDmaDataCallback;
-      callbacks.dmaBufferCallback.v1.notifyParam = reinterpret_cast<void*>(notify_param_ptr.get());
-
-      file_mapping_notify_params_.push_back(std::move(notify_param_ptr));
-    }
-#else
-  ORT_UNUSED_PARAMETER(context_bin_filepath);
-#endif
+    QnnConfigsBuilder<QnnContext_Config_t, QnnHtpContext_CustomConfig_t> configs_builder(
+        QNN_CONTEXT_CONFIG_INIT, QnnHtpContext_CustomConfig_t{});
+    RETURN_IF_ERROR(BuildContextBinaryConfigs(max_spill_fill_size, first_group_handle, configs_builder));
 
     qnn::profile::ProfilingInfo profiling_info;
-#ifdef QNN_SYSTEM_PROFILE_API_ENABLED
-    if (ProfilingEnabled()) {
-      profiling_info.start_time = qnn::utils::GetTimeStampInUs();
-    }
-#endif
+    qnn::QnnProfilingScope profiling_scope;
+    RETURN_IF_ERROR(GetProfilingManager().CreateSetupProfilingScope(
+        profiling_info,
+        node_name,
+        OrtProfilingOperation::CONTEXT_LOAD,
+        ProfilingMethodType::CREATE_FROM_BINARY,
+        profiling_scope));
 
-#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
-    std::vector<char> backup_buffer;
-    if (use_file_mapping && file_mapper_) {
-      rt = qnn_interface_.contextCreateFromBinaryWithCallback(backend_handle_,
-                                                              device_handle_,
-                                                              context_configs,
-                                                              &callbacks,
-                                                              bin_buffer,
-                                                              buffer_length,
-                                                              &context,
-                                                              profile_backend_handle_,
-                                                              NULL);
+    RETURN_IF_ERROR(CreateContextHandleFromBinary(bin_buffer, buffer_length, use_file_mapping,
+                                                  configs_builder.GetQnnConfigs(), context_bin_filepath,
+                                                  io_dispatch, profiling_scope.Handle(), context));
 
-      if (rt != QNN_SUCCESS) {
-        ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_WARNING, ("Failed to create context with file mapping enabled. Error: " + QnnErrorHandleToString(rt) + ", Code : " + std::to_string(rt) + ". Retrying with feature disabled.").c_str());
+    profiling_scope.Complete(profiling_info);
 
-        // Read context bin from file since file mapping has failed
-        RETURN_IF_ERROR(ReadContextBinIfValid(context_bin_filepath, backup_buffer, io_dispatch));
-
-        bin_buffer = static_cast<void*>(backup_buffer.data());
-      }
-    }
-#else
-  ORT_UNUSED_PARAMETER(io_dispatch);
-#endif
-    if (!use_file_mapping || rt != QNN_SUCCESS) {
-      rt = qnn_interface_.contextCreateFromBinary(backend_handle_,
-                                                  device_handle_,
-                                                  context_configs,
-                                                  bin_buffer,
-                                                  buffer_length,
-                                                  &context,
-                                                  profile_backend_handle_);
-    }
-
-#ifdef QNN_SYSTEM_PROFILE_API_ENABLED
-    if (ProfilingEnabled()) {
-      profiling_info.stop_time = qnn::utils::GetTimeStampInUs();
-      profiling_info.method_type = ProfilingMethodType::CREATE_FROM_BINARY;
-      profiling_info.graph_name = node_name;
-    }
-#endif
-
-    RETURN_IF(QNN_SUCCESS != rt,
-              ("Failed to create context from binary. Error: " + QnnErrorHandleToString(rt)).c_str());
     RETURN_IF_ERROR(AddQnnContextHandle(context));
 
-    RETURN_IF_ERROR(ExtractBackendProfilingInfo(profiling_info));
+    if (!profiling_info.graph_name.empty()) {
+      RETURN_IF_ERROR(GetProfilingManager().ExtractBackendProfilingInfo(profiling_info, *logger_ptr_));
+    }
 
 #if QNN_API_VERSION_MAJOR == 2 && (QNN_API_VERSION_MINOR >= 26)
   }
@@ -1950,7 +2208,8 @@ Ort::Status QnnBackendManager::LoadCachedQnnContextFromBuffer(
     for (uint32_t i = 0; i < graph_count; ++i) {
       auto qnn_model = std::make_unique<qnn::QnnModel>(this, api_ptrs_);
       RETURN_IF_ERROR(qnn_model->DeserializeGraphInfoFromBinaryInfo(graphs_info[i], context));
-      qnn_models.emplace(graphs_info[i].graphInfoV1.graphName, std::move(qnn_model));
+      std::string graph_name = qnn_model->Name();
+      qnn_models.emplace(std::move(graph_name), std::move(qnn_model));
     }
   }
 
@@ -1973,47 +2232,48 @@ Ort::Status QnnBackendManager::SetupBackend(
     bool load_from_cached_context,
     bool need_load_system_lib,
     bool share_ep_contexts,
-    int htp_share_resource_optimization,
+    uint8_t htp_share_resource_optimization,
     bool enable_file_mapped_weights,
     std::shared_ptr<qnn::RpcMemLibrary> rpcmem_library,
     std::unordered_map<std::string, std::unique_ptr<std::vector<std::string>>>& context_bin_map,
     const qnn::EpContextIoDispatch& io_dispatch,
     bool enable_htp_extended_udma_mode,
     bool enable_htp_prepare_only,
-    bool enable_htp_graph_splitting) {
+    bool enable_htp_graph_splitting,
+    uint32_t htp_graph_splitting_num_prepare_threads) {
   std::lock_guard<std::recursive_mutex> lock(logger_recursive_mutex_);
   if (backend_setup_completed_) {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Backend setup already!");
+    RETURN_IF(enable_file_mapped_weights != file_mapped_weights_enabled_,
+              "Cannot share QNN backend manager with a different file-mapping mode.");
 
-    // Shared manager: file_mapped_weights_enabled_ was latched by an earlier session and
-    // wouldn't otherwise see this session's read callback.
-    if (file_mapped_weights_enabled_ && io_dispatch.HasReadCallback()) {
-      file_mapped_weights_enabled_ = false;
-      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_WARNING,
-                      "EPContext read callback registered on a session reusing an already-set-up "
-                      "backend manager; disabling file mapping for this session.");
-    }
-
-    if (htp_share_resource_optimization_ == 1) {
+    if (htp_share_resource_optimization_) {
       // If a context bin filepath has not been processed yet,
       // then a new context must be created for the set of context bins
-      auto first_mapping_it = ep_context_handle_map_.find(context_bin_map.begin()->first);
-      if (first_mapping_it == ep_context_handle_map_.end()) {
+      bool context_exists = false;
+      {
+        std::lock_guard<std::mutex> map_lock(ep_context_handle_map_mutex_);
+        context_exists = ep_context_handle_map_.find(context_bin_map.begin()->first) !=
+                         ep_context_handle_map_.end();
+      }
+      if (!context_exists) {
         ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Creating context for new set of context binaries");
         return CreateContextVtcmBackupBufferSharingEnabled(context_bin_map,
-                                                           io_dispatch,
-                                                           enable_htp_graph_splitting);
+                                                           io_dispatch);
       }
 
       ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Mapping contexts to new EP main context nodes");
 
-      for (auto& it : context_bin_map) {
-        auto context_bin_filepath = it.first;
-        auto ep_node_names = *(it.second);
+      {
+        std::lock_guard<std::mutex> map_lock(ep_context_handle_map_mutex_);
+        for (auto& it : context_bin_map) {
+          const auto& context_bin_filepath = it.first;
+          const auto& ep_node_names = *it.second;
 
-        auto context = ep_context_handle_map_.at(context_bin_filepath);
-        for (auto node_name : ep_node_names) {
-          ep_context_handle_map_.emplace(node_name, context);
+          auto context = ep_context_handle_map_.at(context_bin_filepath);
+          for (const auto& node_name : ep_node_names) {
+            ep_context_handle_map_.emplace(node_name, context);
+          }
         }
       }
     }
@@ -2029,21 +2289,27 @@ Ort::Status QnnBackendManager::SetupBackend(
     status = LoadQnnSerializerBackend();
   }
 
+  file_mapped_weights_enabled_ = enable_file_mapped_weights;
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
   // Backend is determined after LoadBackend() or LoadQnnSerializerBackend()
   if (enable_file_mapped_weights && !file_mapper_ && GetQnnBackendType() == QnnBackendType::HTP) {
     RETURN_IF(!rpcmem_library, "RPCMem Library is required for file mapping but is uninitialized.");
     rpcmem_library_ = rpcmem_library;
-    file_mapped_weights_enabled_ = true;
     file_mapper_ = std::make_unique<WindowsFileMapper>(*logger_ptr_);
   }
 #else
-  ORT_UNUSED_PARAMETER(enable_file_mapped_weights);
   ORT_UNUSED_PARAMETER(rpcmem_library);
 #endif
 
   if (status.IsOK()) {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "LoadBackend succeed.");
+  }
+
+  if (status.IsOK()) {
+    status = SetGlobalConfig();
+  }
+  if (status.IsOK()) {
+    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "SetGlobalConfig succeed.");
   }
 
   if (status.IsOK() && (load_from_cached_context || need_load_system_lib)) {
@@ -2064,7 +2330,7 @@ Ort::Status QnnBackendManager::SetupBackend(
 
   bool enable_gpu_weight_sharing = false;
   if (share_ep_contexts && !load_from_cached_context) {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if QNN_ARCH_ARM64
     enable_gpu_weight_sharing = true;
 #endif
   }
@@ -2119,7 +2385,7 @@ Ort::Status QnnBackendManager::SetupBackend(
   }
 
   if (status.IsOK()) {
-    status = InitializeProfiling();
+    status = GetProfilingManager().InitializeProfilingForCurrentConsumers(*logger_ptr_);
   }
   if (status.IsOK()) {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "InitializeProfiling succeed.");
@@ -2134,7 +2400,7 @@ Ort::Status QnnBackendManager::SetupBackend(
 
   bool enable_htp_weight_sharing = false;
   if (share_ep_contexts && !load_from_cached_context) {
-#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+#if QNN_ARCH_ARM64 && \
     (QNN_API_VERSION_MAJOR < 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR < 34))
     ORT_CXX_LOG_PTR(logger_ptr_,
                     ORT_LOGGING_LEVEL_WARNING,
@@ -2148,16 +2414,22 @@ Ort::Status QnnBackendManager::SetupBackend(
 #endif
   }
 
-  if (status.IsOK() && (htp_share_resource_optimization_ == 1 || !load_from_cached_context)) {
-    status = htp_share_resource_optimization_ == 1
+  if (status.IsOK() && (htp_share_resource_optimization_ || !load_from_cached_context)) {
+    if (htp_share_resource_optimization_ && enable_htp_graph_splitting) {
+      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_WARNING,
+                      "enable_htp_graph_splitting is not compatible with htp_share_resource_optimization "
+                      "(VTCM sharing path uses QnnContext_createFromBinaryListAsync which does not accept "
+                      "graph-splitting configs). Graph splitting will be ignored for this session.");
+    }
+    status = htp_share_resource_optimization_
                  ? CreateContextVtcmBackupBufferSharingEnabled(context_bin_map,
-                                                               io_dispatch,
-                                                               enable_htp_graph_splitting)
+                                                               io_dispatch)
                  : CreateContext(enable_htp_weight_sharing,
                                  enable_htp_extended_udma_mode,
                                  enable_htp_prepare_only,
                                  false /*enable_htp_ref_weight_sharing*/,
-                                 enable_htp_graph_splitting);
+                                 enable_htp_graph_splitting,
+                                 htp_graph_splitting_num_prepare_threads);
 
     if (status.IsOK()) {
       ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "CreateContext succeed.");
@@ -2184,6 +2456,13 @@ Ort::Status QnnBackendManager::SetupBackendExceptDeviceAndContext() {
   Ort::Status status = LoadBackend();
   if (status.IsOK()) {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Backend library loaded.");
+  }
+
+  if (status.IsOK()) {
+    status = SetGlobalConfig();
+  }
+  if (status.IsOK()) {
+    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "SetGlobalConfig succeed.");
   }
 
   if (status.IsOK()) {
@@ -2220,7 +2499,7 @@ Ort::Status QnnBackendManager::SetupBackendExceptDeviceAndContext() {
   }
 
   if (status.IsOK()) {
-    status = InitializeProfiling();
+    status = GetProfilingManager().InitializeProfilingForCurrentConsumers(*logger_ptr_);
   }
   if (status.IsOK()) {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "QNN profile created.");
@@ -2244,36 +2523,78 @@ Ort::Status QnnBackendManager::SetupBackendExceptDeviceAndContext() {
   return status;
 }
 
-Ort::Status QnnBackendManager::SetupDeviceAndContext(QnnHtpDevice_Arch_t htp_arch,
-                                                     uint32_t soc_model,
-                                                     bool enable_htp_extended_udma_mode,
-                                                     bool enable_htp_prepare_only,
-                                                     bool enable_htp_ref_weight_sharing,
-                                                     bool enable_htp_graph_splitting) {
+Ort::Status QnnBackendManager::SetupDevicesAndContexts(const std::vector<QnnHtpDevice_Arch_t>& htp_archs,
+                                                       const std::vector<uint32_t>& soc_models,
+                                                       bool enable_htp_weight_sharing,
+                                                       bool enable_htp_extended_udma_mode,
+                                                       bool enable_htp_prepare_only,
+                                                       bool enable_htp_ref_weight_sharing,
+                                                       bool enable_htp_graph_splitting,
+                                                       uint32_t htp_graph_splitting_num_prepare_threads) {
   RETURN_IF_NOT(backend_partial_setup_completed_, "QNN backend manager must be partially setup first.");
+  RETURN_IF_NOT(system_dlc_created_, "QNN system DLC should be setup already.");
+
   if (backend_setup_completed_) {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "QNN backend manager completely setup already.");
+
+    std::vector<QnnHtpDevice_Arch_t> cached_htp_archs;
+    std::vector<uint32_t> cached_soc_models;
+    cached_htp_archs.reserve(soc_records_.size());
+    cached_soc_models.reserve(soc_records_.size());
+    for (const auto& record : soc_records_) {
+      cached_htp_archs.push_back(record.htp_arch);
+      cached_soc_models.push_back(record.soc_model);
+    }
+    RETURN_IF(cached_htp_archs != htp_archs || cached_soc_models != soc_models,
+              "Mismatched htp_arch/soc_model between current session and the previous one.");
+
     return Ort::Status();
+  } else {
+    RETURN_IF_NOT(soc_records_.empty(), "QNN backend manager has unexpected device/context setup.");
   }
 
-  // Override cached values.
-  htp_arch_ = htp_arch;
-  soc_model_ = soc_model;
+  RETURN_IF(htp_archs.size() != soc_models.size(), "Expecting equal length of HTP archs and SoC models.");
+  RETURN_IF(soc_models.size() == 0, "Expecting at least one pair of HTP arch and SoC model.");
+  soc_records_.reserve(soc_models.size());
+  for (size_t idx = 0; idx < soc_models.size(); ++idx) {
+    soc_records_.push_back({soc_models[idx], htp_archs[idx]});
+  }
 
-  Ort::Status status = CreateDevice();
+  Ort::Status status;
+  for (auto& record : soc_records_) {
+    status = CreateDeviceCommon(qnn_interface_,
+                                log_handle_,
+                                record.soc_model,
+                                record.htp_arch,
+                                /*allow_hw_device_enumeration=*/false,  // Multi-SoC usage is always offline prepare.
+                                record.device_handle);
+    if (!status.IsOK()) {
+      break;
+    }
+  }
   if (status.IsOK()) {
-    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "QNN device created.");
+    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "QNN devices created.");
+    device_created_ = true;
   }
 
   if (status.IsOK()) {
-    status = CreateContext(false /*enable_htp_weight_sharing*/,
-                           enable_htp_extended_udma_mode,
-                           enable_htp_prepare_only,
-                           enable_htp_ref_weight_sharing,
-                           enable_htp_graph_splitting);
-  }
-  if (status.IsOK()) {
-    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "QNN context created.");
+    for (auto& record : soc_records_) {
+      status = CreateContextForDevice(record.device_handle,
+                                      enable_htp_weight_sharing,
+                                      enable_htp_extended_udma_mode,
+                                      enable_htp_prepare_only,
+                                      enable_htp_ref_weight_sharing,
+                                      enable_htp_graph_splitting,
+                                      htp_graph_splitting_num_prepare_threads,
+                                      record.context_handle);
+      if (!status.IsOK()) {
+        break;
+      }
+    }
+    if (status.IsOK()) {
+      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "QNN contexts created.");
+      context_created_ = true;
+    }
   }
 
   if (status.IsOK()) {
@@ -2285,6 +2606,14 @@ Ort::Status QnnBackendManager::SetupDeviceAndContext(QnnHtpDevice_Arch_t htp_arc
   }
 
   return status;
+}
+
+Ort::Status QnnBackendManager::SetActiveSoc(int32_t soc_idx) {
+  RETURN_IF_NOT(soc_idx == -1 || (soc_idx >= 0 && static_cast<size_t>(soc_idx) < soc_records_.size()),
+                "Expecting SoC index -1 (reset) or a valid target index.");
+
+  active_soc_idx_ = soc_idx;
+  return Ort::Status();
 }
 
 Ort::Status QnnBackendManager::InitializePowerCfgId(uint32_t device_id, uint32_t core_id, uint32_t& htp_power_config_id) {
@@ -2441,7 +2770,11 @@ void QnnBackendManager::ReleaseResources() {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, ("Failed to ReleaseContext: " + result.GetErrorMessage()).c_str());
   }
 
-  result = ReleaseProfilehandle();
+  // Ensure all buffers allocated from file mapping feature are deallocated
+  // Called after QNN Context destruction to clean up leftover buffers
+  DeallocateMappedDmaBuffers();
+
+  result = GetProfilingManager().ReleaseProfileHandle();
   if (!result.IsOK()) {
     ORT_CXX_LOG_PTR(logger_ptr_,
                     ORT_LOGGING_LEVEL_ERROR,
@@ -2521,241 +2854,10 @@ void QnnBackendManager::ReleaseDeviceAndContext() {
   }
 
   // Reset to default values as opposed to cached values set in `SetupDeviceAndContext`.
-  htp_arch_ = QNN_HTP_DEVICE_ARCH_NONE;
+  htp_arch_ = htp_arch_internal_ = QNN_HTP_DEVICE_ARCH_NONE;
   soc_model_ = QNN_SOC_MODEL_UNKNOWN;
 
   backend_setup_completed_ = false;
-}
-
-Ort::Status QnnBackendManager::ExtractBackendProfilingInfo(qnn::profile::ProfilingInfo& profiling_info) {
-  if (ProfilingLevel::OFF == profiling_level_merge_ || ProfilingLevel::INVALID == profiling_level_merge_) {
-    return Ort::Status();
-  }
-
-  bool tracelogging_provider_ep_enabled = false;
-#ifdef _WIN32
-  auto& provider = QnnTelemetry::Instance();
-  if (provider.IsEnabled()) {
-    auto level = provider.Level();
-    auto keyword = provider.Keyword();
-    if ((keyword & static_cast<uint64_t>(qnn::ORTTraceLoggingKeyword::Profiling)) != 0 && level >= 5) {
-      tracelogging_provider_ep_enabled = true;
-    }
-  }
-#endif  // defined(_WIN32)
-
-  // ETW disabled previously, but enabled now
-  if (ProfilingLevel::INVALID == profiling_level_etw_ && tracelogging_provider_ep_enabled) {
-    ORT_CXX_LOG_PTR(logger_ptr_,
-                    ORT_LOGGING_LEVEL_ERROR,
-                    "ETW disabled previously, but enabled now. Can't do the switch! Won't output any profiling.");
-    return Ort::Status();
-  }
-
-  // ETW enabled previously, but disabled now
-  if (ProfilingLevel::INVALID != profiling_level_etw_ && !tracelogging_provider_ep_enabled) {
-    ORT_CXX_LOG_PTR(logger_ptr_,
-                    ORT_LOGGING_LEVEL_ERROR,
-                    "ETW enabled previously, but disabled now. Can't do the switch! Won't output any profiling.");
-    return Ort::Status();
-  }
-
-  RETURN_IF(!tracelogging_provider_ep_enabled && profiling_file_path_.empty(),
-            "Need to specify a CSV file via provider option profiling_file_path if ETW not enabled.");
-
-  RETURN_IF(nullptr == profile_backend_handle_, "Backend profile handle not valid.");
-
-  ORT_CXX_LOG_PTR(logger_ptr_,
-                  ORT_LOGGING_LEVEL_VERBOSE,
-                  ("Extracting profiling events for graph " + profiling_info.graph_name).c_str());
-
-  const QnnProfile_EventId_t* profile_events{nullptr};
-  uint32_t num_events{0};
-  Qnn_ErrorHandle_t result = qnn_interface_.profileGetEvents(profile_backend_handle_, &profile_events, &num_events);
-  if (qnn_serializer_config_) {  // Using QNN Saver or IR backend
-    // QNN SDK 2.28.2 returns QNN_SAVER_ERROR_DUMMY_RETVALUE, but previous QNN versions return QNN_PROFILE_NO_ERROR.
-    // We accept both values.
-    RETURN_IF(QNN_PROFILE_NO_ERROR != result && QNN_SAVER_ERROR_DUMMY_RETVALUE != result,
-              ("Failed to get profile events. Error: " + QnnErrorHandleToString(result)).c_str());
-  } else {
-    RETURN_IF(QNN_PROFILE_NO_ERROR != result,
-              ("Failed to get profile events. Error: " + QnnErrorHandleToString(result)).c_str());
-  }
-
-  if (num_events > 0) {
-    ORT_CXX_LOG_PTR(logger_ptr_,
-                    ORT_LOGGING_LEVEL_VERBOSE,
-                    ("profile_events: " + std::to_string(*profile_events) +
-                     " num_events: " + std::to_string(num_events))
-                        .c_str());
-
-    bool backendSupportsExtendedEventData = false;
-    Qnn_ErrorHandle_t resultPropertyHasCapability =
-        qnn_interface_.propertyHasCapability(QNN_PROPERTY_PROFILE_SUPPORTS_EXTENDED_EVENT);
-    uint16_t errorCodePropertyHasCapability = static_cast<uint16_t>(resultPropertyHasCapability & 0xFFFF);
-    if (errorCodePropertyHasCapability == QNN_PROPERTY_SUPPORTED) {
-      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "The QNN backend supports extended event data.");
-      backendSupportsExtendedEventData = true;
-    } else {
-      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "The QNN backend does not support extended event data.");
-    }
-
-    profiling_info.csv_output_filepath = profiling_file_path_;
-#ifdef QNN_SYSTEM_PROFILE_API_ENABLED
-    profiling_info.num_events = num_events;
-#endif
-
-    // When framework op tracing is enabled, attach the lookup so InitCsvFile()
-    // emits the `ONNX Source Ops` column header and ProcessEvent() annotates each
-    // NODE row with the originating ONNX op names. The lookup is read by pointer
-    // and continues to fill as later graphs compose; only DETAILED/OPTRACE
-    // profiling produces the per-NODE events this column annotates.
-    const bool has_node_level_profiling = profiling_level_merge_ == ProfilingLevel::DETAILED ||
-                                          profiling_level_merge_ == ProfilingLevel::OPTRACE;
-    if (enable_framework_op_trace_ && has_node_level_profiling) {
-      profiling_info.op_trace_lookup = &op_trace_lookup_;
-    }
-
-    profile::Serializer profile_writer(profiling_info,
-                                       qnn_sys_interface_,
-                                       tracelogging_provider_ep_enabled);
-    if (!profiling_file_path_.empty()) {
-      RETURN_IF_ERROR(profile_writer.InitCsvFile());
-    }
-
-    for (size_t event_idx = 0; event_idx < num_events; event_idx++) {
-      RETURN_IF_ERROR(ExtractProfilingEvent(*(profile_events + event_idx),
-                                            "ROOT",
-                                            profile_writer,
-                                            backendSupportsExtendedEventData));
-      RETURN_IF_ERROR(ExtractProfilingSubEvents(*(profile_events + event_idx),
-                                                profile_writer,
-                                                backendSupportsExtendedEventData));
-    }
-
-#ifdef QNN_SYSTEM_PROFILE_API_ENABLED
-    RETURN_IF_ERROR(profile_writer.SerializeEventsToQnnLog());
-#endif
-
-    if (!profiling_file_path_.empty()) {
-      ORT_CXX_LOG_PTR(logger_ptr_,
-                      ORT_LOGGING_LEVEL_VERBOSE,
-                      ("Wrote QNN profiling events (" + std::to_string(num_events) +
-                       ") to file (" + profiling_file_path_ + ")")
-                          .c_str());
-    }
-
-    if (tracelogging_provider_ep_enabled) {
-      ORT_CXX_LOG_PTR(logger_ptr_,
-                      ORT_LOGGING_LEVEL_VERBOSE,
-                      ("Wrote QNN profiling events (" + std::to_string(num_events) + ") to ETW").c_str());
-    }
-  }
-
-  return Ort::Status();
-}
-
-Ort::Status QnnBackendManager::ExtractProfilingSubEvents(QnnProfile_EventId_t profile_event_id,
-                                                         profile::Serializer& profile_writer,
-                                                         bool useExtendedEventData) {
-  const QnnProfile_EventId_t* profile_sub_events{nullptr};
-  uint32_t num_sub_events{0};
-  Qnn_ErrorHandle_t result = qnn_interface_.profileGetSubEvents(profile_event_id, &profile_sub_events, &num_sub_events);
-  RETURN_IF(QNN_PROFILE_NO_ERROR != result,
-            ("Failed to get profile sub events. Error: " + QnnErrorHandleToString(result)).c_str());
-
-  if (num_sub_events > 0) {
-    ORT_CXX_LOG_PTR(logger_ptr_,
-                    ORT_LOGGING_LEVEL_VERBOSE,
-                    ("profile_sub_events: " + std::to_string(*profile_sub_events) +
-                     " num_sub_events: " + std::to_string(num_sub_events))
-                        .c_str());
-
-#ifdef QNN_SYSTEM_PROFILE_API_ENABLED
-    QnnSystemProfile_ProfileEventV1_t* parent_system_event = nullptr;
-    parent_system_event = profile_writer.GetParentSystemEvent(profile_event_id);
-    if (parent_system_event == nullptr) {
-      parent_system_event = profile_writer.GetSystemEventPointer(profile_event_id);
-      profile_writer.AddSubEventList(num_sub_events, parent_system_event);
-    }
-#endif
-
-    for (size_t sub_event_idx = 0; sub_event_idx < num_sub_events; sub_event_idx++) {
-      QnnProfile_EventId_t subevent_id = *(profile_sub_events + sub_event_idx);
-
-#ifdef QNN_SYSTEM_PROFILE_API_ENABLED
-      RETURN_IF_ERROR(profile_writer.SetParentSystemEvent(subevent_id, parent_system_event));
-#endif
-      RETURN_IF_ERROR(ExtractProfilingEvent(subevent_id, "SUB-EVENT", profile_writer, useExtendedEventData));
-      RETURN_IF_ERROR(ExtractProfilingSubEvents(subevent_id, profile_writer, useExtendedEventData));
-    }
-
-    ORT_CXX_LOG_PTR(logger_ptr_,
-                    ORT_LOGGING_LEVEL_VERBOSE,
-                    ("Wrote QNN profiling sub events (" + std::to_string(num_sub_events) + ")").c_str());
-  }
-
-  return Ort::Status();
-}
-
-Ort::Status QnnBackendManager::ExtractProfilingEvent(QnnProfile_EventId_t profile_event_id,
-                                                     const std::string& event_level,
-                                                     profile::Serializer& profile_writer,
-                                                     bool useExtendedEventData) {
-  if (useExtendedEventData) {
-    return ExtractProfilingEventExtended(profile_event_id, event_level, profile_writer);
-  } else {
-    return ExtractProfilingEventBasic(profile_event_id, event_level, profile_writer);
-  }
-}
-
-Ort::Status QnnBackendManager::ExtractProfilingEventBasic(QnnProfile_EventId_t profile_event_id,
-                                                          const std::string& event_level,
-                                                          profile::Serializer& profile_writer) {
-  QnnProfile_EventData_t event_data;
-  Qnn_ErrorHandle_t result = qnn_interface_.profileGetEventData(profile_event_id, &event_data);
-  QnnProfile_Error_t errorCode = static_cast<QnnProfile_Error_t>(result & 0xFFFF);
-  RETURN_IF(QNN_PROFILE_NO_ERROR != result,
-            ("Failed to get profile event data: " + std::string(QnnProfileErrorToString(errorCode))).c_str());
-
-  RETURN_IF_ERROR(profile_writer.ProcessEvent(profile_event_id, event_level, event_data));
-
-  return Ort::Status();
-}
-
-Ort::Status QnnBackendManager::ExtractProfilingEventExtended(QnnProfile_EventId_t profile_event_id,
-                                                             const std::string& event_level,
-                                                             profile::Serializer& profile_writer) {
-  QnnProfile_ExtendedEventData_t event_data_extended;
-  auto resultGetExtendedEventData = qnn_interface_.profileGetExtendedEventData(profile_event_id, &event_data_extended);
-  QnnProfile_Error_t errorCode = static_cast<QnnProfile_Error_t>(resultGetExtendedEventData & 0xFFFF);
-  RETURN_IF(QNN_PROFILE_NO_ERROR != errorCode,
-            ("Failed to get profile event data: " + std::string(QnnProfileErrorToString(errorCode))).c_str());
-
-  RETURN_IF_ERROR(profile_writer.ProcessExtendedEvent(profile_event_id, event_level, event_data_extended));
-
-  return Ort::Status();
-}
-
-const char* QnnBackendManager::QnnProfileErrorToString(QnnProfile_Error_t error) {
-  switch (error) {
-    case QNN_PROFILE_NO_ERROR:
-      return "QNN_PROFILE_NO_ERROR";
-    case QNN_PROFILE_ERROR_UNSUPPORTED:
-      return "QNN_PROFILE_ERROR_UNSUPPORTED";
-    case QNN_PROFILE_ERROR_INVALID_ARGUMENT:
-      return "QNN_PROFILE_ERROR_INVALID_ARGUMENT";
-    case QNN_PROFILE_ERROR_MEM_ALLOC:
-      return "QNN_PROFILE_ERROR_MEM_ALLOC";
-    case QNN_PROFILE_ERROR_INVALID_HANDLE:
-      return "QNN_PROFILE_ERROR_INVALID_HANDLE";
-    case QNN_PROFILE_ERROR_HANDLE_IN_USE:
-      return "QNN_PROFILE_ERROR_HANDLE_IN_USE";
-    case QNN_PROFILE_ERROR_INCOMPATIBLE_EVENT:
-      return "QNN_PROFILE_ERROR_INCOMPATIBLE_EVENT";
-    default:
-      return "UNKNOWN_ERROR";
-  }
 }
 
 std::string QnnBackendManager::QnnErrorHandleToString(Qnn_ErrorHandle_t error) {
@@ -2979,17 +3081,17 @@ Ort::Status QnnBackendManager::AddQnnContextHandle(Qnn_ContextHandle_t raw_conte
 }
 
 Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t context_handle,
-                                                             void* shared_memory_address,
+                                                             void* memory_address,
                                                              const Qnn_Tensor_t& qnn_tensor,
                                                              Qnn_MemHandle_t& mem_handle) {
   // Multi-threading situations to consider:
-  // 1) Shared memory allocation is being freed in another thread while we are processing `shared_memory_address`.
+  // 1) Shared memory allocation is being freed in another thread while we are processing `memory_address`.
   //    This implies incorrect usage as the memory is being freed while it is still in use. Let's assume this won't
   //    happen.
-  // 2) The shared memory allocation clean up function is being run from another thread while the
-  //    QnnContextHandleRecord or QnnBackendManager objects are being destroyed.
-  //    Usage of weak_ptrs from the clean up function should ensure that those objects are only accessed while they are
-  //    in scope.
+  // 2) The memory's clean up function is being run from another thread while the QnnContextHandleRecord or
+  //    QnnBackendManager objects are being destroyed. The clean up function only touches the shared
+  //    QnnMemHandleRegistration, which is deregistered exactly once, so QNN deregistration still completes before the
+  //    memory is unmapped or freed.
 
   const auto context_handle_record_it = context_map_.find(context_handle);
   RETURN_IF_NOT(context_handle_record_it != context_map_.end(), "QNN context not found.");
@@ -2998,58 +3100,86 @@ Ort::Status QnnBackendManager::GetOrRegisterContextMemHandle(Qnn_ContextHandle_t
   auto& context_mem_handle_manager = context_handle_record->mem_handles;
 
   bool did_register{};
-  RETURN_IF_ERROR(context_mem_handle_manager->GetOrRegister(shared_memory_address,
-                                                            qnn_tensor,
-                                                            mem_handle,
-                                                            did_register,
-                                                            *logger_ptr_));
+  return context_mem_handle_manager->GetOrRegister(memory_address,
+                                                   qnn_tensor,
+                                                   mem_handle,
+                                                   did_register,
+                                                   *logger_ptr_);
+}
 
-  if (did_register) {
-    // The cleanup lambda is the same for both HTP and DX12: unregister the QNN mem handle when the allocation is freed.
-    auto unregister_mem_handle =
-        [shared_memory_address,
-         weak_backend_manager = weak_from_this(),
-         weak_context_handle_record = std::weak_ptr{context_handle_record}](
-            void* /* allocation_base_address */) {
-          // Lock QnnBackendManager shared_ptr to ensure that QNN interface is still valid.
-          auto backend_manager = weak_backend_manager.lock();
-          if (!backend_manager) {
-            return;
-          }
+Ort::Status QnnBackendManager::LoadOpPackage() {
+  // assume op_packages passed in represented in
+  // op_packages|<OpTpye>:<PackagePath>:<InterfaceSymbolName>:<OptionalTarget>,<OpTpye2>:<PackagePath2>:<InterfaceSymbolName2>:<OptionalTarget2>
+  for (const auto& op_package : op_packages_) {
+    RETURN_IF(nullptr == qnn_interface_.backendRegisterOpPackage, "backendRegisterOpPackageFnHandle is nullptr.");
 
-          // Lock QnnContextHandleRecord shared_ptr to ensure that QNN context handle is still valid.
-          auto context_handle_record = weak_context_handle_record.lock();
-          if (!context_handle_record) {
-            return;
-          }
+    Qnn_ErrorHandle_t result = qnn_interface_.backendRegisterOpPackage(
+        backend_handle_,
+        op_package.path.c_str(),
+        op_package.interface.c_str(),
+        op_package.target.c_str());
 
-          auto& context_mem_handle_manager = context_handle_record->mem_handles;
-
-          auto unregister_status = context_mem_handle_manager->Unregister(shared_memory_address);
-          if (!unregister_status.IsOK()) {
-            std::ostringstream oss;
-            oss << "Failed to unregister shared memory mem handle for address: "
-                << shared_memory_address
-                << ", error: "
-                << unregister_status.GetErrorMessage();
-            ORT_CXX_LOG(OrtLoggingManager::GetDefaultLogger(), ORT_LOGGING_LEVEL_ERROR, oss.str().c_str());
-          }
-        };
-
-    Ort::Status add_cleanup_status = Ort::Status();
-    if (IsHtpSharedMemoryAllocator(qnn_allocator_type_)) {
-      RETURN_IF_ERROR(HtpSharedMemoryAllocator::AddAllocationCleanUp(
-          shared_memory_address, HtpSharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)}));
+    if (result != QNN_SUCCESS) {
+      switch (result) {
+        case QNN_BACKEND_ERROR_INVALID_ARGUMENT:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Invalid argument, please check if op package path or interface provider is NULL.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_NOT_FOUND:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          ("Could not open op package path. op_pack_path: " + op_package.path).c_str());
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_IF_PROVIDER_NOT_FOUND:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Could not find interfaceProvider symbol in op package library.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_REGISTRATION_FAILED:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "Op package registration failed.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_UNSUPPORTED_VERSION:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Op package has interface version not supported by this backend.");
+          break;
+        case QNN_BACKEND_ERROR_NOT_SUPPORTED:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "Op package registration is not supported.");
+          break;
+        case QNN_BACKEND_ERROR_INVALID_HANDLE:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "backend is not a valid handle.");
+          break;
+        case QNN_BACKEND_ERROR_OP_PACKAGE_DUPLICATE:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "OpPackageName+OpName must be unique. Op package content information can be be obtained with"
+                          "QnnOpPackage interface. Indicates that an Op with the same package name and op name was"
+                          "already registered.");
+          break;
+        case QNN_COMMON_ERROR_SYSTEM_COMMUNICATION:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "SSR occurrence (successful recovery).");
+          break;
+        case QNN_COMMON_ERROR_SYSTEM_COMMUNICATION_FATAL:
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_ERROR, "SSR occurrence (unsuccessful recovery).");
+          break;
+        default:
+          ORT_CXX_LOG_PTR(logger_ptr_,
+                          ORT_LOGGING_LEVEL_ERROR,
+                          "Unknown error occurred while initializing logging in the QNN backend.");
+          break;
+      }
     }
-#ifdef _WIN32
-    else if (IsDx12SharedMemoryAllocator(qnn_allocator_type_)) {
-      RETURN_IF_ERROR(Dx12SharedMemoryAllocator::AddAllocationCleanUp(
-          shared_memory_address, Dx12SharedMemoryAllocator::AllocationCleanUpFn{std::move(unregister_mem_handle)}));
+    RETURN_IF(QNN_SUCCESS != result,
+              ("Failed to register op package to backend. Error: " + QnnErrorHandleToString(result)).c_str());
+    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Successfully register the op package.");
+    std::string op_package_for_registration = op_package.interface;
+    std::string suffix = "InterfaceProvider";
+    if (op_package_for_registration.size() >= suffix.size() &&
+        op_package_for_registration.compare(op_package_for_registration.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      op_package_for_registration.erase(op_package_for_registration.size() - suffix.size());
     }
-#endif  // _WIN32
-    else {
-      return MAKE_EP_FAIL("Cannot add allocation clean up function for unsupported backend.");
-    }
+    registerUDO(op_package.op_type, op_package_for_registration);
   }
 
   return Ort::Status();
@@ -3066,7 +3196,22 @@ Ort::Status QnnBackendManager::GetPlatformInfo() {
     return Ort::Status();
   }
 
-#if defined(__aarch64__) || defined(_M_ARM64) || (defined(_M_ARM64EC))
+#if QNN_ARCH_ARM64
+  if (IsBackendHostMode()) {
+    // Backend is configured to host mode and thus should adopt user-specified value like on x86 platform.
+#else
+  {
+#endif  // QNN_ARCH_ARM64
+    // QnnDevice_getPlatformInfo will always return HTP arch 68 and VTCM size 4 on x86 platform even if GetPlatformInfo
+    // is called after device is created. Thus, adopting user-specified value is the only option.
+    if (htp_arch_ != QNN_HTP_DEVICE_ARCH_NONE) {
+      htp_arch_internal_ = htp_arch_;
+    }
+
+    return Ort::Status();
+  }
+
+#if QNN_ARCH_ARM64
   RETURN_IF(qnn_interface_.deviceGetPlatformInfo == nullptr || qnn_interface_.deviceFreePlatformInfo == nullptr,
             "Failed to get valid QnnDevice function pointers.");
 
@@ -3105,13 +3250,7 @@ Ort::Status QnnBackendManager::GetPlatformInfo() {
 
   RETURN_IF(htp_arch_internal_ == QNN_HTP_DEVICE_ARCH_NONE, "Failed to get HTP arch.");
   RETURN_IF(vtcm_size_internal_ == 0, "Failed to get VTCM size.");
-#else
-  // QnnDevice_getPlatformInfo will always return HTP arch 68 and VTCM size 4 on x86 platform even if GetPlatformInfo
-  // is called after device is created. Thus, adopting user-specified value is the only option.
-  if (htp_arch_ != QNN_HTP_DEVICE_ARCH_NONE) {
-    htp_arch_internal_ = htp_arch_;
-  }
-#endif  // defined(__aarch64__) || defined(_M_ARM64) || (defined(_M_ARM64EC))
+#endif  // QNN_ARCH_ARM64
 
   return Ort::Status();
 }
@@ -3331,7 +3470,7 @@ Ort::Status QnnBackendManager::CreateSystemDlcPlugin() {
   }
 
   system_dlc_plugin_ = std::make_shared<QnnBackendSystemDlcPlugin>(this);
-  RETURN_IF_ERROR(system_dlc_plugin_->CreateDlc());
+  RETURN_IF_ERROR(system_dlc_plugin_->SetupDlc());
 
   system_dlc_created_ = true;
   return Ort::Status();
@@ -3342,7 +3481,7 @@ Ort::Status QnnBackendManager::ReleaseSystemDlcPlugin() {
     return Ort::Status();
   }
 
-  RETURN_IF_ERROR(system_dlc_plugin_->ReleaseDlc());
+  RETURN_IF_ERROR(system_dlc_plugin_->Release());
   system_dlc_plugin_.reset();
 
   system_dlc_created_ = false;
@@ -3351,8 +3490,37 @@ Ort::Status QnnBackendManager::ReleaseSystemDlcPlugin() {
 
 Ort::Status QnnBackendManager::AddContextToDlc() {
   RETURN_IF(system_dlc_plugin_ == nullptr, "Unexpected call of this function without DLC initialized.");
-  RETURN_IF_NOT(GetQnnContextSize() == 1, "Expecting only one context to be added into DLC.");
+  RETURN_IF_NOT(GetQnnContextSize() == 1 || active_soc_idx_ != -1, "Expecting only one context to be added into DLC.");
   return system_dlc_plugin_->AddContextToDlc(GetQnnContext());
+}
+
+void QnnBackendManager::DeallocateMappedDmaBuffers() {
+  std::lock_guard<std::mutex> lock(mapped_fastrpc_buffers_mutex_);
+  if (mapped_fastrpc_buffers_.empty() || !rpcmem_library_ ||
+      !rpcmem_library_->Api().register_buf || !rpcmem_library_->Api().to_fd) {
+    return;
+  }
+
+  std::vector<std::pair<void*, uint64_t>> failed_deregisters;
+  for (const auto& mem_info : mapped_fastrpc_buffers_) {
+    auto ptr = mem_info.first;
+    auto size = mem_info.second;
+    ORT_CXX_LOG(OrtLoggingManager::GetDefaultLogger(), ORT_LOGGING_LEVEL_VERBOSE, ("Attempting to deregister buffer from RPCMEM: " + utils::PtrToString(ptr)).c_str());
+    // setting third input arg to -1 here indicates a deregistration request
+    rpcmem_library_->Api().register_buf(ptr, size, -1,
+                                        rpcmem::RPCMEM_ATTR_IMPORT_BUFFER | rpcmem::RPCMEM_ATTR_READ_ONLY);
+    auto fd = rpcmem_library_->Api().to_fd(ptr);
+    if (fd != -1) {
+      ORT_CXX_LOG(OrtLoggingManager::GetDefaultLogger(), ORT_LOGGING_LEVEL_ERROR, ("Failed to deregister buffer from RPCMEM: " + utils::PtrToString(ptr)).c_str());
+      failed_deregisters.push_back(mem_info);
+    }
+  }
+  // Capture failed deregistrations.
+  // If the failures occur on failed context creation due to file mapping, a second
+  // deregistration attempt will occur on destruction of QnnBackendManager instance.
+  // If the failures occur on destruction, then there will be a memory leak
+  // and will indicate a more fundamental issue in EP or QNN.
+  mapped_fastrpc_buffers_ = std::move(failed_deregisters);
 }
 
 }  // namespace qnn

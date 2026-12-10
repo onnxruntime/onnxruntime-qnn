@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -44,7 +45,7 @@ class GenieBackendManager;
 
 class QnnEp : public OrtEp, public ApiPtrs {
  public:
-  QnnEp(QnnEpFactory& factory,
+  QnnEp(const QnnEpFactory& factory,
         const std::string& name,
         const OrtSessionOptions& session_options,
         const OrtLogger* logger);
@@ -97,6 +98,14 @@ class QnnEp : public OrtEp, public ApiPtrs {
                                                        _In_ size_t num_options) noexcept;
   static const char* ORT_API_CALL GetCompiledModelCompatibilityInfoImpl(_In_ OrtEp* this_ptr,
                                                                         _In_ const OrtGraph* graph) noexcept;
+#if QNN_ORT_EP_PROFILING_API_ENABLED
+  static OrtStatus* ORT_API_CALL CreateProfilerImpl(_In_ OrtEp* this_ptr,
+                                                    _Outptr_result_maybenull_ OrtEpProfilerImpl** profiler) noexcept;
+#endif
+
+  OrtStatus* ReloadCompiledContext(const OrtGraph** graphs,
+                                   const OrtNode** fused_nodes,
+                                   size_t count);
 
   OrtStatus* GetSupportedNodes(const OrtGraph* graph,
                                const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map,
@@ -154,10 +163,6 @@ class QnnEp : public OrtEp, public ApiPtrs {
 
   bool IsHtpSharedMemoryAllocatorAvailable() const { return rpcmem_library_ != nullptr; }
 
-  void InitQnnHtpGraphConfigs(
-      const qnn::HtpGraphConfigs_t& configs,
-      qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t>& configs_builder) const;
-
   std::unique_ptr<qnn::QnnSerializerConfig> InitQnnSerializerConfig() const;
 
   std::string FormatEPConfigKey(const std::string& key) const {
@@ -188,7 +193,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
   // RAII guard to complete backend setup and release resource during exit.
   // This is expected to be used in GetCapability and Compile for multi-SoC EP context.
   struct ScopedPerSocQnnBackendSetup {
-    explicit ScopedPerSocQnnBackendSetup(const QnnEp& ep) : ep_(ep) {};
+    explicit ScopedPerSocQnnBackendSetup(const QnnEp& ep) : ep_(ep) {}
     ~ScopedPerSocQnnBackendSetup();
     ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(ScopedPerSocQnnBackendSetup);
 
@@ -212,12 +217,13 @@ class QnnEp : public OrtEp, public ApiPtrs {
   mutable std::optional<uint32_t> htp_power_config_id_;
   mutable std::mutex config_id_mutex_;
 
-  // const QnnEpFactory& factory_;
+  const QnnEpFactory& factory_;
+
   std::string name_;
   const Ort::Logger logger_;
   bool context_cache_enabled_ = false;
   bool share_ep_contexts_ = false;
-  int htp_share_resource_optimization_ = -1;
+  uint8_t htp_share_resource_optimization_ = 0;
   std::string context_node_name_prefix_ = "";
   std::string context_cache_path_cfg_ = "";
   const OrtSessionOptions& session_options_;
@@ -226,6 +232,8 @@ class QnnEp : public OrtEp, public ApiPtrs {
   bool qnn_context_embed_mode_ = true;
   bool stop_share_ep_contexts_ = false;
   bool prepare_only_ = false;
+  bool retain_compiler_backend_ = false;
+  bool prepare_and_load_ = false;
   bool enable_spill_fill_buffer_ = false;
   bool enable_file_mapped_weights_ = true;
 #if defined(_WIN32)
@@ -276,6 +284,9 @@ class QnnEp : public OrtEp, public ApiPtrs {
 
   // HTP Graph Splitting (Graph Program Executor). Requires QAIRT SDK 2.49+ at runtime.
   bool enable_htp_graph_splitting_ = false;
+  // Number of threads to prepare split subgraphs in parallel. UINT32_MAX = auto-select.
+  // Only meaningful when enable_htp_graph_splitting_ is true. Requires QAIRT SDK 2.51+.
+  uint32_t htp_graph_splitting_num_prepare_threads_ = UINT32_MAX;
 
   // === Multi-SoC context binary (a.k.a. Flexible Context Binary) ===
   bool enable_multi_soc_ep_context_ = false;
@@ -297,6 +308,11 @@ class QnnEp : public OrtEp, public ApiPtrs {
   qnn::QnnCompatibilityInfo compatibility_info_ = QNN_COMPATIBILITY_INFO_INIT;
   std::string compatibility_info_string_ = "";
 
+  // Compatibility validation happens before GetCapability can inspect the
+  // graph. If validation retained a backend prepared as a cached-context
+  // load, GetCapability releases it when the graph is not an EPContext model.
+  bool backend_setup_from_compatibility_check_ = false;
+
   // One-shot guard so the HNRD fallback warning emitted by WarnIfHnrdPathActive()
   // fires at most once per session, even when GetCapability is invoked multiple
   // times (e.g. initial pass + EPContext re-pass).
@@ -305,11 +321,20 @@ class QnnEp : public OrtEp, public ApiPtrs {
   // A flag to indicate whether current GetCapability call is after layout transform, flipped to true once exiting the first call.
   bool is_post_layout_transform_ = false;
 
+  // When disable_cpu_ep_fallback is set and there are unsupported nodes, session initialization will eventually fail
+  // but only after performing compile and graph transformations which in fact can be skipped. However, returning a
+  // non-OK status in GetCapability would not stop the session initialization as PluginExecutionProvider does not
+  // bypass the returned status back to caller (i.e., graph partitioner) but merely log the error message.
+  // Since PluginExecutionProvider::Compile will honor the returned status and it is executed after GetCapability in
+  // graph partitioner, this flag is used to indicate that QnnEp::Compile should return error status at the very
+  // beginning to immediately stop session initialization.
+  bool has_unsupported_nodes_wo_cpu_fallback_ = false;
+
   // Transient state captured in GetCapability() and consumed in Compile().
   // Only one model is ever in-flight per EP instance (one EP per session).
   mutable std::unordered_map<std::string, std::string> tensor_name_overrides_;
-  // ONNX graph I/O names in declaration order: {input_names, output_names}.
-  mutable std::optional<std::pair<std::vector<std::string>, std::vector<std::string>>> onnx_graph_io_names_;
+  // ONNX graph I/O in declaration order.
+  mutable std::optional<qnn::OnnxGraphIo> onnx_graph_io_;
 
   // Genie pathway-specific variables
   std::shared_ptr<qnn::GenieBackendManager> genie_backend_manager_;

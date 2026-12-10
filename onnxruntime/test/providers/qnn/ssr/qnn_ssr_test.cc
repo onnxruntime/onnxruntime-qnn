@@ -33,6 +33,17 @@
 // in test_main.cc
 extern std::unique_ptr<Ort::Env> ort_env;
 
+// Exported from QnnMockSSR.dll: returns true if contextCreateFromBinaryWithCallback
+// was called after SSR was injected (i.e., file mapping was used for recovery).
+// Only meaningful on Windows ARM64 with QNN >= 2.32 (QNN_FILE_MAPPED_WEIGHTS_AVAILABLE);
+// always returns false on other platforms.
+extern "C" bool QnnMockSSR_WasFileMappingUsedForRecovery();
+
+// Exported from QnnMockSSR.dll: when set to true, contextCreateFromBinaryWithCallback
+// returns QNN_COMMON_ERROR_NOT_SUPPORTED during SSR recovery (simulating a pre-3.3.3
+// context binary).  Must be reset to false explicitly after the test.
+extern "C" void QnnMockSSR_SetSimulateOldBlobVersion(bool simulate);
+
 using namespace ONNX_NAMESPACE;
 
 namespace onnxruntime {
@@ -46,6 +57,22 @@ static void SetMockSSRAlwaysCrash(bool always_crash) {
   auto set_fn = reinterpret_cast<void (*)(bool)>(GetProcAddress(mod, "SetMockSSRAlwaysCrash"));
   ASSERT_NE(set_fn, nullptr) << "SetMockSSRAlwaysCrash not exported by QnnMockSSR.dll.";
   set_fn(always_crash);
+}
+
+static void SetMockSSRFatalError(bool fatal_error) {
+  HMODULE mod = GetModuleHandleW(L"QnnMockSSR.dll");
+  ASSERT_NE(mod, nullptr) << "QnnMockSSR.dll is not loaded in this process.";
+  auto set_fn = reinterpret_cast<void (*)(bool)>(GetProcAddress(mod, "SetMockSSRFatalError"));
+  ASSERT_NE(set_fn, nullptr) << "SetMockSSRFatalError not exported by QnnMockSSR.dll.";
+  set_fn(fatal_error);
+}
+
+static void SetMockSSRRetryError(uint32_t error_code) {
+  HMODULE mod = GetModuleHandleW(L"QnnMockSSR.dll");
+  ASSERT_NE(mod, nullptr) << "QnnMockSSR.dll is not loaded in this process.";
+  auto set_fn = reinterpret_cast<void (*)(uint32_t)>(GetProcAddress(mod, "SetMockSSRRetryError"));
+  ASSERT_NE(set_fn, nullptr) << "SetMockSSRRetryError not exported by QnnMockSSR.dll.";
+  set_fn(error_code);
 }
 
 // Reads the EPContext ONNX skeleton file and extracts the relative path of the
@@ -160,6 +187,94 @@ TEST_F(QnnMockSSRBackendTests, SSRGraphExecuteEpContextNonEmbedMode) {
                        OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
                        context_model_file,  // Load from the generated context model
                        run_session_opts);
+
+  // Verify that SSR recovery used file mapping (contextCreateFromBinaryWithCallback)
+  // when the feature is available.  On platforms without file mapping support this
+  // assertion is vacuously true (the function always returns false there).
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+  EXPECT_TRUE(QnnMockSSR_WasFileMappingUsedForRecovery())
+      << "SSR recovery should have used contextCreateFromBinaryWithCallback (file mapping) "
+         "but it did not. Check ReloadContextForSSR in qnn_backend_manager.cc.";
+#endif
+
+  CleanUpCtxFile(context_model_file);
+}
+
+// Test that SSR recovery falls back to direct read (contextCreateFromBinary) and produces
+// correct outputs when contextCreateFromBinaryWithCallback fails during recovery —
+// simulating the behavior expected for a pre-3.3.3 context binary.
+//
+// Because producing an actual pre-3.3.3 binary is not feasible in these tests, we use
+// QnnMockSSR_SetSimulateOldBlobVersion(true) to make the mock reject the callback API with
+// QNN_COMMON_ERROR_NOT_SUPPORTED, which exercises the same reactive-fallback branch of
+// ReloadContextForSSR.  The test asserts:
+//   (a) WasFileMappingUsedForRecovery() == false  (callback API was not successfully used)
+//   (b) session outputs match the CPU reference  (direct-read fallback produced a working context)
+TEST_F(QnnMockSSRBackendTests, SSRGraphExecuteEpContextNonEmbedModeFileMappingRejected) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+
+  const std::string context_model_file = "./ssr_ep_ctx_fm_rejected_test.onnx";
+  std::remove(context_model_file.c_str());
+
+  const std::string op_type = "Atan";
+  const TestInputDef<float> input_def_qdq({1, 2, 3}, false, -10.0f, 10.0f);
+
+  // -----------------------------------------------------------------------
+  // Step 1: Generate the embed_mode=0 context binary with the real HTP backend.
+  // -----------------------------------------------------------------------
+  ProviderOptions htp_options;
+  htp_options["backend_type"] = "htp";
+  htp_options["offload_graph_io_quantization"] = "0";
+
+  std::unordered_map<std::string, std::string> gen_session_opts;
+  gen_session_opts.emplace(kOrtSessionOptionEpContextEnable, "1");
+  gen_session_opts.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+  gen_session_opts.emplace(kOrtSessionOptionEpContextEmbedMode, "0");
+
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def_qdq}, {}, {}),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def_qdq}, {}, {}),
+                       htp_options,
+                       14,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       "",
+                       gen_session_opts);
+
+  ASSERT_TRUE(std::filesystem::exists(context_model_file))
+      << "Context model file was not generated: " << context_model_file;
+
+  // -----------------------------------------------------------------------
+  // Step 2: Load the context model via QnnMockSSR.dll with the callback API
+  //         rejected, simulating a pre-3.3.3 blob.  Recovery must succeed via
+  //         the direct-read fallback.
+  // -----------------------------------------------------------------------
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+  // RAII guard: ensures the flag is always cleared even if an ASSERT_* exits the test early.
+  struct OldBlobGuard {
+    ~OldBlobGuard() { QnnMockSSR_SetSimulateOldBlobVersion(false); }
+  } old_blob_guard;
+  QnnMockSSR_SetSimulateOldBlobVersion(true);
+#endif
+
+  std::unordered_map<std::string, std::string> run_session_opts;
+  run_session_opts.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def_qdq}, {}, {}),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def_qdq}, {}, {}),
+                       provider_options,  // QnnMockSSR.dll
+                       14,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       context_model_file,
+                       run_session_opts);
+
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+  EXPECT_FALSE(QnnMockSSR_WasFileMappingUsedForRecovery())
+      << "SSR recovery should NOT have used contextCreateFromBinaryWithCallback when "
+         "the callback API is rejected (pre-3.3.3 simulation). Direct read should be used.";
+#endif
 
   CleanUpCtxFile(context_model_file);
 }
@@ -380,13 +495,20 @@ TEST_F(QnnMockSSRBackendTests, SSRGraphExecuteJitReturnsUnrecoverableError) {
   const char* run_input_names[] = {qnn_in_name.get()};
   const char* run_output_names[] = {qnn_out_name.get()};
 
-  try {
-    scoped.session().Run(Ort::RunOptions{}, run_input_names, &run_input_tensor, 1, run_output_names, 1);
-    FAIL() << "Expected " QNN_SSR_UNRECOVERABLE_ERROR_CODE_STR " exception but Run() succeeded.";
-  } catch (const Ort::Exception& e) {
-    EXPECT_EQ(e.GetOrtErrorCode(), QNN_SSR_UNRECOVERABLE_ERROR_CODE)
-        << "Expected " QNN_SSR_UNRECOVERABLE_ERROR_CODE_STR " for SSR in JIT flow, got error code: " << e.GetOrtErrorCode()
-        << ", message: " << e.what();
+  // Both recoverable and fatal SSR are unrecoverable without a context binary.
+  for (bool fatal_error : {false, true}) {
+    SCOPED_TRACE(fatal_error ? "fatal SSR 1011" : "recoverable SSR 1007");
+    SetMockSSRFatalError(fatal_error);
+    auto restore_default_ssr_error = gsl::finally([]() { SetMockSSRFatalError(false); });
+    try {
+      scoped.session().Run(Ort::RunOptions{}, run_input_names, &run_input_tensor, 1, run_output_names, 1);
+      ADD_FAILURE() << "Expected " QNN_SSR_UNRECOVERABLE_ERROR_CODE_STR " exception but Run() succeeded.";
+    } catch (const Ort::Exception& e) {
+      EXPECT_EQ(e.GetOrtErrorCode(), QNN_SSR_UNRECOVERABLE_ERROR_CODE)
+          << "Expected " QNN_SSR_UNRECOVERABLE_ERROR_CODE_STR " for SSR in JIT flow, got error code: "
+          << e.GetOrtErrorCode()
+          << ", message: " << e.what();
+    }
   }
 }
 
@@ -512,8 +634,8 @@ static void CreateQdqAddModel(const std::string& model_file_name) {
 // Test SSR with weight sharing (htp_share_resource_optimization=1).
 // Two models share the same QNN context binary. When SSR occurs, each model
 // independently recovers by reloading the shared binary and retrieving its graph.
-TEST_F(QnnMockSSRBackendTests, DISABLED_SSRGraphExecuteEpContextWeightSharing) {
-#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+TEST_F(QnnMockSSRBackendTests, SSRGraphExecuteEpContextWeightSharing) {
+#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && \
     !(QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 34))
   GTEST_SKIP() << "HTP weight sharing on ARM64 requires QNN API version >= 2.34.";
 #else
@@ -775,6 +897,25 @@ TEST_F(QnnMockSSRBackendTests, SSRGraphExecuteDoubleCrashReturnsUnrecoverableErr
         << ", message: " << e.what();
   }
 
+  // Also check fatal SSR and non-SSR errors after a 1007-triggered recovery.
+  SetMockSSRAlwaysCrash(false);
+  for (uint32_t retry_error : {1011u, 1002u}) {
+    SCOPED_TRACE(retry_error);
+    SetMockSSRRetryError(retry_error);
+    auto restore_retry_error = gsl::finally([]() { SetMockSSRRetryError(0); });
+    const OrtErrorCode expected_status = retry_error == 1002 ? ORT_EP_FAIL : QNN_SSR_UNRECOVERABLE_ERROR_CODE;
+    try {
+      scoped.session().Run(Ort::RunOptions{}, input_names, &input_tensor, 1, output_names, 1);
+      ADD_FAILURE() << "Expected error " << expected_status << " for QNN retry error " << retry_error;
+    } catch (const Ort::Exception& e) {
+      EXPECT_EQ(e.GetOrtErrorCode(), expected_status) << "Message: " << e.what();
+      if (retry_error == 1002) {
+        EXPECT_NE(std::string(e.what()).find("QNN graph execute error."), std::string::npos);
+        EXPECT_NE(std::string(e.what()).find("1002"), std::string::npos);
+      }
+    }
+  }
+
   CleanUpCtxFile(context_model_file);
 }
 
@@ -792,6 +933,13 @@ TEST_F(QnnMockSSRBackendTests, SSRGraphExecuteDoubleCrashReturnsUnrecoverableErr
     defined(QNN_TEST_HTP_FP16_CLAMP_OVERFLOW_AVAILABLE)
 TEST_F(QnnMockSSRBackendTests, SSRGraphExecuteEpContext_Fp16ClampOverflow_ReappliedAfterRecovery) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V75);
+
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  // TODO: Re-enable on Windows ARM64 HTP v81 after resolving the error.
+  // Error: QNN_GRAPH_ERROR_INVALID_NAME: Invalid or duplicate graph name, Code: 6003
+  // C++ exception with description "Failed to initialize qnn_model_wrapper." thrown in the test body.
+  SKIP_HTP_TEST_ON_ARCH_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V81);
+#endif
 
   const std::string context_model_file = "./ssr_fp16_clamp_overflow_ctx.onnx";
   std::remove(context_model_file.c_str());

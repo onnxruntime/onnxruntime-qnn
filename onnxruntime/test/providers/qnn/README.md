@@ -5,26 +5,96 @@
 
 ## Directory structure
 
+Tests are organized **tier-based**: each testing tier is a top-level sibling
+directory, with shared infrastructure factored out alongside them.
+
 ```
 test/providers/qnn/
-├── *.cc              # Op-level accuracy tests (QnnHTPBackendTests, QnnCPUBackendTests, …)
-├── unit/             # Function-level unit tests — coverage build only; some tests use
-│                     #   libQnnHtp.so for op validation (no graph execution or session)
-└── integration/      # Targeted pipeline integration tests — require a real backend and
-                      #   a full session (GetCapability + Compile + Execute); exercise
-                      #   specific EP internal code paths rather than op accuracy
+├── *.cc                # Op-level accuracy tests (QnnHTPBackendTests, QnnCPUBackendTests, …)
+│                       #   — legacy integration tier; being migrated into the tiers below
+├── infra/              # Cross-tier mocks, stub backends, golden utilities and operator specs;
+│                       #   independent of any tier directory
+├── test_support/       # Shared test data/helpers and builder-grouped operator assertions;
+│                       #   reused by the applicable tiers
+├── component/          # Function/component-level white-box tests — require a QNN EP
+│                       #   internal-symbol test build; some use libQnnHtp.so for op validation (no session)
+├── snapshot/           # Op-builder snapshot tests — diff the QNN JSON graph produced by
+│                       #   the op builder against a stored golden (real backend, no finalize)
+├── session_snapshot/   # Session-level snapshot tests — diff the QNN JSON graph after the
+│                       #   full ORT session (optimizer + partition transforms) against a golden
+├── accuracy/           # Per-op accuracy tests — route a model through a real session and
+│                       #   compare inference results; share op specs with the snapshot tier
+└── integration/        # Targeted pipeline integration tests — require a real backend and
+                        #   a full session (GetCapability + Compile + Execute); exercise
+                        #   specific EP internal code paths rather than op accuracy
 ```
 
 **During the transition period**, new tests should follow this rule:
 
 | Test type | Where to add |
 |---|---|
-| Op-level correctness / inference accuracy vs CPU EP | Here (`qnn/` root) |
+| Pure function / op-builder logic, no session (white-box) | `component/` |
+| Op-builder → QNN graph structure (JSON golden) | `snapshot/` |
+| Post-session QNN graph structure (JSON golden) | `session_snapshot/` |
+| Op-level correctness / inference accuracy vs CPU EP | `accuracy/` for a spec-shared per-op case, or the `qnn/` root |
 | Targets a specific EP internal code path with a minimal inline model | `integration/` |
-| Pure function logic or op validation only (no session/inference) | `unit/` |
 
-The long-term plan is to migrate op-level tests from this directory into `integration/`
-as well. (Aspirational; no fixed timeline.) Until then, both locations coexist.
+The long-term plan is to migrate op-level tests from the `qnn/` root into the
+tiers above. (Aspirational; no fixed timeline.) Until then, both coexist.
+
+## Source alignment and file naming
+
+Within each tier, follow the corresponding production directory structure where
+practical. Op-builder tests mirror `core/providers/qnn/builder/opbuilder/` under
+`test/providers/qnn/<tier>/builder/opbuilder/`.
+
+- **Test files follow the owning builder:** `<builder>_op_builder.cc` maps to
+  `<builder>_op_test.cc`, retaining `_op`. Trace factory registration and the actual
+  implementation; the ONNX op name or legacy test filename alone does not identify
+  the builder.
+- **Operator-specific assertions follow the ONNX op:** group them under
+  `test_support/builder/opbuilder/<builder>/`, with filenames such as
+  `<onnx-op>_graph_assertions.h`. A shared builder can have
+  separate support files for each of its ONNX ops. Mirror nested source directories
+  in the test and support paths when applicable.
+- **Operator specs retain the current shared location:**
+  `infra/specs/builder/opbuilder/<onnx-op>_specs.h`. Moving specs to a different
+  directory is a separate layout PR, not part of an operator migration.
+- **Shared infrastructure follows its responsibility:** keep framework owners and
+  reusable data, quantization and graph helpers shared rather than duplicating them
+  in every operator directory.
+
+Examples of builder-based test filenames:
+
+| Production source | Focused test filename |
+|---|---|
+| `mean_op_builder.cc` | `mean_op_test.cc` |
+| `simple_op_builder.cc` | `simple_op_test.cc` |
+| `reshape_op_builder.cc` | `reshape_op_test.cc` |
+
+Flatten uses the Reshape builder, so its focused layout is:
+
+```text
+onnxruntime/core/providers/qnn/builder/opbuilder/reshape_op_builder.cc
+
+onnxruntime/test/providers/qnn/
+├── component/builder/opbuilder/reshape_op_test.cc
+├── snapshot/builder/opbuilder/reshape_op_test.cc
+├── accuracy/builder/opbuilder/reshape_op_test.cc
+├── infra/specs/builder/opbuilder/flatten_specs.h
+└── test_support/builder/opbuilder/reshape/
+    └── flatten_graph_assertions.h
+```
+
+Create only the tiers needed by the tested contracts. Suite and scenario names
+retain their operator/contract identities independently of the file grouping.
+Preserve existing golden identities when moving test files; use an explicit golden
+directory where the default depends on the caller filename.
+
+The legacy file remains the migration audit/PR unit. Cases from one legacy file
+can be split across multiple builder-based focused files in the same PR. New files
+follow this convention; existing names and layouts may be retained with a separate
+cleanup follow-up, without treating naming-only differences as parity gaps.
 
 ## Building the Tests
 The tests are built as part of the regular ONNX Runtime build. After a successful build you will have an executable named

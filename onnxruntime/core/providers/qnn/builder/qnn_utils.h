@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <filesystem>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -21,7 +23,6 @@
 
 #include <gsl/gsl>
 
-#include "nlohmann/json.hpp"
 #include "QnnInterface.h"
 #include "QnnTypes.h"
 
@@ -30,6 +31,11 @@
 #include "core/providers/qnn/ort_api.h"
 
 namespace onnxruntime {
+
+// Domain of ONNX Runtime Extensions-style contrib ops (e.g. ai.onnx.contrib:GridSample).
+// Distinct from kQtiAiswDomain ("qti_aisw").
+inline constexpr const char* kOrtContribDomain = "ai.onnx.contrib";
+
 namespace qnn {
 class QnnOpConfigWrapper;
 class QnnModelWrapper;
@@ -93,37 +99,14 @@ size_t GetElementSizeByType(ONNXTensorElementDataType elem_type);
 
 std::string_view GetElementNameByType(ONNXTensorElementDataType elem_type);
 
-// Class that allows building a JSON representation of a QNN graph.
-// The JSON graph is built in a format that can be loaded with Qualcomm's QNN Netron visualizer.
-class QnnJSONGraph {
- public:
-  QnnJSONGraph();
-
-  /**
-   * Add QNN operator to JSON graph.
-   *
-   * /param op_conf_wrapper QNN operator to add.
-   */
-  void AddOp(const QnnOpConfigWrapper& op_conf_wrapper);
-
-  /**
-   * Finalizes JSON graph (i.e., adds top-level graph metadata) and returns a reference
-   * to the JSON object.
-   *
-   * /return A const reference to the finalized JSON graph object.
-   */
-  const nlohmann::json& Finalize();
-
- private:
-  void AddOpTensors(gsl::span<const Qnn_Tensor_t> tensors);
-
-  nlohmann::json json_;
-  std::unordered_set<std::string> seen_tensors_;   // Tracks tensors already added to JSON graph.
-  std::unordered_set<std::string> seen_op_types_;  // Tracks unique operator types.
-};
+size_t GetOnnxTensorDataSizeInBytes(size_t num_elements, ONNXTensorElementDataType element_type);
+size_t GetOnnxTensorDataSizeInBytes(gsl::span<const int64_t> shape, ONNXTensorElementDataType element_type);
 
 size_t GetQnnTensorDataSizeInBytes(size_t num_elements, Qnn_DataType_t element_data_type);
 size_t GetQnnTensorDataSizeInBytes(gsl::span<const uint32_t> shape, Qnn_DataType_t element_data_type);
+Ort::Status GetQnnTensorDataSizeInBytes(gsl::span<const uint32_t> shape,
+                                        Qnn_DataType_t element_data_type,
+                                        size_t& data_size);
 size_t GetQnnTensorDataSizeInBytes(const Qnn_Tensor_t& tensor);
 
 bool QnnTensorHasDynamicShape(const Qnn_Tensor_t& tensor);
@@ -145,6 +128,37 @@ inline bool IsQuant16bit(Qnn_DataType_t qnn_data_type) {
          qnn_data_type == QNN_DATATYPE_SFIXED_POINT_16;
 }
 
+// Returns true if the QNN data type is an 8-bit fixed-point quantized type.
+inline bool IsQuant8bit(Qnn_DataType_t qnn_data_type) {
+  return qnn_data_type == QNN_DATATYPE_UFIXED_POINT_8 ||
+         qnn_data_type == QNN_DATATYPE_SFIXED_POINT_8;
+}
+
+// Returns true if the QNN data type is a 4-bit fixed-point quantized type.
+inline bool IsQuant4bit(Qnn_DataType_t qnn_data_type) {
+  return qnn_data_type == QNN_DATATYPE_UFIXED_POINT_4 ||
+         qnn_data_type == QNN_DATATYPE_SFIXED_POINT_4;
+}
+
+// Bit width (4, 8, 16) of a fixed-point QNN type, or 0 if not fixed-point.
+inline int FixedPointBitWidth(Qnn_DataType_t qnn_data_type) {
+  if (IsQuant4bit(qnn_data_type)) return 4;
+  if (IsQuant8bit(qnn_data_type)) return 8;
+  if (IsQuant16bit(qnn_data_type)) return 16;
+  return 0;
+}
+
+// True if `a` and `b` are a mismatched convertible (4/8/16-bit) fixed-point pair.
+inline bool NeedsPrecisionConvert(Qnn_DataType_t a, Qnn_DataType_t b) {
+  return a != b && FixedPointBitWidth(a) != 0 && FixedPointBitWidth(b) != 0;
+}
+
+inline bool IsNarrowingQuantOutput(Qnn_DataType_t activation_qnn_data_type, Qnn_DataType_t output_qnn_data_type) {
+  const int act_bitwidth = FixedPointBitWidth(activation_qnn_data_type);
+  const int output_bitwidth = FixedPointBitWidth(output_qnn_data_type);
+  return act_bitwidth != 0 && output_bitwidth != 0 && act_bitwidth > output_bitwidth;
+}
+
 // Name generator that produces unique QNN node names by appending a counter suffix,
 // (e.g., "_2") when the same base + suffix combination is requested more than once.
 class UniqueNameGeneratorImpl {
@@ -159,6 +173,16 @@ class UniqueNameGeneratorImpl {
 };
 
 UniqueNameGeneratorImpl& UniqueNameGenerator();
+
+// Returns a stable, non-empty base name for a node unit.
+// Uses node_unit.Name() when non-empty; falls back to OpType()+Index() for unnamed nodes,
+// matching the behaviour of UniqueNameGeneratorImpl::New(const OrtNodeUnit&, suffix).
+// Use this instead of node_unit.Name() when constructing intermediate tensor names that
+// must be deterministic and collision-free across GetCapability and Compile passes.
+inline std::string NodeUnitBaseName(const OrtNodeUnit& node_unit) {
+  const std::string& name = node_unit.Name();
+  return name.empty() ? node_unit.OpType() + std::to_string(node_unit.Index()) : name;
+}
 
 bool OnnxDataTypeToQnnDataType(const ONNXTensorElementDataType onnx_data_type,
                                Qnn_DataType_t& qnn_data_type,
@@ -188,6 +212,17 @@ static Ort::Status InvertPerm(gsl::span<const IntType> perm, /*out*/ gsl::span<I
   return Ort::Status();
 }
 
+template <typename IntType>
+inline bool IsIdentityPerm(gsl::span<const IntType> perm) {
+  static_assert(std::is_integral<IntType>::value, "permutation arrays must contain integer elements");
+  for (size_t i = 0; i < perm.size(); ++i) {
+    if (perm[i] != static_cast<IntType>(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Utility function that checks if an array of strings contains a specific string.
 // Used to validate ONNX operator attributes.
 template <size_t N>
@@ -199,6 +234,20 @@ static bool ArrayHasString(const std::array<std::string_view, N>& strings, std::
   }
 
   return false;
+}
+
+// Unary ops SimpleOpBuilder can Convert to a differing declared output precision.
+inline bool IsConvertCompatibleUnaryOp(std::string_view op_type) {
+  static constexpr std::array<std::string_view, 22> kOps = {
+      "Abs", "Asin", "Atan", "Ceil", "Cos", "Elu", "Exp", "Floor", "Gelu", "HardSigmoid", "HardSwish",
+      "LeakyRelu", "Log", "Neg", "Relu", "Round", "Sigmoid", "Sign", "Sin", "Softplus", "Sqrt", "Tanh"};
+  return ArrayHasString(kOps, op_type);
+}
+
+// Binary ops SimpleOpBuilder can Convert across a mismatched input or output precision.
+inline bool IsConvertCompatibleBinaryOp(std::string_view op_type) {
+  static constexpr std::array<std::string_view, 5> kOps = {"Add", "Div", "Mul", "Pow", "Sub"};
+  return ArrayHasString(kOps, op_type);
 }
 
 std::pair<float, float> CheckMinMax(float rmin, float rmax);
@@ -220,6 +269,12 @@ Ort::Status GetQminQmax(const Qnn_DataType_t qnn_data_type,
   } else if (qnn_data_type == QNN_DATATYPE_UFIXED_POINT_16) {
     qmin = static_cast<T>(std::numeric_limits<uint16_t>::min());
     qmax = static_cast<T>(std::numeric_limits<uint16_t>::max());
+  } else if (qnn_data_type == QNN_DATATYPE_SFIXED_POINT_4) {
+    qmin = static_cast<T>(-8 + static_cast<int32_t>(symmetric));
+    qmax = static_cast<T>(7);
+  } else if (qnn_data_type == QNN_DATATYPE_UFIXED_POINT_4) {
+    qmin = static_cast<T>(0);
+    qmax = static_cast<T>(15);
   } else if (qnn_data_type == QNN_DATATYPE_SFIXED_POINT_32) {
     qmin = static_cast<T>(std::numeric_limits<int32_t>::min() + static_cast<int32_t>(symmetric));
     qmax = static_cast<T>(std::numeric_limits<int32_t>::max());
@@ -520,6 +575,55 @@ Ort::Status PermuteShape(gsl::span<const T> input_shape, gsl::span<const P> perm
   return Ort::Status();
 }
 
+// Workaround for a QNN HTP backend bug: a non-identity, shape-changing Transpose that only
+// moves dimensions of size 1 preserves the flat element order and is therefore equivalent to a
+// Reshape. HTP can silently miscompute such a Transpose (for example, [128, 1, 128] with perm
+// [1, 0, 2] returns the transposed data instead of the original order).
+//
+// The lowering is semantically valid on every QNN backend, so callers apply it unconditionally.
+// `output_shape` must equal the permuted input shape, and `perm` must be a valid permutation.
+// Zero-sized dimensions are rejected to keep empty tensors on the original Transpose path.
+// TODO: Remove this workaround and its call sites once the downstream QNN HTP bug is fixed.
+// https://github.com/onnxruntime/onnxruntime-qnn/issues/1020
+inline bool NeedsHtpTransposeReshapeWorkaround(gsl::span<const uint32_t> input_shape,
+                                               gsl::span<const uint32_t> perm,
+                                               gsl::span<const uint32_t> output_shape) {
+  const size_t rank = input_shape.size();
+  if (perm.size() != rank || output_shape.size() != rank || IsIdentityPerm(perm) ||
+      std::equal(input_shape.begin(), input_shape.end(), output_shape.begin())) {
+    return false;
+  }
+
+  std::vector<bool> seen_axis(rank, false);
+  bool has_previous_non_unit_axis = false;
+  uint32_t previous_non_unit_axis = 0;
+
+  for (size_t i = 0; i < rank; ++i) {
+    const uint32_t axis = perm[i];
+    if (axis >= rank || seen_axis[axis]) {
+      return false;
+    }
+    seen_axis[axis] = true;
+
+    const uint32_t dim = input_shape[axis];
+    if (dim == 0 || output_shape[i] != dim) {
+      return false;
+    }
+
+    // Moving size-1 dimensions does not change the flat element order. Non-unit dimensions must
+    // keep their relative order.
+    if (dim != 1) {
+      if (has_previous_non_unit_axis && axis < previous_non_unit_axis) {
+        return false;
+      }
+      previous_non_unit_axis = axis;
+      has_previous_non_unit_axis = true;
+    }
+  }
+
+  return true;
+}
+
 // Computes the broadcasted shape of two shapes following NumPy/ONNX broadcasting rules
 // (right-aligned dimensions; a dim of 1 broadcasts against any dim).
 template <typename T>
@@ -671,13 +775,28 @@ Ort::Status TwoDimensionTranspose(const QnnModelWrapper& qnn_model_wrapper,
                                   const Ort::Logger& logger,
                                   bool skip_output_data_copy = false);
 
+// Transposes a [rows, cols] buffer of `elem_byte_size`-wide elements into a [cols, rows] buffer.
+// Both buffers must hold exactly rows * cols * elem_byte_size bytes.
+Ort::Status TwoDimensionTranspose(size_t rows,
+                                  size_t cols,
+                                  size_t elem_byte_size,
+                                  gsl::span<const uint8_t> input_buffer,
+                                  gsl::span<uint8_t> output_buffer);
+
+Ort::Status ValidateTwoDimensionTransposeInput(gsl::span<const uint32_t> data_shape,
+                                               size_t data_size);
+
 template <typename T>
 Ort::Status TwoDimensionTranspose(const std::vector<T>& data,
                                   const std::vector<uint32_t>& data_shape,
                                   /* out */ std::vector<T>& transposed_data,
                                   const Ort::Logger& logger,
                                   bool skip_output_data_copy = false) {
-  transposed_data.resize(data.size(), 0);
+  RETURN_IF_ERROR(ValidateTwoDimensionTransposeInput(data_shape, data.size()));
+  const size_t rows = data_shape[0];
+  const size_t cols = data_shape[1];
+  const size_t element_count = rows * cols;
+  transposed_data.resize(element_count, 0);
 
   if (skip_output_data_copy) {
     ORT_CXX_LOG(logger,
@@ -686,17 +805,14 @@ Ort::Status TwoDimensionTranspose(const std::vector<T>& data,
     return Ort::Status();
   }
 
-  const size_t rows = data_shape[0];
-  const size_t cols = data_shape[1];
+  const auto input = gsl::make_span(data);
+  auto output = gsl::make_span(transposed_data);
 
   for (size_t row = 0; row < rows; row++) {
     for (size_t col = 0; col < cols; col++) {
       const size_t src_index = (row * cols + col);
       const size_t dst_index = (col * rows + row);
-      assert(src_index < data.size());
-      assert(dst_index < transposed_data.size());
-
-      transposed_data[dst_index] = data[src_index];
+      output[dst_index] = input[src_index];
     }
   }
 
@@ -712,7 +828,33 @@ Ort::Status InsertConvertOp(QnnModelWrapper& qnn_model_wrapper,
                             float input_scale,
                             const std::vector<uint32_t>& output_shape,
                             bool output_symmetric,
-                            bool do_op_validation);
+                            bool do_op_validation,
+                            Qnn_TensorType_t output_tensor_type = QNN_TENSOR_TYPE_NATIVE);
+
+// Adds `output_name` and the op producing it. HTP Conv/MatMul/FullyConnected only emit their activation's
+// datatype, so a 16-bit activation with an 8-bit output is built as the op into a 16-bit intermediate
+// spanning exactly the output's range, followed by a Convert into `output_name`. HTP also lacks float32
+// kernels for a quantized weight, so a float32 activation with a quantized weight runs the op in float16
+// between Casts.
+Ort::Status AddOpWithQuantizedOutput(QnnModelWrapper& qnn_model_wrapper,
+                                     const std::string& node_name,
+                                     const std::string& op_type,
+                                     std::vector<std::string>&& input_names,
+                                     std::vector<std::string>&& param_tensor_names,
+                                     const std::string& output_name,
+                                     Qnn_TensorType_t output_tensor_type,
+                                     Qnn_DataType_t output_qnn_data_type,
+                                     QnnQuantParamsWrapper&& output_quant_param,
+                                     std::vector<uint32_t>&& output_shape,
+                                     Qnn_DataType_t activation_qnn_data_type,
+                                     bool do_op_validation);
+
+// Derives a `to_dtype` scale/offset that covers the same real-value range as `from_offset`/`from_scale`
+// (a `from_dtype` encoding), without building a Convert node. Shared by InsertConvertOp and the
+// mixed-precision bridge in mixed_precision_convert_utils.cc so the range-derivation math has one source.
+Ort::Status DeriveScaleOffsetForDtype(Qnn_DataType_t from_dtype, int32_t from_offset, float from_scale,
+                                      Qnn_DataType_t to_dtype, bool to_symmetric,
+                                      float& to_scale, int32_t& to_offset);
 
 /**
  * Get permutation to transpose given axis to the last one.
@@ -731,10 +873,12 @@ Ort::Status GetPermToLastAxis(uint32_t axis, uint32_t rank, std::vector<uint32_t
  */
 uint64_t GetTimeStampInUs();
 
-// Checks if bias scale matches the expected scale (weights_scale * activation_scale)
-// Returns true if they match within a tolerance, false otherwise
-bool CheckBiasScaleMatch(float bias_scale, float weights_scale, float activation_scale,
-                         float tolerance = 1e-5f);
+// Checks that a quantized bias scale is exactly the scale a (weights_scale * activation_scale).
+// Any other value has to be requantized before emission.
+// The comparison is exact because quantizers emit exactly float(weights_scale * activation_scale).
+// It must not use an absolute epsilon: bias scales are a product of two small scales and get as
+// small as 1e-10, so an epsilon like 1e-5 is far larger than the scales being compared
+bool CheckBiasScaleMatch(float bias_scale, float weights_scale, float activation_scale);
 
 // Extracts weight scales from a QnnQuantParamsWrapper.
 // Supports per-tensor (SCALE_OFFSET, BW_SCALE_OFFSET), per-channel (AXIS_SCALE_OFFSET,
@@ -943,10 +1087,17 @@ Ort::Status ReadExternalData(const OrtApi& ort_api,
                              const std::filesystem::path& model_path,
                              std::vector<uint8_t>& unpacked_tensor);
 
+Ort::Status ResolveExternalDataPath(const std::filesystem::path& model_directory,
+                                    const std::filesystem::path& relative_data_path,
+                                    std::filesystem::path& resolved_data_path);
+
+// expected_byte_size checks external storage before allocating or reading it.
+// QnnModelWrapper also validates the size returned for embedded initializers.
 Ort::Status UnpackInitializerData(const OrtApi& ort_api,
                                   const OrtValueInfo* initializer,
                                   const std::filesystem::path& model_path,
-                                  std::vector<uint8_t>& unpacked_tensor);
+                                  std::vector<uint8_t>& unpacked_tensor,
+                                  std::optional<size_t> expected_byte_size = std::nullopt);
 
 /*
    Converts a pointer into a string
@@ -966,13 +1117,19 @@ Ort::Status DequantizeInt32BiasToFp16(gsl::span<const uint8_t> raw_int32_bytes,
                                       gsl::span<const float> scales,
                                       std::vector<uint8_t>& fp16_bytes);
 
-// Returns true if all packed zero_points in the given initializer tensor are symmetric
-// (i.e., each sub-byte element equals 2^(bits-1)).
-// MatMulNBits stores zero_points as packed sub-byte integers in uint8 bytes
-// (e.g., two 4-bit values per byte, four 2-bit values per byte).
-bool AreZeroPointsSymmetricConstant(QnnModelWrapper& qnn_model_wrapper,
-                                    const std::string& zp_tensor_name,
-                                    int64_t bits);
+// Processes a bias tensor for quantized ops (LPBQ Conv2D, etc.).
+// Handles: INT32 quantized (check/requantize if mismatch), float (quantize).
+// Sets was_handled=true if the bias was added to input_names.
+// Sets was_handled=false if the bias should be processed normally by the caller
+// (e.g., non-initializer, or activation/weight not quantized).
+Ort::Status ProcessBiasForQuantizedOp(QnnModelWrapper& qnn_model_wrapper,
+                                      const Ort::Logger& logger,
+                                      const OrtNodeUnit& node_unit,
+                                      const OrtNodeUnitIODef& bias_def,
+                                      const QnnQuantParamsWrapper& act_quant_param,
+                                      const QnnQuantParamsWrapper& weight_quant_param,
+                                      std::vector<std::string>& input_names,
+                                      bool& was_handled);
 
 }  // namespace utils
 }  // namespace qnn

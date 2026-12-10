@@ -16,6 +16,19 @@ namespace qnn {
 const int TOPK_MIN_INPUT = 2;
 const int TOPK_MAX_INPUT = 2;
 
+Ort::Status GetNormalizedAxis(const OrtNodeUnit& node_unit, size_t input_rank, size_t& axis) {
+  int64_t axis_attr = OrtNodeAttrHelper(node_unit).Get("axis", static_cast<int64_t>(-1));
+  if (axis_attr < 0) {
+    axis_attr += static_cast<int64_t>(input_rank);
+  }
+
+  RETURN_IF_NOT(axis_attr >= 0 && static_cast<size_t>(axis_attr) < input_rank,
+                "TopK axis must be in range [-input rank, input rank - 1].");
+
+  axis = static_cast<size_t>(axis_attr);
+  return Ort::Status();
+}
+
 class TopKOpBuilder : public BaseOpBuilder {
  public:
   TopKOpBuilder() : BaseOpBuilder("TopKOpBuilder") {}
@@ -80,13 +93,14 @@ Ort::Status TopKOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(node_unit.Inputs()[0], input_info));
 
   size_t input_rank = input_info.shape.size();
-  int32_t axis = OrtNodeAttrHelper(node_unit).Get("axis", -1);
-  if (axis == -1 || axis == static_cast<int32_t>(input_rank - 1)) {
+  size_t axis = 0;
+  RETURN_IF_ERROR(GetNormalizedAxis(node_unit, input_rank, axis));
+  if (axis == input_rank - 1) {
     return Ort::Status();
   }
 
   // Add Transpose to permute axis to the last.
-  const std::string transpose_output_name = utils::UniqueNameGenerator().New(input_names[0], "_transpose");
+  const std::string transpose_output_name = input_names[0] + "_transpose";
   std::vector<uint32_t> transpose_perm;
   RETURN_IF_ERROR(utils::GetPermToLastAxis(static_cast<uint32_t>(axis),
                                            static_cast<uint32_t>(input_rank),
@@ -123,7 +137,7 @@ Ort::Status TopKOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
   if (is_constant_input) {
     std::vector<uint8_t> unpacked_tensor;
     const auto* input_tensor = qnn_model_wrapper.GetConstantTensor(input_name);
-    RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(input_tensor, unpacked_tensor));
+    RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(input_tensor, unpacked_tensor, true, sizeof(int64_t)));
     const int64_t* tensor_data = reinterpret_cast<const int64_t*>(unpacked_tensor.data());
     k = static_cast<uint32_t>(*tensor_data);
   } else {
@@ -143,8 +157,10 @@ Ort::Status TopKOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(node_unit.Inputs()[0], input_info));
 
   size_t input_rank = input_info.shape.size();
-  int32_t axis = OrtNodeAttrHelper(node_unit).Get("axis", -1);
-  if (axis == -1 || axis == static_cast<int32_t>(input_rank - 1)) {
+  const auto& outputs = node_unit.Outputs();
+  size_t axis = 0;
+  RETURN_IF_ERROR(GetNormalizedAxis(node_unit, input_rank, axis));
+  if (axis == input_rank - 1) {
     RETURN_IF_ERROR(ProcessOutputs(qnn_model_wrapper,
                                    node_unit,
                                    std::move(input_names),
@@ -155,7 +171,6 @@ Ort::Status TopKOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
     return Ort::Status();
   }
 
-  const auto& outputs = node_unit.Outputs();
   std::vector<std::string> transpose_input_names;
   std::vector<std::vector<std::uint32_t>> transpose_input_shapes;
 
@@ -166,13 +181,15 @@ Ort::Status TopKOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
     // Since user may not be aware of the additional Transpose, the original output name of TopK node must be used by
     // the additional Transpose node which has the same output as original TopK node.
     const std::string& output_name = output.name;
-    const std::string transpose_input_name = utils::UniqueNameGenerator().New(output_name, "_transpose");
+    const std::string transpose_input_name = output_name + "_transpose";
     transpose_input_names.push_back(std::move(transpose_input_name));
 
     // Since the input of TopK node is permuted, its output shape must be manually calculated.
     TensorInfo output_info = {};
     RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(output, output_info));
     size_t output_rank = output_info.shape.size();
+    RETURN_IF_NOT(axis < output_rank,
+                  "TopK axis must be smaller than the output rank.");
 
     std::vector<uint32_t> transpose_input_shape = output_info.shape;
     transpose_input_shape[output_rank - 1] = output_info.shape[axis];
@@ -220,7 +237,7 @@ Ort::Status TopKOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
     bool is_cast_required = output_idx == 1 && output_info.qnn_data_type == QNN_DATATYPE_INT_64 && is_graph_output;
     std::string cast_input_name = "";
     if (is_cast_required) {
-      cast_input_name = utils::UniqueNameGenerator().New(transpose_output_name, "_cast");
+      cast_input_name = output_name + "_cast";
       // For the same reason described above, the original output name is now used by this Cast.
       transpose_output_name = cast_input_name;
       // Since additional Cast is added, below Transpose is no longer graph output.
