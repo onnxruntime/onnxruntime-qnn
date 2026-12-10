@@ -54,6 +54,12 @@ namespace qnn {
 #define QNN_HTP_GRAPH_SPLITTING_AVAILABLE
 #endif
 
+// HTP graph predication requires QNN API 2.38+ (QAIRT 2.49+).
+#if QNN_API_VERSION_MAJOR > 2 || \
+    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 38)
+#define QNN_HTP_PREDICATION_AVAILABLE
+#endif
+
 // QNN_HTP_CONTEXT_CONFIG_OPTION_GRAPH_SPLITTING_NUM_PREPARE_THREADS is available from QAIRT SDK 2.51+.
 #if defined(QNN_SDK_VERSION_MAJOR) && defined(QNN_SDK_VERSION_MINOR) && \
     (QNN_SDK_VERSION_MAJOR > 2 || (QNN_SDK_VERSION_MAJOR == 2 && QNN_SDK_VERSION_MINOR >= 51))
@@ -210,6 +216,7 @@ typedef struct HtpGraphConfigs {
   bool enable_htp_fp16_clamp_overflow = false;  // Intentionally undocumented; for internal/diagnostic use only.
   bool enable_htp_matmul_lut = ORT_QNN_HTP_MATMUL_LUT_SUPPORTED;
   uint32_t htp_num_cores = 0;
+  bool enable_htp_predication = false;
 } HtpGraphConfigs_t;
 
 enum class QnnAllocatorType : uint8_t {

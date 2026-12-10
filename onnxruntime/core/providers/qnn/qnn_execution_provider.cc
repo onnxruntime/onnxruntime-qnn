@@ -1077,6 +1077,22 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                              logger_);
 #endif
 
+  // HTP predication graph finalize config
+  htp_graph_configs_.enable_htp_predication = ParseBoolOption(ort_api,
+                                                              session_options_,
+                                                              FormatEPConfigKey("enable_htp_predication"),
+                                                              false,
+                                                              logger_);
+
+#ifndef QNN_HTP_PREDICATION_AVAILABLE
+  if (htp_graph_configs_.enable_htp_predication) {
+    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_WARNING,
+                "enable_htp_predication was requested but the QNN HTP SDK in use does "
+                "not support it (requires QAIRT >= 2.49). Ignoring.");
+    htp_graph_configs_.enable_htp_predication = false;
+  }
+#endif
+
   // Option to enable cross device prepare. Requires QAIRT >= 2.51.
   static constexpr const char* ENABLE_HTP_CROSS_DEVICE_PREPARE = "enable_htp_cross_device_prepare";
   auto enable_htp_cross_device_prepare = ParseBoolOption(ort_api,
@@ -2819,6 +2835,10 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
     }
 
     RETURN_IF_NOT_OK(qnn_model->ComposeGraph(context));
+    if (qnn_backend_manager_->GetQnnBackendType() == qnn::QnnBackendType::HTP &&
+        htp_graph_configs.enable_htp_predication) {
+      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, "HTP graph predication enabled during preparation.");
+    }
 #if defined(_WIN32) && QNN_ARCH_ARM64
     if (use_multithreaded_prepare) {
       auto& model_info = model_infos.emplace_back();

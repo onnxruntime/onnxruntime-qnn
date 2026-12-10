@@ -1168,6 +1168,31 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EnableHtpMonolithicLstmInvalid_LogsVe
                "Invalid value for ep.qnnexecutionprovider.enable_htp_monolithic_lstm");
 }
 
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpPredication_ParsesBoolOption) {
+  for (const std::string value : {"", "0", "1", "maybe"}) {
+    SCOPED_TRACE(value);
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    if (!value.empty()) {
+      ctx.session_config[EPKey("enable_htp_predication")] = value;
+    }
+    auto factory = MakeFactory(ctx);
+    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+#ifndef QNN_HTP_PREDICATION_AVAILABLE
+    if (value == "1") {
+      ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING,
+                   "enable_htp_predication was requested but the QNN HTP SDK in use does not support it");
+    }
+#endif
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                 "User specified " + EPKey("enable_htp_predication") + ": " + (value == "1" ? "1" : "0"));
+    if (value == "maybe") {
+      ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                   "Invalid value for ep.qnnexecutionprovider.enable_htp_predication");
+    }
+  }
+}
+
 #if ORT_QNN_HTP_MATMUL_LUT_SUPPORTED
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EnableHtpMatmulLutTrue_Succeeds) {
   EpStubContext ctx;
@@ -1732,6 +1757,7 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFie
   ctx.session_config[EPKey("enable_htp_fp16_clamp_overflow")] = "1";
   ctx.session_config[EPKey("enable_htp_matmul_lut")] = "0";
   ctx.session_config[EPKey("htp_num_cores")] = "3";
+  ctx.session_config[EPKey("enable_htp_predication")] = "1";
 #ifdef QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
   ctx.session_config[EPKey("enable_htp_cross_device_prepare")] = "1";
 #endif
@@ -1751,6 +1777,11 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFie
     EXPECT_TRUE(configs[i].enable_htp_fp16_clamp_overflow);
     EXPECT_FALSE(configs[i].enable_htp_matmul_lut);
     EXPECT_EQ(configs[i].htp_num_cores, 3u);
+#ifdef QNN_HTP_PREDICATION_AVAILABLE
+    EXPECT_TRUE(configs[i].enable_htp_predication);
+#else
+    EXPECT_FALSE(configs[i].enable_htp_predication);
+#endif
   }
 }
 
@@ -2082,11 +2113,49 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, NumCoresZero_NotPushed) {
   EXPECT_EQ(found, nullptr);
 }
 
+#ifdef QNN_HTP_PREDICATION_AVAILABLE
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, PredicationEnabled_Pushed) {
+  qnn::HtpGraphConfigs_t configs{};
+  configs.enable_htp_predication = true;
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, builder);
+
+  auto* found = FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_ENABLE_PREDICATION);
+  ASSERT_NE(found, nullptr);
+  EXPECT_TRUE(found->enablePredication);
+}
+
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, PredicationDefault_NotPushed) {
+  qnn::HtpGraphConfigs_t configs{};
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, builder);
+
+  EXPECT_EQ(FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_ENABLE_PREDICATION), nullptr);
+}
+
+#else
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, PredicationUnavailable_NotPushed) {
+  qnn::HtpGraphConfigs_t configs{};
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> baseline(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, baseline);
+
+  configs.enable_htp_predication = true;
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> enabled(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, enabled);
+  EXPECT_EQ(enabled.GetSize(), baseline.GetSize());
+}
+#endif
+
 TEST(QnnUnit_PopulateHtpGraphConfigsTest, NonHtpBackend_SkipsAll) {
   qnn::HtpGraphConfigs_t configs{};
   configs.htp_num_cores = 4;
   configs.vtcm_size_in_mb = 8;
   configs.enable_htp_fp16_precision = true;
+  configs.enable_htp_predication = true;
   qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
       QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
   qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::CPU, configs, builder);
@@ -2135,16 +2204,15 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, MultipleConfigs_AllPushed) {
   EXPECT_GE(builder.GetSize(), 4u);
 }
 
-// New field added to HtpGraphConfigs_t without updating aggregate init sites will break this.
-TEST(QnnUnit_PopulateHtpGraphConfigsTest, StructLayout_FieldCountGuard) {
-  // All 7 fields via aggregate init - compile error if field count changes.
+// Check aggregate initialization and a size bound, not the exact field count.
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, StructLayout_SizeGuard) {
   qnn::HtpGraphConfigs_t full_init{0,
                                    qnn::HtpGraphFinalizationOptimizationMode::kDefault,
                                    false, false, false, false,
-                                   0u};
+                                   0u, false};
   (void)full_init;
-  static_assert(sizeof(qnn::HtpGraphConfigs_t) <= 16,
-                "HtpGraphConfigs_t size changed - update all aggregate init sites and this test");
+  static_assert(sizeof(qnn::HtpGraphConfigs_t) <= 20,
+                "HtpGraphConfigs_t exceeded size bound - review aggregate init sites and this test");
 }
 
 // All fields set, verify correct values in QNN config array.

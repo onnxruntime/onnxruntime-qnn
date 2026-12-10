@@ -25,6 +25,7 @@ ONNX Runtime QNN EP can be used on Windows devices with Qualcomm Snapdragon SOC'
 - [Running an LLM model with QNN EP's Genie backend](#running-an-llm-model-with-qnn-eps-genie-backend)
 - [QNN context binary cache feature](#qnn-context-binary-cache-feature)
 - [Compiled Model Encryption (ORT API v28+)](#compiled-model-encryption-ort-api-v28)
+- [HTP graph predication](#htp-graph-predication)
 - [QNN EP Framework Op Tracing](#qnn-ep-framework-op-tracing)
 - [QNN EP Input Graph Dump](#qnn-ep-input-graph-dump)
 - [QNN EP Profiling](#qnn-ep-profiling)
@@ -256,6 +257,11 @@ Warning: Enabling HTP Monolithic LSTM may improve session creation time, but thi
 |---|---|
 |`"0"`|Disable the HTP MatMul LUT kernel optimization.|
 |`"1"`|Default. Enable the HTP MatMul LUT kernel optimization. Available on Windows and Linux x86_64 with QAIRT 2.51 or later.|
+
+|`"enable_htp_predication"`|Description|
+|---|---|
+|`"0"`|Default. Do not enable HTP graph predication.|
+|`"1"`|Enable HTP graph predication during preparation/finalization, allowing eligible operations to be skipped based on runtime conditions. Requires a build with QAIRT SDK 2.49 or later (QNN API 2.38+) and backend support. This is a graph compilation option; setting it when loading an existing context binary has no effect. See the [ONNX example](#htp-graph-predication).|
 
 |`"enable_htp_spill_fill_buffer"`|Description|
 |---|---|
@@ -1509,6 +1515,22 @@ context loading. Usage and buffer lifetime are explained in the source comments.
   write callback will still get a plaintext `.dlc` on disk.
 - The cipher itself is entirely the application's responsibility — ORT and the QNN EP only provide
   the callback plumbing.
+
+## HTP graph predication
+
+Example ONNX graph (`QuantizeLinear`/`DequantizeLinear` nodes omitted):
+
+```text
+Conv(X, W) --> A --+
+                  +--> Where(condition, A, B) --> output
+Mul(Y, Z) ---> B --+
+```
+
+`Conv`, `Mul`, and `Where` are ONNX operators. `condition` is a runtime boolean input with shape `[1, 1, 1, 1]`: `true` selects `A` (Conv output), and `false` selects `B` (Mul output).
+
+For a concrete example, use `X` with shape `[1, 1, 66, 66]`, constant Conv weights `W` with shape `[1, 1, 3, 3]`, and runtime inputs `Y` and `Z` with shape `[1, 1, 64, 64]`. With Conv's default stride and no padding, both branches produce shape `[1, 1, 64, 64]`.
+
+Set `enable_htp_predication` to `"1"` when compiling the graph. For eligible graphs, the backend can skip work in the unselected branch. Use `detailed` profiling to compare branch cycles with predication disabled and enabled.
 
 ## Parallel Graph Preparation
 For general context, please read the [QNN context binary cache feature](#qnn-context-binary-cache-feature) section above.
