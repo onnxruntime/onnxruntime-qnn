@@ -15,7 +15,9 @@ ONNX Runtime QNN EP can be used on Windows devices with Qualcomm Snapdragon SOC'
 - [Pre-built Packages](#pre-built-packages)
 - [Qualcomm AI Hub](#qualcomm-ai-hub)
 - [Configuration Options](#configuration-options)
+- [Advanced Options](#advanced-options)
 - [Flexible Context Binary (FCB) / multi-SoC EP context](#flexible-context-binary-fcb--multi-soc-ep-context)
+- [Zero-copy with app-owned host memory (HTP, Windows)](#zero-copy-with-app-owned-host-memory-htp-windows)
 - [Supported ONNX operators](#supported-onnx-operators)
 - [QTI AISW block operators](#qti-aisw-block-operators)
 - [Running a model with QNN EP's HTP backend (Python)](#running-a-model-with-qnn-eps-htp-backend-python)
@@ -23,6 +25,7 @@ ONNX Runtime QNN EP can be used on Windows devices with Qualcomm Snapdragon SOC'
 - [Running an LLM model with QNN EP's Genie backend](#running-an-llm-model-with-qnn-eps-genie-backend)
 - [QNN context binary cache feature](#qnn-context-binary-cache-feature)
 - [Compiled Model Encryption (ORT API v28+)](#compiled-model-encryption-ort-api-v28)
+- [HTP graph predication](#htp-graph-predication)
 - [QNN EP Framework Op Tracing](#qnn-ep-framework-op-tracing)
 - [QNN EP Input Graph Dump](#qnn-ep-input-graph-dump)
 - [QNN EP Profiling](#qnn-ep-profiling)
@@ -44,11 +47,21 @@ download the Qualcomm AI Runtime SDK (QAIRT SDK) from [https://qpm.qualcomm.com/
 ONNX Runtime QNN EP has been built and tested with the following SDK version combinations on Windows:
 | QNN EP Version | QAIRT SDK Version | ONNX Runtime Version |
 |----------------|-------------------|----------------------|
-| v2.7.40        | v2.51.40          | v1.29.0              |
+| v2.9.0         | v2.53.0           | v1.30.0              |
 
-> **Note**: ONNX Runtime QNN EP 2.7.40 was built for WinML with QAIRT 2.51.40 and is available only through WinML channels. 
-> **Note**: For mainline release of ORT QNN EP please use 2.7.0 which was built with QAIRT 2.51.0.
-> **Note**: ONNX Runtime QNN EP 2.7.0 and 2.7.40 were built and tested with ORT 1.29.0 but are compatible with ORT >= 1.24.1
+> **Note**: ONNX Runtime QNN EP 2.9.0 was built and tested with ORT 1.30.0 but it is compatible with ORT >= 1.24.1
+
+## Experimental QAIRT C++ API build
+
+`--use_qairt_api` enables `onnxruntime_USE_QAIRT_API` (default OFF) for the Windows ARM64 developer build. It maps recognized HTP/GPU/CPU libraries to the QAIRT API; IR, Saver, DSP, LPAI and custom QNN libraries retain the QNN API path. This is an internal integration build, not a release wheel, NuGet or archive configuration. Unsupported build tasks and packaging requests reject the flag explicitly.
+
+QAIRT currently supports basic fresh compilation, execution, EPContext export/load and profiling. Shared memory, op packages, shared/multi-SoC contexts, prepare-only/prepare-and-load, HTP custom graph/power options, dynamic options and DLC execution are rejected. `num_graph_prepare_threads` must be 1 on the QAIRT path; QNN retains its existing parallel preparation. Internal configuration callbacks cover backend/device/context/graph creation and post-retrieve setup, and persistent-binary configurations retain serialized storage for the context lifetime. Accelerator-specific implementations and QAIRT LPAI routing remain follow-up work.
+
+QAIRT HTP rejects `force_symmetric_uint16_on_matmul=1` because actual HTP architecture detection is not implemented. The default value `0` and the QNN API path retain their existing behavior.
+
+QAIRT-generated models do not yet contain ORT compiled-model compatibility metadata. QAIRT SDK binary loading performs its own checks, but that does not replace ORT preflight SoC/SDK compatibility validation. Cross-SDK and cross-API context compatibility must be tested explicitly; it is not guaranteed by this build flag.
+
+For local builds, `ORT_BUILD_ROOT` may point to an external build-output directory.
 
 ## Build (Windows)
 For build instructions, please see the [BUILD page](./build.md).
@@ -73,9 +86,9 @@ For build instructions, please see the [BUILD page](./build.md).
   - This release is validated against the following dependency versions:
     | Dependency | Maven Coordinate | Version |
     |---|---|---|
-    | ONNX Runtime Android | `com.microsoft.onnxruntime:onnxruntime-android` | `1.29.0` |
-    | QNN Runtime | `com.qualcomm.qti:qnn-runtime` | `2.51.0` |
-  - **Version note:** QNN EP v2.7.0 was built and tested with QAIRT SDK 2.51.0; the public Android Maven runtime artifact is versioned `2.51.0`.
+    | ONNX Runtime Android | `com.microsoft.onnxruntime:onnxruntime-android` | `1.30.0` |
+    | QNN Runtime | `com.qualcomm.qti:qnn-runtime` | `2.53.0` |
+  - **Version note:** QNN EP v2.9.0 was built and tested with QAIRT SDK 2.53.0; the public Android Maven runtime artifact is versioned `2.53.0`.
 
 ## Qualcomm AI Hub
 Qualcomm AI Hub can be used to optimize and run models on Qualcomm hosted devices.
@@ -151,9 +164,22 @@ Alternatively to setting profiling_level at compile time, profiling can be enabl
 |'0'|Default. Disabled.|
 |'1'|Enable VTCM backup buffer sharing across sessions. Requires QNN API version >= 2.26. Conflicts with `ep.context_embed_mode`.|
 
+For equivalent behavior, replace `enable_vtcm_backup_buffer_sharing='1'` with `htp_share_resource_optimization='1'`. Specify only one option.
+
 |`"htp_reused_io_limit_mb"`|Description|
 |---|---|
 |Size in MB (string)|Tells QNN HTP the maximum I/O your app actually keeps registered at any one time, instead of assuming every graph's I/O is live at once. Used for memory estimation and DSP PD placement when loading a context binary; a tighter value can avoid PD placement failures (QNN error 1002). See [Reused IO Limit](#reused-io-limit) below for how to choose a value (it differs between the per-context and group paths). Defaults to "0" (QNN estimates using the total I/O size of all graphs in the context). Requires QAIRT 2.45 or later (QNN API >= 2.34).|
+
+|`"htp_context_init_acceleration"`|Description|
+|---|---|
+|'0'|Initialization acceleration is disabled by default.|
+|'1'|This option enables acceleration for HTP cached-context initialization. It requires a build with QAIRT SDK 2.47 or later.|
+
+Enabling this option is expected to shorten initialization time. However, if other graphs are running inference during initialization, it may degrade their inference performance. It is recommended to disable this option in this situation.
+
+Invalid values for this option are ignored.
+
+When `htp_share_resource_optimization` is set to "1" or "2", initialization optimizations are already enabled, so this option is not required.
 
 |`"htp_performance_mode"`|Description|
 |---|---|
@@ -203,6 +229,7 @@ Alternatively to setting profiling_level at compile time, profiling can be enabl
 |'75'|HTP v75.|
 |'79'|HTP v79.|
 |'81'|HTP v81.|
+|'85'|HTP v85. Linux only.|
 
 Refer to the [QAIRT SDK documentation](https://docs.qualcomm.com/doc/80-63442-10/topic/enum_QnnHtpDevice_8h_1a0ed976142af98a86143459dfd326f717.html) for the full list of valid values.
 
@@ -229,7 +256,12 @@ Warning: Enabling HTP Monolithic LSTM may improve session creation time, but thi
 |`"enable_htp_matmul_lut"`|Description|
 |---|---|
 |`"0"`|Disable the HTP MatMul LUT kernel optimization.|
-|`"1"`|Default. Enable the HTP MatMul LUT kernel optimization. Available only on Windows with QAIRT 2.51 or later.|
+|`"1"`|Default. Enable the HTP MatMul LUT kernel optimization. Available on Windows and Linux x86_64 with QAIRT 2.51 or later.|
+
+|`"enable_htp_predication"`|Description|
+|---|---|
+|`"0"`|Default. Do not enable HTP graph predication.|
+|`"1"`|Enable HTP graph predication during preparation/finalization, allowing eligible operations to be skipped based on runtime conditions. Requires a build with QAIRT SDK 2.49 or later (QNN API 2.38+) and backend support. This is a graph compilation option; setting it when loading an existing context binary has no effect. See the [ONNX example](#htp-graph-predication).|
 
 |`"enable_htp_spill_fill_buffer"`|Description|
 |---|---|
@@ -243,13 +275,20 @@ Warning: Enabling HTP Monolithic LSTM may improve session creation time, but thi
 
 |`"enable_block_quant_weight_optimization"`|Description|
 |---|---|
-|`"0"`|Default. Disabled. Block-quantized models use the standard compatibility path.|
-|`"1"`|Enabled. Uses an optimized path for block-quantized weights when supported. If the optimized path is not available, QNN EP falls back to the standard compatibility path.|
+|'0'|Default. Disabled. Block-quantized models use the standard compatibility path.|
+|'1'|Enabled. Uses an optimized path for block-quantized weights when supported. If the optimized path is not available, QNN EP falls back to the standard compatibility path.|
+
+|`"use_native_matmul"`|Description|
+|---|---|
+|`"0"`|Default. MatMul, Gemm, and QLinearMatMul operators are translated to QNN FullyConnected (weight transposed from [K,N] to [N,K] at session creation time).|
+|`"1"`|Enabled. MatMul, Gemm, and QLinearMatMul operators are lowered to native QNN MatMul, eliminating host-side weight transposition. Reduces session creation time and peak host memory for large GenAI/MoE models.|
 
 |`"enable_htp_shared_memory_allocator"`|Description|
 |---|---|
 |'0'|Default. Disabled.|
-|'1'|Enable the QNN HTP shared memory allocator. Requires libcdsprpc.so/dll to be available. [Code example](https://github.com/microsoft/onnxruntime/blob/544bdd60730270f49f6a5baafdff54065f626776/onnxruntime/test/shared_lib/test_inference.cc#L2262-L2354)|
+|'1'|Enable QNN HTP shared-memory binding for this session. Requires libcdsprpc.so/dll to be available. [Code example](https://github.com/microsoft/onnxruntime/blob/544bdd60730270f49f6a5baafdff54065f626776/onnxruntime/test/shared_lib/test_inference.cc#L2262-L2354)|
+
+For `onnxruntime_perf_test`, to use HTP shared-memory zero-copy, enable `enable_htp_shared_memory_allocator=1` and select a single QNN NPU device with `--select_ep_devices 1` (replace `1` with the appropriate device index).
 
 |`"enable_dx12_shared_memory_allocator"`|Description|
 |---|---|
@@ -330,9 +369,13 @@ For more information, see the [Parallel Graph Preparation](#parallel-graph-prepa
 
 |`"htp_share_resource_optimization"`|Description|
 |---|---|
-|'1'|Enable HTP VTCM backup buffer sharing across sessions. Only `'1'` is a valid value. Supersedes `enable_vtcm_backup_buffer_sharing`. Requires QNN API version >= 2.26.|
+|'0'|Default. Disable HTP resource sharing.|
+|'1'|Enable HTP resource sharing for sequential graph execution with memory optimization but without virtual address optimization. Requires QNN API version >= 2.26.|
+|'2'|Enable HTP resource sharing for sequential graph execution with virtual address and memory optimization (most aggressive). Requires QNN API version >= 2.26.|
 
-**Note:** `htp_share_resource_optimization` and `enable_vtcm_backup_buffer_sharing` both enable the same underlying feature. Prefer `htp_share_resource_optimization`.
+Levels `'1'` and `'2'` require sequential graph execution and conflict with `ep.context_embed_mode`.
+
+**Note:** `htp_share_resource_optimization` and `enable_vtcm_backup_buffer_sharing` are mutually exclusive. Specify only one option.
 
 |`"disable_file_mapped_weights"`|Description|
 |---|---|
@@ -452,11 +495,25 @@ The per-QNN-graph estimates show the I/O sizes; the `I/O` field is that QNN grap
 
 For example, consider 4 contexts, each containing 1 QNN graph with 100 MB I/O. If the app maps the I/O for only 1 QNN graph at a time across all 4 contexts, its actual peak is 100 MB.
 
-- **Default (`htp_share_resource_optimization` disabled):** QNN adds up the limits configured on independently loaded contexts. The app knows this context count from the context binaries / EP-context models it loads. Set `25` on each context in the example above so QNN totals 100 MB. Contexts with different I/O sizes or mapping lifetimes do not need equal values.
+- **Level `0` (default):** QNN adds up the limits configured on independently loaded contexts. The app knows this context count from the context binaries / EP-context models it loads. Set `25` on each context in the example above so QNN totals 100 MB. Contexts with different I/O sizes or mapping lifetimes do not need equal values.
 
-- **`htp_share_resource_optimization=1`:** the value is a single group-level property shared by all contexts, so set it to the peak directly → `100` for the same example.
+- **Level `1` or `2`:** the value is a single group-level property shared by all contexts, so set it to the peak directly → `100` for the same example.
 
 **Warning**: this value is a *hint* for memory estimation, not an enforced limit. QNN does not stop you from using more I/O at runtime than you configured, but exceeding it may cause undefined behavior (e.g. a `memRegister` failure due to running out of space). Set it to a value your actual runtime I/O will not exceed. When using this option purely to work around a context load failure (rather than from a known buffer budget), the safe value is model-dependent and has not been validated across all models; a value verified safe for one model is not guaranteed safe for another. Verify empirically for your model before relying on a specific value in production.
+
+### Advanced Options
+
+Keep the defaults for typical use; change them only after evaluating the effect on your model's accuracy and performance.
+
+**`force_symmetric_uint16_on_matmul` requires HTP v73 or newer.** Leave it disabled unless you suspect significant
+accuracy loss in MatMul operations. Compare accuracy and inference latency for your model before enabling it.
+
+|`"force_symmetric_uint16_on_matmul"`|Description|
+|---|---|
+|`"0"`|Default. For supported MatMul nodes with two dynamic uint16 inputs, convert an asymmetric right-hand input to uint8, which can reduce accuracy.|
+|`"1"`|Convert the dynamic asymmetric right-hand input to symmetric uint16. This can improve accuracy but may increase inference latency. Older or unresolved HTP architectures ignore the option and use uint8.|
+
+Only `"0"` and `"1"` are accepted; any other explicit value logs a warning and falls back to `"0"`.
 
 ### Flexible Context Binary (FCB) / multi-SoC EP context
 
@@ -468,13 +525,15 @@ Multi-SoC mode is enabled automatically when `soc_model` and/or `htp_arch` is gi
 - The following HTP backend options may each be given `0`, `1`, or `N` values (comma-separated), where `N` matches the number of SoCs. With `0` values the default is applied to every SoC; with `1` value it is duplicated across all SoCs; with `N` values each is applied to the corresponding SoC:
   - `vtcm_mb`
 
+Multiple models can share weights within the context for each target SoC. The first session creates all target devices and contexts once; later sessions compile their models into those same contexts. The final session packages the per-SoC contexts into one shared QNN DLC. The shared binary contains the compiled graphs from all models for every configured SoC. On Windows on Snapdragon, also include `"enable_htp_cross_device_prepare": "1"` in provider options.
+
 Constraints:
 
-- Supported only on **x86_64** hosts (offline preparation). On-device preparation will soon be supported in later QAIRT version.
+- Supported on **Linux x86_64** and **Windows x86_64** hosts for offline preparation. On **Windows on Snapdragon**, set `enable_htp_cross_device_prepare=1`; this requires **QAIRT 2.51 or later (QNN API >= 2.40)**.
 - Requires the EP context cache to be enabled (`ep.context_enable=1`). `enable_htp_prepare_only` is turned on automatically (preparation only, no inference).
-- Not supported together with shared EP contexts (`share_ep_contexts` / `stop_share_ep_contexts`).
 
 **Example (Python):**
+
 ```python
 ep_options = {
     "backend_type": "htp",
@@ -609,6 +668,67 @@ del session
 ort.unregister_execution_provider_library(ep_registration_name)
 ```
 
+## Zero-copy with app-owned host memory (HTP, Windows)
+
+By default, QNN HTP copies graph inputs and outputs between ORT buffers and NPU-shared buffers on every run. To skip that copy for buffers the application already owns (for example, buffers from `malloc`), import them once through the ORT interop API using `ORT_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION`:
+
+```c++
+const OrtApi& api = Ort::GetApi();
+const OrtInteropApi& interop = Ort::GetInteropApi();
+// Each call returns an OrtStatus*; check it (for example with Ort::ThrowOnError) as shown for the first call.
+OrtExternalResourceImporter* importer = nullptr;
+Ort::ThrowOnError(interop.CreateExternalResourceImporterForDevice(qnn_npu_ep_device, &importer));
+
+void* buffer = _aligned_malloc(size_bytes /* multiple of the page size */, page_size);
+OrtExternalMemoryDescriptor desc{ORT_API_VERSION, ORT_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION,
+                                 buffer, size_bytes, /*offset_bytes*/ 0};
+OrtExternalMemoryHandle* mem = nullptr;
+Ort::ThrowOnError(interop.ImportMemory(importer, &desc, &mem));  // maps the buffer into the NPU address space once
+
+OrtExternalTensorDescriptor tensor_desc{ORT_API_VERSION, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                                        shape, rank, /*offset_bytes*/ 0};
+OrtValue* value = nullptr;
+Ort::ThrowOnError(interop.CreateTensorFromMemory(importer, mem, &tensor_desc, &value));
+// Bind `value` as a session input or output and call Run() as often as needed.
+
+// Teardown: release the OrtValue, then the import handle, then free the buffer.
+api.ReleaseValue(value);
+interop.ReleaseExternalMemoryHandle(mem);
+interop.ReleaseExternalResourceImporter(importer);
+_aligned_free(buffer);
+```
+
+- QNN EP registers the buffer with FastRPC (`remote_register_buf_attr2`) when it is imported. On the first run in each QNN context it registers a QNN memory handle for each tensor address. Later runs reuse those handles, so steady-state runs do no copying and no registration.
+- Releasing the import handle deregisters the QNN memory handles in every context still alive, and then removes the FastRPC mapping. If a session is destroyed first, its handles are released together with its QNN context.
+- The tensor's `OrtMemoryInfo` is `QnnHtpShared` (CPU, `HOST_ACCESSIBLE`). CPU EP nodes can read it directly, and `enable_htp_shared_memory_allocator` is not required. Sessions loaded from an EPContext model can bind imported memory too, whether or not the model was compiled with that option.
+- Releasing an import while a session using it is being destroyed on another thread is safe: each QNN memory handle is deregistered exactly once, by whichever finishes first, and always before the FastRPC mapping is removed. A context keeps no record of handles whose memory has been released beyond its next registration.
+- Requirements:
+  - Windows on Snapdragon with the HTP backend. Use an NPU `OrtEpDevice`. `CanImportMemory` reports which handle types the device type accepts (see the table below). FastRPC (`libcdsprpc`) is loaded on the first import, so a missing or too-old FastRPC library is reported by `ImportMemory`.
+  - The buffer address and size must be multiples of the OS page size (4 KiB on Windows on Snapdragon; query it with `GetSystemInfo`). Imports must not overlap each other.
+  - Memory that FastRPC already maps cannot be imported: memory from the `QnnHtpShared` allocator, or the app's own `rpcmem_alloc` buffers. Bind those directly.
+  - `OrtExternalMemoryDescriptor::offset_bytes` may be non-zero. The whole `[buffer, buffer + size_bytes)` range is mapped, and tensors start at `buffer + offset_bytes` plus the tensor's own `offset_bytes`.
+- Lifetime:
+  - The buffer must stay valid until its import handle is released.
+  - Do not release the handle while a `Run()` that uses it is in progress.
+  - Register the QNN EP library once per process, under a single registration name.
+  - Release every import handle before unregistering the QNN EP library (`UnregisterExecutionProviderLibrary`), because the handle's release code lives in that library. When the QNN EP factory is released, QNN EP logs an error and releases any imports still outstanding, so their FastRPC mappings do not leak. Those handles must not be used or released afterwards.
+- Binding the same address again:
+  - In each QNN context, the first tensor bound at an address fixes its registration (QNN memory handles are registered with that tensor's shape and data type). A later tensor at the same address reuses it if it is no larger, whatever its shape, data type or graph port. A larger tensor is rejected; bind it at a different address, or release and re-import the buffer.
+  - On HTP, a reused registration works for graph inputs and outputs of another shape or data type, or a smaller size.
+- Buffers that are not imported continue to use the copy path.
+
+Which memory an importer accepts depends on the `OrtEpDevice` it was created for. `CanImportMemory` returns false for any other combination, and `ImportMemory` fails with `ORT_INVALID_ARGUMENT`:
+
+| `OrtEpDevice` type | QNN backend | `D3D12_RESOURCE` | `HOST_ALLOCATION` |
+|---|---|---|---|
+| NPU | HTP | No | Yes |
+| GPU | GPU | Yes (registered as `QNN_MEM_TYPE_DX12`) | No |
+
+Limitations:
+- A D3D12 resource allocated on the GPU cannot be imported to the HTP backend, because HTP does not accept DX12 memory. To share a buffer between GPU and NPU, use memory the CPU can address and import it to the NPU as `HOST_ALLOCATION`.
+- Intermediate tensors at boundaries between QNN and CPU EP partitions are allocated by ORT, not by the application, so they cannot be imported. They are copied on each run.
+- Subsystem restart (SSR) has not been validated with imported memory. After SSR, QNN EP registers new QNN memory handles in the recovered context using the FastRPC mapping made at import time. If `Run()` fails after SSR, release the import handles and import the buffers again.
+
 ## Supported ONNX operators
 
 |Operator|Notes|
@@ -654,7 +774,9 @@ ort.unregister_execution_provider_library(ep_registration_name)
 |ai.onnx:GlobalMaxPool||
 |ai.onnx:Greater||
 |ai.onnx:GreaterOrEqual||
-|ai.onnx:GridSample||
+|ai.onnx:GridSample|mode: bilinear/linear, nearest (bicubic/cubic not supported); padding_mode: zeros, border, reflection; align_corners 0/1. Input and grid must have equal rank 4 or 5. HTP: rank 5 only for 8/16-bit quantized, float limited to rank 4.|
+|ai.onnx.contrib:GridSample|INT attributes: mode 0 (bilinear) or 1 (nearest); padding_mode 0 (zeros), 1 (border) or 2 (reflection); align_corners 0/1. String-typed attributes and mode 2 are rejected. Input is NCHW or NCDHW and the grid is channel-last; the builder inserts the layout transposes. Input and grid must have equal rank 4 or 5. HTP: rank 5 only for 8/16-bit quantized, float limited to rank 4. QDQ node groups are supported. The op must be registered with ORT for the model to load.|
+|com.microsoft:GridSample|Same attributes as ai.onnx:GridSample (string mode/padding_mode; bicubic not supported). Rank 4 only. The builder inserts the layout transposes. HTP: float and 8/16-bit quantized.|
 |ai.onnx:GRU|layout=0 (batch-first) only; fixed-length sequences; default activations (sigmoid/tanh); no clip; no initial hidden/cell state from ONNX|
 |ai.onnx:GroupNormalization||
 |ai.onnx:HardSigmoid||
@@ -683,6 +805,7 @@ ort.unregister_execution_provider_library(ep_registration_name)
 |ai.onnx:Mean||
 |ai.onnx:Min||
 |ai.onnx:Mod||
+|ai.onnx:Multinomial|Prototype: HTP only, positive static rank-2 FLOAT/FLOAT16 logits, `sample_size=1`, INT32/INT64 output. Logits must be finite and within the backend FP16 range. Centered logits are bounded before Exp to preserve FP16 underflow for large negative values. HTP uniform sampling has 8-bit precision; RNG state and distribution across executions require validation before production use.|
 |ai.onnx:Mul||
 |ai.onnx:Neg||
 |ai.onnx:NonMaxSuppression|max_output_boxes_per_class, iou_threshold, and score_threshold must be static constants; max_output_boxes_per_class must be > 0; center_point_box must be 0 (diagonal corners); GPU backend not supported|
@@ -746,8 +869,8 @@ ort.unregister_execution_provider_library(ep_registration_name)
 |com.microsoft:DequantizeLinear|Provides 16-bit integer dequantization support|
 |com.microsoft:FusedMatMul||
 |com.microsoft:Gelu||
-|com.microsoft:GatherBlockQuantized|GPU backend only; bits=4; block_size must be a power-of-2 ≥ 16; quantize_axis=1; symmetric quantization only (no zero points); requires QAIRT SDK ≥ 2.48|
-|com.microsoft:GroupQueryAttention|GPU and HTP backends (float precision); GPU support requires QAIRT SDK ≥ 2.48; rotary_interleaved=0; no k_quant_type/v_quant_type; HTP support requires QAIRT SDK ≥ 2.49|
+|com.microsoft:GatherBlockQuantized|GPU backend only; weights/scales must have rank > 1; indices may be scalar or have rank < 4; bits=4; block_size must be a power-of-2 ≥ 16; quantize_axis must resolve to the trailing axis (`-1` is supported); symmetric quantization only (no zero points); requires QAIRT SDK ≥ 2.48|
+|com.microsoft:GroupQueryAttention|GPU and HTP backends (FP16/FP32); GPU requires QAIRT SDK ≥ 2.48; rotary_interleaved=0; no k_quant_type/v_quant_type; HTP requires QAIRT SDK ≥ 2.49. When the backend is set to HTP, GQA falls back to CPU by default. Enable HTP GQA with an explicit HTP pin using [Op Affinity](#op-affinity). HTP `attention_bias` and sliding-window attention require QAIRT SDK ≥ 2.53 (QNN API ≥ 2.42). On HTP, GQA may run slower than on CPU and may exhibit accuracy deviations on certain models.|
 |com.microsoft:MatMulNBits||
 |com.microsoft:QuantizeLinear|Provides 16-bit integer quantization support|
 |com.microsoft:RMSNormalization||
@@ -800,6 +923,8 @@ QNN EP recognizes the following multi-op patterns and fuses them into a single Q
 | `ReduceMean → Sub → Pow(2) → ReduceMean → Add(ε) → Sqrt → Div → Mul(γ) → Add(β)` | `QNN_OP_LAYER_NORM` | Matches the manual LayerNorm decomposition. Gamma and beta must be constants. |
 | `Mul(scalar constant) → Softmax` | `QNN_OP_SOFTMAX` | The scalar multiplier is folded into the beta parameter of QNN's Softmax. |
 | `ReduceL2 → Add(ε) → Div(x, .)` | `QNN_OP_L2_NORM` | Avoids fp16 overflow in the ReduceL2→Sqrt decomposition by using HTP's native L2Norm kernel. Epsilon must be a constant scalar. |
+| `SequenceConstruct(t₀..tₙ₋₁) → SequenceAt(seq, pos)` | `QNN_OP_RESHAPE × N + QNN_OP_CONCAT + QNN_OP_GATHER` | Requires homogeneous element shapes. String/complex element types fall back to CPU EP. Negative `position` values are normalized at compile time (static) or via `QNN_OP_ELEMENT_WISE_ADD + QNN_OP_ELEMENT_WISE_SELECT` (dynamic). |
+| `SequenceConstruct(t₀..tₙ₋₁) → SequenceLength(seq)` | `QNN_OP_REDUCE_SUM × N + QNN_OP_ELEMENT_WISE_ADD × (N-1) + QNN_OP_RESHAPE + QNN_OP_ELEMENT_WISE_MULTIPLY + QNN_OP_CAST + QNN_OP_ELEMENT_WISE_ADD` | N is known at compile time. Each element is consumed by a `ReduceSum` (→ `{1,...,1}`) to ensure the HTP's graph connectivity requirement. FP32 and FP16 only; other dtypes, heterogeneous shapes, scalar elements, and symbolic dimensions fall back to CPU EP. |
 | `Reshape(ND→2D) → Gemm` | `QNN_OP_FULLY_CONNECTED` | Input Reshape must not be shared; Gemm: transA=0, transB=0, alpha=1, beta=1; weight must be a constant; input rank ≤ 4. CPU and HTP backends only. |
 | `Reshape(ND→2D) → Gemm → Reshape(2D→MD)` | `QNN_OP_FULLY_CONNECTED` + `QNN_OP_RESHAPE` | 3-node variant; quantized weights supported. |
 | `Reshape(ND→2D) → Gemm → Reshape(2D→MD) → Reshape(MD→PD)` | `QNN_OP_FULLY_CONNECTED` + `QNN_OP_RESHAPE` | 4-node variant; two consecutive output Reshapes. |
@@ -1141,7 +1266,7 @@ Netron is the open-source neural-net viewer that already understands the
 JSON shape produced by QNN's existing `dump_json_qnn_graph`
 (the post-compile QNN graph). The schema is not formally specified,
 but it is stable and observable in this repository at
-`onnxruntime/core/providers/qnn/builder/qnn_utils.cc` (`QnnJSONGraph`). The
+`onnxruntime/core/providers/qnn/builder/qnn_json_graph.cc` (`QnnJSONGraph`). The
 EP-input dump deliberately reuses that schema rather than emitting a real
 `.onnx`.
 
@@ -1369,9 +1494,14 @@ Ort::Session session(env, ctx_model_path, inference_session_options);
 
 If no callback is registered, the EP uses the legacy plaintext behavior.
 
-- File-mapped weights and this feature are mutually exclusive for a given session: registering a
-  read callback disables file mapping for that session, since file mapping requires reading the
-  on-disk bytes directly.
+If a read callback is registered, the EP disables its native context/weights file mapping
+because that path reads plaintext files directly. The application can still map the encrypted
+source read-only inside the callback and decrypt it into a separate plaintext buffer allocated
+with the supplied `OrtAllocator`.
+
+See [run_app.cc](../../qcom/samples/ep_context_encryption/run_app.cc) for an example of mapping
+the encrypted source and unmapping it in a background worker so unmapping can overlap QNN
+context loading. Usage and buffer lifetime are explained in the source comments.
 
 **What is (and isn't) covered:**
 
@@ -1385,6 +1515,22 @@ If no callback is registered, the EP uses the legacy plaintext behavior.
   write callback will still get a plaintext `.dlc` on disk.
 - The cipher itself is entirely the application's responsibility — ORT and the QNN EP only provide
   the callback plumbing.
+
+## HTP graph predication
+
+Example ONNX graph (`QuantizeLinear`/`DequantizeLinear` nodes omitted):
+
+```text
+Conv(X, W) --> A --+
+                  +--> Where(condition, A, B) --> output
+Mul(Y, Z) ---> B --+
+```
+
+`Conv`, `Mul`, and `Where` are ONNX operators. `condition` is a runtime boolean input with shape `[1, 1, 1, 1]`: `true` selects `A` (Conv output), and `false` selects `B` (Mul output).
+
+For a concrete example, use `X` with shape `[1, 1, 66, 66]`, constant Conv weights `W` with shape `[1, 1, 3, 3]`, and runtime inputs `Y` and `Z` with shape `[1, 1, 64, 64]`. With Conv's default stride and no padding, both branches produce shape `[1, 1, 64, 64]`.
+
+Set `enable_htp_predication` to `"1"` when compiling the graph. For eligible graphs, the backend can skip work in the unselected branch. Use `detailed` profiling to compare branch cycles with predication disabled and enabled.
 
 ## Parallel Graph Preparation
 For general context, please read the [QNN context binary cache feature](#qnn-context-binary-cache-feature) section above.
@@ -1786,23 +1932,15 @@ To enable new operator support in EP, areas to visit:
 
 A **User-Defined Operation (UDO)** allows developers to extend the Qualcomm® Neural Network (QNN) runtimes with custom operators. UDO enables execution of operations that are not natively supported in the default QNN op set, while maintaining compatibility with model conversion, compilation, and runtime execution.
 
-For an end-to-end MyAdd UDO reference, including CPU, HTP, and on-device
-commands, see the [QNN UDO sample](../../qcom/samples/qnn_udo_myadd/README.md).
+For an end-to-end MyAdd UDO reference, including HTP simulator and on-device commands, see the [QNN UDO sample](../../qcom/samples/qnn_udo_myadd/README.md).
 
 ### Overview
 
-A UDO lets you define and register custom operations—describing their inputs, outputs, parameters, data types, and backend behavior—so they can run on:
-
-- CPU
-- HTP
-
-Once registered, UDOs integrate transparently into model conversion and runtime execution.
+ORT QNN EP Custom Op examples and tests target the HTP backend. The `:CPU` op-package target denotes the host registration library of an HTP package; it does not select the QNN CPU backend. A manual ORT CPU EP kernel can still be registered for accuracy comparisons. QNN CPU op packages remain supported at runtime; the supplied Custom Op examples and tests cover HTP.
 
 #### Limitations
 
-**HTP UDO is not supported on Windows.** `qnn-op-package-generator` and the Hexagon toolchain only target HTP on Linux; the `x86_64-windows-msvc` host platform supports the CPU backend only. On Windows, CPU UDO must be generated with the `--gen_cmakelists` flag (see Step 2), which produces a `CMakeLists.txt`-based build instead of the Linux Makefile flow.
-
-**The shipped UDO unit test runs on Linux x86_64 only.** The Linux x86_64 CI build uses Python 3.12, and `qnn-op-package-generator` supports Python 3.10 and 3.12 via version-tagged extensions in the QAIRT SDK. Windows is excluded because the Hexagon toolchain only targets HTP on Linux; Windows-side UDO support has separate CI coverage via `ParseOpPackages` parsing tests in `qnn_basic_test.cc`.
+Op-package generation and the Hexagon toolchain require a Linux x86_64 build host and a Python 3.10 or 3.12 generator interpreter. The generator interpreter is selected independently of the wheel's target Python version. Linux x86_64 simulator tests and Android aarch64 JIT/context execution on HTP V81 with QAIRT 2.52 were manually validated. Windows HTP Custom Op support is not claimed by these examples or tests: Windows package builds and HTP Custom Op execution remain unvalidated. Windows ARM64 AOT execution, including signed DSP skel EPContext loading, is deferred. Linux ARM64 device execution also remains unvalidated. The `onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` CMake option defaults to ON for Linux x86_64 and OFF for Android. With the wrapper, set `ORT_QNN_BUILD_UDO_OP_PACKAGES=ON` to enable Android packages or `OFF` to skip package generation and its tool downloads. An enabled Android fixture checks the built DSP architecture against the device before JIT tests. The graph-preparation fixture supports Linux x86_64 and Android aarch64; other targets skip those tests. Parsing tests reside in `component/qnn_custom_op_test.cc`. Build archives include CustomOp libraries, target metadata and test scripts without executing tests or generating contexts. The packaged `custom_op/run_custom_op_tests.sh` runs JIT and context-generation/loading unit tests in separate processes on Linux x86_64 and Android aarch64. Contexts are test outputs under `custom_op_contexts/`, outside the packaged assets. Android generates its context on-device without a Linux ORT producer dependency. Linux ARM64 AOT tests consume SDK-matched contexts produced by the Linux x86_64 test stage; their build archives contain DSP packages and runtime libraries only. Android CI enables the op-package build and runs the filtered test script. No build toolchain is required on test hosts. Windows hybrid AOT and signing are outside this milestone. Target settings and archive commands are in the sample README.
 
 ### UDO Workflow
 
@@ -1815,8 +1953,7 @@ The configuration defines:
 - Backend information
 
 Schema references are available in the QNN SDK. You can also
-see [MyAddOpPackageCpu.xml](../../onnxruntime/test/providers/qnn/udo/MyAddOpPackageCpu.xml) for CPU backend
-and [MyAddOpPackageHtp.xml](../../onnxruntime/test/providers/qnn/udo/MyAddOpPackageHtp.xml) for HTP backend.
+see [MyAddOpPackageHtp.xml](../../onnxruntime/test/providers/qnn/udo/MyAddOpPackageHtp.xml) for HTP backend.
 
 #### **Step 2: Generate the UDO Package**
 
@@ -1831,21 +1968,12 @@ The generator creates:
 - Interface provider
 - Backend-specific template code
 
-**Windows (CPU only):** the generator must be invoked from a `Developer PowerShell for VS 2022` shell with `python` and the `--gen_cmakelists` flag, which emits a `CMakeLists.txt` instead of a `Makefile`:
-
-```powershell
-python qnn-op-package-generator -p <path\to\op.xml> -o <output_dir> --gen_cmakelists
-```
-
-HTP UDO generation is not available on Windows (see Limitations).
-
 #### **Step 3: Implement Custom Operation**
 
 Fill in the generated skeleton:
 
 Your custom logic goes into `src/ops/*.cpp`.
-see [MyAddCPU.cpp](../../onnxruntime/test/providers/qnn/udo/MyAddCPU.cpp) for CPU backend
-and [MyAddHTP.cpp](../../onnxruntime/test/providers/qnn/udo/MyAddHTP.cpp) for HTP backend.
+see [MyAddHTP.cpp](../../onnxruntime/test/providers/qnn/udo/MyAddHTP.cpp) for HTP backend.
 
 #### **Step 4: Compile the UDO Package**
 
@@ -1854,7 +1982,7 @@ Compile against the QNN SDK and backend toolchains to produce:
 - `lib<OpPackage>.so` — Implementation library
 - Registration library used by QNN runtime
 
-Note: To enable UDO compilation on CPU, you must prepare clang++:
+Note: To compile the HTP host registration library, you must prepare clang++:
 ```
 wget https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-X64.tar.xz
 tar -xvf LLVM-21.1.8-Linux-X64.tar.xz
@@ -1868,14 +1996,6 @@ export HEXAGON_SDK_ROOT=$(realpath Hexagon_SDK/6.5.0.0)
 ```
 
 After Step 2 generated `<output_dir>/MyAddOpPackage/`, drop the implementation from Step 3 into `src/ops/MyAdd.cpp` and run `make` from inside the package directory.
-
-**CPU backend (`all_x86` target):**
-
-```bash
-export QNN_SDK_ROOT=<path-to-qnn-sdk>
-make -C <output_dir>/MyAddOpPackage all_x86
-# Output: <output_dir>/MyAddOpPackage/libs/x86_64-linux-clang/libMyAddOpPackage.so
-```
 
 **HTP backend (`htp_x86` target):**
 
@@ -1920,7 +2040,7 @@ export ORT_QNN_CUSTOM_OP_DOMAINS="udo_domain:MyAdd;other_domain:OpA,OpB"
 ./onnxruntime_plugin_ep_onnx_test -v -j 1 \
   --plugin_ep_libs "QNNExecutionProvider|libonnxruntime_providers_qnn.so" \
   --plugin_eps "QNNExecutionProvider" \
-  --plugin_ep_options "backend_path|libQnnCpu.so op_packages|<op_type>:<op_package_path>:<interface_symbol_name>[:<target>],<op_type2>:<op_package_path2>:<interface_symbol_name2>[:<target2>]" \
+  --plugin_ep_options "backend_type|htp offload_graph_io_quantization|0 op_packages|MyAdd:<htp_host_op_package_path>:MyAddOpPackageInterfaceProvider:CPU" \
   <model>
 ```
 

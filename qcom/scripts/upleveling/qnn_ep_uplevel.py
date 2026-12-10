@@ -989,8 +989,8 @@ class ZipUpleveler(ArtifactUpleveler):
         return self.args.sign_artifact
 
     def _is_excluded_artifact(self, filename: str) -> bool:
-        """Test packages are never upleveled, signed or not."""
-        return filename.endswith("-test_package.zip")
+        """Test and wheel packages are never upleveled, signed or not."""
+        return filename.endswith(("-test_package.zip", "-wheel_package.zip"))
 
     def _repackage_artifacts(self, artifact_dir: str, signed_libs_dir: str, output_dir: str) -> None:
         """
@@ -1163,7 +1163,7 @@ class ZipUpleveler(ArtifactUpleveler):
     def _github_excluded_suffixes(self) -> tuple[str, ...]:
         """Filename suffixes never published to GitHub Releases, even though they're
         valid upload candidates for the other destinations (Artifactory)."""
-        return ("-pdb.zip", "win-arm64ec.zip")
+        return ("-pdb.zip", "-win-arm64ec.zip")
 
     def _upload_to_github(self, distribution_dir: str) -> None:
         """Create a git tag + GitHub Release tagged v{version_to} and attach the artifacts."""

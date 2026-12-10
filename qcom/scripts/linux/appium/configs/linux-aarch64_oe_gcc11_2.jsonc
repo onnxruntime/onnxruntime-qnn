@@ -5,6 +5,10 @@
     // [REQUIRED] The target platform under test; corresponds to a directory under $REPO_ROOT/build/
     "build_target": "linux-aarch64_oe_gcc11_2",
 
+    // Enable CustomOp only after selecting a supported V73/V75/V79/V81 device.
+    // The default QLI cohort continues ordinary tests without this feature lane.
+    // "custom_op_htp_arch": 73,
+
     // The build configuration to test.
     // Default: Release
     // "build_config": "Release",

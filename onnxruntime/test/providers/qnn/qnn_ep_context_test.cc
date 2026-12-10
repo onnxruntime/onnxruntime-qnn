@@ -3,9 +3,14 @@
 
 #include <stdlib.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <filesystem>
+#include <sstream>
 #include <string>
+#include <string_view>
 
 #include "onnxruntime_cxx_api.h"
 #include "onnxruntime_ep_device_ep_metadata_keys.h"
@@ -30,7 +35,7 @@ extern std::unique_ptr<Ort::Env> ort_env;
 namespace onnxruntime {
 namespace test {
 
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 static void LoadOnnxModelFromFile(const std::string& path, onnx::ModelProto& out_model) {
   std::ifstream fin(path, std::ios::in | std::ios::binary);
   if (!fin) {
@@ -165,7 +170,7 @@ void QnnContextBinaryMultiPartitionTestBody(bool single_ep_node = true) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -289,7 +294,8 @@ static void CreateTestModel(test::GetTestModelFn graph_builder,
 // Helper that checks that a compiled model has the expected number of EPContext nodes.
 static void CheckEpContextNodeCounts(const ONNX_NAMESPACE::ModelProto& model_proto,
                                      int expected_ep_context_node_count,
-                                     int expected_other_node_count) {
+                                     int expected_other_node_count,
+                                     int expected_ep_context_input_count = 1) {
   int ep_context_node_count = 0;
   int non_ep_context_node_count = 0;
 
@@ -298,7 +304,7 @@ static void CheckEpContextNodeCounts(const ONNX_NAMESPACE::ModelProto& model_pro
     if (node.op_type() == "EPContext") {
       ++ep_context_node_count;
       // validate the fix for the partition issue relate to QDQ model
-      ASSERT_EQ(node.input_size(), 1);
+      ASSERT_EQ(node.input_size(), expected_ep_context_input_count);
     } else {
       ++non_ep_context_node_count;
     }
@@ -323,11 +329,12 @@ static void CheckEpContextNodeCounts(const ORTCHAR_T* model_path,
 // Helper to check that a compiled model (stored in a buffer) has the expected number of EPContext nodes.
 static void CheckEpContextNodeCounts(void* model_buffer, size_t model_buffer_size,
                                      int expected_ep_context_node_count,
-                                     int expected_other_node_count) {
+                                     int expected_other_node_count,
+                                     int expected_ep_context_input_count = 1) {
   ONNX_NAMESPACE::ModelProto model_proto;
   ASSERT_TRUE(model_proto.ParseFromArray(model_buffer, static_cast<int>(model_buffer_size)))
       << "Failed to parse model from buffer";
-  CheckEpContextNodeCounts(model_proto, expected_ep_context_node_count, expected_other_node_count);
+  CheckEpContextNodeCounts(model_proto, expected_ep_context_node_count, expected_other_node_count, expected_ep_context_input_count);
 }
 
 // Test workflow that:
@@ -352,7 +359,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_DisableEpCompile_ThenCompileExplicitly) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -418,7 +425,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_FromSessionOptions_InputModelFromPath) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -465,7 +472,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_FromSessionOptions_InputModelAsBuffer_Embe
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -512,7 +519,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_FromSessionOptions_OutputModelBuffer) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -564,7 +571,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_FromSessionOptions_InputAndOutputModelsInB
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -675,7 +682,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_FromSessionOptions_OutputModelBuffer_Outpu
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -753,7 +760,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_SetFlags_ErrorIfOutputFileAlreadyExists) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -801,7 +808,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_ErrorIfCompilingACompiledModel) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -871,7 +878,7 @@ TEST_F(QnnHTPBackendTests, QnnContextBinary_OriginalCompileApproach_IgnoreCompil
 
   ProviderOptions qnn_options = {{"backend_type", "htp"}};
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   qnn_options["num_graph_prepare_threads"] = "1";
@@ -1014,7 +1021,7 @@ void EpCtxCpuNodeWithExternalIniFileTestBody(bool expect_external_ini_file, bool
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -1132,7 +1139,7 @@ TEST_F(QnnHTPBackendTests, QnnContextBinaryGenerationFolderPathNotExpected) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -1181,7 +1188,7 @@ TEST_F(QnnHTPBackendTests, QnnContextBinaryGenerationFolderPathNotExpected2) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -1235,7 +1242,7 @@ TEST_F(QnnHTPBackendTests, QnnContextBinaryGenerationNoOverWrite) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -1368,7 +1375,7 @@ TEST_F(QnnHTPBackendTests, QnnContextBinaryGeneration2InputTypes) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -1423,7 +1430,7 @@ TEST_F(QnnHTPBackendTests, QnnContextGeneration2InputsOrderIssue) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -1489,7 +1496,7 @@ TEST_F(QnnHTPBackendTests, DISABLED_QnnContextGenerationNodeNamePrefix) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -1556,7 +1563,7 @@ TEST_F(QnnHTPBackendTests, QnnContextBinaryCacheEmbedModeTest) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -1668,7 +1675,7 @@ TEST_F(QnnHTPBackendTests, QnnContextBinaryCacheNonEmbedModeTest) {
       throw std::runtime_error("Error reading model");
   }
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -1689,6 +1696,57 @@ TEST_F(QnnHTPBackendTests, QnnContextBinaryCacheNonEmbedModeTest) {
   ASSERT_EQ(std::remove(context_binary_file.c_str()), 0);
   ASSERT_EQ(std::remove(qnn_ctx_bin.c_str()), 0);
 }
+
+#ifdef QNN_TEST_HTP_CONTEXT_INIT_ACCELERATION_AVAILABLE
+TEST_F(QnnHTPBackendTests, QnnContextBinary_HtpInitAcceleration_LoadsSucceeds) {
+#if defined(__linux__) && !defined(__aarch64__)
+  GTEST_SKIP() << "htp_context_init_acceleration is not supported by the x86_64 HTP emulator.";
+#endif
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  const ProviderOptions provider_options = {{"backend_type", "htp"},
+                                            {"offload_graph_io_quantization", "0"},
+                                            {"disable_file_mapped_weights", "1"},
+                                            {"num_graph_prepare_threads", "1"}};
+  const ORTCHAR_T* input_model_file = ORT_MODEL_FOLDER "nhwc_resize_sizes_opset18.quant.onnx";
+
+  for (const char* embed_mode : {"0", "1"}) {
+    SCOPED_TRACE(embed_mode);
+    const std::string context_model_file = std::string("htp_init_acceleration_") + embed_mode + "_ctx.onnx";
+    const std::string context_bin_file = std::string("htp_init_acceleration_") + embed_mode + "_ctx_qnn.bin";
+    std::remove(context_model_file.c_str());
+    std::remove(context_bin_file.c_str());
+    {
+      Ort::SessionOptions so;
+      so.AddConfigEntry(kOrtSessionOptionEpContextEnable, "1");
+      so.AddConfigEntry(kOrtSessionOptionEpContextEmbedMode, embed_mode);
+      so.AddConfigEntry(kOrtSessionOptionEpContextFilePath, context_model_file.c_str());
+      RegisteredEpDeviceUniquePtr registered_ep_device;
+      RegisterQnnEpLibrary(registered_ep_device, so, kQnnExecutionProvider, provider_options);
+      ScopedOrtSession scoped(std::move(registered_ep_device), Ort::Session(*ort_env, input_model_file, so));
+    }
+    ASSERT_TRUE(std::filesystem::exists(context_model_file));
+    if (std::string(embed_mode) == "0") {
+      ASSERT_TRUE(std::filesystem::exists(context_bin_file));
+    }
+
+    {
+      ProviderOptions loading_provider_options(provider_options);
+      loading_provider_options["htp_context_init_acceleration"] = "1";
+      Ort::SessionOptions so;
+      RegisteredEpDeviceUniquePtr registered_ep_device;
+      RegisterQnnEpLibrary(registered_ep_device, so, kQnnExecutionProvider, loading_provider_options);
+      ScopedOrtSession scoped(std::move(registered_ep_device),
+                              Ort::Session(*ort_env, std::filesystem::path(context_model_file).c_str(), so));
+    }
+
+    if (std::string(embed_mode) == "0") {
+      CleanUpCtxFile(context_model_file);
+    } else {
+      EXPECT_TRUE(std::filesystem::remove(context_model_file));
+    }
+  }
+}
+#endif  // QNN_TEST_HTP_CONTEXT_INIT_ACCELERATION_AVAILABLE
 
 // htp_reused_io_limit_mb: a valid numeric value is accepted when preparing and loading an AOT context.
 TEST_F(QnnHTPBackendTests, QnnContextBinary_HtpReusedIoLimitMbValid_LoadsSucceeds) {
@@ -2155,10 +2213,10 @@ static void DumpModelWithSharedCtx(ProviderOptions provider_options,
   so.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
 
 #ifndef __aarch64__
-#ifndef _M_ARM64
+#if !defined(_M_ARM64) && !defined(_M_ARM64EC)
   // weight sharing only available for v73 and higher
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SC8380XP);
-#endif  // !_M_ARM64
+#endif  // !defined(_M_ARM64) && !defined(_M_ARM64EC)
 #endif  // !__aarch64__
 
   RegisteredEpDeviceUniquePtr registered_ep_device;
@@ -2208,7 +2266,7 @@ static void GetModelInputNames(const std::string& model_path,
 // The 2nd session uses graph from 1st session
 // 4. Run the 2nd session
 TEST_F(QnnHTPBackendTests, QnnContextShareAcrossSessions) {
-#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && \
     !(QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 34))
   GTEST_SKIP() << "HTP weight sharing on ARM64 requires QNN API version >= 2.34.";
 #elif defined(__ANDROID__)
@@ -2218,7 +2276,7 @@ TEST_F(QnnHTPBackendTests, QnnContextShareAcrossSessions) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -2264,7 +2322,7 @@ TEST_F(QnnHTPBackendTests, QnnContextShareAcrossSessions) {
   EXPECT_TRUE(file_size_1 > 0);
 
   // only load and run the session on real device
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
   Ort::SessionOptions so1;
   so1.SetLogId("so1");
   so1.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
@@ -2327,7 +2385,7 @@ TEST_F(QnnHTPBackendTests, QnnContextShareAcrossSessions) {
 
 TEST_F(QnnHTPBackendTests, VTCMBackupBufferSharing) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && \
     !(QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 34))
   GTEST_SKIP() << "HTP weight sharing on ARM64 requires QNN API version >= 2.34.";
 #elif defined(__ANDROID__)
@@ -2340,7 +2398,7 @@ TEST_F(QnnHTPBackendTests, VTCMBackupBufferSharing) {
   provider_options["offload_graph_io_quantization"] = "0";
   provider_options["backend_type"] = "htp";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -2385,7 +2443,7 @@ TEST_F(QnnHTPBackendTests, VTCMBackupBufferSharing) {
 
   provider_options["enable_vtcm_backup_buffer_sharing"] = "1";
   // only load and run the session on real device
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
   Ort::SessionOptions so1;
   so1.SetLogId("so1");
 
@@ -2453,7 +2511,7 @@ static void RunSharedContextWithFileMappingDisabledTest(const char* htp_reused_i
     provider_options["htp_reused_io_limit_mb"] = htp_reused_io_limit_mb;
   }
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -2499,7 +2557,7 @@ static void RunSharedContextWithFileMappingDisabledTest(const char* htp_reused_i
   EXPECT_TRUE(file_size_1 > 0);
 
   // only load and run the session on real device
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
   Ort::SessionOptions so1;
   so1.SetLogId("so1");
   so1.AddConfigEntry(kOrtSessionOptionShareEpContexts, "1");
@@ -2553,7 +2611,7 @@ static void RunSharedContextWithFileMappingDisabledTest(const char* htp_reused_i
                                             output_names_c.data(), 1);
   auto ort_outputs2 = session2.Run(Ort::RunOptions{}, input_names_c.data(), ort_inputs.data(), ort_inputs.size(),
                                    output_names_c.data(), 1);
-#endif  // defined(__aarch64__) || defined(_M_ARM64)
+#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
 
   for (auto model_path : onnx_model_paths) {
     std::remove(model_path.c_str());
@@ -2565,7 +2623,7 @@ static void RunSharedContextWithFileMappingDisabledTest(const char* htp_reused_i
 }
 
 TEST_F(QnnHTPBackendTests, FileMapping_Off) {
-#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && \
     !(QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 34))
   GTEST_SKIP() << "HTP weight sharing on ARM64 requires QNN API version >= 2.34.";
 #elif defined(__ANDROID__)
@@ -2581,7 +2639,7 @@ TEST_F(QnnHTPBackendTests, HtpSharedResourceOptimization_HtpReusedIoLimitMb_Load
 #if QNN_API_VERSION_MAJOR < 2 || \
     (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR < 34)
   GTEST_SKIP() << "htp_reused_io_limit_mb requires QAIRT 2.45 or later (QNN API >= 2.34).";
-#elif !defined(__aarch64__) && !defined(_M_ARM64)
+#elif !defined(__aarch64__) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
   GTEST_SKIP() << "contextCreateFromBinaryListAsync execution requires a real ARM64 HTP device.";
 #elif defined(__ANDROID__)
   GTEST_SKIP() << "Weight sharing on Android devices is disabled";
@@ -2593,7 +2651,7 @@ TEST_F(QnnHTPBackendTests, HtpSharedResourceOptimization_HtpReusedIoLimitMb_Load
 // For Ort sessions to generate the context binary, with session option ep.share_ep_contexts enabled
 // Ort sessions will share the QnnBackendManager, so that all graphs from all models compile into the same Qnn context
 TEST_F(QnnHTPBackendTests, QnnContextGenWeightSharingSessionAPI) {
-#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && \
     !(QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 34))
   GTEST_SKIP() << "HTP weight sharing on ARM64 requires QNN API version >= 2.34.";
 #elif defined(__ANDROID__)
@@ -2603,7 +2661,7 @@ TEST_F(QnnHTPBackendTests, QnnContextGenWeightSharingSessionAPI) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -2670,7 +2728,7 @@ TEST_F(QnnHTPBackendTests, LoadFromArrayWithQnnEpContextGenPathValidation) {
   provider_options["backend_path"] = "libQnnHtp.so";
 #endif
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -2719,7 +2777,7 @@ TEST_F(QnnHTPBackendTests, QnnEpDynamicOptions) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -2838,7 +2896,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_InputFile_WriteOutputModelBytes) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -2886,7 +2944,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_OutputStream_ReturnStatus) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -2908,7 +2966,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_OutputStream_ReturnStatus) {
   EXPECT_EQ(status.GetErrorMessage(), "Error from OrtOutStreamWriteFunc callback");
 }
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
 // Tests setting num_graph_prepare_threads to compile model
 // 1. Compile model with 2 threads
 // 2. Check for successful compilation (_ctx.onnx model should exist)
@@ -3027,7 +3085,7 @@ TEST_F(QnnHTPBackendTests, QnnContextBinary_SetNumGraphPrepareThreads_OutOfRange
                                       output_names_c.data(), 1);
   std::filesystem::remove(output_model_file);
 }
-#endif  // _WIN32 && (defined(__aarch64__) || defined(_M_ARM64))
+#endif  // _WIN32 && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
 
 struct CustomInitializerHandlerState {
   const ORTCHAR_T* external_file_path = nullptr;
@@ -3102,7 +3160,7 @@ TEST_F(QnnHTPBackendTests, CompileApi_InputFile_OutputFile_InitializerHandler) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -3229,7 +3287,7 @@ TEST_F(QnnHTPBackendTests, PrepareOnly_CtxFileWritten) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   provider_options["num_graph_prepare_threads"] = "1";
 #endif
 
@@ -3267,7 +3325,7 @@ TEST_F(QnnHTPBackendTests, PrepareOnly_ErrorsWhenContextCacheNotSet) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   provider_options["num_graph_prepare_threads"] = "1";
 #endif
 
@@ -3310,7 +3368,7 @@ TEST_F(QnnHTPBackendTests, PrepareOnly_RunReturnsError) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   provider_options["num_graph_prepare_threads"] = "1";
 #endif
 
@@ -3366,6 +3424,170 @@ TEST_F(QnnHTPBackendTests, PrepareOnly_RunReturnsError) {
   CleanUpCtxFile(ctx_path);
 }
 
+TEST_F(QnnHTPBackendTests, HtpPredication_JitAndAotRoundTrip) {
+#if QNN_API_VERSION_MAJOR < 2 || \
+    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR < 38)
+  GTEST_SKIP() << "HTP predication requires QAIRT SDK 2.49+.";
+#else
+  TestModel test_model;
+  CreateTestModel([](ModelTestBuilder& builder) {
+    MakeTestInput(builder, "condition", TestInputDef<bool>({1, 1, 1, 1}, false, {false}));
+    MakeTestInput(builder, "x", TestInputDef<float>({1, 1, 66, 66}, false, std::vector<float>(4356, 1.0f)));
+    MakeTestInput(builder, "weights", TestInputDef<float>({1, 1, 3, 3}, true, std::vector<float>(9, 1.0f)));
+    MakeTestInput(builder, "y", TestInputDef<float>({1, 1, 64, 64}, false, std::vector<float>(4096, 3.0f)));
+    MakeTestInput(builder, "z", TestInputDef<float>({1, 1, 64, 64}, false, std::vector<float>(4096, 2.0f)));
+    const auto x = AddQDQNodePair<uint8_t>(builder, "x", "x", 1.0f, 0);
+    const auto weights = AddQDQNodePair<uint8_t>(builder, "weights", "weights", 1.0f, 0);
+    const auto y = AddQDQNodePair<uint8_t>(builder, "y", "y", 1.0f, 0);
+    const auto z = AddQDQNodePair<uint8_t>(builder, "z", "z", 1.0f, 0);
+    builder.AddNode("conv", "Conv", {x, weights}, {"conv_out"});
+    const auto conv = AddQDQNodePair<uint8_t>(builder, "conv_out", "conv_out", 1.0f, 0);
+    builder.AddNode("mul", "Mul", {y, z}, {"mul_out"});
+    const auto mul = AddQDQNodePair<uint8_t>(builder, "mul_out", "mul_out", 1.0f, 0);
+    builder.AddNode("where", "Where", {"condition", conv, mul}, {"selected"});
+    AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "out", "selected", 1.0f, 0);
+  },
+                  18, ORT_LOGGING_LEVEL_ERROR, test_model);
+  const auto model_data = test_model.Serialize();
+
+  bool condition = false;
+  std::vector<float> x(4356, 1.0f);
+  std::vector<float> y(4096, 3.0f);
+  std::vector<float> z(4096, 2.0f);
+  const int64_t condition_shape[] = {1, 1, 1, 1};
+  const int64_t x_shape[] = {1, 1, 66, 66};
+  const int64_t data_shape[] = {1, 1, 64, 64};
+  auto memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+  std::array<Ort::Value, 4> inputs = {
+      Ort::Value::CreateTensor<bool>(memory_info, &condition, 1, condition_shape, 4),
+      Ort::Value::CreateTensor<float>(memory_info, x.data(), x.size(), x_shape, 4),
+      Ort::Value::CreateTensor<float>(memory_info, y.data(), y.size(), data_shape, 4),
+      Ort::Value::CreateTensor<float>(memory_info, z.data(), z.size(), data_shape, 4)};
+  const char* input_names[] = {"condition", "x", "y", "z"};
+  const char* output_names[] = {"out_dq_out"};
+  constexpr size_t kProfileRuns = 3;
+  auto check_outputs = [&](Ort::Session& session, size_t run_count = 1) {
+    for (bool value : {false, true}) {
+      SCOPED_TRACE(value);
+      condition = value;
+      for (size_t run = 0; run < run_count; ++run) {
+        auto outputs = session.Run(Ort::RunOptions{}, input_names, inputs.data(), inputs.size(), output_names, 1);
+        ASSERT_EQ(outputs.size(), 1u);
+        ASSERT_EQ(outputs[0].GetTensorTypeAndShapeInfo().GetShape(), std::vector<int64_t>({1, 1, 64, 64}));
+        const auto* actual = outputs[0].GetTensorData<float>();
+        for (size_t i = 0; i < y.size(); ++i) {
+          EXPECT_FLOAT_EQ(actual[i], value ? 9.0f : 6.0f);
+        }
+      }
+    }
+  };
+
+  // Indexed by predication setting, condition value, then Conv/Mul.
+  std::array<std::array<std::array<uint64_t, 2>, 2>, 2> profile_cycles{};
+  for (const char* enabled : {"0", "1"}) {
+    SCOPED_TRACE(enabled);
+    std::atomic<bool> predication_logged{false};
+    Ort::SessionOptions so;
+    so.SetLogSeverityLevel(ORT_LOGGING_LEVEL_VERBOSE);
+    Ort::ThrowOnError(Ort::GetApi().SetUserLoggingFunction(
+        so, [](void* param, OrtLoggingLevel, const char*, const char*, const char*, const char* message) {
+          if (std::string_view(message).find("HTP graph predication enabled during preparation") != std::string_view::npos) {
+            static_cast<std::atomic<bool>*>(param)->store(true);
+          }
+        },
+        &predication_logged));
+    so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
+    RegisteredEpDeviceUniquePtr registered_ep_device;
+    RegisterQnnEpLibrary(registered_ep_device, so, kQnnExecutionProvider,
+                         {{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}, {"enable_htp_predication", enabled}});
+    ScopedOrtSession jit(std::move(registered_ep_device),
+                         Ort::Session(*ort_env, model_data.data(), model_data.size(), so));
+    EXPECT_EQ(predication_logged.load(), std::string_view(enabled) == "1");
+    ASSERT_NO_FATAL_FAILURE(check_outputs(jit.session()));
+    predication_logged = false;
+
+    Ort::AllocatorWithDefaultOptions allocator;
+    void* output_model = nullptr;
+    size_t output_model_size = 0;
+    Ort::ModelCompilationOptions compile_options(*ort_env, so);
+    compile_options.SetInputModelFromBuffer(model_data.data(), model_data.size());
+    compile_options.SetOutputModelBuffer(allocator, &output_model, &output_model_size);
+    compile_options.SetEpContextEmbedMode(true);
+    compile_options.SetFlags(OrtCompileApiFlags_ERROR_IF_NO_NODES_COMPILED);
+    auto status = Ort::CompileModel(*ort_env, compile_options);
+    std::unique_ptr<void, std::function<void(void*)> > output_owner(
+        output_model, [&allocator](void* buffer) { allocator.Free(buffer); });
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    ASSERT_NE(output_model, nullptr);
+    ASSERT_GT(output_model_size, 0u);
+    EXPECT_EQ(predication_logged.load(), std::string_view(enabled) == "1");
+    CheckEpContextNodeCounts(output_model, output_model_size, 1, 0, 4);
+
+    predication_logged = false;
+    const auto csv_path = std::filesystem::temp_directory_path() /
+                          ("qnn_predication_" + std::to_string(reinterpret_cast<uintptr_t>(&test_model)) + "_" + enabled + ".csv");
+    const auto cleanup_profile = gsl::finally([&]() {
+      std::error_code ec;
+      std::filesystem::remove(csv_path, ec);
+      std::filesystem::remove(csv_path.parent_path() / (csv_path.stem().string() + "_qnn.log"), ec);
+    });
+    std::filesystem::remove(csv_path);
+    auto cached_options = so.Clone();
+    // AOT predication is fixed during compilation, regardless of the loading option.
+    cached_options.AddConfigEntry("ep.qnnexecutionprovider.enable_htp_predication", "0");
+    cached_options.AddConfigEntry("ep.qnnexecutionprovider.profiling_level", "detailed");
+    cached_options.AddConfigEntry("ep.qnnexecutionprovider.profiling_file_path", csv_path.string().c_str());
+    {
+      Ort::Session cached(*ort_env, output_model, output_model_size, cached_options);
+      ASSERT_NO_FATAL_FAILURE(check_outputs(cached, kProfileRuns));
+    }
+    EXPECT_FALSE(predication_logged.load());
+
+    std::ifstream profile(csv_path);
+    ASSERT_TRUE(profile.is_open()) << csv_path;
+    std::array<std::vector<uint64_t>, 2> samples;
+    for (std::string line; std::getline(profile, line);) {
+      std::istringstream row(line);
+      std::array<std::string, 7> fields;
+      for (auto& field : fields) {
+        std::getline(row, field, ',');
+      }
+      if (fields[1] != "NODE" || fields[3] != "CYCLES") {
+        continue;
+      }
+      for (size_t op = 0; op < samples.size(); ++op) {
+        const std::string name = op == 0 ? "conv" : "mul";
+        if (fields[6].rfind(name + ":", 0) == 0 || fields[6].rfind(name + "_token_", 0) == 0) {
+          samples[op].push_back(std::stoull(fields[2]));
+        }
+      }
+    }
+    for (size_t op = 0; op < samples.size(); ++op) {
+      ASSERT_EQ(samples[op].size(), 2 * kProfileRuns) << (op == 0 ? "Conv" : "Mul");
+      for (size_t value = 0; value < 2; ++value) {
+        std::array<uint64_t, kProfileRuns> cycles;
+        std::copy_n(samples[op].begin() + value * kProfileRuns, kProfileRuns, cycles.begin());
+        std::sort(cycles.begin(), cycles.end());
+        profile_cycles[std::string_view(enabled) == "1"][value][op] = cycles[kProfileRuns / 2];
+      }
+    }
+  }
+
+  // Skipped ops can report nonzero cycles; compare medians with a margin for profiling overhead.
+  constexpr double kMinimumCycleReduction = 5.0;
+  for (size_t op = 0; op < 2; ++op) {
+    SCOPED_TRACE(op == 0 ? "Conv" : "Mul");
+    const size_t selected = op == 0 ? 1 : 0;
+    const double skipped = static_cast<double>(profile_cycles[1][1 - selected][op]);
+    EXPECT_GT(profile_cycles[1][selected][op], 0u);
+    EXPECT_LT(skipped, static_cast<double>(profile_cycles[1][selected][op]) / kMinimumCycleReduction);
+    for (size_t value = 0; value < 2; ++value) {
+      EXPECT_LT(skipped, static_cast<double>(profile_cycles[0][value][op]) / kMinimumCycleReduction);
+    }
+  }
+#endif
+}
+
 // ============================================================
 // Graph Splitting tests
 // ============================================================
@@ -3389,7 +3611,7 @@ TEST_F(QnnHTPBackendTests, GraphSplittingEnabled_DefaultThreads_CompileSucceeds)
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   provider_options["num_graph_prepare_threads"] = "1";
 #endif
 
@@ -3428,7 +3650,7 @@ TEST_F(QnnHTPBackendTests, GraphSplittingDisabled_NoRegression) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   provider_options["num_graph_prepare_threads"] = "1";
 #endif
 
@@ -3477,7 +3699,7 @@ TEST_F(QnnHTPBackendTests, GraphSplittingEnabled_WithNumPrepareThreads_Execution
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   provider_options["num_graph_prepare_threads"] = "1";
 #endif
 
@@ -3537,7 +3759,7 @@ TEST_F(QnnHTPBackendTests, GraphSplittingEnabled_WithNumPrepareThreads_Execution
 // [Case 1] Non-GPU backend (HTP) + share_ep_contexts=true:
 // HTP weight sharing is active: both sessions compile into the same .bin.
 TEST_F(QnnHTPBackendTests, QnnContextGenHtpBackendNoGpuConfig) {
-#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && \
     !(QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 34))
   GTEST_SKIP() << "HTP weight sharing on ARM64 requires QNN API version >= 2.34.";
 #elif defined(__ANDROID__)
@@ -3547,7 +3769,7 @@ TEST_F(QnnHTPBackendTests, QnnContextGenHtpBackendNoGpuConfig) {
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
   // unit tests due to overhead of thread creation/destruction
   provider_options["num_graph_prepare_threads"] = "1";
@@ -3613,6 +3835,13 @@ TEST_F(QnnHTPBackendTests, QnnContextGenHtpBackendNoGpuConfig) {
 TEST_F(QnnHTPBackendTests, EPContext_Fp16ClampOverflow_RoundTrip) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V75);
 
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  // TODO: Re-enable on Windows ARM64 HTP v81 after resolving the error.
+  // Error: QNN_GRAPH_ERROR_INVALID_NAME: Invalid or duplicate graph name, Code: 6003
+  // C++ exception with description "Failed to initialize qnn_model_wrapper." thrown in the test body.
+  SKIP_HTP_TEST_ON_ARCH_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V81);
+#endif
+
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
@@ -3621,7 +3850,7 @@ TEST_F(QnnHTPBackendTests, EPContext_Fp16ClampOverflow_RoundTrip) {
 #if defined(__linux__) && !defined(__aarch64__)
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
 #endif
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   provider_options["num_graph_prepare_threads"] = "1";
 #endif
 
@@ -3702,9 +3931,9 @@ TEST_F(QnnHTPBackendTests, EPContext_Fp16ClampOverflow_RoundTrip) {
 }
 #endif  // QNN_TEST_HTP_FP16_CLAMP_OVERFLOW_AVAILABLE
 
-#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
 
 // GPU backend does not support QDQ (quantized) ops. This creates a plain float
 // Add model that GPU can compile into a context binary.
@@ -3845,7 +4074,7 @@ TEST_F(QnnGPUBackendTests, QnnContextGenGpuNoWeightSharing) {
   ASSERT_EQ(std::remove(bin1.c_str()), 0);
   ASSERT_EQ(std::remove(bin2.c_str()), 0);
 }
-#endif  // defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#endif  // defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
 
 // Utility class to help create enviornment using HNRD for testing.
 // Expected usage is used along with smart pointer to automatically restore temporarily moved libraries.
@@ -3895,14 +4124,14 @@ class HnrdTestHandle {
 // ============================================================
 // prepare_and_load tests
 // ============================================================
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 // Test 1: prepare_and_load with context_enable=0 (Path A) — inference works in single session.
 TEST_F(QnnHTPBackendTests, PrepareAndLoad_PathA_InferenceWorks) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   provider_options["num_graph_prepare_threads"] = "1";
 #endif
 
@@ -3952,7 +4181,7 @@ TEST_F(QnnHTPBackendTests, PrepareAndLoad_PathB_PersistsAndRuns) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   provider_options["num_graph_prepare_threads"] = "1";
 #endif
 
@@ -4088,7 +4317,7 @@ TEST_F(QnnHTPBackendTests, PrepareAndLoad_EmbedModeRespected) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   provider_options["num_graph_prepare_threads"] = "1";
 #endif
 
@@ -4131,9 +4360,9 @@ TEST_F(QnnHTPBackendTests, PrepareAndLoad_EmbedModeRespected) {
   ASSERT_EQ(std::remove(ctx_path.c_str()), 0);
 }
 
-#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(__linux__)
+#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
-#if defined(_WIN32) && defined(_M_ARM64)
+#if defined(_WIN32) && (defined(_M_ARM64) || defined(_M_ARM64EC))
 
 TEST_F(QnnHTPBackendTests, CrossDevicePrepare) {
 #ifndef QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
@@ -4172,7 +4401,7 @@ TEST_F(QnnHTPBackendTests, CrossDevicePrepare) {
   std::filesystem::remove(output_model_file);
 }
 
-#endif  // defined(_WIN32) && defined(_M_ARM64)
+#endif  // defined(_WIN32) && (defined(_M_ARM64) || defined(_M_ARM64EC))
 
 }  // namespace test
 }  // namespace onnxruntime

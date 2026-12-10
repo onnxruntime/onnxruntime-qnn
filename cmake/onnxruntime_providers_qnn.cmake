@@ -9,6 +9,10 @@
        "${ONNXRUNTIME_ROOT}/core/providers/qnn/*.cc"
   )
 
+  if(NOT onnxruntime_USE_QAIRT_API)
+    list(FILTER onnxruntime_providers_qnn_ep_srcs EXCLUDE REGEX "/qairt_[^/]*\\.(cc|h)$")
+  endif()
+
   function(extract_qnn_sdk_version_from_yaml QNN_SDK_YAML_FILE QNN_VERSION_OUTPUT)
     file(READ "${QNN_SDK_YAML_FILE}" QNN_SDK_YAML_CONTENT)
     # Match a line of text like "version: 1.33.2"
@@ -44,13 +48,20 @@
     list(APPEND onnxruntime_providers_qnn_all_srcs "${ONNXRUNTIME_ROOT}/core/providers/qnn/onnxruntime_providers_qnn.rc")
   endif()
 
-  if(ENABLE_COVERAGE AND UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
-    # Coverage build: build as SHARED library so onnxruntime_provider_test can
-    # call EP-internal functions directly via target_link_libraries(). On Linux, SHARED and
-    # MODULE both produce .so files; SHARED additionally allows linking at build time.
+  if(onnxruntime_qnn_internal_test_symbols_enabled)
+    if(WIN32)
+      list(APPEND onnxruntime_providers_qnn_all_srcs
+           "${ONNXRUNTIME_ROOT}/test/providers/qnn/component/qnn_ort_api_test_bridge.cc")
+    endif()
+
+    # Internal-symbol test build: build as SHARED library so
+    # onnxruntime_provider_test can call EP-internal functions directly via
+    # target_link_libraries(). On Linux, SHARED and MODULE both produce .so
+    # files; SHARED additionally allows linking at build time. On Windows,
+    # SHARED produces the import library needed by the test executable.
     message(WARNING
-            "QNN EP coverage build: using SHARED library + version_script_coverage.lds "
-            "(exports ALL symbols). DO NOT use the resulting binary in production.")
+            "QNN EP internal-symbol test build: exporting internal symbols. "
+            "DO NOT use the resulting binary in production.")
     onnxruntime_add_shared_library(onnxruntime_providers_qnn ${onnxruntime_providers_qnn_all_srcs})
   else()
     onnxruntime_add_shared_library_module(onnxruntime_providers_qnn ${onnxruntime_providers_qnn_all_srcs})
@@ -123,13 +134,23 @@
       QNN_SDK_VERSION_MINOR=${QNN_SDK_VERSION_MINOR})
   endif()
 
+  # QAIRT C++ API integration.
+  # When ON, builds QairtBackendManager + QairtGraphEmitter as an alternative to the QNN C path.
+  # QAIRT C++ API is header-only; the Api class loads the backend .dll at runtime via dlopen.
+  if(onnxruntime_USE_QAIRT_API)
+    target_compile_definitions(onnxruntime_providers_qnn PRIVATE USE_QAIRT_API=1)
+    target_include_directories(onnxruntime_providers_qnn SYSTEM PRIVATE
+                               ${onnxruntime_QNN_HOME}/include/QAIRT)
+  endif()
+
   # Set linker flags for function(s) exported by EP DLL
   if(UNIX)
-    if(ENABLE_COVERAGE AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
-      # Coverage build: export all symbols so the test binary can call EP-internal functions.
-      # --gc-sections is intentionally omitted to preserve all gcov-instrumented sections.
+    if(onnxruntime_qnn_internal_test_symbols_enabled)
+      # Internal-symbol test build: export all symbols so the test binary can
+      # call EP-internal functions. --gc-sections is intentionally omitted for
+      # compatibility with coverage-instrumented sections.
       target_link_options(onnxruntime_providers_qnn PRIVATE
-                          "LINKER:--version-script=${ONNXRUNTIME_ROOT}/core/providers/qnn/version_script_coverage.lds"
+                          "LINKER:--version-script=${ONNXRUNTIME_ROOT}/core/providers/qnn/version_script_internal_symbols.lds"
                           "LINKER:-rpath=\$ORIGIN"
       )
     else()
@@ -140,8 +161,12 @@
       )
     endif()
   elseif(WIN32)
-    set_property(TARGET onnxruntime_providers_qnn APPEND_STRING PROPERTY LINK_FLAGS
-                  "-DEF:${ONNXRUNTIME_ROOT}/core/providers/qnn/symbols.def")
+    if(onnxruntime_qnn_internal_test_symbols_enabled)
+      set_target_properties(onnxruntime_providers_qnn PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    else()
+      set_property(TARGET onnxruntime_providers_qnn APPEND_STRING PROPERTY LINK_FLAGS
+                    "-DEF:${ONNXRUNTIME_ROOT}/core/providers/qnn/symbols.def")
+    endif()
     # Generate PDB for Release builds.
     # /DEBUG tells the linker to emit a .pdb; /OPT:REF and /OPT:ICF re-enable
     # linker optimizations that /DEBUG implicitly turns off via /OPT:NOREF /OPT:NOICF.
