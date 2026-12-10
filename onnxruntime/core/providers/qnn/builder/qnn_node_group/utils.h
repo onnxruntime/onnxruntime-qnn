@@ -13,13 +13,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #include "core/providers/qnn/ort_api.h"
 
 namespace onnxruntime {
 namespace qnn {
-constexpr const char* QUANTIZE_LINEAR = "QuantizeLinear";
-constexpr const char* DEQUANTIZE_LINEAR = "DequantizeLinear";
 constexpr size_t QDQ_MAX_NUM_INPUTS = 3;
 constexpr size_t QDQ_SCALE_INPUT_IDX = 1;
 constexpr size_t QDQ_ZERO_POINT_INPUT_IDX = 2;

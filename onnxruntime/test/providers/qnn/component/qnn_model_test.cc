@@ -27,7 +27,7 @@
 
 #include "HTP/QnnHtpDevice.h"
 
-#include "core/providers/qnn/builder/qnn_backend_manager.h"
+#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 #include "core/providers/qnn/builder/qnn_model.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/ort_api.h"
@@ -81,10 +81,10 @@ void SetQnnModelNameForTest(qnn::QnnModel& model, const std::string& name) {
 }
 
 struct GraphEmitterTag {
-  using type = std::unique_ptr<qnn::QnnGraphEmitter> qnn::QnnModel::*;
+  using type = std::unique_ptr<qnn::IGraphEmitter> qnn::QnnModel::*;
   friend type GetQnnModelPrivateMember(GraphEmitterTag);
 };
-template struct QnnModelPrivateMember<GraphEmitterTag, &qnn::QnnModel::qnn_graph_emitter_>;
+template struct QnnModelPrivateMember<GraphEmitterTag, &qnn::QnnModel::graph_emitter_>;
 
 struct ModelGraphContextStub {
   Qnn_GraphHandle_t graph;
@@ -472,7 +472,7 @@ TEST(QnnUnit_ModelTest, DeserializeKeepsEmitterAndMetadataHandlesTogetherOnSucce
   InstallModelGraphStubs(backend.QnnInterface());
   qnn::QnnModel model(backend.GetMutable()->shared_from_this(), env.api_ptrs);
   auto& graph_info = model.*GetQnnModelPrivateMember(GraphInfoTag{});
-  auto& emitter = model.*GetQnnModelPrivateMember(GraphEmitterTag{});
+  auto* emitter = static_cast<qnn::QnnGraphEmitter*>((model.*GetQnnModelPrivateMember(GraphEmitterTag{})).get());
 
   int original_graph = 0;
   int replacement_graph = 0;
@@ -529,7 +529,7 @@ TEST(QnnUnit_ModelTest, SsrRecoveryReusesNewContextAndReplacesBothHandlePairs) {
   ModelGraphContextStub replacement_context{&replacement_graph};
   ASSERT_TRUE(DeserializeStubGraph(model, original_context).IsOK());
   auto& graph_info = model.*GetQnnModelPrivateMember(GraphInfoTag{});
-  auto& emitter = model.*GetQnnModelPrivateMember(GraphEmitterTag{});
+  auto* emitter = static_cast<qnn::QnnGraphEmitter*>((model.*GetQnnModelPrivateMember(GraphEmitterTag{})).get());
   const auto* previous_metadata = graph_info.get();
   const auto* previous_inputs = graph_info->InputTensors().data();
   const auto* previous_outputs = graph_info->OutputTensors().data();
@@ -789,7 +789,7 @@ TEST_P(QnnModelConcurrentSsrTest, ContextSurvivesBindAndExecuteWhilePeerReloads)
   EXPECT_EQ(kernel_a.output.data, kernel_a.input.data);
   for (auto* model : {&model_a, &model_b}) {
     const auto& info = model->*GetQnnModelPrivateMember(GraphInfoTag{});
-    const auto& emitter = model->*GetQnnModelPrivateMember(GraphEmitterTag{});
+    const auto* emitter = static_cast<qnn::QnnGraphEmitter*>((model->*GetQnnModelPrivateMember(GraphEmitterTag{})).get());
     EXPECT_EQ(info->Graph(), &replacement_graph);
     EXPECT_EQ(info->GraphContext(), &replacement_context);
     EXPECT_EQ(emitter->Graph(), info->Graph());
