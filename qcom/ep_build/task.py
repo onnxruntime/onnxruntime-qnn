@@ -5,13 +5,14 @@ import logging
 import shutil
 import tarfile
 import tempfile
+import time
 import zipfile
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterable, Mapping
 from pathlib import Path
 
 from .github import end_group, start_group
-from .util import BASH_EXECUTABLE, run_with_venv
+from .util import BASH_EXECUTABLE, is_host_windows, run_with_venv
 
 REPO_ROOT = (Path(__file__).parent / ".." / "..").resolve()
 
@@ -417,9 +418,22 @@ class RunInTempDirectoryTask(Task):
         return True
 
     def run_task(self) -> None:
-        with tempfile.TemporaryDirectory(prefix=self.__tmpdir_prefix) as tmpdir:
-            task = self.__task_factory(Path(tmpdir).resolve())
+        tmpdir = tempfile.TemporaryDirectory(prefix=self.__tmpdir_prefix)
+        try:
+            task = self.__task_factory(Path(tmpdir.name).resolve())
             return task.run()
+        finally:
+            # Windows may briefly retain handles to executables in a test venv
+            # after the tests exit. Retry cleanup without rerunning the task.
+            for attempt in range(5):
+                try:
+                    tmpdir.cleanup()
+                    break
+                except PermissionError as error:
+                    if not is_host_windows() or attempt == 4:
+                        raise
+                    logging.warning("Temporary directory cleanup failed; retrying %s: %s", tmpdir.name, error)
+                    time.sleep(0.5)
 
 
 class ConvertArchiveTask(RunInTempDirectoryTask):

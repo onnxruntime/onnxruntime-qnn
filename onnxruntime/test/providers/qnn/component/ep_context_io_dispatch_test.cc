@@ -24,7 +24,7 @@
 #include "core/providers/qnn/builder/onnx_ctx_model_helper.h"
 #include "core/providers/qnn/builder/qnn_model.h"
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
-#include "core/providers/qnn/builder/qnn_windows_file_mapper.h"
+#include "core/providers/qnn/runtime/qnn/qnn_windows_file_mapper.h"
 #endif
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/infra/qnn_fake_ort_graph.h"

@@ -52,9 +52,11 @@ All test code in this directory is guarded by `#if !defined(ORT_MINIMAL_BUILD) &
 | `qnn_execution_provider_test.cc` | `QnnUnit_ExecutionProviderTest` | `qnn_execution_provider.cc` |
 | `qnn_execution_provider_test.cc` | `QnnUnit_ExecutionProviderHtpTest` | `qnn_execution_provider.cc` (real HTP backend paths) |
 
-Future op-builder migrations can add `component/builder/opbuilder/<op>_test.cc` files
-using `QnnUnit_<Op>_ComponentTest` suites. Those PRs should keep component-only
-logic here and put graph-structure / accuracy coverage in the sibling tiers.
+Op-builder tests use `component/builder/opbuilder/<builder>_op_test.cc`, following
+the actual implementation owner and the shared
+[source-alignment and naming rules](../README.md#source-alignment-and-file-naming).
+Suite names identify the tested operator or contract. Keep component-only logic
+here and graph-structure / accuracy coverage in the sibling tiers.
 
 ## Benefits
 
@@ -100,7 +102,7 @@ build\windows-x86_64-internal-symbols\Release\onnxruntime_provider_test.exe --gt
 Review standards for new tests in this directory.
 
 **File structure**
-- Add to an existing `*_test.cc` or create a new file following the same pattern (one source file under test → one test file).
+- Add to the existing owning test file where appropriate. New op-builder files use `<builder>_op_test.cc` and source-aligned directories per the [shared naming rules](../README.md#source-alignment-and-file-naming); existing layouts may be handled by a separate cleanup.
 - Wrap everything except `#include "gtest/gtest.h"` in `#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS` ... `#endif`. (Keep the gtest include outside the guard so the file always parses; the body becomes an empty TU when internal-symbol access is disabled.) Files without this guard will fail to link against EP-internal symbols in normal builds.
 - Test suite name: `QnnUnit_<Component>Test`. Test name: `<Function>_<Scenario>_<ExpectedResult>` (e.g., `ValidateQnnNode_HtpBackend_Relu_Succeeds`).
 
