@@ -2097,6 +2097,47 @@ TEST(QnnUnitQdqNodeGroupSelectorTest, GetOrtQDQSelectionsGatherNDRequiresMatchin
   }
 }
 
+// A legal, unquantized variadic graph output has no consumers. Exercise the
+// full selector-manager path instead of the context's default non-output,
+// single-consumer stubs, and require that no QDQ group is created.
+TEST(QnnUnit_QdqNodeGroupSelectorTest, GetOrtQDQSelections_GraphOutputWithoutConsumers_HasNoSelection) {
+  for (const char* op_type : {"Max", "Min"}) {
+    SCOPED_TRACE(op_type);
+    QdqNodeGroupSelectorTestContext ctx;
+    FakeValueInfo lhs{"lhs", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 4}};
+    FakeValueInfo rhs{"rhs", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 4}};
+    FakeValueInfo output{"output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 4}};
+    FakeNode node{"variadic", op_type, "", 13, {&lhs, &rhs}, {&output}};
+    FakeGraph graph{{node}};
+
+    static const OrtValueInfo* graph_output;
+    static size_t graph_output_queries;
+    static size_t consumer_queries;
+    graph_output = output.AsValueInfo();
+    graph_output_queries = 0;
+    consumer_queries = 0;
+    ctx.api.ValueInfo_IsGraphOutput = [](const OrtValueInfo* value, bool* is_output) noexcept -> OrtStatus* {
+      *is_output = value == graph_output;
+      if (*is_output) ++graph_output_queries;
+      return nullptr;
+    };
+    ctx.api.ValueInfo_GetValueNumConsumers = [](const OrtValueInfo* value, size_t* count) noexcept -> OrtStatus* {
+      EXPECT_EQ(value, graph_output);
+      ++consumer_queries;
+      *count = 0;
+      return nullptr;
+    };
+
+    OrtGlobalApiOverride global_guard(&ctx.api);
+    OrtSelectorManager selector_mgr;
+    auto logger = MakeNullLogger();
+    const auto selections = selector_mgr.GetOrtQDQSelections(graph.AsGraph(), ctx.api, logger);
+    EXPECT_TRUE(selections.empty());
+    EXPECT_GT(graph_output_queries, 0u);
+    EXPECT_GT(consumer_queries, 0u);
+  }
+}
+
 TEST(QnnUnit_QdqNodeGroupSelectorTest, GetOrtQDQSelections_MaxPoolVersionCheck_CoversVersionPath) {
   QdqNodeGroupSelectorTestContext ctx;
   // MaxPool is registered with versions={12}. A MaxPool node with since_version=12
