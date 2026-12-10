@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/sequence_length_fusion.h"
 
 #include <cstdint>
@@ -45,7 +46,7 @@ std::unique_ptr<IQnnNodeGroup> SequenceLengthFusion::TryFusion(
   ORT_UNUSED_PARAMETER(logger);
 
   // Step 1: confirm we are starting from a SequenceConstruct SingleNode.
-  if (seq_construct_unit.OpType() != "SequenceConstruct" ||
+  if (seq_construct_unit.OpType() != kOpSequenceConstruct ||
       seq_construct_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
     return nullptr;
   }
@@ -74,7 +75,7 @@ std::unique_ptr<IQnnNodeGroup> SequenceLengthFusion::TryFusion(
 
   // (b)+(c) Exactly one consumer, must be SequenceLength.
   const OrtNodeUnit* seq_len_unit_ptr =
-      FindUniqueSequenceConsumer(seq_output_name, "SequenceLength", node_to_node_unit);
+      FindUniqueSequenceConsumer(seq_output_name, kOpSequenceLength, node_to_node_unit);
   if (seq_len_unit_ptr == nullptr) {
     return nullptr;
   }

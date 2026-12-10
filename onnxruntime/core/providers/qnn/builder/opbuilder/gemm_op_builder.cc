@@ -388,8 +388,8 @@ Ort::Status GemmOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
     activation_widened = utils::NeedsPrecisionConvert(act_qnn_data_type, output_qnn_data_type) &&
                          !utils::IsNarrowingQuantOutput(act_qnn_data_type, output_qnn_data_type);
     if (activation_widened) {
-      RETURN_IF_ERROR(utils::ConvertActivationToOutputPrecision(qnn_model_wrapper, input_names,
-                                                                output_qnn_data_type, do_op_validation));
+      RETURN_IF_ERROR(utils::ConvertInputToPrecision(qnn_model_wrapper, node_unit, input_names[0],
+                                                     output_qnn_data_type, do_op_validation));
     }
   }
 
@@ -963,6 +963,23 @@ Ort::Status GemmOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
   } else {
     const Qnn_DataType_t activation_qnn_data_type =
         qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]).GetTensorDataType();
+    // Weight-only Gemm (float activation, quantized static weight). HTP has no float32 kernel with a quantized
+    // weight, so AddOpWithQuantizedOutput runs FullyConnected in float16 between Casts.
+    const bool is_weight_only = IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
+                                activation_qnn_data_type == QNN_DATATYPE_FLOAT_32 &&
+                                qnn_model_wrapper.GetQnnTensorWrapper(input_names[1]).GetQnnQuantParams().IsQuantized();
+    if (is_weight_only) {
+      const auto& output = node_unit.Outputs()[0];
+      TensorInfo output_info = {};
+      RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(output, output_info));
+      const Qnn_TensorType_t output_tensor_type =
+          qnn_model_wrapper.IsGraphOutput(output.name) ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
+      return utils::AddOpWithQuantizedOutput(qnn_model_wrapper, utils::UniqueNameGenerator().New(node_unit),
+                                             QNN_OP_FULLY_CONNECTED, std::move(input_names), {}, output.name,
+                                             output_tensor_type, output_info.qnn_data_type,
+                                             output_info.quant_param.Copy(), std::vector<uint32_t>(output_info.shape),
+                                             activation_qnn_data_type, do_op_validation);
+    }
     RETURN_IF_ERROR(ProcessOutputsAcrossPrecision(qnn_model_wrapper, node_unit,
                                                   std::move(input_names), {},
                                                   logger, do_op_validation,

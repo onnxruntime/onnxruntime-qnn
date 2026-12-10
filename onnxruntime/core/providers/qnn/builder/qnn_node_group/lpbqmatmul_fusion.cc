@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm. All rights reserved.
 // Licensed under the MIT License
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/lpbqmatmul_fusion.h"
 
 #include <algorithm>
@@ -35,7 +36,7 @@ std::unique_ptr<IQnnNodeGroup> LowPowerBlockQuantizedMatMulFusion::TryFusion(
     const Ort::Logger& logger) {
   // Only HTP supports LPBQ encoding format
   // Looking for a MatMul to start search for MatMul w/ LPBQ encodings pattern.
-  if (!IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) || matmul_node_unit.OpType() != "MatMul") {
+  if (!IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) || matmul_node_unit.OpType() != kOpMatMul) {
     return nullptr;
   }
 
@@ -47,7 +48,7 @@ std::unique_ptr<IQnnNodeGroup> LowPowerBlockQuantizedMatMulFusion::TryFusion(
                                                          node_unit_to_qnn_node_group);
   if (p_w_ql_node_unit != nullptr) {
     // Check if input of QuantizeLinear is constant initializer
-    if (p_w_ql_node_unit->OpType() != "QuantizeLinear" ||
+    if (p_w_ql_node_unit->OpType() != kOpQuantizeLinear ||
         !qnn_model_wrapper.IsConstantInput(p_w_ql_node_unit->Inputs()[0].name)) {
       return nullptr;
     }
@@ -61,7 +62,7 @@ std::unique_ptr<IQnnNodeGroup> LowPowerBlockQuantizedMatMulFusion::TryFusion(
   const OrtNodeUnit* p_scale_dql_node_unit = nullptr;
   if (p_w_ql_node_unit != nullptr) {
     // Get DequantizeLinear node unit contains per-block int scales and per-channel float scales
-    const std::array<std::string_view, 1> w_ql_parent_types = {"DequantizeLinear"};
+    const std::array<std::string_view, 1> w_ql_parent_types = {kOpDequantizeLinear};
     p_scale_dql_node_unit = GetParentOfType(qnn_model_wrapper,
                                             *p_w_ql_node_unit,
                                             w_ql_parent_types,
@@ -83,7 +84,7 @@ std::unique_ptr<IQnnNodeGroup> LowPowerBlockQuantizedMatMulFusion::TryFusion(
                                                    scale_name,
                                                    node_to_node_unit,
                                                    node_unit_to_qnn_node_group);
-    if (p_scale_dql_node_unit == nullptr || p_scale_dql_node_unit->OpType() != "DequantizeLinear") {
+    if (p_scale_dql_node_unit == nullptr || p_scale_dql_node_unit->OpType() != kOpDequantizeLinear) {
       return nullptr;
     }
   }
@@ -432,9 +433,9 @@ Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qnn_model_wrapper,
                                   const OrtNodeUnit& matmul_node_unit,
                                   const Ort::Logger& logger,
                                   bool validate) {
-  RETURN_IF_NOT((scale_dql_node_unit.OpType() == "DequantizeLinear") &&
-                    (!w_ql_node_unit || w_ql_node_unit->OpType() == "QuantizeLinear") &&
-                    (matmul_node_unit.OpType() == "MatMul"),
+  RETURN_IF_NOT((scale_dql_node_unit.OpType() == kOpDequantizeLinear) &&
+                    (!w_ql_node_unit || w_ql_node_unit->OpType() == kOpQuantizeLinear) &&
+                    (matmul_node_unit.OpType() == kOpMatMul),
                 "Invalid Matmul LPBQ pattern identified");
 
   const auto& node_name = utils::UniqueNameGenerator().New(matmul_node_unit);

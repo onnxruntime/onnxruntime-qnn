@@ -4,12 +4,14 @@
 #pragma once
 
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "HTP/QnnHtpDeviceConfigShared.h"
-#include "nlohmann/json.hpp"
+#include "nlohmann/json_fwd.hpp"
 
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_quant_params_wrapper.h"
@@ -22,10 +24,12 @@ namespace qnn {
 
 // Forward declarations
 class BF16ConversionGuard;
+class IBackendManager;
+class IGraphEmitter;
 class OpTraceCollector;
-// Prevent QnnBackendManager change triggering op builder rebuild on incremental build.
-class QnnBackendManager;
-class QnnGraphEmitter;
+namespace utils {
+class QnnJSONGraph;
+}
 
 // Stores information about an ONNX input or output tensor.
 // Filled out by QnnModelWrapper::GetTensorInfo()
@@ -43,6 +47,7 @@ struct ModelSettings {
   bool htp_bf16_enable = false;
   bool enable_block_quant_weight_optimization = false;
   bool use_native_matmul = false;
+  bool force_symmetric_uint16_on_matmul = false;
   bool enable_htp_monolithic_lstm = false;
   OpAffinityMap op_affinity;  // default-constructed = unconfigured; always safe to query.
 };
@@ -55,7 +60,7 @@ class QnnModelWrapper {
   QnnModelWrapper(const OrtGraph& ort_graph,
                   const ApiPtrs& api_ptrs,
                   const Ort::Logger& logger,
-                  const QnnBackendManager& qnn_backend_manager,
+                  IBackendManager& backend_manager,
                   const GraphInputOutputInfo& graph_inputs,
                   const GraphInputOutputInfo& graph_outputs,
                   const ModelSettings& model_settings,
@@ -64,13 +69,13 @@ class QnnModelWrapper {
                   bool is_post_layout_transform = false);
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnModelWrapper);
 
-  ~QnnModelWrapper() = default;
+  ~QnnModelWrapper();
 
   const ModelSettings& GetModelSettings() const { return model_settings_; }
 
   QnnHtpDevice_Arch_t GetHtpArch() const;
 
-  bool CreateQnnGraph(QnnGraphEmitter& graph_emitter,
+  bool CreateQnnGraph(IGraphEmitter& graph_emitter,
                       const Qnn_ContextHandle_t& context,
                       const std::string& graph_name,
                       const QnnGraph_Config_t** graph_configs = nullptr);
@@ -129,11 +134,7 @@ class QnnModelWrapper {
 
   bool ComposeQnnGraph(bool build_json_qnn_graph = false);
 
-  Qnn_GraphHandle_t GetQnnGraph() const { return graph_; }
-
   std::string GetQnnGraphName() const { return graph_name_; }
-
-  Qnn_ContextHandle_t GetQnnGraphContext() const { return graph_context_; }
 
   std::vector<QnnTensorWrapper>&& GetGraphInputTensorWrappers() {
     GetGraphInputOutputTensorWrapper(graph_inputs_.names, model_input_tensor_wrappers_);
@@ -233,9 +234,7 @@ class QnnModelWrapper {
     return graph_inputs_.indices.find(tensor_name) != graph_inputs_.indices.end();
   }
 
-  const nlohmann::json& GetQnnJSONGraph() {
-    return json_qnn_graph_.Finalize();
-  }
+  const nlohmann::json& GetQnnJSONGraph();
 
   Qnn_TensorType_t GetTensorType(const std::string& tensor_name) const {
     if (IsConstantInput(tensor_name)) {
@@ -300,9 +299,6 @@ class QnnModelWrapper {
                              bool is_for_input = true,
                              bool is_for_output = false);
 
-  // Adds a Transpose node. A non-identity, shape-changing perm that only reorders size-1
-  // dimensions is lowered to an equivalent Reshape to work around a QNN HTP miscomputation.
-  // See https://github.com/onnxruntime/onnxruntime-qnn/issues/1020.
   Ort::Status AddTransposeNode(size_t node_index,
                                const std::string& input_name,
                                const std::string& output_name,
@@ -387,9 +383,13 @@ class QnnModelWrapper {
                                   std::vector<uint8_t> bias_data,
                                   std::vector<std::string>& input_names);
 
+  // Validates packed data against the initializer's shape and element type before
+  // expanding sub-byte elements. expected_byte_size, when provided, constrains
+  // the returned buffer (after any sub-byte expansion), e.g. to one scalar.
   Ort::Status UnpackInitializerData(const OrtValueInfo* initializer,
                                     std::vector<uint8_t>& unpacked_tensor,
-                                    const bool unpack_sub_byte_to_8_bit = true) const;
+                                    const bool unpack_sub_byte_to_8_bit = true,
+                                    std::optional<size_t> expected_byte_size = std::nullopt) const;
 
   QnnBackendType GetQnnBackendType() const;
 
@@ -587,11 +587,10 @@ class QnnModelWrapper {
 
   const OrtGraph& ort_graph_;
   const Ort::Logger& logger_;
-  const QnnBackendManager& qnn_backend_manager_;
-  Qnn_GraphHandle_t graph_ = nullptr;
+  IBackendManager* backend_manager_ = nullptr;
+  std::unique_ptr<IGraphEmitter> owned_graph_emitter_;
+  IGraphEmitter* graph_emitter_ = nullptr;
   std::string graph_name_ = "";
-  // QNN context that holds the QNN graph referenced by `graph_`
-  Qnn_ContextHandle_t graph_context_ = nullptr;
 
   std::vector<QnnTensorWrapper> model_input_tensor_wrappers_;
   std::vector<QnnTensorWrapper> model_output_tensor_wrappers_;
@@ -607,7 +606,7 @@ class QnnModelWrapper {
   const GraphInputOutputInfo& graph_inputs_;
   const GraphInputOutputInfo& graph_outputs_;
   ModelSettings model_settings_ = {};
-  utils::QnnJSONGraph json_qnn_graph_;
+  std::unique_ptr<utils::QnnJSONGraph> json_qnn_graph_;
   const ApiPtrs api_ptrs_;
 
   std::unordered_map<std::string, std::string>* tensor_name_overrides_ = nullptr;
