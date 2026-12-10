@@ -120,12 +120,18 @@ TEST_P(QnnUnit_Flatten_OpBuilderTest, EmitsReshapeWithDeclaredFp32Shapes) {
   const auto& spec = GetParam();
   ASSERT_EQ(spec.profile, FlattenProfile::Float);
   g_mock_init_reg.clear();
+  int context_token{};
   OpBuilderTestContext ctx;
   SetupMockInitRegistryStubs(ctx);
   ctx.input_info.names = {"input"};
   ctx.input_info.indices = {{"input", 0}};
   ctx.output_info.names = {"output"};
   ctx.output_info.indices = {{"output", 0}};
+  ctx.qnn_interface.graphCreate = [](Qnn_ContextHandle_t context, const char*, const QnnGraph_Config_t**,
+                                     Qnn_GraphHandle_t* graph) -> Qnn_ErrorHandle_t {
+    *graph = reinterpret_cast<Qnn_GraphHandle_t>(context);
+    return QNN_GRAPH_NO_ERROR;
+  };
   ctx.qnn_interface.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) -> Qnn_ErrorHandle_t {
     return QNN_TENSOR_NO_ERROR;
   };
@@ -133,6 +139,11 @@ TEST_P(QnnUnit_Flatten_OpBuilderTest, EmitsReshapeWithDeclaredFp32Shapes) {
     return QNN_GRAPH_NO_ERROR;
   };
   auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  // The runtime emitter requires an initialized graph before composing tensors.
+  ctx.graph_emitter = ctx.backend_manager.GetMutable()->CreateGraphEmitter();
+  ASSERT_NE(ctx.graph_emitter, nullptr);
+  ASSERT_TRUE(wrapper->CreateQnnGraph(*ctx.graph_emitter, reinterpret_cast<Qnn_ContextHandle_t>(&context_token),
+                                      "flatten"));
   auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.input_shape);
   auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.output_shape);
   std::vector<FakeOpAttr> attrs;
