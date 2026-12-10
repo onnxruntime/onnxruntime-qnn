@@ -21,8 +21,8 @@
 
 #include "gtest/gtest.h"
 #include "HTP/QnnHtpMem.h"
-#include "core/providers/qnn/builder/qnn_backend_manager.h"
-#include "core/providers/qnn/builder/qnn_context_mem_handle_manager.h"
+#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
+#include "core/providers/qnn/runtime/qnn/qnn_context_mem_handle_manager.h"
 #include "core/providers/qnn/qnn_external_resource_importer.h"
 #include "test/providers/qnn/infra/qnn_module_state_test_utils.h"
 #include "test/providers/qnn/infra/qnn_test_logger.h"
