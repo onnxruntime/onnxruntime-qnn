@@ -546,7 +546,8 @@ void QnnEp::ParsePerSocHtpConfigs() {
                                   htp_graph_configs_.enable_htp_monolithic_lstm,
                                   htp_graph_configs_.enable_htp_fp16_clamp_overflow,
                                   htp_graph_configs_.enable_htp_matmul_lut,
-                                  htp_graph_configs_.htp_num_cores};
+                                  htp_graph_configs_.htp_num_cores,
+                                  htp_graph_configs_.enable_htp_predication};
     htp_graph_configs_per_soc_.push_back(std::move(config));
   }
 
@@ -1044,6 +1045,22 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                              FormatEPConfigKey("enable_htp_matmul_lut"),
                                                              true,
                                                              logger_);
+#endif
+
+  // HTP predication graph finalize config
+  htp_graph_configs_.enable_htp_predication = ParseBoolOption(ort_api,
+                                                              session_options_,
+                                                              FormatEPConfigKey("enable_htp_predication"),
+                                                              false,
+                                                              logger_);
+
+#ifndef QNN_HTP_PREDICATION_AVAILABLE
+  if (htp_graph_configs_.enable_htp_predication) {
+    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_WARNING,
+                "enable_htp_predication was requested but the QNN HTP SDK in use does "
+                "not support it (requires QAIRT >= 2.49). Ignoring.");
+    htp_graph_configs_.enable_htp_predication = false;
+  }
 #endif
 
   // Option to enable cross device prepare. Requires QAIRT >= 2.51.
@@ -2665,6 +2682,10 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
     }
 
     RETURN_IF_NOT_OK(qnn_model->ComposeGraph(context));
+    if (qnn_backend_manager_->GetQnnBackendType() == qnn::QnnBackendType::HTP &&
+        htp_graph_configs.enable_htp_predication) {
+      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, "HTP graph predication enabled during preparation.");
+    }
 #if defined(_WIN32) && QNN_ARCH_ARM64
     if (use_multithreaded_prepare) {
       auto& model_info = model_infos.emplace_back();
