@@ -176,6 +176,9 @@ Ort::Status AcosOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
 }
 
 // acos(x) = 2 * atan(sqrt((1 - x) / (1 + x)))
+//
+// Out-of-domain input (|x| > 1, NaN, +/-Inf) is not handled: on HTP this chain returns finite values (e.g. -2e-4, pi,
+// -262016) rather than the NaN the CPU EP produces. ONNX does not define Acos outside [-1, 1]; known difference.
 Ort::Status AcosOpBuilder::ProcessFloat(QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit,
                                         const std::string& input_name, const TensorInfo& input_info,
                                         TensorInfo& output_info, bool do_op_validation) const {

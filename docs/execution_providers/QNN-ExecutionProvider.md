@@ -639,7 +639,7 @@ ort.unregister_execution_provider_library(ep_registration_name)
 |Operator|Notes|
 |---|---|
 |ai.onnx:Abs||
-|ai.onnx:Acos|HTP backend only. FP32/FP16 are decomposed to `2*Atan(Sqrt((1-x)/(1+x)))`. 8-bit (uint8/int8) QDQ uses a static lookup table (Cast + Gather). 16-bit (uint16) QDQ is lowered to `pi/2 - Asin(x)`. Rank > 4, per-channel or dynamic quantization encodings, and other data types fall back to CPU.|
+|ai.onnx:Acos|HTP backend only. FP32/FP16 are decomposed to `2*Atan(Sqrt((1-x)/(1+x)))`. 8-bit (uint8/int8) QDQ uses a static lookup table (Cast + Gather). 16-bit (uint16) QDQ is lowered to `pi/2 - Asin(x)`. Rank > 4, per-channel or dynamic quantization encodings, and other data types fall back to CPU. Float inputs outside [-1, 1] (including NaN and Inf) return finite values rather than NaN as on the CPU EP.|
 |ai.onnx:Add||
 |ai.onnx:And||
 |ai.onnx:ArgMax||
