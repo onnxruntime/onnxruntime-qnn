@@ -19,9 +19,6 @@ function update_needed() {
   elif [ "$(cat "${qairt_sdk_file_path}")" != "${2}" ]; then
     log_debug "New QAIRT SDK detected"
     echo "1"
-  elif [ -z "${sdk_build_matches}" ]; then
-    log_debug "QAIRT SDK build identity changed or is missing"
-    echo "1"
   elif [ ! -f "${qnn_build_mode_file_path}" ]; then
     log_debug "No record of previous QNN build mode"
     echo "1"
@@ -196,18 +193,19 @@ if python "${REPO_ROOT}/qcom/scripts/all/qairt_sdk_identity.py" \
   sdk_build_matches=1
 fi
 
-build_is_dirty=
-if [ "$(update_needed "${build_dir}/${config}" "${qairt_sdk_root}" "${qnn_build_mode}")" ]; then
-  build_is_dirty=1
-fi
-
 # Runtime copies run at POST_BUILD, and package generators may have unchanged
 # headers. A new SDK identity therefore requires fresh outputs, not just CMake.
-if [[ "${mode}" == "build" && -n "${build_is_dirty}" && -z "${sdk_build_matches}" ]]; then
+if [[ "${mode}" == "build" && -z "${sdk_build_matches}" ]]; then
   rm -rf "${build_dir}/${config}"
   rm -f "${qairt_sdk_identity_file_path}"
 fi
 mkdir -p "${build_dir}/${config}"
+
+# SDK cleanup removes build.ninja, so decide whether to configure afterward.
+build_is_dirty=
+if [ "$(update_needed "${build_dir}/${config}" "${qairt_sdk_root}" "${qnn_build_mode}")" ]; then
+  build_is_dirty=1
+fi
 
 common_args=(--cmake_generator "${cmake_generator}" \
              --config "${config}" \
