@@ -4,6 +4,7 @@
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <string>
 
 #include <gsl/gsl>
 
@@ -19,16 +20,6 @@ namespace onnxruntime {
 namespace qnn {
 
 namespace {
-bool ShouldUseSymmetricU16ForMatMul(float input1_scale) {
-  constexpr float kMaximumValueQuantError = 0.15f;
-
-  // Re-encoding U16 as U8 increases the value-domain quantization step from
-  // input1_scale to input1_scale * 65535 / 255. A value can move
-  // by at most half of that U8 step when it is rounded. Keep symmetric U16
-  // when that error exceeds the 15% value-domain budget.
-  const float u8_half_step = input1_scale * 65535.0f / 255.0f / 2.0f;
-  return u8_half_step > kMaximumValueQuantError;
-}
 // Detects a block-quantized MatMul weight (ONNX MatMul input[1]).
 // Accepts weight rank 2–4: shape [..., K, N] where any leading dims beyond K/N must equal 1
 // (i.e. reshapeable to [1, 1, K, N]). Per ONNX opset 21 the scale has the same rank as the
@@ -93,6 +84,16 @@ Ort::Status CheckInputs(const QnnModelWrapper& qnn_model_wrapper, const OrtNodeU
                         bool& use_fully_connected, bool& use_conv2d) {
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input_def_0, input_info_0));
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input_def_1, input_info_1));
+
+  // V68 HTP does not support 16-bit x 16-bit fixed-point MatMul (a16w16 requires HTP arch >= V73). Reject here so
+  // the EP doesn't claim the node in GetCapability and only fail later in QNN graph validation / context binary
+  // generation. The HTP arch is only set for the HTP backend; for other backends (e.g. GPU) or an unset arch (NONE)
+  // it is not V68, so this check doesn't apply and the node is left to backend validation.
+  const bool is_v68_htp = qnn_model_wrapper.GetHtpArch() == QNN_HTP_DEVICE_ARCH_V68;
+  const bool is_a16w16 = utils::IsQuant16bit(input_info_0.qnn_data_type) &&
+                         utils::IsQuant16bit(input_info_1.qnn_data_type);
+  RETURN_IF(is_v68_htp && is_a16w16,
+            "QNN EP: MatMul with two 16-bit quantized inputs (a16w16) is not supported on V68 HTP.");
 
   // LPBQ weights require Conv2D lowering (1x1 filters) on NPU backends.
   // QNN Conv2D supports LPBQ (blockwise expansion) on the filter channel axis (axis 3 in HWCN format).
@@ -383,12 +384,13 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
   //                         |
   //     input_1_uint16 -----+
   //
-  // Dynamic asymmetric U16 input[1] uses the value-domain U16-to-U8 error gate:
+  // Dynamic asymmetric U16 input[1] is converted to U8 by default, or to symmetric U16 when
+  // force_symmetric_uint16_on_matmul is enabled on HTP v73 or newer:
   //     input_0_uint16 ----------------------------------> MatMul ---> output_uint16
   //                                                        ^
   //                                                        |
-  //     input_1_uint16_low_error --> Convert(uint8_asym) -+
-  //     input_1_uint16_high_error --> Convert(uint16_sym) -+
+  //     input_1_uint16 (default) --> Convert(uint8_asym) -+
+  //     input_1_uint16 (option on, requires v73+) --> Convert(uint16_sym) -+
   //
   // For static weights, QNN graph that passes validation:
   //     input_0_uint16 ---------------------> MatMul ---> output_uint16
@@ -416,8 +418,20 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
       // QNN offsets negate ONNX zero points, so symmetric uint16 uses -32768.
       constexpr int32_t kSymmetricU16Offset = -32768;
       if (quant_param.scaleOffsetEncoding.offset != kSymmetricU16Offset) {
-        const bool use_symmetric_u16 =
-            ShouldUseSymmetricU16ForMatMul(quant_param.scaleOffsetEncoding.scale);
+        const auto htp_arch = qnn_model_wrapper.GetHtpArch();
+        const bool supports_symmetric_u16 = htp_arch >= QNN_HTP_DEVICE_ARCH_V73;
+        const bool symmetric_u16_requested = qnn_model_wrapper.GetModelSettings().force_symmetric_uint16_on_matmul;
+        if (symmetric_u16_requested && !supports_symmetric_u16) {
+          const std::string arch_name = htp_arch == QNN_HTP_DEVICE_ARCH_NONE
+                                            ? "unknown"
+                                            : "v" + std::to_string(htp_arch);
+          ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                      ("force_symmetric_uint16_on_matmul requires HTP v73 or newer, but the resolved HTP architecture is " +
+                       arch_name + ". Ignoring the option and using uint8 conversion for MatMul input '" +
+                       convert_input_name + "'.")
+                          .c_str());
+        }
+        const bool use_symmetric_u16 = symmetric_u16_requested && supports_symmetric_u16;
         RETURN_IF_ERROR(utils::InsertConvertOp(qnn_model_wrapper,
                                                convert_input_name,
                                                convert_output_name,

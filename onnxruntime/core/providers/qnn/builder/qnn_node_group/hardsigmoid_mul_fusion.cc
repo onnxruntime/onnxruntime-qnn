@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/hardsigmoid_mul_fusion.h"
 
 #include <algorithm>
@@ -36,7 +37,7 @@ std::unique_ptr<IQnnNodeGroup> HardSigmoidMulFusion::TryFusion(
   ORT_UNUSED_PARAMETER(logger);
 
   // Looking for a standalone HardSigmoid to start the sequence.
-  if (hardsigmoid_node_unit.OpType() != "HardSigmoid" ||
+  if (hardsigmoid_node_unit.OpType() != kOpHardSigmoid ||
       hardsigmoid_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
     return nullptr;
   }
@@ -55,7 +56,7 @@ std::unique_ptr<IQnnNodeGroup> HardSigmoidMulFusion::TryFusion(
   }
 
   // HardSigmoid must have a single Mul child (1 output edge) and must not produce a graph output.
-  const std::array<std::string_view, 1> child_types = {"Mul"};
+  const std::array<std::string_view, 1> child_types = {kOpMul};
   const OrtNodeUnit* mul_node_unit = GetOnlyChildOfType(qnn_model_wrapper, hardsigmoid_node_unit, child_types,
                                                         node_to_node_unit, node_unit_to_qnn_node_group);
 
@@ -109,7 +110,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qnn_model_wrapper,
                                          const OrtNodeUnit& hardsigmoid_node_unit,
                                          const OrtNodeUnit& mul_node_unit,
                                          bool validate) {
-  assert(hardsigmoid_node_unit.OpType() == "HardSigmoid" && mul_node_unit.OpType() == "Mul");
+  assert(hardsigmoid_node_unit.OpType() == kOpHardSigmoid && mul_node_unit.OpType() == kOpMul);
   const auto& node_name = utils::UniqueNameGenerator().New(hardsigmoid_node_unit);
   const OrtNodeUnitIODef& input_def = hardsigmoid_node_unit.Inputs()[0];
   const OrtNodeUnitIODef& output_def = mul_node_unit.Outputs()[0];

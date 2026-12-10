@@ -83,12 +83,27 @@ def test_accepts_linux_top_level_executables_no_extension(per_arch_rules, tmp_pa
         "ctest",
         "ctest.exe",
         "python_test_files.txt",
+        "custom_op_policy.txt",
         "onnxruntime_test_python.py",
         "onnxruntime_test_python_compile_api.py",
     ],
 )
 def test_accepts_top_level_test_drivers(per_arch_rules, name):
     assert per_arch_rules.accept_top_level(name)
+
+
+def test_linux_off_archive_excludes_stale_custom_op_tree(tmp_path):
+    build = tmp_path / "build/linux-x86_64/Release"
+    _touch(build / "custom_op_policy.txt", "OFF\n")
+    _touch(build / "custom_op/op_packages/htp/hexagon-v73/libQnnMyAddOpPackage.so", "stale package")
+    _touch(build / "custom_op/contexts/73/model.bin", "stale context")
+    _touch(build / "libQnnHtp.so", "ordinary runtime")
+    archive_linux("linux-x86_64", repo_root=tmp_path)
+    with tarfile.open(tmp_path / "build/onnxruntime-tests-linux-x86_64.tar.bz2") as archive:
+        names = archive.getnames()
+        assert not any("/custom_op/" in name for name in names)
+        assert "build/linux-x86_64/Release/custom_op_policy.txt" in names
+        assert "build/linux-x86_64/Release/libQnnHtp.so" in names
 
 
 @pytest.mark.parametrize(
@@ -180,6 +195,8 @@ def test_archive_linux_excludes_testdata(tmp_path):
     rel = build_root / plat / "Release"
     _touch(rel / "libonnxruntime.so", "B")
     _touch(rel / "libQnnHtp.so", "B")
+    _touch(rel / "custom_op/op_packages/htp/libQnnMyAddOpPackage.so", "host")
+    _touch(rel / "custom_op/op_packages/htp/hexagon-v81/libQnnMyAddOpPackage.so", "dsp")
     _touch(rel / "onnxruntime_provider_test", "B")
     (rel / "onnxruntime_provider_test").chmod(0o755)
     _touch(rel / "CTestTestfile.cmake", "ctest")
@@ -210,6 +227,12 @@ def test_archive_linux_excludes_testdata(tmp_path):
     assert any(n.endswith("Release/onnxruntime_provider_test") for n in names)
     assert any(n.endswith("subdir/libonnxruntime_providers_qnn.so") for n in names)
     assert any(n.endswith("qcom/scripts/all/foo.py") for n in names)
+
+    for fixture in [
+        "op_packages/htp/libQnnMyAddOpPackage.so",
+        "op_packages/htp/hexagon-v81/libQnnMyAddOpPackage.so",
+    ]:
+        assert any(n.endswith("Release/custom_op/" + fixture) for n in names)
 
     # CRUCIAL: testdata is NOT inside the archive
     assert not any("testdata/" in n for n in names), [n for n in names if "testdata" in n]
@@ -404,3 +427,8 @@ def test_archive_windows_dedupes_multiple_crt_versions(tmp_path):
     # Each redist DLL must appear exactly once despite three CRT folders existing.
     for name in ("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
         assert names.count(f"build/{plat}/Release/{name}") == 1, names
+
+
+def test_generated_custom_op_contexts_are_not_build_assets(per_arch_rules):
+    assert not per_arch_rules.accept_repo_relative(Path("custom_op_contexts/73/myadd_ctx.onnx"))
+    assert not per_arch_rules.accept_repo_relative(Path("custom_op_contexts/73/myadd.bin"))

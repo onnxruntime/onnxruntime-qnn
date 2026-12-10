@@ -15,6 +15,8 @@
 
 #include "QnnInterface.h"
 
+#include "core/providers/qnn/runtime/interfaces/backend_types.h"
+#include "core/providers/qnn/runtime/interfaces/graph_emitter_interface.h"
 #include "core/providers/qnn/builder/qnn_quant_params_wrapper.h"
 #include "core/providers/qnn/ort_api.h"
 
@@ -57,6 +59,12 @@ namespace qnn {
 #if defined(QNN_SDK_VERSION_MAJOR) && defined(QNN_SDK_VERSION_MINOR) && \
     (QNN_SDK_VERSION_MAJOR > 2 || (QNN_SDK_VERSION_MAJOR == 2 && QNN_SDK_VERSION_MINOR >= 49))
 #define QNN_HTP_GRAPH_SPLITTING_AVAILABLE
+#endif
+
+// HTP graph predication requires QNN API 2.38+ (QAIRT 2.49+).
+#if QNN_API_VERSION_MAJOR > 2 || \
+    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 38)
+#define QNN_HTP_PREDICATION_AVAILABLE
 #endif
 
 // QNN_HTP_CONTEXT_CONFIG_OPTION_GRAPH_SPLITTING_NUM_PREPARE_THREADS is available from QAIRT SDK 2.51+.
@@ -215,16 +223,8 @@ typedef struct HtpGraphConfigs {
   bool enable_htp_fp16_clamp_overflow = false;  // Intentionally undocumented; for internal/diagnostic use only.
   bool enable_htp_matmul_lut = ORT_QNN_HTP_MATMUL_LUT_SUPPORTED;
   uint32_t htp_num_cores = 0;
+  bool enable_htp_predication = false;
 } HtpGraphConfigs_t;
-
-enum class QnnBackendType : uint8_t {
-  CPU = 0,
-  GPU,
-  DSP,
-  HTP,
-  HTP_FP16,
-  SERIALIZER,
-};
 
 enum class QnnAllocatorType : uint8_t {
   NONE = 0,
@@ -232,23 +232,11 @@ enum class QnnAllocatorType : uint8_t {
   DX12_SHARED,
 };
 
-bool IsIrBackend(QnnBackendType backend_type);
-
-bool IsCpuBackend(QnnBackendType backend_type);
-
-bool IsNpuBackend(QnnBackendType backend_type);
-
-bool IsGpuBackend(QnnBackendType backend_type);
-
-bool IsQpuBackend(QnnBackendType backend_type);
-
 bool IsHtpSharedMemoryAllocator(QnnAllocatorType allocator_type);
 
 bool IsDx12SharedMemoryAllocator(QnnAllocatorType allocator_type);
 
 std::string_view QnnAllocatorTypeToString(QnnAllocatorType allocator_type);
-
-std::string QnnBackendTypeToString(QnnBackendType backend_type);
 
 // latency values are in microseconds
 constexpr const int kSleepMinLatency = 40;
@@ -320,6 +308,14 @@ void SetQnnTensorIsDynamicDimensions(Qnn_Tensor_t& qnn_tensor,
                                      gsl::span<const uint8_t> is_dynamic_dimensions);
 bool CreateTensorInQnnGraph(const QNN_INTERFACE_VER_TYPE& qnn_interface,
                             const Qnn_GraphHandle_t& graph,
+                            const std::string& node_name,
+                            const std::string& tensor_name,
+                            Qnn_Tensor_t& qnn_tensor,
+                            std::unordered_map<std::string, uint32_t>& tensors_created_table,
+                            std::string& error_msg);
+
+// IGraphEmitter overload — routes through the abstract emitter interface.
+bool CreateTensorInQnnGraph(IGraphEmitter& emitter,
                             const std::string& node_name,
                             const std::string& tensor_name,
                             Qnn_Tensor_t& qnn_tensor,
@@ -536,6 +532,15 @@ class QnnTensorWrapper {
                                   qnn_tensor_, tensors_created_table, error_msg);
   }
 
+  // IGraphEmitter overload.
+  bool CreateQnnGraphTensor(IGraphEmitter& emitter,
+                            const std::string& node_name,
+                            std::unordered_map<std::string, uint32_t>& tensors_created_table,
+                            std::string& error_msg) {
+    return CreateTensorInQnnGraph(emitter, node_name, GetResolvedTensorName(),
+                                  qnn_tensor_, tensors_created_table, error_msg);
+  }
+
  private:
   void SwapOther(QnnTensorWrapper&& other) noexcept {
     std::swap(tensor_name_, other.tensor_name_);
@@ -664,6 +669,12 @@ class QnnParamWrapper {
                            std::unordered_map<std::string, uint32_t>& tensors_created_table,
                            std::string& error_msg);
 
+  // IGraphEmitter overload.
+  bool CreateQnnGraphParam(IGraphEmitter& emitter,
+                           const std::string& node_name,
+                           std::unordered_map<std::string, uint32_t>& tensors_created_table,
+                           std::string& error_msg);
+
  private:
   std::string name_;
   std::string tensor_name_;
@@ -759,8 +770,16 @@ class QnnOpConfigWrapper {
                             const Qnn_BackendHandle_t& backend_handle,
                             std::string& error_msg);
 
+  // IGraphEmitter overload.
+  bool QnnGraphOpValidation(IGraphEmitter& emitter,
+                            std::string& error_msg);
+
   bool CreateQnnGraphOp(const QNN_INTERFACE_VER_TYPE& qnn_interface,
                         const Qnn_GraphHandle_t& graph,
+                        std::string& error_msg);
+
+  // IGraphEmitter overload.
+  bool CreateQnnGraphOp(IGraphEmitter& emitter,
                         std::string& error_msg);
 
  private:

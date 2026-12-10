@@ -24,7 +24,7 @@
 #include "core/providers/qnn/builder/onnx_ctx_model_helper.h"
 #include "core/providers/qnn/builder/qnn_model.h"
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
-#include "core/providers/qnn/builder/qnn_windows_file_mapper.h"
+#include "core/providers/qnn/runtime/qnn/qnn_windows_file_mapper.h"
 #endif
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/infra/qnn_fake_ort_graph.h"
@@ -433,7 +433,7 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
     node.attrs[qnn::EP_CACHE_CONTEXT] = &context_path;
     const auto model_path = (path.parent_path() / "model.onnx").native();
     return qnn::GetEpContextFromMainNode(node.AsNode(), api_, model_path,
-                                         backend_->GetMutable(), models_, 0, io_dispatch, &logger_);
+                                         backend_->GetMutable(), models_, 0, io_dispatch, nullptr, &logger_);
   }
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
@@ -463,7 +463,7 @@ class QnnUnit_CallbackBufferTest : public ::testing::Test {
     node.attrs[qnn::EMBED_MODE] = &embed;
     node.attrs[qnn::EP_CACHE_CONTEXT] = &path;
     return qnn::GetEpContextFromMainNode(node.AsNode(), api_, ORT_TSTR("not-existing/model.onnx"),
-                                         backend_->GetMutable(), models_, 0, *dispatch_, &logger_);
+                                         backend_->GetMutable(), models_, 0, *dispatch_, nullptr, &logger_);
   }
 
   Ort::Status ListLoad() {
