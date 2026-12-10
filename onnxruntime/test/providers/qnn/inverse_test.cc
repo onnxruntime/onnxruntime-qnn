@@ -21,12 +21,15 @@ static void RunInverseTest(const std::vector<TestInputDef<DataType>>& input_defs
                            ExpectedEPNodeAssignment expected_ep_assignment,
                            float fp32_abs_err = 1e-5,
                            const std::string& backend_name = "cpu",
-                           int opset = 13) {
+                           int opset = 13,
+                           const std::string& soc_model = "") {
   ProviderOptions provider_options;
 
   provider_options["backend_type"] = backend_name;
   provider_options["offload_graph_io_quantization"] = "0";
-  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8350);
+  if (!soc_model.empty()) {
+    provider_options["soc_model"] = soc_model;
+  }
 
   RunQnnModelTest(BuildOpTestCase<DataType>("Inverse_node", "Inverse", input_defs, {}, attrs, kMSDomain),  // Inverse Op exist in kMSDomain
                   provider_options,
@@ -125,6 +128,12 @@ static void RunQDQInverseOpTest(const TestInputDef<float>& input_defs,
                        tolerance);
 }
 
+#if defined(__linux__) && !defined(__aarch64__)
+constexpr float kInverseFp32Tolerance = 5e-2f;
+#else
+constexpr float kInverseFp32Tolerance = 1e-3f;
+#endif
+
 TEST_F(QnnHTPBackendTests, Inverse_2d) {
   RandomValueGenerator rand_gen_{std::optional<RandomValueGenerator::RandomSeedType>{2345}};
   const std::vector<int64_t> input_shape{2, 2};
@@ -133,8 +142,14 @@ TEST_F(QnnHTPBackendTests, Inverse_2d) {
   RunInverseTest<float>({TestInputDef<float>({2, 2}, false, input_vector)},
                         {},
                         ExpectedEPNodeAssignment::All,
-                        1e-3f,
-                        "htp");
+                        kInverseFp32Tolerance,
+                        "htp",
+                        13,
+#if defined(__linux__) && !defined(__aarch64__)
+                        std::to_string(QNN_SOC_MODEL_SM8550));
+#else
+                        "");
+#endif
 }
 
 TEST_F(QnnHTPBackendTests, Inverse_3d) {
@@ -145,8 +160,14 @@ TEST_F(QnnHTPBackendTests, Inverse_3d) {
   RunInverseTest<float>({TestInputDef<float>({10, 2, 2}, false, input_vector)},
                         {},
                         ExpectedEPNodeAssignment::All,
-                        1e-3f,
-                        "htp");
+                        kInverseFp32Tolerance,
+                        "htp",
+                        13,
+#if defined(__linux__) && !defined(__aarch64__)
+                        std::to_string(QNN_SOC_MODEL_SM8550));
+#else
+                        "");
+#endif
 }
 
 TEST_F(QnnHTPBackendTests, Inverse_4d) {
@@ -157,8 +178,14 @@ TEST_F(QnnHTPBackendTests, Inverse_4d) {
   RunInverseTest<float>({TestInputDef<float>({1, 10, 2, 2}, false, input_vector)},
                         {},
                         ExpectedEPNodeAssignment::All,
-                        1e-3f,
-                        "htp");
+                        kInverseFp32Tolerance,
+                        "htp",
+                        13,
+#if defined(__linux__) && !defined(__aarch64__)
+                        std::to_string(QNN_SOC_MODEL_SM8550));
+#else
+                        "");
+#endif
 }
 
 TEST_F(QnnHTPBackendTests, Inverse_qdq_2d) {

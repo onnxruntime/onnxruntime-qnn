@@ -158,6 +158,13 @@ void RunClipAccuracy(const ClipSpec& spec) {
 
 // ---------- QDQ data + optional float min/max scalars ----------
 
+// Explicit min/max are FP32 scalar initializers (not Q/DQ-wrapped). The V68 guard
+// exempts constant initializers at non-primary input positions when the primary
+// input is quantized, so Clip stays on QNN EP even on HTP v68.
+ExpectedEPNodeAssignment ClipQDQFloatExpectedAssignment([[maybe_unused]] const ClipQDQFloatSpec& spec) {
+  return ExpectedEPNodeAssignment::All;
+}
+
 // Float-data input + min/max for the f32 reference / qdq input pre-quant.
 // Mirrors integration `RunQDQClipTestOnHTP` line 109-110.
 template <typename QType>
@@ -171,7 +178,7 @@ void RunClipQDQFloatHelper(const ClipQDQFloatSpec& spec,
       "Clip_node", "Clip", {input_def}, min_max_defs, /*attrs=*/{},
       kOnnxDomain, spec.use_contrib_qdq);
   TestQDQModelAccuracy(f32_model_builder, qdq_model_builder, po,
-                       spec.opset, ExpectedEPNodeAssignment::All,
+                       spec.opset, ClipQDQFloatExpectedAssignment(spec),
                        QDQTolerance(),
                        OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
                        "",
@@ -213,7 +220,7 @@ void RunClipQDQFloatAccuracy(const ClipQDQFloatSpec& spec) {
   if (spec.shape.size() > 4) {
     ProviderOptions po = MakeAccuracyProviderOptions(spec.accuracy_backend);
     RunQnnModelTest(BuildClipQDQFloatRank5HandRolled(spec), po,
-                    spec.opset, EPVerificationParams{ExpectedEPNodeAssignment::All});
+                    spec.opset, EPVerificationParams{ClipQDQFloatExpectedAssignment(spec)});
     return;
   }
 

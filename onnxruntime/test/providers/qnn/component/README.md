@@ -37,7 +37,8 @@ All test code in this directory is guarded by `#if !defined(ORT_MINIMAL_BUILD) &
 |---|---|---|
 | `qnn_def_test.cc` | `QnnUnit_DefTest` | `builder/qnn_def.cc` |
 | `qnn_model_wrapper_test.cc` | `QnnUnit_ModelWrapperTest` | `builder/qnn_model_wrapper.cc` |
-| `qnn_node_group_test.cc` | `QnnUnit_FusionValidation/QnnUnit_NodeGroupFusionValidationTest` (parameterized) | `builder/qnn_node_group/qnn_node_group.cc` |
+| `qnn_node_group_test.cc` | `QnnUnit_FusionValidation/QnnUnit_NodeGroupFusionValidationTest` (parameterized), `QnnUnit_NodeGroupV68FloatGateTest` | `builder/qnn_node_group/qnn_node_group.cc` |
+| `htp_v68_float_rejection_test.cc` | `QnnUnit_HtpV68BaseOpBuilderTest` / `QnnUnit_HtpV68Rank6ToRank5FusionTest` / `QnnUnit_HtpV68HardSigmoidMulFusionTest` | HTP v68 FP32/FP16 rejection in `builder/opbuilder/base_op_builder.cc` and `builder/qnn_node_group/qnn_node_group.cc` (`TryQnnFusions`) |
 | `qnn_quant_params_wrapper_test.cc` | `QnnUnit_QuantParamsWrapperTest` | `builder/qnn_quant_params_wrapper.cc` |
 | `qnn_model_test.cc` | `QnnUnit_ModelTest` | `builder/qnn_model.cc` |
 | `qnn_utils_test.cc` | `QnnUnit_UtilsTest` | `builder/qnn_utils.cc` |
