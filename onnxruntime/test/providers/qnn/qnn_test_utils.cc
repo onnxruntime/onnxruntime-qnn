@@ -759,8 +759,8 @@ void QnnHTPBackendTests::SetUp() {
 
   Ort::Status query_status = EnsurePlatformAttributes(logger);
   if (!query_status.IsOK()) {
-    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
-                ("QueryQnnPlatformAttributesDirectly failed: " + query_status.GetErrorMessage()).c_str());
+    // Test setup has no backing OrtLogger, including when only QAIRT libraries are staged.
+    std::cerr << "QueryQnnPlatformAttributesDirectly failed: " << query_status.GetErrorMessage() << std::endl;
   }
 }
 
