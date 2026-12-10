@@ -330,16 +330,24 @@ def run_embed_mode(args):
     _, cache_attr, _ = _find_embedded_ctx_node(model)
 
     # Stage the embedded binary bytes on disk (DlcUpdater needs a file path): use
-    # --temp_bin when given, else an auto temp file. Removed either way at the end.
+    # --temp_bin when given, else an auto temp file. Only remove files we create.
     if args.temp_bin:
         tmp_path = args.temp_bin
-        with open(tmp_path, "wb") as tmp_file:
-            tmp_file.write(cache_attr.s)
+        if args.output_onnx and os.path.normcase(os.path.realpath(tmp_path)) == os.path.normcase(
+            os.path.realpath(args.output_onnx)
+        ):
+            raise DeployError("--temp_bin must be different from --output_onnx; the staging file is removed after use.")
+        try:
+            tmp_fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+        except FileExistsError as error:
+            raise DeployError(
+                f"--temp_bin path '{tmp_path}' already exists; choose a new staging file path."
+            ) from error
     else:
         tmp_fd, tmp_path = tempfile.mkstemp(suffix=".bin")
+    try:
         with os.fdopen(tmp_fd, "wb") as tmp_file:
             tmp_file.write(cache_attr.s)
-    try:
         updater = modeltools.DlcUpdater(tmp_path)
         if not updater.is_valid():
             raise DeployError("Could not open the embedded binary. The 'ep_cache_context' payload may be corrupt.")
@@ -524,8 +532,8 @@ def main():
             metavar="",
             required=False,
             help="Embed mode only: path to stage the extracted binary while it is\n"
-            "edited. When given, the file is written there; otherwise an\n"
-            "auto-generated temporary file is used. The file is removed when\n"
+            "edited. Must be a new file path, different from --output_onnx.\n"
+            "When omitted, an auto-generated temporary file is used. Removed when\n"
             "the tool finishes either way.",
         )
         optional.add_argument(
