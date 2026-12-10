@@ -46,6 +46,64 @@
 namespace onnxruntime {
 namespace qnn {
 
+// HTP V68 does not support FP32 or FP16 tensors. Applying this check here (rather than only inside
+// BaseOpBuilder::ProcessDataTypes) ensures that builders which override IsOpSupported without calling
+// the base class — Conv, BatchNormalization, Buffer, CumSum, etc. — are also gated before reaching
+// their own builder logic. QuantizeLinear and DequantizeLinear are exempt as type-bridging ops.
+//
+// A narrow set of FP32/FP16 constant initializer inputs are exempt when the primary data input
+// (index 0) is non-float, because these inputs are consumed as metadata or converted internally
+// by the builder and are never materialized as floating QNN tensors:
+//   - QLinearConv/QLinearMatMul: scales at indices 1, 4, 6 (quantization metadata)
+//   - Conv/ConvTranspose (quantized path): weight at 1, bias at 2 (converted to SFIXED_POINT_32)
+//   - Clip: min/max at indices 1, 2 (become scalar threshold parameters)
+// All other FP32/FP16 initializers — including GRU/LSTM W and R matrices — are NOT exempt:
+// their builders register them as floating QNN tensors and would silently produce a V68 failure.
+
+static Ort::Status RejectIfV68Float(QnnModelWrapper& qmw, const OrtNodeUnit& node_unit) {
+  if (!IsNpuBackend(qmw.GetQnnBackendType()) || qmw.GetHtpArch() != QNN_HTP_DEVICE_ARCH_V68) {
+    return Ort::Status();
+  }
+  const std::string& op_type = node_unit.OpType();
+  if (op_type == "QuantizeLinear" || op_type == "DequantizeLinear") {
+    return Ort::Status();
+  }
+  auto is_float = [](Qnn_DataType_t dt) {
+    return dt == QNN_DATATYPE_FLOAT_32 || dt == QNN_DATATYPE_FLOAT_16;
+  };
+
+  // Check whether the primary data input (index 0) is floating point.
+  const auto& inputs = node_unit.Inputs();
+  bool primary_data_is_float = false;
+  if (!inputs.empty() && inputs[0].Exists()) {
+    TensorInfo info{};
+    RETURN_IF_ERROR(qmw.GetTensorInfo(inputs[0], info));
+    primary_data_is_float = is_float(info.qnn_data_type);
+  }
+
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto& input = inputs[i];
+    if (!input.Exists()) continue;
+    TensorInfo info{};
+    RETURN_IF_ERROR(qmw.GetTensorInfo(input, info));
+    if (!is_float(info.qnn_data_type)) continue;
+    // Exempt only the specific initializer inputs that the op builder converts internally.
+    if (i > 0 && info.is_initializer && !primary_data_is_float &&
+        utils::IsV68ExemptFloatInput(op_type, i)) continue;
+    return MAKE_EP_FAIL("QNN EP does not support FP32 or FP16 tensors on HTP v68.");
+  }
+
+  for (const auto& output : node_unit.Outputs()) {
+    if (!output.Exists()) continue;
+    TensorInfo info{};
+    RETURN_IF_ERROR(qmw.GetTensorInfo(output, info));
+    if (is_float(info.qnn_data_type)) {
+      return MAKE_EP_FAIL("QNN EP does not support FP32 or FP16 tensors on HTP v68.");
+    }
+  }
+  return Ort::Status();
+}
+
 /// <summary>
 /// A IQnnNodeGroup class that wraps a single NodeUnit. Most NodeUnits in the ONNX graph will
 /// be wrapped by this class.
@@ -67,6 +125,10 @@ class QnnNodeUnitWrapper : public IQnnNodeGroup {
     // op_affinity gate, generic across all op types (not just GroupQueryAttention): if the config
     // pins this op type to a different backend, decline before reaching the op builder.
     RETURN_IF_ERROR(qmw.GetModelSettings().op_affinity.Evaluate(op_type, qmw.GetQnnBackendType()));
+
+    // V68 float guard: applied here so it covers all op builders, including those that override
+    // IsOpSupported without delegating to BaseOpBuilder::IsOpSupported (Conv, BN, Buffer, etc.).
+    RETURN_IF_ERROR(RejectIfV68Float(qmw, *node_unit_));
 
     return op_builder->IsOpSupported(qmw, *node_unit_, logger);
   }
@@ -179,6 +241,11 @@ static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
         const OpAffinityMap& affinity = qnn_model_wrapper.GetModelSettings().op_affinity;
         for (const OrtNodeUnit* member : fused_node_group->GetNodeUnits()) {
           if (!affinity.Evaluate(member->OpType(), qnn_model_wrapper.GetQnnBackendType()).IsOK()) {
+            return nullptr;
+          }
+          // Fusions bypass QnnNodeUnitWrapper::IsSupported, so apply the V68 float guard to every member.
+          // Rejecting here lets the members fall back to individual NodeUnits, which hit the same guard.
+          if (!RejectIfV68Float(qnn_model_wrapper, *member).IsOK()) {
             return nullptr;
           }
         }
