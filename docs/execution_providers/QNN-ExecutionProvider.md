@@ -756,6 +756,7 @@ Limitations:
 |ai.onnx:CumSum||
 |ai.onnx:DepthToSpace||
 |ai.onnx:DequantizeLinear||
+|ai.onnx:DFT|HTP only; static unquantized FP32 input/output. Real/complex forward and inverse transforms, including RFFT/IRFFT, on any signal axis. Optional axis/length inputs must be constant scalars. Exact crop/pad semantics; native validation determines supported lengths and shapes.|
 |ai.onnx:DynamicQuantizeLinear|Supported exclusively via ConvInteger and MatMulInteger fusion patterns|
 |ai.onnx:Div||
 |ai.onnx:Einsum||

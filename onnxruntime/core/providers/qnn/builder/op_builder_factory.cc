@@ -143,6 +143,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateStatefulGruOpBuilder("StatefulGru", *this);
   CreateStatefulLstmOpBuilder("StatefulLstm", *this);
   CreateSTFTOpBuilder("STFT", *this);
+  CreateDFTOpBuilder("DFT", *this);
   CreateTanOpBuilder("Tan", *this);
   CreateThresholdedReluOpBuilder("ThresholdedRelu", *this);
   CreateTileOpBuilder("Tile", *this);

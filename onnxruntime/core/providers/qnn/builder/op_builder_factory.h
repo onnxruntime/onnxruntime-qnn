@@ -125,6 +125,7 @@ void CreateSplitOpBuilder(const std::string& op_type, OpBuilderRegistrations& op
 void CreateStatefulGruOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateStatefulLstmOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateSTFTOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
+void CreateDFTOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateTanOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateThresholdedReluOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateTileOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
