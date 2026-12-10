@@ -1161,6 +1161,28 @@ Ort::Status ProcessBiasForQuantizedOp(QnnModelWrapper& qnn_model_wrapper,
                                       std::vector<std::string>& input_names,
                                       bool& was_handled);
 
+// Returns true when the input at `idx` for `op_type` is an internal-use parameter whose builder
+// converts or discards it without registering a floating QNN tensor. Only meaningful when
+// `i > 0`, `is_initializer`, and the primary data input (index 0) is non-float. Used by both
+// RejectIfV68Float (node-group dispatch gate) and BaseOpBuilder::ProcessDataTypes to enforce a
+// consistent input-role policy on HTP v68.
+//   - QLinearConv/QLinearMatMul: scales at indices 1, 4, 6 (quantization metadata)
+//   - Conv/ConvTranspose: FP32 bias at index 2 only (converted to SFIXED_POINT_32 when activation
+//     and weight are quantized via QDQ). Weight (index 1) is a compute tensor and is NOT exempt.
+//   - Clip: min/max at indices 1, 2 (scalar threshold parameters)
+inline bool IsV68ExemptFloatInput(std::string_view op_type, size_t idx) {
+  if (op_type == "QLinearConv" || op_type == "QLinearMatMul") {
+    return idx == 1 || idx == 4 || idx == 6;
+  }
+  if (op_type == "Conv" || op_type == "ConvTranspose") {
+    return idx == 2;  // bias only; weight (idx 1) is a compute tensor, not exempt
+  }
+  if (op_type == "Clip") {
+    return idx == 1 || idx == 2;
+  }
+  return false;
+}
+
 }  // namespace utils
 }  // namespace qnn
 }  // namespace onnxruntime
