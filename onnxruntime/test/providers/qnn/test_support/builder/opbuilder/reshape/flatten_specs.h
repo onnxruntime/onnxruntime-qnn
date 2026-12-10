@@ -58,5 +58,24 @@ inline std::vector<FlattenSpec> GetFlattenComponentSpecs() {
   return specs;
 }
 
+inline std::vector<FlattenSpec> GetFlattenGraphIoSpecs() {
+  std::vector<FlattenSpec> specs;
+  for (const auto& spec : kFlattenSpecs) {
+    if (spec.profile == FlattenProfile::QdqU8GraphIO) specs.push_back(spec);
+  }
+  return specs;
+}
+
+// Preserve the legacy rank-5 DQ -> Flatten -> Q model without standalone Q/DQ.
+template <typename ModelBuilder>
+inline void BuildFlattenGraphIoModel(ModelBuilder& builder, const FlattenSpec& spec) {
+  builder.template MakeInput<uint8_t>("X", spec.input_shape, 0, 255);
+  builder.template AddDequantizeLinearNode<uint8_t>("dq", "X", 1.0f, 0, "dq_out");
+  builder.AddNode("flatten", "Flatten", {"dq_out"}, {"flatten_out"}, "",
+                  {builder.MakeScalarAttribute("axis", *spec.axis)});
+  builder.template AddQuantizeLinearNode<uint8_t>("q", "flatten_out", 1.0f, 0, "Y");
+  builder.MakeOutput("Y");
+}
+
 }  // namespace test
 }  // namespace onnxruntime
