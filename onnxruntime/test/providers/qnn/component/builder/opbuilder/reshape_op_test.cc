@@ -16,6 +16,8 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_graph_assertions.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_specs.h"
 
 namespace onnxruntime {
 namespace test {
@@ -110,6 +112,46 @@ void CheckOutputQuantization(float output_scale, uint8_t output_zp, bool per_cha
 }
 
 }  // namespace
+
+class QnnUnit_Flatten_OpBuilderTest : public ::testing::TestWithParam<FlattenSpec> {};
+
+// Common translation of declared shapes; no CPU assignment or shape inference.
+TEST_P(QnnUnit_Flatten_OpBuilderTest, EmitsReshapeWithDeclaredFp32Shapes) {
+  const auto& spec = GetParam();
+  ASSERT_EQ(spec.profile, FlattenProfile::Float);
+  g_mock_init_reg.clear();
+  OpBuilderTestContext ctx;
+  SetupMockInitRegistryStubs(ctx);
+  ctx.input_info.names = {"input"};
+  ctx.input_info.indices = {{"input", 0}};
+  ctx.output_info.names = {"output"};
+  ctx.output_info.indices = {{"output", 0}};
+  ctx.qnn_interface.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) -> Qnn_ErrorHandle_t {
+    return QNN_TENSOR_NO_ERROR;
+  };
+  ctx.qnn_interface.graphAddNode = [](Qnn_GraphHandle_t, Qnn_OpConfig_t) -> Qnn_ErrorHandle_t {
+    return QNN_GRAPH_NO_ERROR;
+  };
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.input_shape);
+  auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.output_shape);
+  std::vector<FakeOpAttr> attrs;
+  if (spec.axis) attrs.push_back(FakeOpAttr::MakeInt64("axis", *spec.axis));
+  auto node = MakeMockNodeUnit("Flatten", {input}, {output}, "flatten", "", 13, 0, attrs);
+  const auto* builder = qnn::GetOpBuilder("Flatten");
+  ASSERT_NE(builder, nullptr);
+  const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  ASSERT_NO_FATAL_FAILURE(AssertFlattenReshapeGraph(wrapper->GetQnnJSONGraph(), "input", "output",
+                                                    spec.input_shape, spec.output_shape, QNN_DATATYPE_FLOAT_32));
+  EXPECT_EQ(wrapper->GetQnnTensorWrapper("input").GetTensorType(), QNN_TENSOR_TYPE_APP_WRITE);
+  EXPECT_EQ(wrapper->GetQnnTensorWrapper("output").GetTensorType(), QNN_TENSOR_TYPE_APP_READ);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnUnit_Flatten_OpBuilderTest, ::testing::ValuesIn(GetFlattenComponentSpecs()),
+    [](const ::testing::TestParamInfo<FlattenSpec>& info) { return std::string(info.param.name); });
 
 // Shared Reshape builder enhancements; allowzero is specific to Reshape.
 TEST(QnnUnit_Reshape_OpBuilderTest, AllowZero_ConstantNonzeroShape_Accepted) {

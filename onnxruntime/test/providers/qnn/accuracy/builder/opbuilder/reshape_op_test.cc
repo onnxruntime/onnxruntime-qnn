@@ -135,7 +135,7 @@ TEST_P(QnnAcc_Flatten_AccuracyTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnAcc_Flatten_AccuracyTest, ::testing::ValuesIn(GetFlattenAccuracySpecs()),
+    , QnnAcc_Flatten_AccuracyTest, ::testing::ValuesIn(GetFlattenHtpSpecs()),
     [](const ::testing::TestParamInfo<FlattenSpec>& info) { return std::string(info.param.name); });
 
 class QnnAcc_Flatten_GraphIoTest : public QnnHTPBackendTests {};

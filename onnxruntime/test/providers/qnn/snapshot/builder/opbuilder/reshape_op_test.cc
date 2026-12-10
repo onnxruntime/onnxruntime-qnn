@@ -92,7 +92,7 @@ TEST_P(QnnSnapshot_Flatten_OpBuilderTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_Flatten_OpBuilderTest, ::testing::ValuesIn(kFlattenSpecs),
+    , QnnSnapshot_Flatten_OpBuilderTest, ::testing::ValuesIn(GetFlattenHtpSpecs()),
     [](const ::testing::TestParamInfo<FlattenSpec>& info) { return std::string(info.param.name); });
 
 }  // namespace test
