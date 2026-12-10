@@ -196,6 +196,39 @@ std::optional<size_t> ValidatePatternConditions(
   return merge_perm_index.value();
 }
 
+// Check whether the selected output pair matches adjacent input dimensions with the
+// same prefix element count.
+bool ReshapePreservesMergePair(const QnnModelWrapper& qnn_model_wrapper,
+                               const OrtNodeUnit& reshape,
+                               size_t merge_input_index) {
+  std::vector<uint32_t> input_dims;
+  std::vector<uint32_t> output_dims;
+  if (!qnn_model_wrapper.GetOnnxShape(reshape.Inputs()[0].shape, input_dims) ||
+      !qnn_model_wrapper.GetOnnxShape(reshape.Outputs()[0].shape, output_dims) ||
+      merge_input_index + 1 >= output_dims.size()) {
+    return false;
+  }
+
+  try {
+    SafeInt<uint64_t> output_prefix = 1;
+    for (size_t i = 0; i < merge_input_index; ++i) {
+      output_prefix *= output_dims[i];
+    }
+
+    SafeInt<uint64_t> input_prefix = 1;
+    for (size_t i = 0; i + 1 < input_dims.size(); ++i) {
+      if (input_prefix == output_prefix &&
+          input_dims[i] == output_dims[merge_input_index] &&
+          input_dims[i + 1] == output_dims[merge_input_index + 1]) {
+        return true;
+      }
+      input_prefix *= input_dims[i];
+    }
+  } catch (const std::runtime_error&) {
+  }
+  return false;
+}
+
 /// @brief Create or validate the QNN nodes with rank-4 tensors
 Ort::Status CreateOrValidateOnQnn(
     QnnModelWrapper& qnn_model_wrapper,
@@ -419,6 +452,17 @@ std::unique_ptr<IQnnNodeGroup> Rank5ToRank4Fusion::TryFusion(
 
   auto merge_perm_index = ValidatePatternConditions(reshape1, transpose, reshape2, qnn_model_wrapper, logger);
   if (!merge_perm_index.has_value()) {
+    return nullptr;
+  }
+
+  // Keep axes that Reshape1 already preserves, leaving rank-5 support to standalone validation.
+  // Newly split axes (including the window-partition pattern) still get the rank-4 optimization.
+  OrtNodeAttrHelper transpose_helper(*transpose);
+  const auto perm = transpose_helper.Get(kAttrTransposePerm, std::vector<int64_t>{});
+  if (ReshapePreservesMergePair(qnn_model_wrapper, *reshape1,
+                                static_cast<size_t>(perm[merge_perm_index.value()]))) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                ("Rank5ToRank4Fusion skipped: Reshape preserves merge pair: " + transpose->Name()).c_str());
     return nullptr;
   }
 

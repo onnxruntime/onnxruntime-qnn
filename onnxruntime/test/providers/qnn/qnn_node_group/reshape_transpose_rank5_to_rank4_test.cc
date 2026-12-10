@@ -4,6 +4,7 @@
 #if !defined(ORT_MINIMAL_BUILD)
 
 #include <filesystem>
+#include <limits>
 #include <vector>
 
 #include <gsl/util>
@@ -90,6 +91,46 @@ GetTestModelFn BuildRank5ToRank4RequantTestCase() {
   };
 }
 
+// Builds QDQ Add -> Reshape(rank-5) -> Transpose -> Reshape -> Add with one encoding on every activation.
+template <typename QuantType = uint8_t>
+GetTestModelFn BuildRank5ToRank4QdqTestCase(const std::vector<int64_t>& input_shape,
+                                            const std::vector<int64_t>& reshape1_shape,
+                                            const std::vector<int64_t>& perm,
+                                            const std::vector<int64_t>& reshape2_shape) {
+  return [input_shape, reshape1_shape, perm, reshape2_shape](ModelTestBuilder& builder) -> void {
+    builder.graph_->set_name("rank5_to_rank4_fusion_qdq_graph");
+
+    constexpr QuantType kZeroPoint = static_cast<QuantType>(std::numeric_limits<QuantType>::max() / 2 + 1);
+    constexpr float kScale = 1.0f / static_cast<float>(kZeroPoint);
+
+    MakeTestInput<float>(builder, "input", TestInputDef<float>(input_shape, false, -1.0f, 1.0f));
+
+    builder.MakeScalarInitializer<float>("add_const1", 0.0f);
+    builder.AddNode("add1", "Add", {"input", "add_const1"}, {"add1_out"}, kOnnxDomain);
+    const std::string reshape1_in = AddQDQNodePair<QuantType>(builder, "qdq_reshape1_in", "add1_out",
+                                                              kScale, kZeroPoint);
+
+    builder.Make1DInitializer<int64_t>("reshape1_shape", reshape1_shape);
+    builder.AddNode("reshape1", "Reshape", {reshape1_in, "reshape1_shape"}, {"reshape1_out"}, kOnnxDomain);
+    const std::string transpose_in = AddQDQNodePair<QuantType>(builder, "qdq_reshape1_out", "reshape1_out",
+                                                               kScale, kZeroPoint);
+
+    builder.AddNode("transpose", "Transpose", {transpose_in}, {"transpose_out"}, kOnnxDomain,
+                    {test::MakeAttribute("perm", perm)});
+    const std::string reshape2_in = AddQDQNodePair<QuantType>(builder, "qdq_transpose_out", "transpose_out",
+                                                              kScale, kZeroPoint);
+
+    builder.Make1DInitializer<int64_t>("reshape2_shape", reshape2_shape);
+    builder.AddNode("reshape2", "Reshape", {reshape2_in, "reshape2_shape"}, {"reshape2_out"}, kOnnxDomain);
+    const std::string post_add_in = AddQDQNodePair<QuantType>(builder, "qdq_reshape2_out", "reshape2_out",
+                                                              kScale, kZeroPoint);
+
+    builder.MakeScalarInitializer<float>("add_const2", 0.0f);
+    builder.AddNode("add2", "Add", {post_add_in, "add_const2"}, {"output"}, kOnnxDomain);
+    builder.MakeOutput("output");
+  };
+}
+
 ProviderOptions GetProviderOptions() {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
@@ -98,11 +139,13 @@ ProviderOptions GetProviderOptions() {
 
 }  // namespace
 
-// Positive: MobileSAM encoder pattern (scaled down for test speed).
-// Exact perf pattern is [1,133,133,128] -> Reshape [19,7,19,7,128] -> Transpose [0,2,1,3,4].
-// This test mirrors it as [1,12,12,8] -> [3,4,3,4,8] with the same perm/merge (p=3, dims 3,4):
-// 12=3*4 plays 133=19*7, 8 plays 128. Fused shapes below match the same rewrite
-// ([19,7,19,896]/[19,19,7,896] in full scale).
+// Positive: scaled-down window-partition pattern.
+// [1,133,133,128] -> [19,7,19,7,128] is scaled to
+// [1,12,12,8] -> [3,4,3,4,8], with perm=[0,2,1,3,4].
+// Reshape creates the selected pair [4,8], so fusion remains enabled
+// even when the backend supports the original rank-5 Transpose.
+// Merging dims 3,4 (4*8=32) produces rank-4 shapes
+// [3,4,3,32] -> [3,3,4,32], with perm=[0,2,1,3].
 TEST_F(QnnHTPBackendTests, Rank5ToRank4Fusion_Float_DocstringExample) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const std::filesystem::path json_qnn_graph_dir = "Rank5ToRank4Fusion_Float_DocstringExample";
@@ -123,21 +166,15 @@ TEST_F(QnnHTPBackendTests, Rank5ToRank4Fusion_Float_DocstringExample) {
                   /*opset_version=*/13,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-2f)});
 
-  // After fusion the Transpose runs on rank-4 tensors. The two Reshapes survive (one before and
-  // one after the Transpose). The fusion does not change op counts in the QNN graph, only ranks.
   AssertOpInQnnGraph(json_qnn_graph_dir, "Transpose", 1);
   AssertOpInQnnGraph(json_qnn_graph_dir, "Reshape", 2);
-  // Merged dims 3,4 (4*8=32): t1 [3,4,3,4,8] -> [3,4,3,32], perm [0,2,1,3,4] -> [0,2,1,3].
   AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "reshape1_out", {3, 4, 3, 32});
   AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "transpose_out", {3, 3, 4, 32});
 }
 
-// Positive: consecutive pair at the beginning of perm.
-// perm=[2, 3, 0, 1, 4] has perm[0]=2, perm[1]=3 consecutive at position 0, so input dims 2 and 3 merge.
-// Model input/output are rank-4; the rank-5 tensors only exist between the two Reshapes.
-TEST_F(QnnHTPBackendTests, Rank5ToRank4Fusion_Float_MergeAtStart) {
+TEST_F(QnnHTPBackendTests, Rank5ToRank4FusionQdqWindowPartition) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  const std::filesystem::path json_qnn_graph_dir = "Rank5ToRank4Fusion_Float_MergeAtStart";
+  const std::filesystem::path json_qnn_graph_dir = "Rank5ToRank4FusionQdqWindowPartition";
   std::filesystem::remove_all(json_qnn_graph_dir);
   ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
   auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
@@ -146,28 +183,24 @@ TEST_F(QnnHTPBackendTests, Rank5ToRank4Fusion_Float_MergeAtStart) {
   provider_options["dump_json_qnn_graph"] = "1";
   provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
 
-  RunQnnModelTest(BuildRank5ToRank4FloatTestCase(
-                      /*input_shape=*/{6, 4, 5, 6},
-                      /*reshape1_shape=*/{2, 3, 4, 5, 6},
-                      /*perm=*/{2, 3, 0, 1, 4},
-                      /*reshape2_shape=*/{4, 5, 6, 6}),
+  RunQnnModelTest(BuildRank5ToRank4QdqTestCase(
+                      /*input_shape=*/{1, 12, 12, 8},
+                      /*reshape1_shape=*/{3, 4, 3, 4, 8},
+                      /*perm=*/{0, 2, 1, 3, 4},
+                      /*reshape2_shape=*/{1, 12, 12, 8}),
                   provider_options,
                   /*opset_version=*/13,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-2f)});
 
   AssertOpInQnnGraph(json_qnn_graph_dir, "Transpose", 1);
   AssertOpInQnnGraph(json_qnn_graph_dir, "Reshape", 2);
-  // Merged dims 2,3 (4*5=20): t1 [2,3,4,5,6] -> [2,3,20,6], perm [2,3,0,1,4] -> [2,0,1,3].
-  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "reshape1_out", {2, 3, 20, 6});
-  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "transpose_out", {20, 2, 3, 6});
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "qdq_reshape1_out_q_out", {3, 4, 3, 32});
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "qdq_transpose_out_q_out", {3, 3, 4, 32});
 }
 
-// Positive: consecutive pair at perm position 0 with values that exercise the value-shift branch.
-// perm=[2, 3, 4, 0, 1] -- merge at position 0 picks input dims 2 and 3; the trailing perm value 4
-// is greater than merge_input_idx_b=3 and must be shifted down by one in the rank-4 perm.
-TEST_F(QnnHTPBackendTests, Rank5ToRank4Fusion_Float_MergeWithValueShift) {
+TEST_F(QnnHTPBackendTests, Rank5ToRank4Fusion_Float_ChannelSplit_NativeRank5Transpose_NoFusion) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  const std::filesystem::path json_qnn_graph_dir = "Rank5ToRank4Fusion_Float_MergeWithValueShift";
+  const std::filesystem::path json_qnn_graph_dir = "Rank5ToRank4Fusion_Float_ChannelSplit_NativeRank5Transpose_NoFusion";
   std::filesystem::remove_all(json_qnn_graph_dir);
   ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
   auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
@@ -177,19 +210,123 @@ TEST_F(QnnHTPBackendTests, Rank5ToRank4Fusion_Float_MergeWithValueShift) {
   provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
 
   RunQnnModelTest(BuildRank5ToRank4FloatTestCase(
-                      /*input_shape=*/{6, 4, 5, 6},
-                      /*reshape1_shape=*/{2, 3, 4, 5, 6},
-                      /*perm=*/{2, 3, 4, 0, 1},
-                      /*reshape2_shape=*/{4, 5, 6, 6}),
+                      /*input_shape=*/{1, 6, 5, 64},
+                      /*reshape1_shape=*/{1, 6, 5, 4, 16},
+                      /*perm=*/{0, 3, 1, 2, 4},
+                      /*reshape2_shape=*/{4, 6, 5, 16}),
+                  provider_options,
+                  /*opset_version=*/13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-2f)});
+
+  AssertOpInQnnGraph(json_qnn_graph_dir, "Transpose", 1);
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "reshape1_out", {1, 6, 5, 4, 16});
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "transpose_out", {1, 4, 6, 5, 16});
+}
+
+TEST_F(QnnHTPBackendTests, Rank5ToRank4FusionQdqU16ChannelSplit_NativeRank5Transpose_NoFusion) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  const std::filesystem::path json_qnn_graph_dir = "Rank5ToRank4FusionQdqU16ChannelSplit_NativeRank5Transpose_NoFusion";
+  std::filesystem::remove_all(json_qnn_graph_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
+  auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
+
+  ProviderOptions provider_options = GetProviderOptions();
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
+
+  RunQnnModelTest(BuildRank5ToRank4QdqTestCase<uint16_t>(
+                      /*input_shape=*/{1, 6, 5, 64},
+                      /*reshape1_shape=*/{1, 6, 5, 4, 16},
+                      /*perm=*/{0, 3, 1, 2, 4},
+                      /*reshape2_shape=*/{4, 6, 5, 16}),
+                  provider_options,
+                  /*opset_version=*/21,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-2f)});
+
+  AssertOpInQnnGraph(json_qnn_graph_dir, "Transpose", 1);
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "qdq_reshape1_out_q_out", {1, 6, 5, 4, 16});
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "qdq_transpose_out_q_out", {1, 4, 6, 5, 16});
+}
+
+// Regression: Reshape1 splits channels while preserving H/W. Do not flatten those existing
+// spatial axes when the backend supports the original rank-5 Transpose.
+TEST_F(QnnHTPBackendTests, Rank5ToRank4FusionQdqChannelSplit_NativeRank5Transpose_NoFusion) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  const std::filesystem::path json_qnn_graph_dir = "Rank5ToRank4FusionQdqChannelSplit_NativeRank5Transpose_NoFusion";
+  std::filesystem::remove_all(json_qnn_graph_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
+  auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
+
+  ProviderOptions provider_options = GetProviderOptions();
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
+
+  RunQnnModelTest(BuildRank5ToRank4QdqTestCase(
+                      /*input_shape=*/{1, 6, 5, 64},
+                      /*reshape1_shape=*/{1, 6, 5, 4, 16},
+                      /*perm=*/{0, 3, 1, 2, 4},
+                      /*reshape2_shape=*/{4, 6, 5, 16}),
+                  provider_options,
+                  /*opset_version=*/13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-2f)});
+
+  AssertOpInQnnGraph(json_qnn_graph_dir, "Transpose", 1);
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "qdq_reshape1_out_q_out", {1, 6, 5, 4, 16});
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "qdq_transpose_out_q_out", {1, 4, 6, 5, 16});
+}
+
+// The inverse inserts a leading singleton, but still preserves the selected spatial pair.
+TEST_F(QnnHTPBackendTests, Rank5ToRank4FusionQdqSpatialMerge_NativeRank5Transpose_NoFusion) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  const std::filesystem::path json_qnn_graph_dir = "Rank5ToRank4FusionQdqSpatialMerge_NativeRank5Transpose_NoFusion";
+  std::filesystem::remove_all(json_qnn_graph_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
+  auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
+
+  ProviderOptions provider_options = GetProviderOptions();
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
+
+  RunQnnModelTest(BuildRank5ToRank4QdqTestCase(
+                      /*input_shape=*/{4, 6, 5, 16},
+                      /*reshape1_shape=*/{1, 4, 6, 5, 16},
+                      /*perm=*/{0, 2, 3, 1, 4},
+                      /*reshape2_shape=*/{1, 6, 5, 64}),
+                  provider_options,
+                  /*opset_version=*/13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-2f)});
+
+  AssertOpInQnnGraph(json_qnn_graph_dir, "Transpose", 1);
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "qdq_reshape1_out_q_out", {1, 4, 6, 5, 16});
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "qdq_transpose_out_q_out", {1, 6, 5, 4, 16});
+}
+
+// Same permutation as the channel-split case, but Reshape1 creates the spatial pair from
+// a flattened axis. Permutation alone must not disable the rank-4 optimization.
+TEST_F(QnnHTPBackendTests, Rank5ToRank4FusionQdqNewSpatialPair) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  const std::filesystem::path json_qnn_graph_dir = "Rank5ToRank4FusionQdqNewSpatialPair";
+  std::filesystem::remove_all(json_qnn_graph_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
+  auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
+
+  ProviderOptions provider_options = GetProviderOptions();
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
+
+  RunQnnModelTest(BuildRank5ToRank4QdqTestCase(
+                      /*input_shape=*/{1, 30, 64},
+                      /*reshape1_shape=*/{1, 6, 5, 4, 16},
+                      /*perm=*/{0, 3, 1, 2, 4},
+                      /*reshape2_shape=*/{4, 6, 5, 16}),
                   provider_options,
                   /*opset_version=*/13,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-2f)});
 
   AssertOpInQnnGraph(json_qnn_graph_dir, "Transpose", 1);
   AssertOpInQnnGraph(json_qnn_graph_dir, "Reshape", 2);
-  // Same merge as above, but perm value 4 shifts to 3: perm [2,3,4,0,1] -> [2,3,0,1].
-  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "reshape1_out", {2, 3, 20, 6});
-  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "transpose_out", {20, 6, 2, 3});
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "qdq_reshape1_out_q_out", {1, 30, 4, 16});
+  AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "qdq_transpose_out_q_out", {1, 4, 30, 16});
 }
 
 // Negative: rank-5 intermediates but no adjacent consecutive pair in perm.
