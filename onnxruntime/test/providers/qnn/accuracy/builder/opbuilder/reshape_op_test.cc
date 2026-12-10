@@ -16,7 +16,7 @@
 
 #include "gtest/gtest.h"
 
-#include "test/providers/qnn/infra/specs/builder/opbuilder/flatten_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_specs.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_graph_assertions.h"
 
@@ -45,17 +45,6 @@ GetTestQDQModelFn<QType> BuildCheckedQdqFlatten(const FlattenSpec& s,
     ASSERT_EQ(actual.GetTensorTypeAndShapeInfo().GetElementCount(), input_values.size());
     const auto* values = actual.GetTensorData<float>();
     for (size_t i = 0; i < input_values.size(); ++i) EXPECT_EQ(values[i], input_values[i]);
-  };
-}
-
-GetTestModelFn BuildRank5GraphIO() {
-  return [](ModelTestBuilder& builder) {
-    builder.MakeInput<uint8_t>("X", {1, 2, 3, 4, 5}, 0, 255);
-    builder.AddDequantizeLinearNode<uint8_t>("dq", "X", 1.0f, 0, "dq_out");
-    builder.AddNode("flatten", "Flatten", {"dq_out"}, {"flatten_out"}, "",
-                    {builder.MakeScalarAttribute("axis", int64_t{2})});
-    builder.AddQuantizeLinearNode<uint8_t>("q", "flatten_out", 1.0f, 0, "Y");
-    builder.MakeOutput("Y");
   };
 }
 
@@ -90,7 +79,8 @@ void RunGraphIOGraphAccuracy(const FlattenSpec& s) {
     // QNN's quantized UINT8 encoding is UFIXED_POINT_8 (0x0408).
     AssertFlattenReshapeGraph(graph, "X", "Y", s.input_shape, s.output_shape, 0x0408);
   };
-  RunQnnModelTest(BuildRank5GraphIO(), options, 13,
+  auto build = [&s](ModelTestBuilder& builder) { BuildFlattenGraphIoModel(builder, s); };
+  RunQnnModelTest(build, options, 13,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{}, &checker});
 }
 
@@ -102,9 +92,7 @@ class QnnAcc_Flatten_AccuracyTest : public QnnHTPBackendTests,
 TEST_P(QnnAcc_Flatten_AccuracyTest, Case) {
   const auto& s = GetParam();
   if (s.profile == FlattenProfile::QdqU8GraphIO) {
-    ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
-    RunQnnModelTest(BuildRank5GraphIO(), options, 13,
-                    EPVerificationParams{ExpectedEPNodeAssignment::All});
+    RunGraphIOGraphAccuracy(s);
     return;
   }
   std::vector<ONNX_NAMESPACE::AttributeProto> attrs;
@@ -135,20 +123,8 @@ TEST_P(QnnAcc_Flatten_AccuracyTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnAcc_Flatten_AccuracyTest, ::testing::ValuesIn(GetFlattenAccuracySpecs()),
+    , QnnAcc_Flatten_AccuracyTest, ::testing::ValuesIn(GetFlattenHtpSpecs()),
     [](const ::testing::TestParamInfo<FlattenSpec>& info) { return std::string(info.param.name); });
-
-class QnnAcc_Flatten_GraphIoTest : public QnnHTPBackendTests {};
-
-TEST_F(QnnAcc_Flatten_GraphIoTest, Rank5ReshapeGraph) {
-  for (const auto& spec : kFlattenSpecs) {
-    if (spec.profile == FlattenProfile::QdqU8GraphIO) {
-      RunGraphIOGraphAccuracy(spec);
-      return;
-    }
-  }
-  FAIL() << "Rank5 graph-I/O spec is missing";
-}
 
 }  // namespace test
 }  // namespace onnxruntime
