@@ -2174,16 +2174,15 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, MultipleConfigs_AllPushed) {
   EXPECT_GE(builder.GetSize(), 4u);
 }
 
-// New field added to HtpGraphConfigs_t without updating aggregate init sites will break this.
-TEST(QnnUnit_PopulateHtpGraphConfigsTest, StructLayout_FieldCountGuard) {
-  // Keep the aggregate initializer and size guard aligned with all 8 fields.
+// Check aggregate initialization and a size bound, not the exact field count.
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, StructLayout_SizeGuard) {
   qnn::HtpGraphConfigs_t full_init{0,
                                    qnn::HtpGraphFinalizationOptimizationMode::kDefault,
                                    false, false, false, false,
                                    0u, false};
   (void)full_init;
   static_assert(sizeof(qnn::HtpGraphConfigs_t) <= 20,
-                "HtpGraphConfigs_t size changed - update all aggregate init sites and this test");
+                "HtpGraphConfigs_t exceeded size bound - review aggregate init sites and this test");
 }
 
 // All fields set, verify correct values in QNN config array.
