@@ -962,6 +962,27 @@ bool IsQDQPairSupported(const OrtGraph* graph, const OrtApi& ort_api, const OrtN
   return true;
 }
 
+// True if the Q/DQ node has a per-tensor encoding: a single-element scale initializer and, when
+// present, a single-element zero-point initializer.
+bool HasPerTensorEncoding(const OrtGraph* graph, const OrtApi& ort_api, const OrtNode* qdq_node) {
+  size_t num_inputs = 0;
+  ORT_RETURN_FALSE_ON_ERROR(ort_api.Node_GetNumInputs(qdq_node, &num_inputs), ort_api);
+  if (num_inputs < 2) return false;
+  std::vector<const OrtValueInfo*> inputs(num_inputs);
+  ORT_RETURN_FALSE_ON_ERROR(ort_api.Node_GetInputs(qdq_node, inputs.data(), inputs.size()), ort_api);
+  if (inputs[1] == nullptr) return false;
+  const char* scale_name = nullptr;
+  ORT_RETURN_FALSE_ON_ERROR(ort_api.GetValueInfoName(inputs[1], &scale_name), ort_api);
+  if (GetScaleElementCount(graph, ort_api, scale_name) != 1) return false;
+
+  if (num_inputs > 2 && inputs[2] != nullptr) {
+    const char* zp_name = nullptr;
+    ORT_RETURN_FALSE_ON_ERROR(ort_api.GetValueInfoName(inputs[2], &zp_name), ort_api);
+    if (GetScaleElementCount(graph, ort_api, zp_name) != 1) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 bool OrtNodeGroupSelector::CheckQDQNodes(const OrtGraph* /*graph*/, const OrtApi& ort_api, const OrtNode* node,
@@ -1274,13 +1295,22 @@ bool OrtVariadicNodeGroupSelector::Check(const OrtGraph* graph, const OrtApi& or
     return false;
   }
 
-  // With >= 2 inputs, each DQ input must also match the Q output's scale/zero-point --
-  // otherwise QNN's fused Concat/Max/Min would silently misinterpret a mismatched
-  // input's raw codes under the output's encoding. Skipped for a single input (nothing
-  // to compare); mirrors Split's selector below, which uses IsQDQPairSupported the same way.
+  // With >= 2 inputs, each DQ input must also match the Q output's scale/zero-point, to avoid
+  // QNN silently misinterpreting a mismatched input's raw codes under the output's encoding.
+  // Concat is relaxed here when the mismatch is per-tensor: ConcatOpBuilder bridges it with a
+  // QNN Convert node instead (see concat_op_builder.cc). Max/Min keep the strict rejection.
   if (dq_nodes.size() > 1) {
     for (const OrtNode* dq_node : dq_nodes) {
-      if (!IsQDQPairSupported(graph, ort_api, q_nodes[0], dq_node)) {
+      if (IsQDQPairSupported(graph, ort_api, q_nodes[0], dq_node)) {
+        continue;
+      }
+      // Only reached on a mismatch -- avoids calling Ort::ConstNode (which requires the global
+      // ORT C++ API to be initialized) on the common, fully-matching path.
+      const bool is_concat = Ort::ConstNode(node).GetOperatorType() == "Concat";
+      const bool can_bridge = is_concat &&
+                              HasPerTensorEncoding(graph, ort_api, q_nodes[0]) &&
+                              HasPerTensorEncoding(graph, ort_api, dq_node);
+      if (!can_bridge) {
         return false;
       }
     }
