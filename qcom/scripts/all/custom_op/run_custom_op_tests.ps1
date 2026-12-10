@@ -1,11 +1,11 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: MIT
 
-# Opt-in WoS AOT spike. Signing is a precondition, not a claim of Windows support.
+# Windows hybrid AOT requires externally prepared Custom Op signing artifacts.
 param(
     [Parameter(Mandatory = $true)][ValidateSet(73, 81)][int]$HtpArch,
-    [Parameter(Mandatory = $true)][string]$SignTool,
-    [string]$ResultDirectory = (Join-Path $PSScriptRoot ("spike-results-" + [Guid]::NewGuid().ToString("N")))
+    [Parameter(Mandatory = $true)][string]$SigningArtifactsDirectory,
+    [string]$ResultDirectory = (Join-Path $PSScriptRoot ("aot-results-" + [Guid]::NewGuid().ToString("N")))
 )
 
 $ErrorActionPreference = "Stop"
@@ -15,7 +15,7 @@ foreach ($Name in @("PATH", "ADSP_LIBRARY_PATH", "ORT_QNN_CUSTOM_OP_DOMAINS", "O
     $SavedEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name, "Process")
 }
 
-function Invoke-SpikeTest([string]$Filter, [string]$Report) {
+function Invoke-CustomOpTest([string]$Filter, [string]$Report) {
     Remove-Item $Report -ErrorAction SilentlyContinue
     & (Join-Path $Run "onnxruntime_provider_test.exe") "--gtest_filter=$Filter" "--gtest_output=xml:$Report" 2>&1 |
         Tee-Object -FilePath ($Report + ".log") | Out-Host
@@ -31,7 +31,7 @@ function Invoke-SpikeTest([string]$Filter, [string]$Report) {
     }
 }
 
-function Test-SpikeTarget([string]$Actual, [string]$Expected) {
+function Test-CustomOpTarget([string]$Actual, [string]$Expected) {
     $Reported = $Actual -split ':'
     $ContextTarget = $Expected -split ':'
     # Dynamic SDM is an unspecified SoC; concrete reported IDs must match.
@@ -40,7 +40,7 @@ function Test-SpikeTarget([string]$Actual, [string]$Expected) {
         ($Reported[1] -eq $ContextTarget[1] -or $Reported[1] -eq '2147483647'))
 }
 
-function Initialize-SpikeRun($Inputs, [string]$Run, [int]$HtpArch) {
+function Initialize-CustomOpRun($Inputs, [string]$Run, [int]$HtpArch) {
     foreach ($Name in @("onnxruntime_provider_test.exe", "onnxruntime.dll", "onnxruntime_providers_qnn.dll")) {
         if (-not $Inputs.sha256.PSObject.Properties["binaries/$Name"]) {
             throw "Missing Windows binary provenance: $Name"
@@ -50,7 +50,7 @@ function Initialize-SpikeRun($Inputs, [string]$Run, [int]$HtpArch) {
         $File = Join-Path $Package $Property.Name
         if (-not (Test-Path $File -PathType Leaf) -or
             (Get-FileHash $File -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Property.Value) {
-            throw "Spike input changed after staging: $($Property.Name)"
+            throw "AOT input changed after staging: $($Property.Name)"
         }
     }
     New-Item -ItemType Directory -Path $Run -Force | Out-Null
@@ -65,19 +65,31 @@ function Initialize-SpikeRun($Inputs, [string]$Run, [int]$HtpArch) {
     Copy-Item (Join-Path $Package "contexts/$HtpArch") -Destination (Join-Path $Run "context") -Recurse
 }
 
+function Copy-SigningArtifacts([string]$Directory, [string]$Run) {
+    if (-not (Test-Path $Directory -PathType Container)) {
+        throw "Windows hybrid AOT requires externally prepared Custom Op signing artifacts"
+    }
+    $Artifacts = @(Get-ChildItem -LiteralPath $Directory -File |
+        Where-Object { $_.Extension -in @(".cat", ".inf") })
+    if (-not ($Artifacts | Where-Object { $_.Extension -eq ".cat" })) {
+        throw "Missing signing catalog. Sign the Custom Op package before running Windows hybrid AOT"
+    }
+    $Artifacts | Copy-Item -Destination $Run
+}
+
 try {
     if ([Environment]::OSVersion.Platform -ne "Win32NT" -or
         [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString() -ne "Arm64") {
-        throw "The WoS spike requires a native Windows ARM64 process"
+        throw "The Windows AOT workflow requires a native Windows ARM64 process"
     }
-    $Signer = Get-Command $SignTool -ErrorAction Stop
-    if (-not (Test-Path (Join-Path $Package "spike-inputs.json"))) { throw "Run prepare_custom_op_windows.py first" }
-    $Inputs = Get-Content -Raw (Join-Path $Package "spike-inputs.json") | ConvertFrom-Json
+    if (-not (Test-Path (Join-Path $Package "aot-inputs.json"))) { throw "Run prepare_custom_op_windows.py first" }
+    $Inputs = Get-Content -Raw (Join-Path $Package "aot-inputs.json") | ConvertFrom-Json
     $ResultDirectory = [IO.Path]::GetFullPath($ResultDirectory)
-    if (Test-Path $ResultDirectory) { throw "Use a new result directory for each spike run" }
+    if (Test-Path $ResultDirectory) { throw "Use a new result directory for each AOT run" }
     $Run = Join-Path $ResultDirectory "run"
-    # Preserve the originals. Sign and execute only the isolated runtime copy.
-    Initialize-SpikeRun $Inputs $Run $HtpArch
+    # Preserve the originals and execute only the isolated runtime copy.
+    Initialize-CustomOpRun $Inputs $Run $HtpArch
+    Copy-SigningArtifacts $SigningArtifactsDirectory $Run
     $env:PATH = "$Run;$($env:PATH)"
     $env:ADSP_LIBRARY_PATH = "$Run;$($env:ADSP_LIBRARY_PATH)"
     Remove-Item Env:ORT_QNN_CUSTOM_OP_DOMAINS -ErrorAction SilentlyContinue
@@ -85,21 +97,15 @@ try {
     $env:ORT_QNN_UDO_CONTEXT_TARGET = (Get-Content -Raw (Join-Path $Run "context/target.txt")).Trim()
     Push-Location $Run
     try {
-        $global:LASTEXITCODE = 0
-        & $Signer.Source $Run 2>&1 | Tee-Object -FilePath (Join-Path $ResultDirectory "signing.log") | Out-Host
-        if ($LASTEXITCODE -ne 0) { throw "Custom Op signing failed (exit $LASTEXITCODE)" }
-        foreach ($Name in @("test_sign.cat", "testing.inf")) {
-            if (-not (Test-Path (Join-Path $Run $Name))) { throw "Signing did not produce $Name" }
-        }
-        Invoke-SpikeTest "QnnHTPBackendTests.UDO_AOT_QueryTarget" (Join-Path $ResultDirectory "target.results.xml")
+        Invoke-CustomOpTest "QnnHTPBackendTests.UDO_AOT_QueryTarget" (Join-Path $ResultDirectory "target.results.xml")
         $Actual = (Get-Content -Raw (Join-Path $Run "custom_op_device_target.txt")).Trim()
         $Reported = $Actual -split ':'
-        if (-not (Test-SpikeTarget $Actual $env:ORT_QNN_UDO_CONTEXT_TARGET)) {
+        if (-not (Test-CustomOpTarget $Actual $env:ORT_QNN_UDO_CONTEXT_TARGET)) {
             throw "Device target $Actual differs from context target $($env:ORT_QNN_UDO_CONTEXT_TARGET)"
         }
         $env:ORT_QNN_UDO_CONTEXT_DIR = Join-Path $Run "context"
-        Invoke-SpikeTest "QnnHTPUdoWindowsSpikeTests.UDO_AOT_LoadContext" (Join-Path $ResultDirectory "load.results.xml")
-        Invoke-SpikeTest "QnnHTPUdoWindowsSpikeTests.UDO_AOT_InvalidSkelPath" (Join-Path $ResultDirectory "invalid-skel.results.xml")
+        Invoke-CustomOpTest "QnnHTPUdoWindowsAotTests.UDO_AOT_LoadContext" (Join-Path $ResultDirectory "load.results.xml")
+        Invoke-CustomOpTest "QnnHTPUdoWindowsAotTests.UDO_AOT_InvalidSkelPath" (Join-Path $ResultDirectory "invalid-skel.results.xml")
         @{
             status = "passed"
             sdk_version = $Inputs.sdk_version
@@ -109,9 +115,9 @@ try {
             op_packages = "MyAdd:libQnnMyAddOpPackage.so:MyAddOpPackageInterfaceProvider:HTP"
             custom_op_domains = $null
             input_manifest = $Inputs
-            signed_skel_sha256 = (Get-FileHash (Join-Path $Run "libQnnMyAddOpPackage.so")).Hash
-        } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $ResultDirectory "spike-result.json")
-        Write-Host "WoS Custom Op spike passed for V$HtpArch. Evidence: $ResultDirectory"
+            custom_op_sha256 = (Get-FileHash (Join-Path $Run "libQnnMyAddOpPackage.so")).Hash
+        } | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $ResultDirectory "aot-result.json")
+        Write-Host "WoS Custom Op AOT workflow passed for V$HtpArch. Evidence: $ResultDirectory"
     } finally {
         Pop-Location
     }

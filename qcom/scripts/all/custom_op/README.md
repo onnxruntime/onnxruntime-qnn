@@ -97,18 +97,18 @@ runs tests during archiving.
 QA repacking preserves CustomOp libraries and metadata beside the matching
 executable and loader libraries. `custom_op_policy.txt` records ON/OFF; OFF
 archives exclude stale CustomOp assets and remain usable for ordinary tests.
-Windows hybrid AOT and signing are covered by the opt-in spike below.
+Windows hybrid AOT requires a signed Custom Op package, as described below.
 
 Windows ARM64 packages require `msvcp140.dll`, `msvcp140_1.dll` and
 `vcruntime140.dll`. Windows x64 additionally requires `vcruntime140_1.dll`;
 repacking preserves that DLL on ARM64 when the target redist supplies it.
 
-## Opt-in Windows ARM64 spike
+## Windows ARM64 hybrid AOT
 
-Windows HTP Custom Op support remains conditional. This spike tests only AOT
+Windows HTP Custom Op support remains conditional. This workflow tests only AOT
 consumption on native Windows ARM64 with HTP V73 or V81. Windows JIT, graph
 preparation, x64, ARM64EC, and ARM64X are outside its scope. Both V73 and V81
-device runs must pass before the spike establishes the planned Windows coverage.
+device runs must pass before the workflow establishes the planned Windows coverage.
 
 Windows Custom Op validation is a manual QA acceptance test. Its artifact
 preparation and device runs are independent of required per-PR CI: the build
@@ -140,7 +140,7 @@ Use the same QAIRT SDK pin for the Linux and Windows builds. The Linux producer
 builds both the x86_64 host package and the target DSP packages with Hexagon
 tools. Archive the Linux tests, then run the packaged tests with Windows target
 metadata to generate and validate the contexts. An Android build and Android
-NDK are not required for this spike:
+NDK are not required for this workflow:
 
 ```sh
 export ORT_QNN_BUILD_UDO_OP_PACKAGES=ON
@@ -178,16 +178,23 @@ and copies this snapshot; it does not read binaries from the live build director
 directory and its `custom_op/` together to the device. Include the MSVC runtime
 DLLs required by the normal Windows test archive.
 
-Install the team's QAIRT signing tool on the Windows device first. Run the
-matching architecture with native ARM64 PowerShell 7:
+Windows hybrid AOT requires the Custom Op DSP package to be signed for the
+Windows device. Arrange signing separately using an authorized signing process;
+this repository does not provide or invoke a signing tool. Sign the staged
+`libQnnMyAddOpPackage.so` and any runtime skel that requires signing. Keep the
+staged libraries unchanged and place the resulting signing catalogs (`.cat`)
+and any associated descriptors (`.inf`) in a separate directory on the device.
+The SDK vendor catalog remains included with the runtime libraries.
+
+Run the matching architecture with native ARM64 PowerShell 7:
 
 ```powershell
 pwsh -NoProfile -File custom_op/run_custom_op_tests.ps1 `
-  -HtpArch 73 -SignTool C:/tools/QAIRT-signing-tool/sign_script.ps1
+  -HtpArch 73 -SigningArtifactsDirectory C:/custom-op-signing-artifacts
 ```
 
-Repeat on a V81 device with `-HtpArch 81`. The runner signs an isolated copy of
-the user package and runtime skel, requires the signing catalog and descriptor,
+Repeat on a V81 device with `-HtpArch 81`. The runner copies the externally
+prepared catalogs and descriptors into an isolated runtime directory,
 queries the actual device target, and loads the Linux-generated pure EPContext
 in a fresh process. Registration is exactly
 `MyAdd:libQnnMyAddOpPackage.so:MyAddOpPackageInterfaceProvider:HTP`, with no Linux
@@ -195,10 +202,10 @@ host library and no `ORT_QNN_CUSTOM_OP_DOMAINS`. CPU fallback is disabled, and
 MyAdd outputs are checked against the existing quantization tolerance. A second
 fresh process must reject a missing DSP package without crashing.
 
-Signing logs, target/load/error XML reports and logs, the input hashes, and a
-`spike-result.json` success record are retained in a new `spike-results-*`
+Target/load/error XML reports and logs, the input hashes, and an
+`aot-result.json` success record are retained in a new `aot-results-*`
 directory. A failed command, skipped or missing test, modified input, or target
 mismatch fails the run. Catalog presence alone does not establish that signing
-works; successful on-device inference is the required evidence. Preserve both
+succeeded; successful on-device inference is the required evidence. Preserve both
 V73 and V81 results as manual QA acceptance evidence for Windows coverage.
 Future Windows Custom Op CI integration requires a separate decision.

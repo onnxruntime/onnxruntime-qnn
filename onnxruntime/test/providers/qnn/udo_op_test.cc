@@ -584,20 +584,20 @@ TEST(QnnUdoWindowsTarget, UDO_AOT_SocModel) {
   EXPECT_FALSE(UdoWindowsSocMatches(QNN_SOC_MODEL_UNKNOWN, "88"));
 }
 
-// The WoS spike consumes a Linux-produced pure EPContext. It never loads the
+// The Windows AOT workflow consumes a Linux-produced pure EPContext. It never loads the
 // Linux host registration library or prepares a graph on Windows.
-class QnnHTPUdoWindowsSpikeTests : public QnnHTPBackendTests {
+class QnnHTPUdoWindowsAotTests : public QnnHTPBackendTests {
  protected:
   void SetUp() override {
 #if defined(_WIN32) && (defined(_M_ARM64) || defined(__aarch64__)) && !defined(_M_ARM64EC)
     directory_ = ParseEnvironmentVariableWithDefault<std::string>("ORT_QNN_UDO_CONTEXT_DIR", "");
-    if (directory_.empty()) GTEST_SKIP() << "Run custom_op/run_custom_op_tests.ps1 for the opt-in WoS spike";
+    if (directory_.empty()) GTEST_SKIP() << "Run custom_op/run_custom_op_tests.ps1 for the opt-in Windows AOT workflow";
     QnnHTPBackendTests::SetUp();
     if (HasFatalFailure() || IsSkipped()) return;
     const auto options = Options("libQnnMyAddOpPackage.so");
     const auto& attributes = GetPlatformAttributes();
     ASSERT_TRUE(attributes.htp_arch == 73 || attributes.htp_arch == 81)
-        << "The WoS spike targets HTP V73 and V81";
+        << "The Windows AOT workflow targets HTP V73 and V81";
     ASSERT_EQ(std::to_string(attributes.htp_arch), options.at("htp_arch"));
     ASSERT_TRUE(UdoWindowsSocMatches(attributes.soc_model, options.at("soc_model")))
         << "Reported SoC " << attributes.soc_model << " differs from context SoC " << options.at("soc_model");
@@ -606,7 +606,7 @@ class QnnHTPUdoWindowsSpikeTests : public QnnHTPBackendTests {
     ASSERT_TRUE(std::filesystem::is_regular_file(ExecutableDirectory() / "libQnnMyAddOpPackage.so"));
 #else
     if (::testing::internal::AlwaysTrue()) {
-      GTEST_SKIP() << "The WoS spike requires native Windows ARM64; x64 and ARM64EC/X are unsupported";
+      GTEST_SKIP() << "The Windows AOT workflow requires native Windows ARM64; x64 and ARM64EC/X are unsupported";
     }
 #endif
   }
@@ -622,7 +622,7 @@ class QnnHTPUdoWindowsSpikeTests : public QnnHTPBackendTests {
   std::filesystem::path directory_;
 };
 
-TEST_F(QnnHTPUdoWindowsSpikeTests, UDO_AOT_LoadContext) {
+TEST_F(QnnHTPUdoWindowsAotTests, UDO_AOT_LoadContext) {
   ScopedUdoDomain env(nullptr);
   ModelTestBuilder builder;
   MakeUdoModel(builder);
@@ -630,7 +630,7 @@ TEST_F(QnnHTPUdoWindowsSpikeTests, UDO_AOT_LoadContext) {
                             {{kOrtSessionOptionsDisableCPUEPFallback, "1"}}, ContextPath());
 }
 
-TEST_F(QnnHTPUdoWindowsSpikeTests, UDO_AOT_InvalidSkelPath) {
+TEST_F(QnnHTPUdoWindowsAotTests, UDO_AOT_InvalidSkelPath) {
   ScopedUdoDomain env(nullptr);
   const auto missing = "nonexistent_custom_op.so";
   ASSERT_FALSE(std::filesystem::exists(ExecutableDirectory() / missing));
