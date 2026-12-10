@@ -58,6 +58,16 @@ inline std::vector<FlattenSpec> GetFlattenComponentSpecs() {
   return specs;
 }
 
+inline std::vector<FlattenSpec> GetFlattenOpBuilderSpecs() {
+  std::vector<FlattenSpec> specs;
+  for (const auto& spec : kFlattenSpecs) {
+    if (spec.profile != FlattenProfile::Float && spec.profile != FlattenProfile::QdqU8GraphIO) {
+      specs.push_back(spec);
+    }
+  }
+  return specs;
+}
+
 inline std::vector<FlattenSpec> GetFlattenGraphIoSpecs() {
   std::vector<FlattenSpec> specs;
   for (const auto& spec : kFlattenSpecs) {
