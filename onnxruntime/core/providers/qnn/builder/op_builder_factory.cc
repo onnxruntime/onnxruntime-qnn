@@ -17,6 +17,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateAttentionOpBuilder("Attention", *this);
   CreateBatchNormalizationOpBuilder("BatchNormalization", *this);
   CreateBernoulliOpBuilder("Bernoulli", *this);
+  CreateBufferOpBuilder("Buffer", *this);
   CreateCastOpBuilder("Cast", *this);
   CreateCastOpBuilder("CastLike", *this);
   CreateClipOpBuilder("Clip", *this);
@@ -32,6 +33,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateGatherBlockQuantizedOpBuilder("GatherBlockQuantized", *this);
   CreateGatherNDOpBuilder("GatherND", *this);
   CreateGemmOpBuilder("Gemm", *this);
+  CreateGridSampleOpBuilder("GridSample", *this);
   CreateGroupNormalizationOpBuilder("GroupNormalization", *this);
   CreateGroupQueryAttentionOpBuilder("GroupQueryAttention", *this);
   CreateGRUOpBuilder("GRU", *this);
@@ -50,6 +52,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateMaxRoiPoolOpBuilder("MaxRoiPool", *this);
   CreateMeanOpBuilder("Mean", *this);
   CreateModOpBuilder("Mod", *this);
+  CreateMultinomialOpBuilder("Multinomial", *this);
   CreateNonMaxSuppressionOpBuilder("NonMaxSuppression", *this);
   CreateNonZeroOpBuilder("NonZero", *this);
   CreateOneHotOpBuilder("OneHot", *this);
@@ -100,7 +103,6 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateSimpleOpBuilder("Gelu", *this);
   CreateSimpleOpBuilder("Greater", *this);
   CreateSimpleOpBuilder("GreaterOrEqual", *this);
-  CreateSimpleOpBuilder("GridSample", *this);
   CreateSimpleOpBuilder("HardSigmoid", *this);
   CreateSimpleOpBuilder("HardSwish", *this);
   CreateSimpleOpBuilder("LeakyRelu", *this);
@@ -138,6 +140,8 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateSoftmaxOpBuilder("LogSoftmax", *this);
   CreateSoftmaxOpBuilder("Softmax", *this);
   CreateSplitOpBuilder("Split", *this);
+  CreateStatefulGruOpBuilder("StatefulGru", *this);
+  CreateStatefulLstmOpBuilder("StatefulLstm", *this);
   CreateSTFTOpBuilder("STFT", *this);
   CreateTanOpBuilder("Tan", *this);
   CreateThresholdedReluOpBuilder("ThresholdedRelu", *this);

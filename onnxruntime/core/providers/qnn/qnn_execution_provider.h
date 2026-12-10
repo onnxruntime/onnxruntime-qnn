@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -31,20 +32,25 @@
 #include "core/providers/qnn/genie/genie_api_loader.h"
 #include "core/providers/qnn/genie/genie_node.h"
 #include "core/providers/qnn/genie/genie_node_compute_info.h"
-#include "core/providers/qnn/builder/qnn_htp_power_state_guard.h"
+#include "core/providers/qnn/runtime/qnn/qnn_htp_power_state_guard.h"
 
 namespace onnxruntime {
 class QnnEpFactory;
 
 // Forward declaration for QnnBackendManager, GenieBackendManager
 namespace qnn {
+class IBackendManager;
 class QnnBackendManager;
 class GenieBackendManager;
+#ifdef USE_QAIRT_API
+class QairtBackendManager;
+class QairtProfilingManager;
+#endif
 }  // namespace qnn
 
 class QnnEp : public OrtEp, public ApiPtrs {
  public:
-  QnnEp(QnnEpFactory& factory,
+  QnnEp(const QnnEpFactory& factory,
         const std::string& name,
         const OrtSessionOptions& session_options,
         const OrtLogger* logger);
@@ -106,6 +112,24 @@ class QnnEp : public OrtEp, public ApiPtrs {
                                    const OrtNode** fused_nodes,
                                    size_t count);
 
+  struct SelectedBackendInfo {
+    qnn::QnnBackendType backend_type;
+    QnnHtpDevice_Arch_t htp_arch;
+    uint32_t soc_model;
+  };
+  SelectedBackendInfo GetSelectedBackendInfo() const;
+  qnn::QnnBackendType GetSelectedBackendType() const;
+  OrtStatus* ValidateCapabilityPreconditions(bool is_qnn_ctx_model);
+  OrtStatus* GetOnnxGraphCapability(const OrtGraph*, OrtEpGraphSupportInfo*, size_t, bool);
+#ifdef USE_QAIRT_API
+  OrtStatus* ValidateQairtProviderOptions();
+  OrtStatus* GetQairtCapability(const OrtGraph*, OrtEpGraphSupportInfo*, size_t);
+  OrtStatus* CompileQairtModels(const OrtGraph**, const OrtNode**, size_t, OrtNodeComputeInfo**, OrtNode**);
+  OrtStatus* OnQairtRunStart(const OrtRunOptions*);
+#if QNN_ORT_EP_PROFILING_API_ENABLED
+  OrtStatus* CreateQairtProfiler(OrtEpProfilerImpl**);
+#endif
+#endif
   OrtStatus* GetSupportedNodes(const OrtGraph* graph,
                                const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map,
                                const size_t node_unit_size,
@@ -216,12 +240,13 @@ class QnnEp : public OrtEp, public ApiPtrs {
   mutable std::optional<uint32_t> htp_power_config_id_;
   mutable std::mutex config_id_mutex_;
 
-  // const QnnEpFactory& factory_;
+  const QnnEpFactory& factory_;
+
   std::string name_;
   const Ort::Logger logger_;
   bool context_cache_enabled_ = false;
   bool share_ep_contexts_ = false;
-  int htp_share_resource_optimization_ = -1;
+  uint8_t htp_share_resource_optimization_ = 0;
   std::string context_node_name_prefix_ = "";
   std::string context_cache_path_cfg_ = "";
   const OrtSessionOptions& session_options_;
@@ -230,6 +255,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
   bool qnn_context_embed_mode_ = true;
   bool stop_share_ep_contexts_ = false;
   bool prepare_only_ = false;
+  bool retain_compiler_backend_ = false;
   bool prepare_and_load_ = false;
   bool enable_spill_fill_buffer_ = false;
   bool enable_file_mapped_weights_ = true;
@@ -243,7 +269,14 @@ class QnnEp : public OrtEp, public ApiPtrs {
   mutable std::unordered_map<uint64_t, int> model_metadef_id_;
 
   // QNN-related.
+  std::shared_ptr<qnn::IBackendManager> backend_manager_;
   std::shared_ptr<qnn::QnnBackendManager> qnn_backend_manager_;
+#ifdef USE_QAIRT_API
+  std::shared_ptr<qnn::QairtBackendManager> qairt_backend_manager_;
+  std::shared_ptr<qnn::QairtProfilingManager> qairt_profiling_manager_;
+  bool qairt_requires_shared_memory_ = false;
+  bool qairt_has_op_packages_ = false;
+#endif
   std::unordered_map<std::string, std::unique_ptr<qnn::QnnModel>> qnn_models_;
 
   // Configurations for HTP backend.
@@ -299,13 +332,16 @@ class QnnEp : public OrtEp, public ApiPtrs {
   std::shared_ptr<qnn::RpcMemLibrary> rpcmem_library_ = nullptr;
 
   qnn::QnnAllocatorType qnn_allocator_type_ = qnn::QnnAllocatorType::NONE;
-  qnn::QnnAllocatorType registered_allocator_type_ = qnn::QnnAllocatorType::NONE;
-  OrtMemoryInfo* registered_memory_info_ = nullptr;
 
   // Model compatibility.
   std::shared_ptr<qnn::QnnCacheCompatibilityManager> qnn_cache_compatibility_manager_ = nullptr;
   qnn::QnnCompatibilityInfo compatibility_info_ = QNN_COMPATIBILITY_INFO_INIT;
   std::string compatibility_info_string_ = "";
+
+  // Compatibility validation happens before GetCapability can inspect the
+  // graph. If validation retained a backend prepared as a cached-context
+  // load, GetCapability releases it when the graph is not an EPContext model.
+  bool backend_setup_from_compatibility_check_ = false;
 
   // One-shot guard so the HNRD fallback warning emitted by WarnIfHnrdPathActive()
   // fires at most once per session, even when GetCapability is invoked multiple
@@ -315,11 +351,20 @@ class QnnEp : public OrtEp, public ApiPtrs {
   // A flag to indicate whether current GetCapability call is after layout transform, flipped to true once exiting the first call.
   bool is_post_layout_transform_ = false;
 
+  // When disable_cpu_ep_fallback is set and there are unsupported nodes, session initialization will eventually fail
+  // but only after performing compile and graph transformations which in fact can be skipped. However, returning a
+  // non-OK status in GetCapability would not stop the session initialization as PluginExecutionProvider does not
+  // bypass the returned status back to caller (i.e., graph partitioner) but merely log the error message.
+  // Since PluginExecutionProvider::Compile will honor the returned status and it is executed after GetCapability in
+  // graph partitioner, this flag is used to indicate that QnnEp::Compile should return error status at the very
+  // beginning to immediately stop session initialization.
+  bool has_unsupported_nodes_wo_cpu_fallback_ = false;
+
   // Transient state captured in GetCapability() and consumed in Compile().
   // Only one model is ever in-flight per EP instance (one EP per session).
   mutable std::unordered_map<std::string, std::string> tensor_name_overrides_;
-  // ONNX graph I/O names in declaration order: {input_names, output_names}.
-  mutable std::optional<std::pair<std::vector<std::string>, std::vector<std::string>>> onnx_graph_io_names_;
+  // ONNX graph I/O in declaration order.
+  mutable std::optional<qnn::OnnxGraphIo> onnx_graph_io_;
 
   // Genie pathway-specific variables
   std::shared_ptr<qnn::GenieBackendManager> genie_backend_manager_;
