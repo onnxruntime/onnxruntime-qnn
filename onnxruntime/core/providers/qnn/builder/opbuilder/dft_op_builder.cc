@@ -3,6 +3,7 @@
 
 #include <cstring>
 #include <limits>
+#include <vector>
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
@@ -29,6 +30,15 @@ struct DftConfig {
   bool onesided = false;
   bool inverse_real = false;
 };
+
+bool IsDftIdentityPerm(const std::vector<uint32_t>& perm) {
+  for (size_t i = 0; i < perm.size(); ++i) {
+    if (perm[i] != static_cast<uint32_t>(i)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 // QNN client-buffer byte counts are uint32, including for graph inputs/outputs.
 // Bound generated native tensors as well as constants before creating any wrappers.
@@ -297,7 +307,7 @@ Ort::Status DFTOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& model, co
   for (uint32_t dimension : config.permutation) {
     transposed_shape.push_back(signal_shape[dimension]);
   }
-  if (!utils::IsIdentityPerm<uint32_t>(config.permutation)) {
+  if (!IsDftIdentityPerm(config.permutation)) {
     const auto transposed = name("_signal_transposed");
     RETURN_IF_ERROR(model.AddTransposeNode(node.Index(), signal, transposed, signal_shape, config.permutation,
                                            transposed_shape, QNN_DATATYPE_FLOAT_32, no_quantization,
@@ -474,7 +484,7 @@ Ort::Status DFTOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& model, co
   }
   const std::string& output = node.Outputs()[0].name;
   const bool graph_output = model.IsGraphOutput(output);
-  if (utils::IsIdentityPerm<uint32_t>(config.inverse_permutation)) {
+  if (IsDftIdentityPerm(config.inverse_permutation)) {
     RETURN_IF_ERROR(reshape(result, output, result_shape, config.output_shape, graph_output));
   } else {
     const auto restored = name("_restored_shape");
