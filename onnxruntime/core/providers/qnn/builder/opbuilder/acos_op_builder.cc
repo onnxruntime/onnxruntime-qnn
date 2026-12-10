@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "core/providers/qnn/builder/opbuilder/acos_lut.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
@@ -22,7 +23,6 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr size_t kMaxRank = 4;  // HTP Atan, SquareRoot and Asin support rank <= 4 only.
-constexpr size_t kLutSize = 256;
 
 enum class AcosPath {
   kFloat,    // FP32 / FP16: 2 * atan(sqrt((1 - x) / (1 + x)))
@@ -61,16 +61,6 @@ Ort::Status MakeFloatScalarBytes(Qnn_DataType_t qnn_data_type, float value, std:
   bytes.resize(sizeof(float));
   std::memcpy(bytes.data(), &value, sizeof(float));
   return Ort::Status();
-}
-
-// Quantizes `value` into the range of a fixed-point type. QNN encoding: real = scale * (q + offset).
-// Round-half-to-even (default FP environment), then clamp. NaN maps to the zero-point.
-int32_t QuantizeClamped(double value, float scale, int32_t offset, int32_t q_min, int32_t q_max) {
-  if (std::isnan(value)) {
-    return std::clamp(-offset, q_min, q_max);
-  }
-  const double q = std::nearbyint(value / static_cast<double>(scale)) - static_cast<double>(offset);
-  return static_cast<int32_t>(std::clamp(q, static_cast<double>(q_min), static_cast<double>(q_max)));
 }
 
 class AcosOpBuilder : public BaseOpBuilder {
@@ -249,28 +239,16 @@ Ort::Status AcosOpBuilder::ProcessLut8Bit(QnnModelWrapper& qnn_model_wrapper, co
   RETURN_IF_ERROR(output_info.quant_param.GetPerTensorScaleOffset(out_scale, out_offset));
   RETURN_IF_NOT(out_scale > 0.0f && in_scale > 0.0f, "Acos: quantization scales must be positive.");
 
-  const int32_t q_min = is_signed ? -128 : 0;
-  const int32_t q_max = is_signed ? 127 : 255;
   const int32_t index_bias = is_signed ? 128 : 0;
 
-  // T[k] = quantize(acos(dequantize(code = k - index_bias))), built in FP64.
-  // Out-of-domain (|x| > 1) entries are NaN and quantize to the zero-point (see QuantizeClamped).
-  // TODO: confirm against ORT CPU EP output for DQ -> Acos -> Q on device.
-  std::vector<uint8_t> table_bytes(kLutSize);
-  for (size_t k = 0; k < kLutSize; ++k) {
-    const int32_t code = static_cast<int32_t>(k) - index_bias;
-    // Dequantize in float, as the DequantizeLinear kernel does: in double, scale * 255 can land a few ULP above 1.0
-    // for a [-1, 0] range, turning the endpoint acos(-1) = pi into NaN.
-    const float x = in_scale * static_cast<float>(code + in_offset);
-    const double y = std::acos(static_cast<double>(x));  // NaN when |x| > 1
-    const int32_t q = QuantizeClamped(y, out_scale, out_offset, q_min, q_max);
-    table_bytes[k] = is_signed ? static_cast<uint8_t>(static_cast<int8_t>(q)) : static_cast<uint8_t>(q);
-  }
+  // Out-of-domain (|x| > 1) entries quantize to the output zero-point: ONNX leaves Q(NaN) undefined (see
+  // QuantizeClamped in acos_lut.h).
+  std::vector<uint8_t> table_bytes = BuildAcosLut8Bit(in_scale, in_offset, out_scale, out_offset, is_signed);
 
   const std::string table_name = utils::UniqueNameGenerator().New(node_unit, "_lut");
   RETURN_IF_ERROR(AddStaticTensor(qnn_model_wrapper, table_name, output_info.qnn_data_type,
                                   output_info.quant_param.Copy(),
-                                  std::vector<uint32_t>{static_cast<uint32_t>(kLutSize)}, std::move(table_bytes)));
+                                  std::vector<uint32_t>{static_cast<uint32_t>(kAcosLutSize)}, std::move(table_bytes)));
 
   // Cast the raw quantized codes to INT_32. Assumes HTP Cast returns the raw code (to be verified on device).
   std::string indices_name = utils::UniqueNameGenerator().New(node_unit, "_idx_cast");

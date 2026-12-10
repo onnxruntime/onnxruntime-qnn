@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -57,6 +58,16 @@ void RunQDQOpTest(const std::string& op_type,
                        tolerance);
 }
 
+// Enables FP16 precision for float graphs on HTP. On Linux x86_64 (offline compile)
+// the EP requires soc_model together with enable_htp_fp16_precision;
+// mirrors the float tests in simple_op_test.cc.
+void EnableHtpFp16Precision(ProviderOptions& provider_options) {
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+#endif
+  provider_options["enable_htp_fp16_precision"] = "1";
+}
+
 // Runs a non-QDQ model on HTP and compares output to CPU EP.
 void RunOpTest(const std::string& op_type,
                const std::vector<TestInputDef<float>>& input_defs,
@@ -74,7 +85,7 @@ void RunOpTest(const std::string& op_type,
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
-  provider_options["enable_htp_fp16_precision"] = "1";
+  EnableHtpFp16Precision(provider_options);
 
   RunQnnModelTest(BuildOpTestCase<float>(op_type + "_node", op_type, input_defs, {}, attrs, op_domain),
                   provider_options,
@@ -155,7 +166,7 @@ static void RunAcosFloatAgainstCpu(const std::vector<float>& input_data,
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
-  provider_options["enable_htp_fp16_precision"] = "1";
+  EnableHtpFp16Precision(provider_options);
 
   std::unique_ptr<ModelAndBuilder> model;
   CreateModelInMemory(
@@ -217,16 +228,37 @@ static void RunAcosFloatAgainstCpu(const std::vector<float>& input_data,
 }
 
 // Builds an input def that sweeps the 256 8-bit codes for a [rmin, rmax] quantization range.
-// Each element is scale * (code - zero_point), clamped to the Acos domain [-1, 1]. Codes that dequantize outside the
-// domain are clamped to +/-1 because the f32 reference yields NaN there, and the QDQ accuracy harness cannot compare a
-// NaN reference against a quantized output. Out-of-domain LUT entries are therefore not covered by these tests.
+// Each element is scale * (code - zero_point) for an exact grid code. Codes that dequantize outside the Acos domain
+// are replaced by the nearest in-domain code (not by a clamped value, which would be off the grid and re-quantize to an
+// out-of-domain neighbour). Out-of-domain codes give NaN in the f32 reference and a platform-specific value in the
+// CPU EP's Q (NaN to uint8), so the QDQ accuracy harness cannot compare them. Out-of-domain LUT entries are
+// therefore not covered by these tests.
 static TestInputDef<float> MakeAcosU8AllCodesInput(float rmin, float rmax) {
   const QuantParams<uint8_t> qparams = QuantParams<uint8_t>::Compute(rmin, rmax);
   std::vector<float> data(256);
-  for (size_t code = 0; code < data.size(); ++code) {
-    const float x = qparams.scale * (static_cast<float>(code) - static_cast<float>(qparams.zero_point));
-    data[code] = std::clamp(x, -1.0f, 1.0f);
+  for (size_t i = 0; i < data.size(); ++i) {
+    int code = static_cast<int>(i);
+    auto dequantize = [&qparams](int c) {
+      return qparams.scale * (static_cast<float>(c) - static_cast<float>(qparams.zero_point));
+    };
+    while (std::abs(dequantize(code)) > 1.0f && code != static_cast<int>(qparams.zero_point)) {
+      code += dequantize(code) > 0.0f ? -1 : 1;
+    }
+    data[i] = dequantize(code);
   }
+
+  // Coverage check: the data must contain one distinct value per in-domain code, no more and no fewer. Out-of-domain
+  // codes are substituted by in-domain ones, so a wide range has duplicates but never misses an in-domain code.
+  size_t in_domain_codes = 0;
+  for (int code = 0; code < 256; ++code) {
+    const float x = qparams.scale * (static_cast<float>(code) - static_cast<float>(qparams.zero_point));
+    if (std::abs(x) <= 1.0f) {
+      ++in_domain_codes;
+    }
+  }
+  const std::set<float> distinct_values(data.begin(), data.end());
+  EXPECT_EQ(distinct_values.size(), in_domain_codes)
+      << "range [" << rmin << ", " << rmax << "]: sweep must cover every in-domain code exactly once";
 
   TestInputDef<float> input_def({1, 16, 16}, false, std::move(data));
   // Force the test's quantization parameters to match the (rmin, rmax) used above.
@@ -303,9 +335,10 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_AllCodes_InDomain) {
 }
 
 // T3: 8-bit QDQ Acos where the quantization range extends past |x| = 1, so some codes dequantize outside the domain.
-// The data is clamped to [-1, 1] (see MakeAcosU8AllCodesInput); this checks the LUT indexing and the endpoints for
-// encodings wider than the domain. The NaN policy for out-of-domain entries (open item 2) is still unverified.
-TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_AllCodes_CrossesDomain) {
+// The data uses in-domain codes only (see MakeAcosU8AllCodesInput); this checks the LUT indexing and the endpoints for
+// encodings wider than the domain. Out-of-domain entries (mapped to the output zero-point, since ONNX leaves Q(NaN)
+// undefined) are verified on the host by QnnUnit_Acos_ComponentTest.Lut_*.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_WideEncoding_InDomainCodes) {
   const std::vector<std::pair<float, float>> ranges = {{-2.0f, 2.0f}, {-1.5f, 0.5f}, {-0.5f, 1.5f}};
   for (const auto& [rmin, rmax] : ranges) {
     SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
@@ -547,7 +580,7 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_SinAcosCos_SinglePartition) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
-  provider_options["enable_htp_fp16_precision"] = "1";
+  EnableHtpFp16Precision(provider_options);
 
   std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForAcos;
   EPVerificationParams verification{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(kAcosFp32AbsTol)};

@@ -12,6 +12,9 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -20,6 +23,7 @@
 #include "gtest/gtest.h"
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "core/providers/qnn/builder/opbuilder/acos_lut.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
@@ -369,6 +373,76 @@ TEST(QnnUnit_Acos_ComponentTest, Lowering_QDQ_U16_UsesAsinAndSubtract) {
 
   EXPECT_EQ(FindTensor(*wrapper, unit, "_lut"), nullptr);
   EXPECT_EQ(FindTensor(*wrapper, unit, "_atan"), nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// LUT contents (host only). Covers what the integration tests cannot: ONNX leaves Q(NaN) undefined, so the harness
+// cannot compare out-of-domain inputs against a reference. The policy is: |x| > 1 -> output zero-point.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Reference for one entry: Q(acos(x)) with x dequantized in float, NaN -> zero-point.
+int32_t ExpectedAcosEntry(float in_scale, int32_t in_offset, int32_t code, float out_scale, int32_t out_offset,
+                          int32_t q_min, int32_t q_max) {
+  const float x = in_scale * static_cast<float>(code + in_offset);
+  if (!(std::abs(x) <= 1.0f)) {
+    return std::clamp(-out_offset, q_min, q_max);
+  }
+  const double q = std::nearbyint(std::acos(static_cast<double>(x)) / static_cast<double>(out_scale)) - out_offset;
+  return static_cast<int32_t>(std::clamp(q, static_cast<double>(q_min), static_cast<double>(q_max)));
+}
+
+constexpr float kPiF = 3.14159265358979323846f;
+
+}  // namespace
+
+TEST(QnnUnit_Acos_ComponentTest, Lut_U8_OutOfDomainEntriesAreOutputZeroPoint) {
+  // Input encoding spans [-1.28, 1.27], so both ends are out of domain. Output zero-point is 5.
+  const float in_scale = 0.01f, out_scale = kPiF / 250.0f;
+  const int32_t in_offset = -128, out_offset = -5;
+  const auto table = BuildAcosLut8Bit(in_scale, in_offset, out_scale, out_offset, /*is_signed=*/false);
+  ASSERT_EQ(table.size(), 256u);
+
+  size_t out_of_domain = 0, in_domain = 0;
+  for (int32_t code = 0; code < 256; ++code) {
+    const float x = in_scale * static_cast<float>(code + in_offset);
+    const int32_t expected = ExpectedAcosEntry(in_scale, in_offset, code, out_scale, out_offset, 0, 255);
+    EXPECT_EQ(table[code], expected) << "code " << code << " (x = " << x << ")";
+    if (std::abs(x) > 1.0f) {
+      ++out_of_domain;
+      EXPECT_EQ(table[code], 5) << "out-of-domain code " << code << " must map to the output zero-point";
+    } else {
+      ++in_domain;
+    }
+  }
+  EXPECT_GT(out_of_domain, 0u);
+  EXPECT_GT(in_domain, 0u);
+}
+
+TEST(QnnUnit_Acos_ComponentTest, Lut_U8_EndpointMinusOneIsPi) {
+  // Regression: range [-1, 0] has scale 1/255 and zero-point 255. Dequantizing code 0 in double gives x = -1.0000001,
+  // which is out of domain, so acos(-1) = pi was lost and the entry became the zero-point (0).
+  const float in_scale = 1.0f / 255.0f, out_scale = kPiF / 255.0f;
+  const auto table = BuildAcosLut8Bit(in_scale, /*in_offset=*/-255, out_scale, /*out_offset=*/0, /*is_signed=*/false);
+  EXPECT_EQ(table[0], 255) << "acos(-1) = pi must map to the top output code";
+  // Code 255 dequantizes to x = 0, acos(0) = pi/2 -> about half scale (127.5; the tie depends on float rounding).
+  EXPECT_NEAR(static_cast<int>(table[255]), 127.5, 1.0);
+}
+
+TEST(QnnUnit_Acos_ComponentTest, Lut_S8_IndexedByShiftedCode) {
+  // Signed codes -128..127 are stored at index code + 128. Output zero-point is -100 (offset 100).
+  const float in_scale = 0.01f, out_scale = kPiF / 200.0f;
+  const int32_t in_offset = 0, out_offset = 100;
+  const auto table = BuildAcosLut8Bit(in_scale, in_offset, out_scale, out_offset, /*is_signed=*/true);
+  ASSERT_EQ(table.size(), 256u);
+
+  for (int32_t code = -128; code < 128; ++code) {
+    const int32_t expected = ExpectedAcosEntry(in_scale, in_offset, code, out_scale, out_offset, -128, 127);
+    EXPECT_EQ(static_cast<int8_t>(table[code + 128]), expected) << "code " << code;
+  }
+  // x = -1.28 (code -128) is out of domain: output zero-point = -offset = -100.
+  EXPECT_EQ(static_cast<int8_t>(table[0]), -100);
 }
 
 }  // namespace test
