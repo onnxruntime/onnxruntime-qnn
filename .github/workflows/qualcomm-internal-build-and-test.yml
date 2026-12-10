@@ -238,10 +238,7 @@ jobs:
         run: |
           python3 qcom/build_and_test.py lint
       - name: Run QNN script tests
-        run: |
-          venv/bin/python qcom/scripts/all/package_manager.py --package=cmake_linux_x86_64 --install
-          cmake_bin_dir=$(venv/bin/python qcom/scripts/all/package_manager.py --package=cmake_linux_x86_64 --print-bin-dir)
-          CMAKE_EXECUTABLE="$cmake_bin_dir/cmake" venv/bin/python -m pytest qcom/scripts/all/tests qcom/scripts/linux/tests -q
+        run: python3 qcom/build_and_test.py run_script_tests
 
   build-android-aarch64:
     if: ${{ inputs.do_all }}

@@ -33,6 +33,7 @@ from ep_build.task import (
     NoOpTask,
     PyTestTask,
     RunExecutablesTask,
+    Task,
 )
 from ep_build.tasks.build import (
     AdbTestsTask,
@@ -58,7 +59,7 @@ from ep_build.tasks.python import (
     OrtWheelSmokeTestTask,
     RunLinterTask,
 )
-from ep_build.tools import get_uv_cache_dir
+from ep_build.tools import get_package_bin_dir, get_uv_cache_dir
 from ep_build.typing import BuildConfigT, TargetPyVersionT
 from ep_build.util import (
     DEFAULT_PYTHON,
@@ -69,6 +70,7 @@ from ep_build.util import (
     is_host_mac,
     is_host_windows,
     is_host_x86_64,
+    run_with_venv,
 )
 
 DOCKER_CCACHE_ROOT_ENV_VAR = "ORT_BUILD_DOCKER_CCACHE_ROOT"
@@ -201,6 +203,25 @@ Environment variables
     if args.target_py_version.lower() == "none":
         args.target_py_version = None
     return args
+
+
+class _LinuxScriptTestsTask(Task):
+    """Runs qcom/scripts/linux/tests with cmake installed via the package manager."""
+
+    def __init__(self, venv: Path) -> None:
+        super().__init__("Running Linux script tests")
+        self._venv = venv
+
+    def does_work(self) -> bool:
+        return True
+
+    def run_task(self) -> None:
+        cmake_bin = get_package_bin_dir(self._venv, "cmake_linux_x86_64") / "cmake"
+        run_with_venv(
+            self._venv,
+            ["python", "-m", "pytest", "-q", str(REPO_ROOT / "qcom" / "scripts" / "linux" / "tests")],
+            env={**os.environ, "CMAKE_EXECUTABLE": str(cmake_bin)},
+        )
 
 
 class TaskLibrary:
@@ -683,16 +704,19 @@ class TaskLibrary:
             )
         )
 
-    @public_task("Run pytest unit tests for qcom/scripts/all/tests")
+    @public_task("Run Python unit tests for all qcom scripts")
     @depends(["create_venv"])
     def run_script_tests(self, plan: Plan) -> str:
+        all_tests = PyTestTask(
+            "Running platform-agnostic script tests",
+            self.__venv_path,
+            ["."],
+            cwd=REPO_ROOT / "qcom" / "scripts" / "all" / "tests",
+        )
+        if not (is_host_linux() and is_host_x86_64()):
+            return plan.add_step(all_tests)
         return plan.add_step(
-            PyTestTask(
-                "Running pytest unit tests",
-                self.__venv_path,
-                ["."],
-                cwd=REPO_ROOT / "qcom" / "scripts" / "all" / "tests",
-            )
+            CompositeTask(None, [all_tests, _LinuxScriptTestsTask(self.__venv_path)])
         )
 
     if is_host_linux() and is_host_x86_64():
