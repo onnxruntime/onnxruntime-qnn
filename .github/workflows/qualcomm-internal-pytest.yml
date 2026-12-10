@@ -20,8 +20,4 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Run pytest
-        working-directory: qcom/scripts/all/tests
-        run: |
-          python3 -m venv .venv
-          .venv/bin/pip install -r requirements-ci-test.txt
-          .venv/bin/python -m pytest -q
+        run: python3 qcom/build_and_test.py run_script_tests

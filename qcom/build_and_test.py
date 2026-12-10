@@ -31,6 +31,7 @@ from ep_build.task import (
     ExtractArchiveTask,
     ListTasksTask,
     NoOpTask,
+    PyTestTask,
     RunExecutablesTask,
 )
 from ep_build.tasks.build import (
@@ -679,6 +680,18 @@ class TaskLibrary:
                         str(REPO_ROOT / "qcom" / "scripts" / "all" / "archive_testdata.py"),
                     ]
                 ],
+            )
+        )
+
+    @public_task("Run pytest unit tests for qcom/scripts/all/tests")
+    @depends(["create_venv"])
+    def run_script_tests(self, plan: Plan) -> str:
+        return plan.add_step(
+            PyTestTask(
+                "Running pytest unit tests",
+                self.__venv_path,
+                ["."],
+                cwd=REPO_ROOT / "qcom" / "scripts" / "all" / "tests",
             )
         )
 
