@@ -15,6 +15,7 @@
 #include "core/providers/qnn/builder/qnn_node_group/cast_lone_q_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/channel_shuffle_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_conv_integer_fusion.h"
+#include "core/providers/qnn/builder/qnn_node_group/dq_layernorm_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_matmul_integer_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_q_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dql_dq_fusion.h"
@@ -114,6 +115,7 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
     {kOpTanh, {TanhGeluFusion::TryFusion}},
     {kOpReduceMean, {LayerNormFusion::TryFusionFull, LayerNormFusion::TryFusionGammaOnly, LayerNormFusion::TryFusionCoreOnly}},
     {kOpReduceL2, {L2NormFusion::TryFusion}},
+    {"LayerNormalization", {DQLayerNormFusion::TryFusion}},
     {kOpEinsum, {ReshapeEinsumReshapeNodeGroup::TryFusion}},
     {kOpReshape, {SpaceToDepthFusion::TryFusion, ChannelShuffleFusion::TryFusionFromReshape, Rank6ToRank5Fusion::TryFusion, ReshapeTransposeFusion::TryFusion, Rank5ToRank4Fusion::TryFusion}},
     {kOpConcat, {SliceConcatSpaceToDepthFusion::TryFusion}},
