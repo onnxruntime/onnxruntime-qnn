@@ -2,7 +2,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: MIT
 
-"""Stage the opt-in Windows ARM64 Custom Op spike from a same-SDK Linux producer."""
+"""Stage the opt-in Windows ARM64 Custom Op AOT workflow from a same-SDK Linux producer."""
 
 import argparse
 import hashlib
@@ -22,7 +22,7 @@ TARGETS = json.loads(Path(__file__).with_name("custom_op_windows_targets.json").
 
 def require_file(path: Path) -> None:
     if not path.is_file() or path.stat().st_size == 0:
-        raise ValueError(f"Missing or empty spike artifact: {path}")
+        raise ValueError(f"Missing or empty AOT artifact: {path}")
 
 
 def prepare(linux_build: Path, windows_build: Path, sdk: Path, contexts: Path | None = None) -> Path:
@@ -42,10 +42,10 @@ def prepare(linux_build: Path, windows_build: Path, sdk: Path, contexts: Path | 
     require_file(executable)
     data = executable.read_bytes()
     if len(data) < 64 or data[:2] != b"MZ":
-        raise ValueError("The spike requires a native Windows ARM64 provider test executable")
+        raise ValueError("The workflow requires a native Windows ARM64 provider test executable")
     pe = struct.unpack_from("<I", data, 60)[0]
     if pe + 6 > len(data) or data[pe : pe + 4] != b"PE\0\0" or struct.unpack_from("<H", data, pe + 4)[0] != 0xAA64:
-        raise ValueError("The spike requires native ARM64; x64 and ARM64EC/X are unsupported")
+        raise ValueError("The workflow requires native ARM64; x64 and ARM64EC/X are unsupported")
     runtime = sdk / "lib/aarch64-windows-msvc"
     required_runtime = ["QnnHtp.dll", "QnnSystem.dll"]
     for arch in TARGETS:
@@ -109,7 +109,7 @@ def prepare(linux_build: Path, windows_build: Path, sdk: Path, contexts: Path | 
             for path in sorted(stage.rglob("*"))
             if path.is_file()
         }
-        (stage / "spike-inputs.json").write_text(
+        (stage / "aot-inputs.json").write_text(
             json.dumps(
                 {"sdk_version": sdk.name, "sdk_identity": identity, "targets": TARGETS, "sha256": hashes}, indent=2
             )

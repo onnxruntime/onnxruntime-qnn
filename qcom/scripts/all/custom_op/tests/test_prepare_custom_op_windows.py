@@ -68,7 +68,7 @@ def test_stages_both_targets_without_a_linux_host_library(artifacts):
     linux, windows, sdk = artifacts
     destination = prepare(linux, windows, sdk)
     assert not (destination / "op_packages/htp/libQnnMyAddOpPackage.so").exists()
-    manifest = json.loads((destination / "spike-inputs.json").read_text())
+    manifest = json.loads((destination / "aot-inputs.json").read_text())
     assert manifest["targets"] == TARGETS
     assert manifest["sdk_version"] == sdk.name
     for arch in TARGETS:
@@ -179,9 +179,9 @@ def test_powershell_report_gate(tmp_path, report, exit_code, passes):
         "$Ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$Tokens, [ref]$Errors)\n"
         "if ($Errors.Count) { throw ($Errors | Out-String) }\n"
         "$Function = $Ast.Find({param($Node) $Node -is [Management.Automation.Language.FunctionDefinitionAst] "
-        "-and $Node.Name -eq 'Invoke-SpikeTest'}, $true)\n"
+        "-and $Node.Name -eq 'Invoke-CustomOpTest'}, $true)\n"
         "Invoke-Expression $Function.Extent.Text\n"
-        "Invoke-SpikeTest 'QnnHTPUdoWindowsSpikeTests.UDO_AOT_LoadContext' (Join-Path $Run 'report.xml')\n"
+        "Invoke-CustomOpTest 'QnnHTPUdoWindowsAotTests.UDO_AOT_LoadContext' (Join-Path $Run 'report.xml')\n"
     )
     result = subprocess.run(
         [pwsh, "-NoProfile", "-File", str(probe), str(script), str(tmp_path)],
@@ -232,9 +232,9 @@ def test_powershell_target_gate(tmp_path, actual, expected, passes):
         "$Ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$Tokens, [ref]$Errors)\n"
         "if ($Errors.Count) { throw ($Errors | Out-String) }\n"
         "$Function = $Ast.Find({param($Node) $Node -is [Management.Automation.Language.FunctionDefinitionAst] "
-        "-and $Node.Name -eq 'Test-SpikeTarget'}, $true)\n"
+        "-and $Node.Name -eq 'Test-CustomOpTarget'}, $true)\n"
         "Invoke-Expression $Function.Extent.Text\n"
-        "if (-not (Test-SpikeTarget $Actual $Expected)) { exit 1 }\n"
+        "if (-not (Test-CustomOpTarget $Actual $Expected)) { exit 1 }\n"
     )
     result = subprocess.run(
         [pwsh, "-NoProfile", "-File", str(probe), str(script), actual, expected],
@@ -301,10 +301,10 @@ def test_powershell_executes_only_verified_binary_snapshot(artifacts, tmp_path, 
         "$Ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$Tokens, [ref]$Errors)\n"
         "if ($Errors.Count) { throw ($Errors | Out-String) }\n"
         "$Function = $Ast.Find({param($Node) $Node -is [Management.Automation.Language.FunctionDefinitionAst] "
-        "-and $Node.Name -eq 'Initialize-SpikeRun'}, $true)\n"
+        "-and $Node.Name -eq 'Initialize-CustomOpRun'}, $true)\n"
         "Invoke-Expression $Function.Extent.Text\n"
-        "$Inputs = Get-Content -Raw (Join-Path $Package 'spike-inputs.json') | ConvertFrom-Json\n"
-        "Initialize-SpikeRun $Inputs $Run 73\n"
+        "$Inputs = Get-Content -Raw (Join-Path $Package 'aot-inputs.json') | ConvertFrom-Json\n"
+        "Initialize-CustomOpRun $Inputs $Run 73\n"
     )
     result = subprocess.run(
         [pwsh, "-NoProfile", "-File", str(probe), str(script), str(package), str(run)],
@@ -315,7 +315,7 @@ def test_powershell_executes_only_verified_binary_snapshot(artifacts, tmp_path, 
     passes = change in (None, "live-build")
     assert (result.returncode == 0) == passes, result.stdout + result.stderr
     if passes:
-        manifest = json.loads((package / "spike-inputs.json").read_text())
+        manifest = json.loads((package / "aot-inputs.json").read_text())
         for name in (
             "onnxruntime_provider_test.exe",
             "onnxruntime.dll",
@@ -325,7 +325,7 @@ def test_powershell_executes_only_verified_binary_snapshot(artifacts, tmp_path, 
             assert hashlib.sha256((run / name).read_bytes()).hexdigest() == manifest["sha256"][f"binaries/{name}"]
         assert not (run / "extra.dll").exists()
     else:
-        assert "Spike input changed after staging" in result.stderr
+        assert "AOT input changed after staging" in result.stderr
         assert not run.exists()
 
 
@@ -396,3 +396,44 @@ def test_windows_wrapper_records_identity_only_after_successful_build(artifacts,
         assert json.loads(stamp.read_text()) == sdk_identity(sdk)
     else:
         assert not stamp.exists()
+
+
+@pytest.mark.parametrize("mode", ["signed", "empty", "missing", "descriptor-only"])
+def test_powershell_external_signing_artifacts(tmp_path, mode):
+    pwsh = os.environ.get("CUSTOM_OP_TEST_PWSH") or shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell is required to execute the signing artifact gate")
+    artifacts = tmp_path / "signing"
+    run = tmp_path / "run"
+    run.mkdir()
+    if mode != "missing":
+        artifacts.mkdir()
+    if mode in ("signed", "descriptor-only"):
+        (artifacts / "package.inf").write_text("descriptor")
+    if mode == "signed":
+        (artifacts / "package.cat").write_text("catalog")
+        (artifacts / "unrelated-script.ps1").write_text("throw 'must not execute'")
+        (artifacts / "onnxruntime.dll").write_text("must not copy")
+    script = Path(__file__).parents[1] / "run_custom_op_tests.ps1"
+    probe = tmp_path / "signing.ps1"
+    probe.write_text(
+        "param($Script, $Directory, $Run)\n$ErrorActionPreference = 'Stop'\n"
+        "$Tokens = $null; $Errors = $null\n"
+        "$Ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$Tokens, [ref]$Errors)\n"
+        "if ($Errors.Count) { throw ($Errors | Out-String) }\n"
+        "$Function = $Ast.Find({param($Node) $Node -is [Management.Automation.Language.FunctionDefinitionAst] "
+        "-and $Node.Name -eq 'Copy-SigningArtifacts'}, $true)\n"
+        "Invoke-Expression $Function.Extent.Text\n"
+        "Copy-SigningArtifacts $Directory $Run\n"
+    )
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(probe), str(script), str(artifacts), str(run)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (result.returncode == 0) == (mode == "signed"), result.stdout + result.stderr
+    if mode == "signed":
+        assert {p.name for p in run.iterdir()} == {"package.cat", "package.inf"}
+    else:
+        assert not list(run.iterdir())
