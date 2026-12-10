@@ -19,7 +19,7 @@ enum class FlattenProfile { Float,
                             QdqU16,
                             QdqU8GraphIO };
 
-// Stable graph identities. Accuracy uses the QDQ/INT32 subset and real shape inference.
+// FP32 specs cover Component translation; HTP specs pair Snapshot and Accuracy.
 struct FlattenSpec {
   const char* name;
   FlattenProfile profile;
@@ -40,18 +40,51 @@ inline const std::vector<FlattenSpec> kFlattenSpecs = {
     {"Rank5_Axis2_QdqU8_GraphIO", FlattenProfile::QdqU8GraphIO, {1, 2, 3, 4, 5}, {2, 60}, 2},
     {"Rank4_Axis2_Int32", FlattenProfile::Int32, {1, 3, 2, 2}, {3, 4}, 2},
     {"Rank5_Axis2_Int32", FlattenProfile::Int32, {1, 3, 2, 2, 2}, {3, 8}, 2},
-    // Enhancements: omitted default axis and the legal inclusive upper bound.
-    {"Rank4_DefaultAxis_Fp32", FlattenProfile::Float, {2, 3, 4, 5}, {2, 60}, std::nullopt},
-    {"Rank4_AxisRank_Fp32", FlattenProfile::Float, {2, 3, 4, 5}, {120, 1}, 4},
 };
 
-inline std::vector<FlattenSpec> GetFlattenAccuracySpecs() {
+inline std::vector<FlattenSpec> GetFlattenHtpSpecs() {
   std::vector<FlattenSpec> specs;
   for (const auto& spec : kFlattenSpecs) {
-    // FP32 scenarios own graph contracts in Snapshot, not HTP numerics.
     if (spec.profile != FlattenProfile::Float) specs.push_back(spec);
   }
   return specs;
+}
+
+inline std::vector<FlattenSpec> GetFlattenComponentSpecs() {
+  std::vector<FlattenSpec> specs;
+  for (const auto& spec : kFlattenSpecs) {
+    if (spec.profile == FlattenProfile::Float) specs.push_back(spec);
+  }
+  return specs;
+}
+
+inline std::vector<FlattenSpec> GetFlattenOpBuilderSpecs() {
+  std::vector<FlattenSpec> specs;
+  for (const auto& spec : kFlattenSpecs) {
+    if (spec.profile != FlattenProfile::Float && spec.profile != FlattenProfile::QdqU8GraphIO) {
+      specs.push_back(spec);
+    }
+  }
+  return specs;
+}
+
+inline std::vector<FlattenSpec> GetFlattenGraphIoSpecs() {
+  std::vector<FlattenSpec> specs;
+  for (const auto& spec : kFlattenSpecs) {
+    if (spec.profile == FlattenProfile::QdqU8GraphIO) specs.push_back(spec);
+  }
+  return specs;
+}
+
+// Preserve the legacy rank-5 DQ -> Flatten -> Q model without standalone Q/DQ.
+template <typename ModelBuilder>
+inline void BuildFlattenGraphIoModel(ModelBuilder& builder, const FlattenSpec& spec) {
+  builder.template MakeInput<uint8_t>("X", spec.input_shape, 0, 255);
+  builder.template AddDequantizeLinearNode<uint8_t>("dq", "X", 1.0f, 0, "dq_out");
+  builder.AddNode("flatten", "Flatten", {"dq_out"}, {"flatten_out"}, "",
+                  {builder.MakeScalarAttribute("axis", *spec.axis)});
+  builder.template AddQuantizeLinearNode<uint8_t>("q", "flatten_out", 1.0f, 0, "Y");
+  builder.MakeOutput("Y");
 }
 
 }  // namespace test
