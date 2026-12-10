@@ -13,7 +13,6 @@ import re
 from pathlib import Path
 
 SNAPSHOT_GROUP = re.compile(r"^QnnSnapshot_(.+?)_(?:OpBuilder|Session)(_\w+)?Test$")
-ACCURACY_GROUP = re.compile(r"^QnnAcc_(.+?)_Accuracy(?:_\w+)?Test$")
 GOLDEN_PROFILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
@@ -135,8 +134,7 @@ def export_result(args: argparse.Namespace) -> dict:
 
     decisions = []
     for suite, name in accuracy_cases:
-        match = ACCURACY_GROUP.fullmatch(suite)
-        if not match:
+        if not suite.startswith("QnnAcc_"):
             raise ValueError(f"Unrecognized Accuracy suite: {suite}")
         evidence = paired_snapshots.get((suite, name), [])
         if not evidence:

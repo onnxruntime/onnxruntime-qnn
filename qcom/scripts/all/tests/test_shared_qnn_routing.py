@@ -62,6 +62,7 @@ elif missing == 'group':
 elif missing == 'case': inventory['{ACCURACY}'].remove('Drift')
 elif missing == 'variant': inventory['QnnAcc_Clip_Accuracy_QDQTest'] = inventory.pop('{ACCURACY}')
 elif missing == 'matched': inventory['{ACCURACY}'].remove('Match')
+if os.environ.get('EXTRA_ACCURACY') == '1': inventory['QnnAcc_Clip_GraphIoTest'] = ['Independent']
 args = sys.argv[1:]
 flt = next((a.split('=',1)[1] for a in args if a.startswith('--gtest_filter=')), '*')
 positive, _, negative = flt.partition('-')
@@ -402,11 +403,11 @@ def test_failed_selection_does_not_reuse_a_previous_verdict(provider):
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX Linux provider fixture")
 @pytest.mark.parametrize("caller", ["runner", "coverage"])
 @pytest.mark.parametrize(
-    "missing,expected_exit", [("empty", 1), ("group", 1), ("case", 1), ("variant", 1), ("matched", 0)]
+    "missing,expected_exit", [("empty", 1), ("group", 1), ("case", 1), ("variant", 1), ("matched", 1)]
 )
-def test_unverified_snapshots_require_exact_accuracy_partners(provider, caller, missing, expected_exit):
+def test_all_snapshots_require_exact_accuracy_partners(provider, caller, missing, expected_exit):
     build, env, log = provider
-    env = env | {"MISSING_ACCURACY": missing, "FAKE_MODE": "mixed"}
+    env = env | {"MISSING_ACCURACY": missing, "FAKE_MODE": "match" if missing == "matched" else "mixed"}
     if caller == "runner":
         command = ["bash", str(RUNNER), f"--build-dir={build}"]
     else:
@@ -425,3 +426,32 @@ def test_unverified_snapshots_require_exact_accuracy_partners(provider, caller, 
     if caller == "coverage":
         assert "coverage-capture" in log.read_text()
         assert (build / "coverage/coverage.xml").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX Linux provider fixture")
+@pytest.mark.parametrize("caller", ["runner", "coverage"])
+def test_independent_accuracy_suite_runs_without_disabling_paired_skips(provider, caller):
+    build, env, log = provider
+    env = env | {"EXTRA_ACCURACY": "1", "FAKE_MODE": "match"}
+    if caller == "runner":
+        command = ["bash", str(RUNNER), f"--build-dir={build}"]
+        verdict = build / "snapshot_accuracy_results/selection.json"
+    else:
+        command = [
+            "bash",
+            str(COVERAGE),
+            f"--build-dir={build.parent}",
+            "--config=Release",
+            f"--output-dir={build / 'coverage'}",
+        ]
+        verdict = build / "accuracy_routing.json"
+    result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    decisions = {d["accuracy_test_id"]: d for d in json.loads(verdict.read_text())["accuracy_decisions"]}
+    independent = "QnnAcc_Clip_GraphIoTest.Independent"
+    assert decisions[independent]["status"] == "unmapped"
+    assert decisions[independent]["runner_action"] == "run"
+    assert decisions[f"{ACCURACY}.Match"]["runner_action"] == "skip"
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert independent in events
+    assert f"{ACCURACY}.Match" not in events

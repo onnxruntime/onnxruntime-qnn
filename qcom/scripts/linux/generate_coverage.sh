@@ -346,10 +346,7 @@ else
         if [ "${skip_snapshot}" != true ]; then
             accuracy_filter="$(compute_accuracy_filter)"
             log_info "--- Accuracy gate selected filter: ${accuracy_filter} ---"
-            mode="compare"
-            [ "${force_accuracy}" != true ] || mode="force_accuracy"
-            qnn_check_accuracy_completeness "${build_dir}/${config}" "${snapshot_json}" \
-                "${snapshot_list_file}" "${accuracy_list_file}" "${snapshot_exit}" "${mode}" || accuracy_setup_exit=1
+            qnn_check_accuracy_completeness "${snapshot_list_file}" "${accuracy_list_file}" || accuracy_setup_exit=1
 
         fi
         if [ "${accuracy_filter}" = "QnnAcc_ZZZ_NoCasesSelected.None" ]; then
@@ -496,7 +493,7 @@ if [ "${comp_exit}" -ne 0 ] && [ "${accuracy_exit}" -ne 0 ]; then
     die "Component (exit ${comp_exit}) and accuracy (exit ${accuracy_exit}) phases failed. Coverage report was still generated at ${output_dir}."
 fi
 if [ "${accuracy_setup_exit}" -ne 0 ]; then
-    die "Accuracy setup failed: unverified Snapshot cases lack executable Accuracy partners or inventory is unavailable. Coverage report was still generated at ${output_dir}."
+    die "Accuracy setup failed: Snapshot cases lack executable Accuracy partners or inventory is unavailable. Coverage report was still generated at ${output_dir}."
 fi
 if [ "${comp_exit}" -ne 0 ]; then
     die "Component test phase failed (exit ${comp_exit}). Coverage report was still generated at ${output_dir}."

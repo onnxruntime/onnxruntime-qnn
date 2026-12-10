@@ -172,10 +172,12 @@ conversion failures warn and preserve the original test verdict.
 ## Missing Accuracy partners
 
 Both Linux entry points validate reverse completeness against the registered,
-scoped testcase inventory. A Snapshot that is not a trusted golden match must
-have an executable Accuracy partner with the same testcase name and variant.
+scoped testcase inventory. Every Snapshot requires an executable Accuracy
+partner with the same testcase name and variant, including trusted matches.
 Missing partners (including an empty Accuracy inventory) are setup failures;
 passing unrelated Accuracy cases or running zero cases cannot clear them.
-Coverage still collects its report before returning failure. Trusted Snapshot
-matches need no partner for this invocation; Accuracy cases without Snapshots
-continue to run normally.
+Coverage still collects its report before returning failure.
+
+The Accuracy inventory accepts all `QnnAcc_*` suites. Cases without an exact
+Snapshot pair are unmapped and always run; accepting independent suites does
+not broaden the exact pairing or trusted-match conditions required for skips.

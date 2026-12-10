@@ -303,7 +303,7 @@ elif [ "${force_accuracy}" = true ]; then
 fi
 accuracy_setup_exit=0
 if [ "${inventory_complete}" != true ] || ! qnn_check_accuracy_completeness \
-    "${bin_dir}" "${snapshot_json}" "${snapshot_list}" "${accuracy_list}" "${snapshot_exit}" "${selection_mode}"; then
+    "${snapshot_list}" "${accuracy_list}"; then
     accuracy_setup_exit=1
     selection_complete=false
 fi
@@ -341,7 +341,7 @@ fi
 qnn_write_junit_reports "${bin_dir}" "${snapshot_json}" "${accuracy_json}" "${results_dir}/selection.json"
 
 if [ "${accuracy_setup_exit}" -ne 0 ]; then
-    log_err "Accuracy setup failed: unverified Snapshot cases lack executable Accuracy partners or inventory is unavailable."
+    log_err "Accuracy setup failed: Snapshot cases lack executable Accuracy partners or inventory is unavailable."
     exit 1
 fi
 
