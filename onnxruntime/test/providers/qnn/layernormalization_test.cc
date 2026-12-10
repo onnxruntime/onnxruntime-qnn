@@ -456,6 +456,246 @@ TEST_F(QnnHTPBackendTests, LayerNorm_fp_decomposed) {
       ExpectedEPNodeAssignment::All);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Multi-axis (axis != last) LayerNorm on HTP with scale/bias that cannot be folded into the
+// flattened LayerNorm. The builder flattens X, runs LayerNorm over the flat axis, reshapes back,
+// then applies the real scale (Mul) and/or bias (Add) with normal broadcasting:
+//   LayerNorm -> [Reshape] -> [Mul] -> [Add]
+// A param is folded into LayerNorm only if it has no non-1 dim before `axis` AND its element
+// count equals prod(X.shape[axis:]).
+// NOTE: these compare against the CPU EP, so the CPU LayerNormalization kernel must accept the
+// broadcast-shaped scale/bias used below.
+// ---------------------------------------------------------------------------------------------
+
+// scale exactly sized to X.shape[axis:] (folded into LN), bias is a broadcast
+// [C,1,1] (externalized, Add only).
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_BiasBroadcast) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(-1.0f, 1.0f, 8)),
+      TestInputDef<float>({2, 4, 1}, true, GetFloatDataInRange(0.5f, 1.5f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(-0.1f, 0.1f, 2)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Broadcast scale, no bias: LN gets a synthesized ones scale, then Mul (final).
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_ScaleBroadcast_NoBias) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(-1.0f, 1.0f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.5f, 1.5f, 2)),
+      TestInputDef<float>(),  // No bias.
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Broadcast scale and bias: externalizing scale forces externalizing bias -> Mul then Add.
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_ScaleAndBiasBroadcast) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(-1.0f, 1.0f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.5f, 1.5f, 2)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(-0.1f, 0.1f, 2)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Scale is broadcast but the bias is exactly sized: the bias must still be externalized because
+// Add has to come after Mul.
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_ScaleBroadcast_BiasExactSize) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(-1.0f, 1.0f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.5f, 1.5f, 2)),
+      TestInputDef<float>({2, 4, 1}, true, GetFloatDataInRange(-0.1f, 0.1f, 8)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Same count as X.shape[axis:] ([4,1,3,2] has 24 == 4*3*2) but the leading dim (before axis) is
+// non-1, so the param varies per batch row and cannot be flattened into LN. A count-only check
+// would silently fold it and produce wrong values.
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_ScaleVariesOverPrefixDim) {
+  RunLayerNormTest(
+      TestInputDef<float>({4, 4, 3, 2}, false, GetFloatDataInRange(-1.0f, 1.0f, 96)),
+      TestInputDef<float>({4, 1, 3, 2}, true, GetFloatDataInRange(0.5f, 1.5f, 24)),
+      TestInputDef<float>(),  // No bias.
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_BiasVariesOverPrefixDim) {
+  RunLayerNormTest(
+      TestInputDef<float>({4, 4, 3, 2}, false, GetFloatDataInRange(-1.0f, 1.0f, 96)),
+      TestInputDef<float>({4, 3, 2}, true, GetFloatDataInRange(0.5f, 1.5f, 24)),
+      TestInputDef<float>({4, 1, 3, 2}, true, GetFloatDataInRange(-0.1f, 0.1f, 24)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Exact-size scale and bias on a larger prefix: still folded into LN (regression guard for the
+// shape-aware check not over-externalizing).
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_ExactSize_LargerPrefix) {
+  RunLayerNormTest(
+      TestInputDef<float>({4, 4, 3, 2}, false, GetFloatDataInRange(-1.0f, 1.0f, 96)),
+      TestInputDef<float>({4, 3, 2}, true, GetFloatDataInRange(0.5f, 1.5f, 24)),
+      TestInputDef<float>({4, 3, 2}, true, GetFloatDataInRange(-0.1f, 0.1f, 24)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Rank-2 X [1,6] with axis=0 is already flat ([prefix=1, N=6]), so no unflatten Reshape. With a
+// broadcast scale the chain is LN -> Mul, where LN must write a NATIVE intermediate and Mul the
+// real output.
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_AlreadyFlat_ScaleBroadcast) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 6}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 1}, true, GetFloatDataInRange(0.5f, 1.5f, 1)),
+      TestInputDef<float>(),  // No bias.
+      {test::MakeAttribute("axis", static_cast<int64_t>(0))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Already flat, exact-size scale, broadcast bias: chain is LN(scale) -> Add.
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_AlreadyFlat_BiasBroadcast) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 6}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 6}, true, GetFloatDataInRange(0.5f, 1.5f, 6)),
+      TestInputDef<float>({1, 1}, true, GetFloatDataInRange(-0.1f, 0.1f, 1)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(0))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Needs an unflatten Reshape and a broadcast scale: chain is LN -> Reshape -> Mul.
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_Rank2Axis0_ScaleBroadcast) {
+  RunLayerNormTest(
+      TestInputDef<float>({2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 1}, true, GetFloatDataInRange(0.5f, 1.5f, 1)),
+      TestInputDef<float>(),  // No bias.
+      {test::MakeAttribute("axis", static_cast<int64_t>(0))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Negative axis resolves to a non-last axis and goes through the same externalize path.
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_NegativeAxis_BiasBroadcast) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(-1.0f, 1.0f, 8)),
+      TestInputDef<float>({2, 4, 1}, true, GetFloatDataInRange(0.5f, 1.5f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(-0.1f, 0.1f, 2)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-3))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Exact-size scale [C,T,1], broadcast bias [C,1,1] on [1,C,T,1].
+TEST_F(QnnHTPBackendTests, LayerNormFpMultiAxis_ScaleExactBiasBroadcast_LargerShape) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 6, 256, 1}, false, GetFloatDataInRange(-1.0f, 1.0f, 6 * 256)),
+      TestInputDef<float>({6, 256, 1}, true, GetFloatDataInRange(0.5f, 1.5f, 6 * 256)),
+      TestInputDef<float>({6, 1, 1}, true, GetFloatDataInRange(-0.1f, 0.1f, 6)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Quantized non-last-axis LayerNorm whose scale/bias must be externalized (broadcast shape, or a
+// non-1 dim before the axis) is not supported on HTP: the intermediate tensors (LN output, Mul
+// output) would need quantization ranges that provably cover their values. The builder rejects
+// these so they fall back to CPU. Exact-size scale/bias (folded into the LN) stay on HTP.
+
+// Broadcast scale, no bias.
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_ScaleBroadcast_NoBias_FallsBack) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.1f, 1.0f, 2)),
+      TestInputDef<float>(),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None);
+}
+
+// Exact-size scale (folded), broadcast bias (externalized).
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_BiasBroadcast_FallsBack) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
+      TestInputDef<float>({2, 4, 1}, true, GetFloatDataInRange(0.1f, 1.0f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.0f, 1.0f, 2)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None);
+}
+
+// Broadcast scale and bias (both externalized).
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_ScaleAndBiasBroadcast_FallsBack) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.1f, 1.0f, 2)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.0f, 1.0f, 2)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None);
+}
+
+// 16-bit activations + 8-bit weights, broadcast scale.
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_ScaleBroadcast_A16W8_FallsBack) {
+  RunLayerNormQDQTest<uint16_t, uint8_t>(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.1f, 1.0f, 2)),
+      TestInputDef<float>(),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None,
+      true);  // Use 'com.microsoft' Q/DQ ops (uint16).
+}
+
+// Outlier input: N = 16, one 1 and fifteen 0, so z reaches sqrt(N-1) = 3.87. A fixed +-3 range
+// would clip it.
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_OutlierInput_FallsBack) {
+  std::vector<float> x(16, 0.0f);
+  x[0] = 1.0f;
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 8, 1}, false, x),
+      TestInputDef<float>({2, 1, 1}, true, {1.0f, 1.0f}),
+      TestInputDef<float>(),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None);
+}
+
+// Exact-size scale (folded), large broadcast bias (externalized): the tensor before the Add holds
+// Y - beta, which is far from Y's range.
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_LargeBias_FoldedScale_FallsBack) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
+      TestInputDef<float>({2, 4, 1}, true, GetFloatDataInRange(0.9f, 1.1f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, {10.0f, 10.0f}),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None);
+}
+
+// Singleton scale and bias (both externalized).
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_SingletonScaleAndBias_FallsBack) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
+      TestInputDef<float>({1, 1, 1}, true, {1.5f}),
+      TestInputDef<float>({1, 1, 1}, true, {10.0f}),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None);
+}
+
+// Epsilon-dominated input (tiny amplitude) with per-channel scale of different magnitude.
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_EpsilonDominated_A16W8_FallsBack) {
+  RunLayerNormQDQTest<uint16_t, uint8_t>(
+      TestInputDef<float>({1, 2, 4, 1}, false,
+                          {0.0001f, -0.0001f, 0.0001f, -0.0001f, 0.0001f, -0.0001f, 0.0001f, -0.0001f}),
+      TestInputDef<float>({2, 1, 1}, true, {0.5f, 1.0f}),
+      TestInputDef<float>(),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None,
+      true);  // Use 'com.microsoft' Q/DQ ops (uint16).
+}
+
+// Small-amplitude scale cannot encode 1.0, so the synthesized identity scale would saturate. The
+// builder must reject (CPU fallback) rather than produce a silently wrong result.
+TEST_F(QnnHTPBackendTests, LayerNormQDQMultiAxis_SmallAmplitudeScale_FallsBack) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 4, 1}, false, GetFloatDataInRange(0.0f, 10.0f, 8)),
+      TestInputDef<float>({2, 1, 1}, true, GetFloatDataInRange(0.0f, 0.005f, 2)),
+      TestInputDef<float>(),
+      {test::MakeAttribute("axis", static_cast<int64_t>(1))},
+      ExpectedEPNodeAssignment::None);
+}
+
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 }  // namespace test
