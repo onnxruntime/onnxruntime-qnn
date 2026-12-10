@@ -1,0 +1,23 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: MIT
+
+name: Qualcomm Internal PyTest
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  pytest-unit-tests:
+    name: PyTest Unit Tests
+    runs-on: ["self-hosted", "X64", "Linux", "Build"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run pytest
+        run: python3 qcom/build_and_test.py run_script_tests

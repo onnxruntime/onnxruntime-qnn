@@ -102,6 +102,12 @@ jobs:
     uses: ./.github/workflows/qualcomm-internal-asan.yml
     secrets: inherit
 
+  pytest:
+    needs: select-ci-tier
+    if: ${{ needs.select-ci-tier.outputs.tier == 'full' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    uses: ./.github/workflows/qualcomm-internal-pytest.yml
+    secrets: inherit
+
   report-approved-ci:
     name: Report approved CI
     if: >-
@@ -233,3 +239,4 @@ jobs:
               if (error.status !== 404) throw error;
               core.info('Temporary approved-CI branch was already removed.');
             }
+
