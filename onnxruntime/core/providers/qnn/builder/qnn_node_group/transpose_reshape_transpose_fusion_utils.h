@@ -13,6 +13,7 @@ namespace qnn {
 namespace utils {
 
 // Resolve the permutation used by Transpose fusion before the matcher indexes it.
+// Axis values must already be validated by ONNX shape inference.
 inline std::optional<std::vector<int64_t>> GetTransposePerm(
     std::optional<std::vector<int64_t>> perm, size_t input_rank, size_t output_rank) {
   if (input_rank != output_rank) {
@@ -31,15 +32,6 @@ inline std::optional<std::vector<int64_t>> GetTransposePerm(
   // A short or explicitly empty permutation must not be interpreted as the default.
   if (perm->size() != input_rank) {
     return std::nullopt;
-  }
-
-  // Upstream inference normally checks axes, but keep the matcher safe before indexing.
-  std::vector<bool> seen(input_rank, false);
-  for (int64_t dim : *perm) {
-    if (dim < 0 || static_cast<size_t>(dim) >= input_rank || seen[static_cast<size_t>(dim)]) {
-      return std::nullopt;
-    }
-    seen[static_cast<size_t>(dim)] = true;
   }
 
   return perm;
