@@ -144,7 +144,8 @@ static ProviderOptions GetAttentionHtpProviderOptions() {
   opts["backend_type"] = "htp";
   opts["offload_graph_io_quantization"] = "0";
 #if defined(__linux__) && !defined(__aarch64__)
-  opts["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+  // Use the default (unknown) SoC so the QNN HTP backend picks its built-in target.
+  opts["soc_model"] = "0";
 #endif
   return opts;
 }
