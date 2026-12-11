@@ -268,11 +268,9 @@ TEST_F(QnnCPUBackendTests, ReduceSumSquare_DynamicEmptyAxesRejected) {
 // Verifies that the reduction and a downstream node are both assigned to QNN.
 // Disable CPU fallback on HTP; the QNN CPU backend rejects that session option.
 static void RunReduceSumSquareChainTest(bool enable_fp16) {
-#if defined(_WIN32)
   if (enable_fp16) {
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   }
-#endif
   auto build_model = [](ModelTestBuilder& builder) {
     builder.MakeInput<float>("input", {2, 3}, {-3.0f, -2.0f, -1.0f, 0.0f, 1.0f, 2.0f});
     builder.MakeInitializer<int64_t>("axes", {1}, {-1});
