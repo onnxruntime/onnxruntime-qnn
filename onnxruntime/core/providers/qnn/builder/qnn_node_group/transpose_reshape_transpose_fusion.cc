@@ -14,6 +14,7 @@
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_node_group/transpose_reshape_transpose_fusion.h"
+#include "core/providers/qnn/builder/qnn_node_group/transpose_reshape_transpose_fusion_utils.h"
 #include "core/providers/qnn/builder/qnn_node_group/utils.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/ort_api.h"
@@ -27,13 +28,23 @@ constexpr char kAttrTransposePerm[] = "perm";
 using MapNodeToNodeUnit = std::unordered_map<const OrtNode*, const OrtNodeUnit*>;
 using MapNodeUnitToGroup = std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>;
 
-/// @brief Get transpose permutation attribute
-std::optional<std::vector<int64_t>> GetTransposePerm(const OrtNodeUnit& transpose) {
+/// @brief Get and validate a transpose permutation, applying the ONNX default when absent.
+std::optional<std::vector<int64_t>> GetTransposePerm(const OrtNodeUnit& transpose,
+                                                     size_t input_rank, size_t output_rank) {
   if (transpose.OpType() != kOpTranspose) {
     return std::nullopt;
   }
+
   OrtNodeAttrHelper helper(transpose);
-  return helper.Get(kAttrTransposePerm, std::vector<int64_t>());
+  std::optional<std::vector<int64_t>> perm;
+  if (helper.HasAttr(kAttrTransposePerm)) {
+    perm = helper.GetInt64s(kAttrTransposePerm);
+    if (!perm.has_value()) {
+      return std::nullopt;
+    }
+  }
+
+  return utils::GetTransposePerm(std::move(perm), input_rank, output_rank);
 }
 
 // Match pattern: Transpose -> Reshape -> Transpose
@@ -287,8 +298,8 @@ std::unique_ptr<IQnnNodeGroup> TransposeReshapeTransposeFusion::TryFusion(
   }
 
   // Get permutations
-  auto perm1 = GetTransposePerm(*transpose1);
-  auto perm2 = GetTransposePerm(*transpose2);
+  auto perm1 = GetTransposePerm(*transpose1, input_shape->size(), intermediate_shape->size());
+  auto perm2 = GetTransposePerm(*transpose2, reshape_shape->size(), output_shape->size());
 
   if (!perm1.has_value() || !perm2.has_value()) {
     return nullptr;
