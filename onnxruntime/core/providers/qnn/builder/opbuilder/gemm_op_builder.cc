@@ -399,7 +399,13 @@ Ort::Status GemmOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
         continue;
       }
 
-      if (activation_widened) {
+      // A quantized FC bias must also be encoded consistently with its weights
+      // when no activation precision conversion is needed. Decomposed Gemm
+      // passes C to a separate Add, which keeps its own encoding.
+      const bool quantized_fc_bias = IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
+                                     !use_matmul_path && plan.lowering != Lowering::kDecomposed &&
+                                     inputs[2].quant_param.has_value();
+      if (activation_widened || quantized_fc_bias) {
         bool was_handled = false;
         const auto& act_quant_param =
             qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]).GetQnnQuantParams();
