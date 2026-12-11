@@ -101,8 +101,11 @@ Ort::Status ResolveEpContextBinaryPath(const std::filesystem::path& model_direct
   }
 
   std::error_code error_code;
+  // A model loaded from a buffer or a filename without a parent directory uses the current directory.
+  const std::filesystem::path model_directory_path =
+      model_directory.empty() ? std::filesystem::path(".") : model_directory;
   const std::filesystem::path canonical_model_directory =
-      std::filesystem::weakly_canonical(model_directory, error_code);
+      std::filesystem::weakly_canonical(model_directory_path, error_code);
   RETURN_IF(error_code, ("Failed to resolve the EPContext model directory: " + error_code.message()).c_str());
 
   const std::filesystem::path candidate_path =

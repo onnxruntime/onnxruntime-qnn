@@ -765,7 +765,8 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextFromMainNode_NonEmbedAbsolutePa
   // Pin the absolute-path (directory-traversal) guard: removing it lets the
   // path fall through to the "does not exist" check, which this substring
   // assertion would catch.
-  EXPECT_NE(status.GetErrorMessage().find("absolute path"), std::string::npos)
+  EXPECT_EQ(status.GetErrorCode(), ORT_EP_FAIL);
+  EXPECT_NE(status.GetErrorMessage().find("must be relative to the model directory"), std::string::npos)
       << status.GetErrorMessage();
 }
 
@@ -781,11 +782,10 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextFromMainNode_NonEmbedDotDotPath
   auto status = GetEpContextFromMainNode(node.AsNode(), ctx.api, "/model.onnx", nullptr, models, 0,
                                          qnn::EpContextIoDispatch(nullptr));
   EXPECT_FALSE(status.IsOK());
-  // Pin the ".." guard by both code and message. Removing it lets the path
-  // fall through to the terminal "does not exist" check (also ORT_INVALID_GRAPH),
-  // so the message substring is what actually distinguishes this guard.
-  EXPECT_EQ(status.GetErrorCode(), ORT_INVALID_GRAPH);
-  EXPECT_NE(status.GetErrorMessage().find("'..'"), std::string::npos)
+  // Pin the directory-traversal guard by both code and message so a file-not-found
+  // error cannot hide a missing path-validation check.
+  EXPECT_EQ(status.GetErrorCode(), ORT_EP_FAIL);
+  EXPECT_NE(status.GetErrorMessage().find("must not point outside the model directory"), std::string::npos)
       << status.GetErrorMessage();
 }
 
