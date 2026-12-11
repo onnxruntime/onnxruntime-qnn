@@ -50,9 +50,10 @@ class QairtProfilingManager;
 
 class QnnEp : public OrtEp, public ApiPtrs {
  public:
-  QnnEp(const QnnEpFactory& factory,
+  QnnEp(QnnEpFactory& factory,
         const std::string& name,
         const OrtSessionOptions& session_options,
+        const std::vector<const OrtHardwareDevice*>& devices,
         const OrtLogger* logger);
   ~QnnEp();
 
@@ -192,6 +193,12 @@ class QnnEp : public OrtEp, public ApiPtrs {
     return GetProviderOptionPrefix(name_) + key;
   }
 
+  static const std::unordered_map<OrtHardwareDeviceType, std::string>& GetDefaultBackends();
+
+  std::string GetDefaultBackendPath(const std::vector<const OrtHardwareDevice*>& devices) const;
+
+  bool IsUsingVirtualDevice() const;
+
   struct QnnNodeComputeInfo : QnnNodeComputeInfoBase {
     explicit QnnNodeComputeInfo(QnnEp& ep);
 
@@ -240,8 +247,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
   mutable std::optional<uint32_t> htp_power_config_id_;
   mutable std::mutex config_id_mutex_;
 
-  const QnnEpFactory& factory_;
-
+  QnnEpFactory& factory_;
   std::string name_;
   const Ort::Logger logger_;
   bool context_cache_enabled_ = false;
@@ -255,7 +261,6 @@ class QnnEp : public OrtEp, public ApiPtrs {
   bool qnn_context_embed_mode_ = true;
   bool stop_share_ep_contexts_ = false;
   bool prepare_only_ = false;
-  bool retain_compiler_backend_ = false;
   bool prepare_and_load_ = false;
   bool enable_spill_fill_buffer_ = false;
   bool enable_file_mapped_weights_ = true;

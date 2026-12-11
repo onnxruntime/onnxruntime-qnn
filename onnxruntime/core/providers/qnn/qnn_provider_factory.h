@@ -18,16 +18,16 @@ namespace onnxruntime {
 class QnnEpFactory : public OrtEpFactory, public ApiPtrs {
  public:
   QnnEpFactory(const char* ep_name, ApiPtrs ort_api_in);
-  ~QnnEpFactory();
-
-  void RetainCompilerBackend(const std::shared_ptr<qnn::QnnBackendManager>& manager) const;
-  std::shared_ptr<qnn::QnnBackendManager> GetCompilerBackend() const;
 
   const OrtMemoryInfo* GetHostAccessibleMemoryInfo() const {
     return host_accessible_memory_info_.get();
   }
+  void RegisterQnnBackendManager(const std::shared_ptr<qnn::QnnBackendManager>& manager);
+  void UnloadBackendLibraries();
 
  private:
+  void RegisterBackendLibraryLifetime(std::shared_ptr<void> lifetime);
+
   static const char* ORT_API_CALL GetNameImpl(const OrtEpFactory* this_ptr) noexcept;
   static const char* ORT_API_CALL GetVendorImpl(const OrtEpFactory* this_ptr) noexcept;
   static uint32_t ORT_API_CALL GetVendorIdImpl(const OrtEpFactory* this_ptr) noexcept;
@@ -87,9 +87,8 @@ class QnnEpFactory : public OrtEpFactory, public ApiPtrs {
 
   QnnEp* qnn_ep_ = nullptr;
   std::vector<OrtEpDevice*> ep_devices_;
-  mutable std::mutex compiler_backend_mutex_;
-  // Keep one warmed-up HTP backend alive across compiler sessions.
-  mutable std::shared_ptr<qnn::QnnBackendManager> compiler_backend_;
+  std::mutex backend_libraries_mutex_;
+  std::vector<std::shared_ptr<void>> backend_library_lifetimes_;
 
   using HardwareDeviceUniquePtr = std::unique_ptr<OrtHardwareDevice, FuncDeleter<OrtHardwareDevice>>;
   // Retain synthesized hardware devices for every successful discovery call.
