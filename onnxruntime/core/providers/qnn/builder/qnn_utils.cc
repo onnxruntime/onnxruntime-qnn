@@ -4,6 +4,8 @@
 #include "core/providers/qnn/builder/qnn_utils.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
@@ -913,6 +915,9 @@ Ort::Status DequantizePerChannel(gsl::span<const uint8_t> quant_bytes, gsl::span
   for (size_t n = 0; n < block_count; n++) {
     for (size_t bd = 0; bd < broadcast_dim; bd++) {
       switch (data_type) {
+        // 4-bit data must already be unpacked to one sign/zero-extended byte per element, as
+        // QnnModelWrapper::UnpackInitializerData does by default; GetElementSizeByType reports 1 byte for it.
+        case QNN_DATATYPE_SFIXED_POINT_4:
         case QNN_DATATYPE_SFIXED_POINT_8: {
           const int8_t* input = reinterpret_cast<const int8_t*>(&quant_bytes[i * sizeof(int8_t)]);
           for (size_t j = 0; j < block_size; j++) {
@@ -920,6 +925,7 @@ Ort::Status DequantizePerChannel(gsl::span<const uint8_t> quant_bytes, gsl::span
           }
           break;
         }
+        case QNN_DATATYPE_UFIXED_POINT_4:
         case QNN_DATATYPE_UFIXED_POINT_8: {
           const uint8_t* input = reinterpret_cast<const uint8_t*>(&quant_bytes[i * sizeof(uint8_t)]);
           for (size_t j = 0; j < block_size; j++) {
@@ -1716,11 +1722,11 @@ Ort::Status GetWeightQuantScales(const QnnQuantParamsWrapper& weight_quant_param
   return Ort::Status();
 }
 
-Ort::Status GetBiasQuantScalesAndOffsets(const QnnQuantParamsWrapper& bias_quant_param,
-                                         std::vector<float>& scales,
-                                         std::vector<int32_t>& offsets,
-                                         int32_t& axis) {
-  const auto& qp = bias_quant_param.Get();
+Ort::Status GetScalesAndOffsets(const QnnQuantParamsWrapper& quant_param,
+                                std::vector<float>& scales,
+                                std::vector<int32_t>& offsets,
+                                int32_t& axis) {
+  const auto& qp = quant_param.Get();
   axis = 0;
 
   if (qp.quantizationEncoding == QNN_QUANTIZATION_ENCODING_SCALE_OFFSET) {
@@ -1732,7 +1738,7 @@ Ort::Status GetBiasQuantScalesAndOffsets(const QnnQuantParamsWrapper& bias_quant
   } else if (qp.quantizationEncoding == QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET) {
     RETURN_IF_NOT(qp.axisScaleOffsetEncoding.scaleOffset != nullptr &&
                       qp.axisScaleOffsetEncoding.numScaleOffsets > 0,
-                  "Invalid AXIS_SCALE_OFFSET bias quant params");
+                  "Invalid AXIS_SCALE_OFFSET quant params");
     axis = qp.axisScaleOffsetEncoding.axis;
     const size_t n = qp.axisScaleOffsetEncoding.numScaleOffsets;
     scales.resize(n);
@@ -1745,7 +1751,7 @@ Ort::Status GetBiasQuantScalesAndOffsets(const QnnQuantParamsWrapper& bias_quant
     RETURN_IF_NOT(qp.bwAxisScaleOffsetEncoding.scales != nullptr &&
                       qp.bwAxisScaleOffsetEncoding.offsets != nullptr &&
                       qp.bwAxisScaleOffsetEncoding.numElements > 0,
-                  "Invalid BW_AXIS_SCALE_OFFSET bias quant params");
+                  "Invalid BW_AXIS_SCALE_OFFSET quant params");
     axis = qp.bwAxisScaleOffsetEncoding.axis;
     const size_t n = qp.bwAxisScaleOffsetEncoding.numElements;
     scales.resize(n);
@@ -1755,7 +1761,7 @@ Ort::Status GetBiasQuantScalesAndOffsets(const QnnQuantParamsWrapper& bias_quant
       offsets[i] = qp.bwAxisScaleOffsetEncoding.offsets[i];
     }
   } else {
-    return MAKE_EP_FAIL("Unsupported bias quantization encoding for requantization.");
+    return MAKE_EP_FAIL("Unsupported quantization encoding: expected per-tensor or per-axis scale/offset.");
   }
 
   return Ort::Status();
@@ -1976,6 +1982,162 @@ Ort::Status DequantizeInt32BiasToFp16(gsl::span<const uint8_t> raw_int32_bytes,
   return Ort::Status();
 }
 
+// Dequantizes per-tensor or per-axis quantized data to float32 using `quant_param`'s scales, offsets and (for
+// per-axis) the axis within `shape`.
+static Ort::Status DequantizeToFloat(gsl::span<const uint8_t> quant_bytes,
+                                     gsl::span<const uint32_t> shape,
+                                     const QnnQuantParamsWrapper& quant_param,
+                                     Qnn_DataType_t data_type,
+                                     std::vector<float>& values) {
+  std::vector<float> scales;
+  std::vector<int32_t> offsets;
+  int32_t axis = 0;
+  RETURN_IF_ERROR(GetScalesAndOffsets(quant_param, scales, offsets, axis));
+
+  values.resize(ShapeSizeCalc(shape, 0, shape.size()));
+  const auto axis_opt = (scales.size() > 1) ? std::optional<int64_t>(axis) : std::nullopt;
+  return DequantizePerChannel(quant_bytes, shape, scales, offsets, values, data_type, axis_opt);
+}
+
+Ort::Status DequantizeToFp16(gsl::span<const uint8_t> quant_bytes,
+                             gsl::span<const uint32_t> shape,
+                             const QnnQuantParamsWrapper& quant_param,
+                             Qnn_DataType_t data_type,
+                             std::vector<uint8_t>& fp16_bytes) {
+  std::vector<float> values;
+  RETURN_IF_ERROR(DequantizeToFloat(quant_bytes, shape, quant_param, data_type, values));
+
+  fp16_bytes.resize(values.size() * sizeof(uint16_t));
+  auto* fp16_ptr = reinterpret_cast<uint16_t*>(fp16_bytes.data());
+  for (size_t i = 0; i < values.size(); ++i) {
+    const Ort::Float16_t fp16_val(values[i]);
+    std::memcpy(&fp16_ptr[i], &fp16_val.val, sizeof(uint16_t));
+  }
+  return Ort::Status();
+}
+
+static bool BiasNeedsRequantization(gsl::span<const float> current_scales,
+                                    gsl::span<const int32_t> current_offsets,
+                                    gsl::span<const float> weights_scales,
+                                    float activation_scale) {
+  for (size_t i = 0; i < current_scales.size(); ++i) {
+    const float w = (i < weights_scales.size()) ? weights_scales[i] : weights_scales[0];
+    if (current_offsets[i] != 0 || !CheckBiasScaleMatch(current_scales[i], w, activation_scale)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Reads a constant initializer in real units: a quantized per-tensor or per-axis tensor is dequantized with its
+// own scales and offsets, a float32 tensor is copied. Sets `is_supported` to false for anything else.
+static Ort::Status ReadConstantAsFloat(QnnModelWrapper& qnn_model_wrapper,
+                                       const TensorInfo& info,
+                                       std::vector<float>& values,
+                                       bool& is_supported) {
+  is_supported = false;
+  if (!info.is_initializer) {
+    return Ort::Status();
+  }
+
+  const size_t num_elems = ShapeSizeCalc(info.shape, 0, info.shape.size());
+  if (info.qnn_data_type == QNN_DATATYPE_FLOAT_32 && !info.quant_param.IsQuantized()) {
+    std::vector<uint8_t> raw;
+    RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(info.initializer_tensor, raw));
+    RETURN_IF_NOT(raw.size() == num_elems * sizeof(float), "Unexpected float initializer size");
+    values.resize(num_elems);
+    std::memcpy(values.data(), raw.data(), raw.size());
+    is_supported = true;
+    return Ort::Status();
+  }
+
+  if (!(info.quant_param.IsPerTensor(/*include_bw*/ true) || info.quant_param.IsPerChannel())) {
+    return Ort::Status();
+  }
+  std::vector<uint8_t> raw;
+  RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(info.initializer_tensor, raw));
+  RETURN_IF_ERROR(DequantizeToFloat(raw, info.shape, info.quant_param, info.qnn_data_type, values));
+  is_supported = true;
+  return Ort::Status();
+}
+
+Ort::Status GetConstantMaxAbs(QnnModelWrapper& qnn_model_wrapper,
+                              const OrtNodeUnitIODef& def,
+                              float& max_abs,
+                              bool& is_supported) {
+  max_abs = 0.0f;
+  TensorInfo info = {};
+  RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(def, info));
+  std::vector<float> values;
+  RETURN_IF_ERROR(ReadConstantAsFloat(qnn_model_wrapper, info, values, is_supported));
+  for (float v : values) {
+    // NaN compares false, so map it to infinity to make callers treat it as out of range.
+    max_abs = std::isnan(v) ? std::numeric_limits<float>::infinity() : std::max(max_abs, std::abs(v));
+  }
+  return Ort::Status();
+}
+
+Ort::Status BiasRequantizationSaturates(QnnModelWrapper& qnn_model_wrapper,
+                                        const OrtNodeUnitIODef& bias_def,
+                                        const QnnQuantParamsWrapper& weight_quant_param,
+                                        float activation_scale,
+                                        bool& saturates) {
+  saturates = false;
+
+  TensorInfo bias_info = {};
+  RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(bias_def, bias_info));
+  // ProcessBiasForQuantizedOp handles an int32 bias (requantized) and a float32 bias (quantized). Both go through
+  // ProcessBiasForQuantizedOp only as rank-1 initializers.
+  const bool is_int32_bias = bias_info.qnn_data_type == QNN_DATATYPE_SFIXED_POINT_32;
+  const bool is_float_bias = bias_info.qnn_data_type == QNN_DATATYPE_FLOAT_32 && !bias_info.quant_param.IsQuantized();
+  if (!bias_info.is_initializer || bias_info.shape.size() != 1 || !(is_int32_bias || is_float_bias)) {
+    return Ort::Status();
+  }
+
+  std::vector<float> weights_scales;
+  RETURN_IF_ERROR(GetWeightQuantScales(weight_quant_param, weights_scales));
+  if (weights_scales.empty()) {
+    return Ort::Status();
+  }
+
+  if (is_int32_bias) {
+    if (!(bias_info.quant_param.IsPerTensor(/*include_bw*/ true) || bias_info.quant_param.IsPerChannel())) {
+      return Ort::Status();
+    }
+    std::vector<float> current_scales;
+    std::vector<int32_t> current_offsets;
+    int32_t bias_quant_axis = 0;
+    RETURN_IF_ERROR(GetScalesAndOffsets(bias_info.quant_param, current_scales, current_offsets,
+                                        bias_quant_axis));
+    if (!BiasNeedsRequantization(current_scales, current_offsets, weights_scales, activation_scale)) {
+      return Ort::Status();
+    }
+  }
+
+  std::vector<float> float_bias;
+  bool is_supported = false;
+  RETURN_IF_ERROR(ReadConstantAsFloat(qnn_model_wrapper, bias_info, float_bias, is_supported));
+  if (!is_supported) {
+    return Ort::Status();
+  }
+
+  // Mirrors the rounding of the path that will run: RequantizeBiasTensor + QuantizeData use nearbyint for an int32
+  // bias, QuantizeFloatBiasTensor uses round for a float bias. Both divide in double by a float32 scale product.
+  for (size_t c = 0; c < float_bias.size(); ++c) {
+    const float weight_scale = (c < weights_scales.size()) ? weights_scales[c] : weights_scales[0];
+    const double new_scale = static_cast<double>(weight_scale * activation_scale);
+    RETURN_IF_NOT(new_scale > 0.0, "Bias scale value is non-positive");
+    const double ratio = static_cast<double>(float_bias[c]) / new_scale;
+    const double quantized = is_int32_bias ? std::nearbyint(ratio) : std::round(ratio);
+    if (quantized > static_cast<double>(std::numeric_limits<int32_t>::max()) ||
+        quantized < static_cast<double>(std::numeric_limits<int32_t>::min())) {
+      saturates = true;
+      break;
+    }
+  }
+  return Ort::Status();
+}
+
 static Ort::Status RequantizeBiasIfNeeded(QnnModelWrapper& qnn_model_wrapper,
                                           const Ort::Logger& logger,
                                           const OrtNodeUnit& node_unit,
@@ -1989,20 +2151,11 @@ static Ort::Status RequantizeBiasIfNeeded(QnnModelWrapper& qnn_model_wrapper,
   int32_t bias_quant_axis = 0;
   std::vector<float> current_scales;
   std::vector<int32_t> current_offsets;
-  RETURN_IF_ERROR(GetBiasQuantScalesAndOffsets(bias_info.quant_param, current_scales,
-                                               current_offsets, bias_quant_axis));
+  RETURN_IF_ERROR(GetScalesAndOffsets(bias_info.quant_param, current_scales,
+                                      current_offsets, bias_quant_axis));
 
   const size_t num_channels = current_scales.size();
-  bool needs_requantization = false;
-  for (size_t i = 0; i < num_channels && !needs_requantization; ++i) {
-    const float w = (i < weights_scales.size()) ? weights_scales[i] : weights_scales[0];
-    if (current_offsets[i] != 0 ||
-        !CheckBiasScaleMatch(current_scales[i], w, activation_scale)) {
-      needs_requantization = true;
-    }
-  }
-
-  if (!needs_requantization) {
+  if (!BiasNeedsRequantization(current_scales, current_offsets, weights_scales, activation_scale)) {
     return Ort::Status();  // Scales already match; caller processes bias normally.
   }
 
@@ -2128,7 +2281,7 @@ Ort::Status ProcessBiasForQuantizedOp(QnnModelWrapper& qnn_model_wrapper,
       std::vector<float> scales;
       std::vector<int32_t> offsets;
       int32_t quant_axis = 0;
-      RETURN_IF_ERROR(GetBiasQuantScalesAndOffsets(bias_info.quant_param, scales, offsets, quant_axis));
+      RETURN_IF_ERROR(GetScalesAndOffsets(bias_info.quant_param, scales, offsets, quant_axis));
       if (quant_axis != 0) {
         bias_info.quant_param = (scales.size() == 1)
                                     ? QnnQuantParamsWrapper::PerTensor(scales[0], offsets[0])
