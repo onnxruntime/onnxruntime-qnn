@@ -8,7 +8,8 @@
 //                                 * lowering structure: which QNN tensors each path creates, driven through
 //                                   AddToModelBuilder(do_op_validation=false)
 //
-// Accuracy, EP assignment and fallback behaviour on HTP are covered by acos_op_test.cc (integration tier).
+// Accuracy, EP assignment and fallback behaviour on HTP are covered by the UnaryOp_Acos_* tests in
+// simple_op_test.cc (integration tier).
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
