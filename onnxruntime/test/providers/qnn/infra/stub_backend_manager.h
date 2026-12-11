@@ -6,6 +6,7 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <memory>
+#include <mutex>
 
 #include "test/providers/qnn/infra/qnn_test_windows_compat.h"
 
@@ -13,7 +14,7 @@
 #include "HTP/QnnHtpDevice.h"
 #include "System/QnnSystemInterface.h"
 
-#include "core/providers/qnn/builder/qnn_backend_manager.h"
+#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/ort_api.h"
 #include "test/providers/qnn/infra/qnn_test_logger.h"
@@ -53,6 +54,7 @@ class StubBackendManager {
 
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(StubBackendManager);
 
+  qnn::QnnBackendManager* Get() { return manager_.get(); }
   const qnn::QnnBackendManager* Get() const { return manager_.get(); }
 
   // Non-const access for components that take a mutable QnnBackendManager*
@@ -69,6 +71,11 @@ class StubBackendManager {
   bool& BackendSetupCompleted();
   bool& BackendPartialSetupCompleted();
   bool& SystemDlcCreated();
+  // QnnBackendManager::ReleaseContext() takes this lock first, so holding it pauses manager destruction before any
+  // QNN context is released.
+  std::mutex& EpContextHandleMapMutex();
+
+  std::weak_ptr<qnn::QnnBackendManager> Weak() const { return manager_; }
 
  private:
   std::shared_ptr<qnn::QnnBackendManager> manager_;

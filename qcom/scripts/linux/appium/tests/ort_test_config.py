@@ -23,6 +23,8 @@ class OrtTestConfig:
     device_home: str = "/data/local/tmp"
 
     device_url: str = "adb://"
+    # Linux CustomOp execution requires an explicitly selected supported cohort.
+    custom_op_htp_arch: int | None = None
 
     # This is where our zip file is extracted on the QDC host.
     qdc_host_path: str = DEFAULT_HOST_ROOT
@@ -177,6 +179,7 @@ def _parse_test_config_obj(config_obj: dict) -> OrtTestConfig:
         "qdc_host_path",
         "skip_ctests",
         "skip_model_tests",
+        "custom_op_htp_arch",
     ]
 
     build_target = config_obj["build_target"]
