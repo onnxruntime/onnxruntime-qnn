@@ -32,7 +32,6 @@
 #include "core/providers/qnn/builder/qnn_node_group/slice_concat_spacetodepth_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/spacetodepth_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/reshape_transpose_rank5.h"
-#include "core/providers/qnn/builder/qnn_node_group/reshape_transpose_rank5_to_rank4.h"
 #include "core/providers/qnn/builder/qnn_node_group/scale_softmax_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/sequence_length_fusion.h"
@@ -115,7 +114,7 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
     {kOpReduceMean, {LayerNormFusion::TryFusionFull, LayerNormFusion::TryFusionGammaOnly, LayerNormFusion::TryFusionCoreOnly}},
     {kOpReduceL2, {L2NormFusion::TryFusion}},
     {kOpEinsum, {ReshapeEinsumReshapeNodeGroup::TryFusion}},
-    {kOpReshape, {SpaceToDepthFusion::TryFusion, ChannelShuffleFusion::TryFusionFromReshape, Rank6ToRank5Fusion::TryFusion, ReshapeTransposeFusion::TryFusion, Rank5ToRank4Fusion::TryFusion}},
+    {kOpReshape, {SpaceToDepthFusion::TryFusion, ChannelShuffleFusion::TryFusionFromReshape, Rank6ToRank5Fusion::TryFusion, ReshapeTransposeFusion::TryFusion}},
     {kOpConcat, {SliceConcatSpaceToDepthFusion::TryFusion}},
     {kOpSequenceConstruct, {SequenceAtFusion::TryFusion, SequenceLengthFusion::TryFusion}},
     {kOpTranspose, {ChannelShuffleFusion::TryFusion, TransposeReshapeTransposeFusion::TryFusion}}};
