@@ -18,28 +18,30 @@ The option needs exactly one plugin EP device that reports
 CanImportMemory(HOST_ALLOCATION), and cannot be combined with
 --plugin_ep_force_cpu_allocator.
 ---
- .../test/perftest/command_args_parser.cc      |  11 ++
- onnxruntime/test/perftest/ort_test_session.cc | 171 +++++++++++++++++-
+ .../test/perftest/command_args_parser.cc      |  13 ++
+ onnxruntime/test/perftest/ort_test_session.cc | 191 +++++++++++++++++-
  onnxruntime/test/perftest/ort_test_session.h  |   6 +
  .../test/perftest/test_configuration.h        |   1 +
- 4 files changed, 185 insertions(+), 4 deletions(-)
+ 4 files changed, 207 insertions(+), 4 deletions(-)
 
 diff --git a/onnxruntime/test/perftest/command_args_parser.cc b/onnxruntime/test/perftest/command_args_parser.cc
-index 953072d..4c71652 100644
+index 953072d..a6275a4 100644
 --- a/onnxruntime/test/perftest/command_args_parser.cc
 +++ b/onnxruntime/test/perftest/command_args_parser.cc
-@@ -213,6 +213,10 @@ ABSL_FLAG(std::string, filter_ep_devices, "",
+@@ -213,6 +213,12 @@ ABSL_FLAG(std::string, filter_ep_devices, "",
            "Above example will append npu device first if available, followed by cpu device.");
  ABSL_FLAG(bool, plugin_ep_force_cpu_allocator, DefaultPerformanceTestConfig().plugin_ep_force_cpu_allocator,
            "Forces the use of the CPU allocator instead of a plugin EP's own allocator when running with plugin execution providers.\n");
 +ABSL_FLAG(bool, plugin_ep_import_host_memory, DefaultPerformanceTestConfig().plugin_ep_import_host_memory,
 +          "Places model inputs and pre-allocated outputs in page-aligned host buffers imported through the ORT interop API "
 +          "(ORT_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION) instead of using a plugin EP's own allocator. Each buffer is "
-+          "imported once, before the first run. Requires exactly one plugin EP device that can import host allocations.\n");
++          "imported once, before the first run. All numeric tensor types are supported; string inputs stay in CPU memory, "
++          "and string or dynamic-shape outputs are allocated by ORT. Requires exactly one plugin EP device that can import "
++          "host allocations.\n");
  ABSL_FLAG(bool, compile_ep_context, DefaultPerformanceTestConfig().run_config.compile_ep_context, "Generate an EP context model");
  ABSL_FLAG(std::string, compile_model_path, "model_ctx.onnx", "The compiled model path for saving EP context model. Overwrites if already exists");
  ABSL_FLAG(bool, compile_binary_embed, DefaultPerformanceTestConfig().run_config.compile_binary_embed, "Embed binary blob within EP context node");
-@@ -625,6 +629,13 @@ bool CommandLineParser::ParseArguments(PerformanceTestConfig& test_config, int a
+@@ -625,6 +631,13 @@ bool CommandLineParser::ParseArguments(PerformanceTestConfig& test_config, int a
    // --plugin_ep_force_cpu_allocator
    test_config.plugin_ep_force_cpu_allocator = absl::GetFlag(FLAGS_plugin_ep_force_cpu_allocator);
  
@@ -54,7 +56,7 @@ index 953072d..4c71652 100644
    test_config.run_config.compile_ep_context = absl::GetFlag(FLAGS_compile_ep_context);
  
 diff --git a/onnxruntime/test/perftest/ort_test_session.cc b/onnxruntime/test/perftest/ort_test_session.cc
-index 13fabd1..741f2cf 100644
+index 13fabd1..47a5dff 100644
 --- a/onnxruntime/test/perftest/ort_test_session.cc
 +++ b/onnxruntime/test/perftest/ort_test_session.cc
 @@ -5,6 +5,8 @@
@@ -74,7 +76,7 @@ index 13fabd1..741f2cf 100644
  #define strdup _strdup
  #endif
  extern const OrtApi* g_ort;
-@@ -41,6 +44,146 @@ extern const OrtApi* g_ort;
+@@ -41,6 +44,166 @@ extern const OrtApi* g_ort;
  namespace onnxruntime {
  namespace perftest {
  
@@ -112,10 +114,11 @@ index 13fabd1..741f2cf 100644
 +
 +  // Returns a zero-filled tensor in a newly imported buffer.
 +  Ort::Value CreateTensor(const std::vector<int64_t>& shape, ONNXTensorElementDataType element_type) {
-+    size_t bytes = ElementSize(element_type);
++    size_t element_count = 1;
 +    for (int64_t dim : shape) {
-+      bytes *= static_cast<size_t>(dim);
++      element_count *= static_cast<size_t>(dim);
 +    }
++    const size_t bytes = TensorBytes(element_type, element_count);
 +    // Import needs a non-empty range that is a whole number of pages.
 +    const size_t size = std::max<size_t>((bytes + kAlignment - 1) / kAlignment, 1) * kAlignment;
 +
@@ -161,7 +164,10 @@ index 13fabd1..741f2cf 100644
 +      return std::move(value);
 +    }
 +    Ort::Value imported = CreateTensor(info.GetShape(), info.GetElementType());
-+    std::memcpy(imported.GetTensorMutableRawData(), value.GetTensorRawData(), value.GetTensorSizeInBytes());
++    const size_t bytes = value.GetTensorSizeInBytes();
++    ORT_ENFORCE(bytes <= imported.GetTensorSizeInBytes(), "--plugin_ep_import_host_memory: imported tensor is ",
++                imported.GetTensorSizeInBytes(), " bytes, but the source tensor is ", bytes, " bytes.");
++    std::memcpy(imported.GetTensorMutableRawData(), value.GetTensorRawData(), bytes);
 +    return imported;
 +  }
 +
@@ -174,25 +180,41 @@ index 13fabd1..741f2cf 100644
 +    OrtExternalMemoryHandle* handle;
 +  };
 +
-+  static size_t ElementSize(ONNXTensorElementDataType element_type) {
++  // Bytes needed for `element_count` elements of a numeric type. Sub-byte types are packed, as ORT stores them.
++  static size_t TensorBytes(ONNXTensorElementDataType element_type, size_t element_count) {
 +    switch (element_type) {
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL:
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
-+        return 1;
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN:
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ:
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2:
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ:
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E8M0:
++        return element_count;
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16:
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16:
-+        return 2;
++        return element_count * 2;
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32:
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
-+        return 4;
++        return element_count * 4;
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64:
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64:
 +      case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE:
-+        return 8;
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64:
++        return element_count * 8;
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128:
++        return element_count * 16;
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4:
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4:
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT4E2M1:
++        return (element_count + 1) / 2;
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT2:
++      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT2:
++        return (element_count + 3) / 4;
 +      default:
 +        ORT_THROW("--plugin_ep_import_host_memory: unsupported tensor element type ", static_cast<int>(element_type));
 +    }
@@ -221,7 +243,7 @@ index 13fabd1..741f2cf 100644
  RunTiming OnnxRuntimeTestSession::Run() {
    // Select input set: round-robin for multi-shape mode, random otherwise.
    size_t id;
-@@ -113,6 +256,10 @@ OnnxRuntimeTestSession::OnnxRuntimeTestSession(Ort::Env& env, std::random_device
+@@ -113,6 +276,10 @@ OnnxRuntimeTestSession::OnnxRuntimeTestSession(Ort::Env& env, std::random_device
        env_(env) {
    Ort::SessionOptions session_options;
  
@@ -232,7 +254,7 @@ index 13fabd1..741f2cf 100644
    // Add EP devices if any (created by plugin EP)
    if (!performance_test_config.registered_plugin_eps.empty()) {
      std::vector<Ort::ConstEpDevice> selected_ep_devices =
-@@ -125,8 +272,15 @@ OnnxRuntimeTestSession::OnnxRuntimeTestSession(Ort::Env& env, std::random_device
+@@ -125,8 +292,15 @@ OnnxRuntimeTestSession::OnnxRuntimeTestSession(Ort::Env& env, std::random_device
      }
  
      // Pick an allocator from the plugin EP devices unless IO binding already set one,
@@ -250,7 +272,7 @@ index 13fabd1..741f2cf 100644
        if (performance_test_config.plugin_ep_force_cpu_allocator) {
          fprintf(stdout, "[Plugin EP] Forcing CPU allocator (--plugin_ep_force_cpu_allocator was specified).\n");
        } else if (auto plugin_ep_allocator = perftest::utils::GetPluginEpAllocator(env, selected_ep_devices)) {
-@@ -1032,8 +1186,10 @@ select from 'TF8', 'TF16', 'UINT8', 'FLOAT', 'ITENSOR'. \n)");
+@@ -1032,8 +1206,10 @@ select from 'TF8', 'TF16', 'UINT8', 'FLOAT', 'ITENSOR'. \n)");
      // String tensors require host-accessible memory; skip pre-allocation for them when allocator_
      // is device-only and let the session allocate them itself.
      bool is_string_output = tensor_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING;
@@ -263,7 +285,7 @@ index 13fabd1..741f2cf 100644
        outputs_.emplace_back(Ort::Value(nullptr));
      } else {
        auto new_value = Ort::Value::CreateTensor(allocator_, output_shape.data(), output_shape.size(), tensor_info.GetElementType());
-@@ -1043,6 +1199,10 @@ select from 'TF8', 'TF16', 'UINT8', 'FLOAT', 'ITENSOR'. \n)");
+@@ -1043,6 +1219,10 @@ select from 'TF8', 'TF16', 'UINT8', 'FLOAT', 'ITENSOR'. \n)");
  }
  
  void OnnxRuntimeTestSession::PreLoadTestData(size_t test_data_id, size_t input_id, Ort::Value&& value) {
@@ -274,7 +296,7 @@ index 13fabd1..741f2cf 100644
    StoreTestData(test_data_id, input_id, StageInputForPluginEpAllocator(std::move(value)));
  }
  
-@@ -1209,6 +1369,9 @@ void OnnxRuntimeTestSession::CreateAndStoreGeneratedInput(size_t test_data_id, s
+@@ -1209,6 +1389,9 @@ void OnnxRuntimeTestSession::CreateAndStoreGeneratedInput(size_t test_data_id, s
    Ort::Value input_tensor = Ort::Value::CreateTensor(allocator_, dims.data(),
                                                       dims.size(), element_type);
    InitializeTensorWithSeed(seed, input_tensor);
