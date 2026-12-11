@@ -14,6 +14,7 @@
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_node_group/transpose_reshape_transpose_fusion.h"
+#include "core/providers/qnn/builder/qnn_node_group/transpose_reshape_transpose_fusion_utils.h"
 #include "core/providers/qnn/builder/qnn_node_group/utils.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/ort_api.h"
@@ -28,39 +29,22 @@ using MapNodeToNodeUnit = std::unordered_map<const OrtNode*, const OrtNodeUnit*>
 using MapNodeUnitToGroup = std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>;
 
 /// @brief Get and validate a transpose permutation, applying the ONNX default when absent.
-std::optional<std::vector<int64_t>> GetTransposePerm(const OrtNodeUnit& transpose, size_t rank) {
+std::optional<std::vector<int64_t>> GetTransposePerm(const OrtNodeUnit& transpose,
+                                                     size_t input_rank, size_t output_rank) {
   if (transpose.OpType() != kOpTranspose) {
     return std::nullopt;
   }
 
   OrtNodeAttrHelper helper(transpose);
-  std::vector<int64_t> perm;
+  std::optional<std::vector<int64_t>> perm;
   if (helper.HasAttr(kAttrTransposePerm)) {
-    auto perm_attr = helper.GetInt64s(kAttrTransposePerm);
-    if (!perm_attr.has_value()) {
+    perm = helper.GetInt64s(kAttrTransposePerm);
+    if (!perm.has_value()) {
       return std::nullopt;
     }
-    perm = std::move(*perm_attr);
-  } else {
-    perm.resize(rank);
-    for (size_t i = 0; i < rank; ++i) {
-      perm[i] = static_cast<int64_t>(rank - 1 - i);
-    }
   }
 
-  if (perm.size() != rank) {
-    return std::nullopt;
-  }
-
-  std::vector<bool> seen(rank, false);
-  for (int64_t dim : perm) {
-    if (dim < 0 || static_cast<size_t>(dim) >= rank || seen[static_cast<size_t>(dim)]) {
-      return std::nullopt;
-    }
-    seen[static_cast<size_t>(dim)] = true;
-  }
-
-  return perm;
+  return utils::GetTransposePerm(std::move(perm), input_rank, output_rank);
 }
 
 // Match pattern: Transpose -> Reshape -> Transpose
@@ -157,9 +141,9 @@ bool CanFuseToReshape(
   //      final_mapping[1] = [perm1[d] for d in reshape_mapping[0]] = [perm1[0], perm1[1]] = [1, 2]
   std::vector<std::vector<size_t>> final_mapping(output_rank);
   for (size_t i = 0; i < output_rank; ++i) {
-    size_t src_idx = static_cast<size_t>(perm2.at(i));
-    for (size_t intermediate_dim : reshape_mapping.at(src_idx)) {
-      final_mapping[i].push_back(static_cast<size_t>(perm1.at(intermediate_dim)));
+    size_t src_idx = static_cast<size_t>(perm2[i]);
+    for (size_t intermediate_dim : reshape_mapping[src_idx]) {
+      final_mapping[i].push_back(static_cast<size_t>(perm1[intermediate_dim]));
     }
   }
 
@@ -190,7 +174,7 @@ bool CanFuseToReshape(
   for (size_t i = 0; i < output_rank; ++i) {
     int64_t dim_size = 1;
     for (size_t orig_dim : final_mapping[i]) {
-      dim_size *= input_shape.at(orig_dim);
+      dim_size *= input_shape[orig_dim];
     }
     fused_shape.push_back(dim_size);
   }
@@ -313,13 +297,9 @@ std::unique_ptr<IQnnNodeGroup> TransposeReshapeTransposeFusion::TryFusion(
     return nullptr;
   }
 
-  if (input_shape->size() != intermediate_shape->size() || reshape_shape->size() != output_shape->size()) {
-    return nullptr;
-  }
-
   // Get permutations
-  auto perm1 = GetTransposePerm(*transpose1, input_shape->size());
-  auto perm2 = GetTransposePerm(*transpose2, reshape_shape->size());
+  auto perm1 = GetTransposePerm(*transpose1, input_shape->size(), intermediate_shape->size());
+  auto perm2 = GetTransposePerm(*transpose2, reshape_shape->size(), output_shape->size());
 
   if (!perm1.has_value() || !perm2.has_value()) {
     return nullptr;
