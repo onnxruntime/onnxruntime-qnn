@@ -1374,6 +1374,111 @@ TEST(QnnUnit_UtilsTest, RequantizeBiasTensor_PerChannel_ChangesScaleAndOffset) {
   EXPECT_EQ(out_vals[1], -4);
 }
 
+namespace {
+
+template <typename T>
+Ort::Status RequantizeBiasCodes(const std::vector<T>& codes, const std::vector<uint32_t>& shape,
+                                const std::vector<float>& current_scales, const std::vector<int32_t>& current_offsets,
+                                const std::vector<float>& weights_scales, float activation_scale,
+                                Qnn_DataType_t data_type, std::vector<T>& out,
+                                std::optional<int64_t> axis = std::nullopt) {
+  std::vector<uint8_t> bias_data(codes.size() * sizeof(T));
+  std::memcpy(bias_data.data(), codes.data(), bias_data.size());
+  std::vector<uint8_t> requantized;
+  std::vector<float> new_scales;
+  std::vector<int32_t> new_offsets;
+  Ort::Status st = qnn::utils::RequantizeBiasTensor(bias_data, shape, current_scales, current_offsets,
+                                                    weights_scales, activation_scale, data_type,
+                                                    requantized, new_scales, new_offsets, axis);
+  if (st.IsOK()) {
+    out.resize(requantized.size() / sizeof(T));
+    std::memcpy(out.data(), requantized.data(), requantized.size());
+  }
+  return st;
+}
+
+}  // namespace
+
+// Halves every code. 2^30 + 31 is not representable in float, so a float round trip would return 536870912.
+TEST(QnnUnit_UtilsTest, RequantizeBiasTensorLargeInt32KeepsIntegerPrecision) {
+  const std::vector<int32_t> codes = {1073741855, -1073741855, std::numeric_limits<int32_t>::max()};
+  std::vector<int32_t> out;
+  ASSERT_TRUE(RequantizeBiasCodes(codes, {3}, {2.0f}, {0}, {1.0f}, 4.0f, QNN_DATATYPE_SFIXED_POINT_32, out).IsOK());
+  EXPECT_EQ(out, (std::vector<int32_t>{536870928, -536870928, 1073741824}));
+}
+
+TEST(QnnUnit_UtilsTest, RequantizeBiasTensorIdenticalScaleIsExactForLargeCodes) {
+  const std::vector<int32_t> codes = {std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min(),
+                                      1073741855, -1073741855, 16777217, -16777217, 0, 1};
+  std::vector<int32_t> out;
+  ASSERT_TRUE(RequantizeBiasCodes(codes, {8}, {0.5f}, {0}, {0.5f}, 1.0f, QNN_DATATYPE_SFIXED_POINT_32, out).IsOK());
+  EXPECT_EQ(out, codes);
+}
+
+// Ties round to even, like QuantizeData.
+TEST(QnnUnit_UtilsTest, RequantizeBiasTensorRoundsHalfToEven) {
+  const std::vector<int32_t> codes = {1, 3, -1, -3, 2, 5};
+  std::vector<int32_t> out;
+  ASSERT_TRUE(RequantizeBiasCodes(codes, {6}, {1.0f}, {0}, {1.0f}, 2.0f, QNN_DATATYPE_SFIXED_POINT_32, out).IsOK());
+  EXPECT_EQ(out, (std::vector<int32_t>{0, 2, 0, -2, 1, 2}));
+}
+
+TEST(QnnUnit_UtilsTest, RequantizeBiasTensorSaturatesInsteadOfWrapping) {
+  const std::vector<int32_t> codes = {std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min(), 7};
+  std::vector<int32_t> out;
+  ASSERT_TRUE(RequantizeBiasCodes(codes, {3}, {4.0f}, {0}, {1.0f}, 2.0f, QNN_DATATYPE_SFIXED_POINT_32, out).IsOK());
+  EXPECT_EQ(out, (std::vector<int32_t>{std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min(), 14}));
+}
+
+// Shape {2, 3} with the channel axis last: scales {1, 2, 4} onto a new scale of 2.
+TEST(QnnUnit_UtilsTest, RequantizeBiasTensorChannelAxisLastIndexesChannelsCorrectly) {
+  const std::vector<int32_t> codes = {4, 4, 4, 8, 8, 8};
+  std::vector<int32_t> out;
+  ASSERT_TRUE(RequantizeBiasCodes(codes, {2, 3}, {1.0f, 2.0f, 4.0f}, {0, 0, 0}, {1.0f, 1.0f, 1.0f}, 2.0f,
+                                  QNN_DATATYPE_SFIXED_POINT_32, out, /*axis=*/1LL)
+                  .IsOK());
+  EXPECT_EQ(out, (std::vector<int32_t>{2, 4, 8, 4, 8, 16}));
+}
+
+TEST(QnnUnit_UtilsTest, RequantizeBiasTensorInt8SaturatesToRange) {
+  const std::vector<int8_t> codes = {100, -100, 3};
+  std::vector<int8_t> out;
+  ASSERT_TRUE(RequantizeBiasCodes(codes, {3}, {2.0f}, {0}, {1.0f}, 1.0f, QNN_DATATYPE_SFIXED_POINT_8, out).IsOK());
+  EXPECT_EQ(out, (std::vector<int8_t>{127, -128, 6}));
+}
+
+// real = (code + offset) * scale: (60000 - 4) * 2 does not fit in uint16.
+TEST(QnnUnit_UtilsTest, RequantizeBiasTensorUInt16WithOffsetSaturatesToRange) {
+  const std::vector<uint16_t> codes = {10, 60000};
+  std::vector<uint16_t> out;
+  ASSERT_TRUE(RequantizeBiasCodes(codes, {2}, {2.0f}, {-4}, {1.0f}, 1.0f, QNN_DATATYPE_UFIXED_POINT_16, out).IsOK());
+  EXPECT_EQ(out, (std::vector<uint16_t>{12, 65535}));
+}
+
+// A zero weight scale gives a zero new scale.
+TEST(QnnUnit_UtilsTest, RequantizeBiasTensorZeroNewScaleIsDefined) {
+  const std::vector<int32_t> codes = {5, -5, 0};
+  std::vector<int32_t> out;
+  ASSERT_TRUE(RequantizeBiasCodes(codes, {3}, {1.0f}, {0}, {0.0f}, 1.0f, QNN_DATATYPE_SFIXED_POINT_32, out).IsOK());
+  EXPECT_EQ(out, (std::vector<int32_t>{std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min(), 0}));
+}
+
+TEST(QnnUnit_UtilsTest, RequantizeBiasTensorRejectsMismatchedBufferAndScaleSizes) {
+  std::vector<int32_t> out;
+  // Two codes for a shape of three.
+  EXPECT_FALSE(RequantizeBiasCodes(std::vector<int32_t>{1, 2}, {3}, {1.0f}, {0}, {1.0f}, 1.0f,
+                                   QNN_DATATYPE_SFIXED_POINT_32, out)
+                   .IsOK());
+  // Two scales for a per-tensor bias.
+  EXPECT_FALSE(RequantizeBiasCodes(std::vector<int32_t>{1, 2}, {2}, {1.0f, 1.0f}, {0, 0}, {1.0f}, 1.0f,
+                                   QNN_DATATYPE_SFIXED_POINT_32, out)
+                   .IsOK());
+  // Unsupported data type.
+  EXPECT_FALSE(RequantizeBiasCodes(std::vector<int32_t>{1, 2}, {2}, {1.0f}, {0}, {1.0f}, 1.0f,
+                                   QNN_DATATYPE_FLOAT_32, out)
+                   .IsOK());
+}
+
 // =============================================================================
 // GetQnnErrorMessage / GetVerboseQnnErrorMessage
 // =============================================================================
