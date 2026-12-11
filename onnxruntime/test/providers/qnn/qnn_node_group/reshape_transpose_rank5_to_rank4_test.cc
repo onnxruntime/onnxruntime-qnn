@@ -96,6 +96,60 @@ ProviderOptions GetProviderOptions() {
   return provider_options;
 }
 
+GetTestModelFn BuildRank5ToRank4DirectQdqCase(bool first_boundary, float dq_scale, uint8_t dq_zero_point) {
+  return [first_boundary, dq_scale, dq_zero_point](ModelTestBuilder& builder) {
+    constexpr float kScale = 1.0f / 128.0f;
+    constexpr uint8_t kZeroPoint = 128;
+    MakeTestInput<float>(builder, "input", TestInputDef<float>({1, 6, 5, 16}, false, -0.5f, 0.5f));
+    builder.MakeScalarInitializer<float>("add_const", 0.0f);
+    builder.AddNode("pre_add", "Add", {"input", "add_const"}, {"pre_add_out"}, kOnnxDomain);
+    const auto reshape1_in = AddQDQNodePair<uint8_t>(builder, "input_qdq", "pre_add_out", kScale, kZeroPoint);
+
+    auto add_boundary = [&](const std::string& prefix, const std::string& input, bool changed) {
+      builder.MakeScalarInitializer<float>(prefix + "_q_scale", kScale);
+      builder.MakeScalarInitializer<uint8_t>(prefix + "_q_zero", kZeroPoint);
+      builder.MakeScalarInitializer<float>(prefix + "_dq_scale", changed ? dq_scale : kScale);
+      builder.MakeScalarInitializer<uint8_t>(prefix + "_dq_zero", changed ? dq_zero_point : kZeroPoint);
+      builder.AddNode(prefix + "_q", "QuantizeLinear", {input, prefix + "_q_scale", prefix + "_q_zero"},
+                      {prefix + "_q_out"}, kOnnxDomain);
+      builder.AddNode(prefix + "_dq", "DequantizeLinear",
+                      {prefix + "_q_out", prefix + "_dq_scale", prefix + "_dq_zero"},
+                      {prefix + "_dq_out"}, kOnnxDomain);
+      return prefix + "_dq_out";
+    };
+    builder.Make1DInitializer<int64_t>("shape1", {1, 6, 5, 4, 4});
+    builder.AddNode("reshape1", "Reshape", {reshape1_in, "shape1"}, {"reshape1_out"}, kOnnxDomain);
+    const auto transpose_in = add_boundary("reshape1", "reshape1_out", first_boundary);
+    builder.AddNode("transpose", "Transpose", {transpose_in}, {"transpose_out"}, kOnnxDomain,
+                    {test::MakeAttribute("perm", std::vector<int64_t>{0, 3, 1, 2, 4})});
+    const auto reshape2_in = add_boundary("transpose", "transpose_out", !first_boundary);
+    builder.Make1DInitializer<int64_t>("shape2", {4, 6, 5, 4});
+    builder.AddNode("reshape2", "Reshape", {reshape2_in, "shape2"}, {"reshape2_out"}, kOnnxDomain);
+    const auto add_in = AddQDQNodePair<uint8_t>(builder, "output_qdq", "reshape2_out", kScale, kZeroPoint);
+    builder.AddNode("post_add", "Add", {add_in, "add_const"}, {"output"}, kOnnxDomain);
+    builder.MakeOutput("output");
+  };
+}
+
+void RunRank5DirectQdqCase(bool first_boundary, float dq_scale, uint8_t dq_zero_point, bool should_fuse) {
+  const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
+  const std::filesystem::path dump_dir = std::string(test_info->name()) + (first_boundary ? "_reshape" : "_transpose");
+  std::filesystem::remove_all(dump_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(dump_dir));
+  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(dump_dir); });
+  auto options = GetProviderOptions();
+  options["dump_json_qnn_graph"] = "1";
+  options["json_qnn_graph_dir"] = dump_dir.string();
+  RunQnnModelTest(BuildRank5ToRank4DirectQdqCase(first_boundary, dq_scale, dq_zero_point), options, 13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-2f)});
+  AssertOpInQnnGraph(dump_dir, "Transpose", 1);
+  AssertOpInQnnGraph(dump_dir, "Reshape", 2);
+  AssertTensorShapeInQnnGraph(dump_dir, "reshape1_q_out",
+                              should_fuse ? std::vector<uint32_t>{1, 30, 4, 4} : std::vector<uint32_t>{1, 6, 5, 4, 4});
+  AssertTensorShapeInQnnGraph(dump_dir, "transpose_q_out",
+                              should_fuse ? std::vector<uint32_t>{1, 4, 30, 4} : std::vector<uint32_t>{1, 4, 6, 5, 4});
+}
+
 }  // namespace
 
 // Positive: MobileSAM encoder pattern (scaled down for test speed).
@@ -288,6 +342,27 @@ TEST_F(QnnHTPBackendTests, Rank5ToRank4FusionQdqRequantBoundaryNoFusion) {
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-2f)});
 
   AssertTensorShapeInQnnGraph(json_qnn_graph_dir, "qdq_transpose_out_q_out", {1, 4, 6, 5, 4});
+}
+
+TEST_F(QnnHTPBackendTests, Rank5ToRank4DirectQdqMatchingEncoding) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  RunRank5DirectQdqCase(true, 1.0f / 128.0f, 128, true);
+}
+
+TEST_F(QnnHTPBackendTests, Rank5ToRank4DirectQdqDifferentScaleNoFusion) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  for (bool first_boundary : {true, false}) {
+    SCOPED_TRACE(first_boundary);
+    ASSERT_NO_FATAL_FAILURE(RunRank5DirectQdqCase(first_boundary, 1.0f / 64.0f, 128, false));
+  }
+}
+
+TEST_F(QnnHTPBackendTests, Rank5ToRank4DirectQdqDifferentZeroPointNoFusion) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  for (bool first_boundary : {true, false}) {
+    SCOPED_TRACE(first_boundary);
+    ASSERT_NO_FATAL_FAILURE(RunRank5DirectQdqCase(first_boundary, 1.0f / 128.0f, 127, false));
+  }
 }
 
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
