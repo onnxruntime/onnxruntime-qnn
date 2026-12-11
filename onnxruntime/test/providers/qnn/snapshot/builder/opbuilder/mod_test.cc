@@ -12,6 +12,7 @@
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/infra/specs/builder/opbuilder/mod_specs.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/mod/mod_graph_assertions.h"
 
 using namespace onnxruntime;
 using namespace onnxruntime::qnn;
@@ -51,6 +52,8 @@ void RunModSnapshot(const ModSpec& spec) {
   const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true)) << "ComposeQnnGraph failed";
+  AssertModGraph(*wrapper, spec);
+  if (::testing::Test::HasFailure()) return;
   AssertSnapshotJson(*wrapper, spec.name);
 }
 
