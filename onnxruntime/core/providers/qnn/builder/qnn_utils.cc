@@ -2052,7 +2052,7 @@ static Ort::Status RequantizeBiasIfNeeded(QnnModelWrapper& qnn_model_wrapper,
     }
   }
 
-  QnnQuantParamsWrapper new_quant_params = (new_scales.size() == 1)
+  QnnQuantParamsWrapper new_quant_params = (new_scales.size() == 1 || weights_scales.size() == 1)
                                                ? QnnQuantParamsWrapper::PerTensor(new_scales[0], new_offsets[0])
                                                : QnnQuantParamsWrapper::PerChannel(new_scales, new_offsets, bias_quant_axis);
 
@@ -2086,7 +2086,7 @@ static Ort::Status QuantizeFloatBias(QnnModelWrapper& qnn_model_wrapper,
       weights_scales, activation_scale, new_bias_data, new_scales, new_offsets));
 
   constexpr int32_t bias_quant_axis = 0;
-  QnnQuantParamsWrapper new_quant_params = (new_scales.size() == 1)
+  QnnQuantParamsWrapper new_quant_params = (new_scales.size() == 1 || weights_scales.size() == 1)
                                                ? QnnQuantParamsWrapper::PerTensor(new_scales[0], new_offsets[0])
                                                : QnnQuantParamsWrapper::PerChannel(new_scales, new_offsets, bias_quant_axis);
 
@@ -2147,6 +2147,23 @@ Ort::Status ProcessBiasForQuantizedOp(QnnModelWrapper& qnn_model_wrapper,
   RETURN_IF(weights_scales.empty(), "No weight scales found for bias quantization");
 
   if (bias_info.quant_param.IsQuantized()) {
+    // Use equivalent per-tensor bias encoding with per-tensor weights. HTP can
+    // produce incorrect results for uniform per-axis bias encodings passed
+    // through unchanged (see issue #1223).
+    if (weight_quant_param.IsPerTensor(/*include_bw*/ true) && bias_info.quant_param.IsPerChannel()) {
+      std::vector<float> scales;
+      std::vector<int32_t> offsets;
+      int32_t axis = 0;
+      RETURN_IF_ERROR(GetBiasQuantScalesAndOffsets(bias_info.quant_param, scales, offsets, axis));
+      if (std::all_of(scales.begin(), scales.end(), [&](float scale) { return scale == scales[0]; }) &&
+          std::all_of(offsets.begin(), offsets.end(), [&](int32_t offset) { return offset == offsets[0]; })) {
+        const auto& params = bias_info.quant_param.Get();
+        bias_info.quant_param = params.quantizationEncoding == QNN_QUANTIZATION_ENCODING_BW_AXIS_SCALE_OFFSET
+                                    ? QnnQuantParamsWrapper::PerTensorBw(scales[0], offsets[0],
+                                                                         params.bwAxisScaleOffsetEncoding.bitwidth)
+                                    : QnnQuantParamsWrapper::PerTensor(scales[0], offsets[0]);
+      }
+    }
     bool was_requantized = false;
     RETURN_IF_ERROR(RequantizeBiasIfNeeded(qnn_model_wrapper, logger, node_unit, bias_def, bias_info,
                                            weights_scales, activation_scale, input_names,
