@@ -297,7 +297,7 @@ struct QnnEpPrivateMember {
 };
 
 struct GetPerThreadHtpPowerConfigsTag {
-  using type = void (QnnEp::*)(qnn::PerThreadHtpPowerConfigs_t&, const OrtRunOptions*);
+  using type = bool (QnnEp::*)(qnn::PerThreadHtpPowerConfigs_t&, const OrtRunOptions*);
   friend type GetQnnEpPrivateMember(GetPerThreadHtpPowerConfigsTag);
 };
 

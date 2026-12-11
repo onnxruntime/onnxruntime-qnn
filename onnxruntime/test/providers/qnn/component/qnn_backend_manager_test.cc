@@ -318,7 +318,7 @@ TEST(QnnUnit_BackendManagerTest, RemovedThreadPowerMapping_CanBeReaddedAndDoesNo
   const auto thread = std::this_thread::get_id();
   qnn::PerThreadHtpPowerConfigs_t config;
   config.power_config_id = 1;
-  config.default_perf_mode = qnn::HtpPerformanceMode::kHtpBurst;
+  config.pre_run_perf_mode = qnn::HtpPerformanceMode::kHtpBurst;
   config.rpc_polling_time = 0;
   config.rpc_control_latency = 0;
   ASSERT_TRUE(manager->AddPerThreadHtpPowerConfigMapping(thread, config).IsOK());
