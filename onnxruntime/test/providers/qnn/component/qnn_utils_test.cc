@@ -467,11 +467,46 @@ TEST(QnnUnit_UtilsTest, OstreamQnnScalar_FLOAT64PrintsValue) {
   EXPECT_FALSE(oss.str().empty());
 }
 
+TEST(QnnUnit_UtilsTest, OstreamQnnScalar_StringPrintsValue) {
+  Qnn_Scalar_t scalar = QNN_SCALAR_INIT;
+  scalar.dataType = QNN_DATATYPE_STRING;
+  scalar.stringValue = "string attribute";
+  std::ostringstream stream;
+  stream << scalar;
+  EXPECT_EQ(stream.str(), "string attribute");
+}
+
+TEST(QnnUnit_UtilsTest, OstreamQnnScalar_EmptyStringPrintsEmptyValue) {
+  Qnn_Scalar_t scalar = QNN_SCALAR_INIT;
+  scalar.dataType = QNN_DATATYPE_STRING;
+  scalar.stringValue = "";
+  std::ostringstream stream;
+  stream << scalar;
+  EXPECT_TRUE(stream.good());
+  EXPECT_TRUE(stream.str().empty());
+}
+
+TEST(QnnUnit_UtilsTest, OstreamQnnScalar_NullStringPrintsPlaceholder) {
+  Qnn_Scalar_t scalar = QNN_SCALAR_INIT;
+  scalar.dataType = QNN_DATATYPE_STRING;
+  scalar.stringValue = nullptr;
+  std::ostringstream stream;
+  stream << scalar;
+  EXPECT_TRUE(stream.good());
+  EXPECT_EQ(stream.str(), "<null>");
+}
+
 TEST(QnnUnit_UtilsTest, OstreamQnnScalar_UnknownThrows) {
   Qnn_Scalar_t s{};
   s.dataType = static_cast<Qnn_DataType_t>(9999);
   std::ostringstream oss;
   EXPECT_THROW(oss << s, Ort::Exception);
+}
+
+TEST(QnnUnit_UtilsTest, OstreamQnnDataType_StringPrintsSymbolicName) {
+  std::ostringstream stream;
+  stream << QNN_DATATYPE_STRING;
+  EXPECT_EQ(stream.str(), "QNN_DATATYPE_STRING");
 }
 
 TEST(QnnUnit_UtilsTest, OstreamQnnDataType_UnknownThrows) {
