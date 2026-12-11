@@ -16,6 +16,7 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -812,6 +813,34 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextBinaryPath_ValidRelativePat
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   EXPECT_EQ(resolved_path.parent_path().filename(), "contexts");
   EXPECT_EQ(resolved_path.filename(), "model.bin");
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextPaths_EmptyModelDirectory_UsesCurrentDirectory) {
+  const std::filesystem::path context_filename = "qnn_ep_context_empty_model_directory.bin";
+  auto cleanup = gsl::finally([&context_filename]() {
+    std::error_code error_code;
+    std::filesystem::remove(context_filename, error_code);
+  });
+  {
+    std::ofstream context_file(context_filename, std::ios::binary);
+    ASSERT_TRUE(context_file.is_open());
+    context_file.put('\0');
+  }
+
+  for (const auto resolve_path : {ResolveEpContextBinaryPath, ResolveEpContextDlcPath}) {
+    std::filesystem::path resolved_path;
+    const auto status = resolve_path({}, context_filename, resolved_path);
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    EXPECT_EQ(resolved_path, std::filesystem::canonical(context_filename));
+  }
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextPaths_EmptyModelDirectory_ParentTraversalReturnsError) {
+  for (const auto resolve_path : {ResolveEpContextBinaryPath, ResolveEpContextDlcPath}) {
+    std::filesystem::path resolved_path;
+    const auto status = resolve_path({}, "../outside.bin", resolved_path);
+    EXPECT_FALSE(status.IsOK());
+  }
 }
 
 TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextBinaryPath_ParentTraversal_ReturnsError) {
