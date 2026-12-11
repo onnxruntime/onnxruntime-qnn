@@ -7,6 +7,8 @@
 #include <optional>
 #include <string>
 
+#include <gsl/util>
+
 #include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/unittest_util/qdq_test_utils.h"
@@ -78,10 +80,11 @@ GetTestQDQModelFn<OutputQType> BuildQDQLayerNormTestCase(const TestInputDef<floa
                                                          const TestInputDef<float>& bias_def,
                                                          const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
                                                          bool use_contrib_qdq_ops,
-                                                         std::optional<float> bias_scale = std::nullopt) {
+                                                         std::optional<float> bias_scale = std::nullopt,
+                                                         bool float_bias = false) {
   return [input_def, scale_def, bias_def, attrs, use_contrib_qdq_ops,
-          bias_scale](ModelTestBuilder& builder,
-                      std::vector<QuantParams<OutputQType>>& output_qparams) {
+          bias_scale, float_bias](ModelTestBuilder& builder,
+                                  std::vector<QuantParams<OutputQType>>& output_qparams) {
     std::vector<std::string> layer_norm_inputs;
 
     // X -> Q -> DQ ->
@@ -115,7 +118,11 @@ GetTestQDQModelFn<OutputQType> BuildQDQLayerNormTestCase(const TestInputDef<floa
       layer_norm_inputs.push_back(scale_qdq);
     }
 
-    if (!bias_def.GetShape().empty()) {
+    if (!bias_def.GetShape().empty() && float_bias) {
+      // Float initializer bias with no DQ, as emitted by exporters that leave norm biases unquantized.
+      builder.MakeInitializer<float>("bias", bias_def.GetShape(), bias_def.GetRawData());
+      layer_norm_inputs.push_back("bias");
+    } else if (!bias_def.GetShape().empty()) {
       const float bias_scale_value =
           bias_scale.value_or(input_qparams.scale * scale_qparams.scale);
       layer_norm_inputs.push_back(
@@ -255,6 +262,64 @@ TEST_F(QnnHTPBackendTests, LayerNorm1D_LastAxis_StaticScale_StaticBias_AU8_WU8_B
                                         TestInputDef<float>({3}, true, GetFloatDataInRange(0.0f, 1.0f, 3)),
                                         {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
                                         ExpectedEPNodeAssignment::All);
+}
+
+// A float initializer bias (no DQ) must not break the QDQ group: LayerNorm stays one quantized op.
+TEST_F(QnnHTPBackendTests, LayerNormFloatBiasKeepsQdqGroup) {
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = "LayerNormFloatBias";
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  const TestInputDef<float> input_def({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6));
+  const TestInputDef<float> scale_def({3}, true, GetFloatDataInRange(0.0f, 1.0f, 3));
+  const TestInputDef<float> bias_def({3}, true, GetFloatDataInRange(0.0f, 1.0f, 3));
+  const std::vector<ONNX_NAMESPACE::AttributeProto> attrs{test::MakeAttribute("axis", static_cast<int64_t>(-1))};
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+
+  // The f32 reference includes the bias so the output quantization range covers it; without
+  // the bias the QDQ output clips and the accuracy comparison cannot see the bias encoding.
+  TestQDQModelAccuracy(BuildOpTestCase<float>("layer_norm_node", "LayerNormalization", {input_def, scale_def, bias_def}, {}, attrs),
+                       BuildQDQLayerNormTestCase<uint8_t, uint8_t>(input_def, scale_def, bias_def, attrs,
+                                                                   /*use_contrib_qdq_ops=*/false, std::nullopt,
+                                                                   /*float_bias=*/true),
+                       provider_options,
+                       17,  // opset
+                       ExpectedEPNodeAssignment::All);
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "LayerNorm", 1);
+  // Only the graph I/O contributes a Q and a DQ; a LayerNorm left in float would add one of each.
+  AssertOpInQnnGraph(graph_dir, "Dequantize", 1);
+  AssertOpInQnnGraph(graph_dir, "Quantize", 1);
+}
+
+// The float bias is encoded from the bias's own range (absmax / INT32_MAX), not from
+// x_scale * gamma_scale, so a wide activation range must not leak into the bias precision.
+TEST_F(QnnHTPBackendTests, LayerNormFloatBiasWideActivationRange) {
+  const TestInputDef<float> input_def({1, 4, 8}, false, GetFloatDataInRange(0.0f, 1.0e6f, 32));
+  const TestInputDef<float> scale_def({8}, true, GetFloatDataInRange(0.001f, 0.01f, 8));
+  const TestInputDef<float> bias_def({8}, true, GetFloatDataInRange(0.0f, 1.0f, 8));
+  const std::vector<ONNX_NAMESPACE::AttributeProto> attrs{test::MakeAttribute("axis", static_cast<int64_t>(-1))};
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+  TestQDQModelAccuracy(
+      BuildOpTestCase<float>("layer_norm_node", "LayerNormalization", {input_def, scale_def, bias_def}, {}, attrs),
+      BuildQDQLayerNormTestCase<uint8_t, uint8_t>(input_def, scale_def, bias_def, attrs,
+                                                  /*use_contrib_qdq_ops=*/false, std::nullopt,
+                                                  /*float_bias=*/true),
+      provider_options, 17, ExpectedEPNodeAssignment::All);
 }
 
 TEST_F(QnnHTPBackendTests, LayerNorm1D_QNN2_24_ImplicitBias_ValidationBug) {

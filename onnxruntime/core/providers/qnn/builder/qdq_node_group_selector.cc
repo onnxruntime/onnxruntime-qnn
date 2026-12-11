@@ -1715,11 +1715,38 @@ bool OrtPadNodeGroupSelector::Check(const OrtGraph* graph, const OrtApi& ort_api
   }
 }
 
+// LayerNormalization with a constant float bias that has no DQ, so the two DQs feed X and scale. Only the
+// single-op lowering (rank-1 scale/bias, last axis) can quantize that bias; other lowerings need it quantized.
+static bool IsLayerNormWithFloatConstantBias(const OrtGraph* graph, const OrtApi& ort_api, const OrtNode* node,
+                                             const std::vector<const OrtNode*>& dq_nodes) {
+  size_t num_inputs = 0;
+  if (Ort::ConstNode(node).GetOperatorType() != "LayerNormalization" || dq_nodes.size() != 2 ||
+      ort_api.Node_GetNumInputs(node, &num_inputs) != nullptr || num_inputs != 3) {
+    return false;
+  }
+  std::vector<const OrtValueInfo*> inputs(num_inputs);
+  if (ort_api.Node_GetInputs(node, inputs.data(), inputs.size()) != nullptr ||
+      !IsConstantInitializerValueInfo(graph, ort_api, inputs[2]) ||
+      GetDataTypeFromValueInfo(ort_api, inputs[2]) != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+    return false;
+  }
+
+  std::vector<int64_t> x_shape, scale_shape, bias_shape;
+  if (!GetValueInfoShape(ort_api, inputs[0], x_shape) || !GetValueInfoShape(ort_api, inputs[1], scale_shape) ||
+      !GetValueInfoShape(ort_api, inputs[2], bias_shape) || scale_shape.size() != 1 || bias_shape.size() != 1) {
+    return false;
+  }
+
+  const int64_t axis = OrtNodeAttrHelper(*node).Get("axis", static_cast<int64_t>(-1));
+  return axis == -1 || axis == static_cast<int64_t>(x_shape.size()) - 1;
+}
+
 bool OrtNormalizationNodeGroupSelector::Check(const OrtGraph* graph, const OrtApi& ort_api, const OrtNode* node,
                                               const OrtNode* redundant_clip_node,
                                               const std::vector<const OrtNode*>& dq_nodes,
                                               const std::vector<const OrtNode*>& q_nodes) const {
-  if (!CheckQDQNodes(graph, ort_api, node, redundant_clip_node, dq_nodes, q_nodes)) {
+  const int num_dq_inputs = IsLayerNormWithFloatConstantBias(graph, ort_api, node, dq_nodes) ? 2 : -1;
+  if (!CheckQDQNodes(graph, ort_api, node, redundant_clip_node, dq_nodes, q_nodes, num_dq_inputs)) {
     return false;
   }
 
