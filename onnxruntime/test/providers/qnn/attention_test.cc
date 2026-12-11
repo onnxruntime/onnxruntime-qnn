@@ -136,6 +136,19 @@ static GetTestModelFn BuildAttentionTestCaseDebugOutput(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Helper: HTP provider options shared by all Attention HTP tests.
+// ---------------------------------------------------------------------------
+static ProviderOptions GetAttentionHtpProviderOptions() {
+  ProviderOptions opts;
+  opts["backend_type"] = "htp";
+  opts["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  opts["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+#endif
+  return opts;
+}
+
 // ===========================================================================
 // 4D inputs (BNSH layout): no reshape/transpose needed
 // ===========================================================================
@@ -143,9 +156,7 @@ static GetTestModelFn BuildAttentionTestCaseDebugOutput(
 // MHA 4D non-causal.
 // Q/K/V [1, 4, 8, 16]: batch=1, 4 heads, seq=8, head_size=16.
 TEST_F(QnnHTPBackendTests, Attention_MHA_4D_NonCausal) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -159,9 +170,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_4D_NonCausal) {
 
 // MHA 4D causal — adds static lower-triangular causal mask.
 TEST_F(QnnHTPBackendTests, Attention_MHA_4D_Causal) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -175,9 +184,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_4D_Causal) {
 
 // MHA 4D single head — n_heads=1 edge case.
 TEST_F(QnnHTPBackendTests, Attention_MHA_4D_SingleHead) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -191,9 +198,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_4D_SingleHead) {
 
 // MHA 4D batch_size=2 — verifies batch dimension handling.
 TEST_F(QnnHTPBackendTests, Attention_MHA_4D_Batch2) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -207,9 +212,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_4D_Batch2) {
 
 // MHA 4D with explicit scale attribute.
 TEST_F(QnnHTPBackendTests, Attention_MHA_4D_CustomScale) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -229,9 +232,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_4D_CustomScale) {
 // MHA 3D non-causal.
 // Q/K/V [1, 8, 64]: seq=8, hidden=64=4*16, head_size=16.
 TEST_F(QnnHTPBackendTests, Attention_MHA_3D_NonCausal) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -247,9 +248,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_3D_NonCausal) {
 
 // MHA 3D causal — static lower-triangular mask.
 TEST_F(QnnHTPBackendTests, Attention_MHA_3D_Causal) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -265,9 +264,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_3D_Causal) {
 
 // MHA 3D single head.
 TEST_F(QnnHTPBackendTests, Attention_MHA_3D_SingleHead) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -283,9 +280,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_3D_SingleHead) {
 
 // MHA 3D batch_size=2.
 TEST_F(QnnHTPBackendTests, Attention_MHA_3D_Batch2) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -302,9 +297,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_3D_Batch2) {
 // MHA 3D with explicit additive attn_mask [1, 4, 8, 8].
 // Exercises the attn_mask ADD node in the decomposition.
 TEST_F(QnnHTPBackendTests, Attention_MHA_3D_AttnMask) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   // Mask shape: [B=1, n_heads=4, S_q=8, S_k=8] — additive bias.
   const std::vector<int64_t> mask_shape = {1, 4, 8, 8};
@@ -324,9 +317,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_3D_AttnMask) {
 
 // MHA 3D causal + attn_mask — both mask paths active simultaneously.
 TEST_F(QnnHTPBackendTests, Attention_MHA_3D_Causal_AttnMask) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   const std::vector<int64_t> mask_shape = {1, 4, 8, 8};
 
@@ -345,9 +336,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_3D_Causal_AttnMask) {
 
 // MHA 3D with custom scale attribute.
 TEST_F(QnnHTPBackendTests, Attention_MHA_3D_CustomScale) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -369,9 +358,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_3D_CustomScale) {
 // GQA 3D non-causal — n_q=4, n_kv=2, head_ratio=2.
 // Q[1,8,32] (4 heads * head_size=8), K/V[1,8,16] (2 heads * head_size=8).
 TEST_F(QnnHTPBackendTests, Attention_GQA_3D_NonCausal) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -387,9 +374,7 @@ TEST_F(QnnHTPBackendTests, Attention_GQA_3D_NonCausal) {
 
 // GQA 3D causal with causal mask.
 TEST_F(QnnHTPBackendTests, Attention_GQA_3D_Causal) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -405,9 +390,7 @@ TEST_F(QnnHTPBackendTests, Attention_GQA_3D_Causal) {
 
 // GQA 4D — Q[1,4,8,16], K/V[1,2,8,16], head_ratio=2.
 TEST_F(QnnHTPBackendTests, Attention_GQA_4D) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -422,9 +405,7 @@ TEST_F(QnnHTPBackendTests, Attention_GQA_4D) {
 // MQA 3D — n_q=4, n_kv=1 (Multi-Query Attention).
 // Q[1,8,32] (4 heads * 8), K/V[1,8,8] (1 head * 8).
 TEST_F(QnnHTPBackendTests, Attention_MQA_3D) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -446,9 +427,7 @@ TEST_F(QnnHTPBackendTests, Attention_MQA_3D) {
 
 // 4D MHA with softcap=10.0, non-causal.
 TEST_F(QnnHTPBackendTests, Attention_Softcap_4D) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -464,9 +443,7 @@ TEST_F(QnnHTPBackendTests, Attention_Softcap_4D) {
 // 3D MHA with softcap=50.0, causal.
 // Q/K/V [1, 8, 64]: n_heads=4, head_size=16.
 TEST_F(QnnHTPBackendTests, Attention_Softcap_3D_Causal) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCase(
@@ -493,9 +470,7 @@ TEST_F(QnnHTPBackendTests, Attention_Softcap_3D_Causal) {
 //   past_key=[1,4,4,16] (S_past=4 initializer), past_value=[1,4,4,16]
 //   present_key=[1,4,12,16], present_value=[1,4,12,16]
 TEST_F(QnnHTPBackendTests, Attention_KVCache_4D) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCaseKV(
@@ -516,9 +491,7 @@ TEST_F(QnnHTPBackendTests, Attention_KVCache_4D) {
 // qk_matmul_output_mode=0 (post-QK matmul, before softcap/mask/softmax).
 // Q/K/V [1,4,8,16]: qk_output shape should be [1,4,8,8].
 TEST_F(QnnHTPBackendTests, Attention_DebugOutput_Mode0) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCaseDebugOutput(
@@ -534,9 +507,7 @@ TEST_F(QnnHTPBackendTests, Attention_DebugOutput_Mode0) {
 // qk_matmul_output_mode=3 (post-softmax / attn_weights).
 // qk_output shape should be [1,4,8,8] (same as mode 0 but different values).
 TEST_F(QnnHTPBackendTests, Attention_DebugOutput_Mode3) {
-  ProviderOptions opts;
-  opts["backend_type"] = "htp";
-  opts["offload_graph_io_quantization"] = "0";
+  ProviderOptions opts = GetAttentionHtpProviderOptions();
 
   RunQnnModelTest(
       BuildAttentionTestCaseDebugOutput(
