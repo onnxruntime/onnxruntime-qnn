@@ -3564,9 +3564,9 @@ OrtStatus* ORT_API_CALL QnnEp::ShouldConvertDataLayoutForOpImpl(_In_ OrtEp* this
     // QLinearConv's activation is a bare quantized integer graph input whose quant params live in
     // the x_scale/x_zero_point op inputs, not as tensor metadata. If ORT's layout transformer were
     // allowed to insert a Transpose on that activation, the Transpose would be a plain uint8/int8
-    // node with no quant params, which HTP rejects. So suppress ORT's layout transform here; the
-    // QLinearConv builder performs the NCHW<->NHWC transposition internally with quant params
-    // attached to every tensor (same strategy as DQConvIntegerFusion for ConvInteger).
+    // node with no quant params, which HTP rejects. So suppress ORT's layout transform here. The
+    // builder emits the op in ONNX's NCHW/OIHW layout and IrOptimizer's TransformLayout pass does
+    // the conversion downstream.
     *should_convert = 0;
   }
 

@@ -3,7 +3,6 @@
 
 #include "core/providers/qnn/builder/qnn_node_group/dq_conv_integer_fusion.h"
 
-#include <array>
 #include <gsl/gsl>
 #include <memory>
 #include <string>
@@ -21,9 +20,6 @@
 namespace onnxruntime {
 namespace qnn {
 namespace {
-
-constexpr std::array<uint32_t, 4> kPermNchwToNhwc = {0, 2, 3, 1};
-constexpr std::array<uint32_t, 4> kPermNhwcToNchw = {0, 3, 1, 2};
 
 constexpr char kOpConvInteger[] = "ConvInteger";
 
@@ -73,8 +69,7 @@ bool IsConvIntegerStructurallyFusible(const OrtNodeUnit& conv_integer,
   const auto pads = attrs.Get("pads", std::vector<uint32_t>{0u, 0u, 0u, 0u});
   if (strides.size() != 2 || dilations.size() != 2 || pads.size() != 4) return false;
 
-  // Output shape must be fully static at fusion time so the rewrite can size the NHWC Conv
-  // output and the post-Conv Transpose.
+  // Output shape must be fully static at fusion time so the rewrite can size the Conv output.
   std::vector<uint32_t> out_shape;
   if (!qmw.GetOnnxShape(ci_outputs[0].shape, out_shape)) return false;
   if (out_shape.size() != 4) return false;
@@ -158,9 +153,9 @@ std::unique_ptr<IQnnNodeGroup> DQConvIntegerFusion::TryFusion(
     }
   }
 
-  // The Conv emission path reads the terminator NCHW shape from the ONNX graph to size the NHWC
-  // Conv output and the post-Conv Transpose. If those dims aren't statically known, the rewrite
-  // can't be sized at TryFusion time. Reject up-front so we don't claim DQL only to fail later
+  // The Conv emission path reads the terminator NCHW shape from the ONNX graph to size the Conv
+  // output. If those dims aren't statically known, the rewrite can't be sized at TryFusion time.
+  // Reject up-front so we don't claim DQL only to fail later
   // (which would also strand sibling ConvIntegers - see the sibling pre-validation below).
   {
     std::vector<uint32_t> ci_out_shape;
@@ -428,15 +423,17 @@ Ort::Status DQConvIntegerFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, boo
                 "Expected rank-4 constant weight");
 
   const std::vector<uint32_t> nchw_in_shape(a_info.shape.begin(), a_info.shape.end());
-  std::vector<uint32_t> nhwc_in_shape(4);
-  RETURN_IF_ERROR(utils::NchwShapeToNhwc<uint32_t>(nchw_in_shape, nhwc_in_shape));
 
-  std::vector<uint32_t> hwcn_weight_shape(4);
-  RETURN_IF_ERROR(utils::NchwShapeToHwcn<uint32_t>(b_info.shape, hwcn_weight_shape));
+  // QNN's Conv ops want channel-last layout, but producing that is the consumer's job, not ours:
+  // IrOptimizer's TransformLayout pass permutes both the activations and the weight downstream
+  // under setUnannotatedTensorLayout(SpatialLast). Transposing here as well transposes twice --
+  // the pass cannot tell an already-channel-last tensor apart from an NCHW one, so it permutes
+  // ours again and every dim comes out scrambled. So the whole subgraph below stays in ONNX
+  // layout: NCHW activations, an OIHW weight, and no surrounding Transposes.
+  const std::vector<uint32_t> oihw_weight_shape(b_info.shape.begin(), b_info.shape.end());
 
-  std::vector<uint8_t> hwcn_weight_bytes;
-  RETURN_IF_ERROR(utils::TransposeFromNchwToHwcn(qmw, b_info.initializer_tensor,
-                                                 hwcn_weight_bytes, /*is_3d=*/false));
+  std::vector<uint8_t> oihw_weight_bytes;
+  RETURN_IF_ERROR(qmw.UnpackInitializerData(b_info.initializer_tensor, oihw_weight_bytes));
 
   // Build weight quant params from B_scale / B_zp. Used only on the per-tensor path (the
   // per-channel path pre-dequantizes the weight bytes offline and does not consume these).
@@ -452,38 +449,38 @@ Ort::Status DQConvIntegerFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, boo
                                                                 : QNN_DATATYPE_UFIXED_POINT_8;
 
   const std::string node_base = utils::UniqueNameGenerator().New(conv_integer);
-  const std::string t_in_name = node_base + "_input_nhwc";
-  const std::string w_hwcn_quant_name = node_base + "_w_hwcn_quant";
-  const std::string w_hwcn_f32_name = node_base + "_w_hwcn_f32";
-  const std::string conv_out_nhwc_name = node_base + "_conv_nhwc";
+  const std::string w_oihw_quant_name = node_base + "_w_oihw_quant";
+  const std::string w_oihw_f32_name = node_base + "_w_oihw_f32";
   const std::string deq_node_name = node_base + "_weight_dq";
   const std::string conv_node_name = node_base;
 
-  // Step 1: input Transpose NCHW -> NHWC.
-  {
-    std::vector<uint32_t> perm(kPermNchwToNhwc.begin(), kPermNchwToNhwc.end());
-    RETURN_IF_ERROR(qmw.AddTransposeNode(conv_integer.Index(),
-                                         float_input_name_, t_in_name,
-                                         nchw_in_shape, perm, nhwc_in_shape,
-                                         QNN_DATATYPE_FLOAT_32, QnnQuantParamsWrapper(),
-                                         validate,
-                                         /*is_for_input=*/qmw.IsGraphInput(float_input_name_),
-                                         /*is_for_output=*/false));
+  // Step 1: register the float activation tensor. The input Transpose used to do this as a side
+  // effect; with the Transpose gone it has to be explicit.
+  if (!qmw.IsQnnTensorWrapperExist(float_input_name_)) {
+    const Qnn_TensorType_t input_type = qmw.IsGraphInput(float_input_name_)
+                                            ? QNN_TENSOR_TYPE_APP_WRITE
+                                            : QNN_TENSOR_TYPE_NATIVE;
+    QnnTensorWrapper input_tensor(float_input_name_, input_type, QNN_DATATYPE_FLOAT_32,
+                                  QnnQuantParamsWrapper(), std::vector<uint32_t>(nchw_in_shape));
+    if (!validate) {
+      RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(input_tensor)),
+                    "Failed to add float input tensor");
+    }
   }
 
-  // Step 2: weight handed to Conv2d as a float HWCN tensor.
+  // Step 2: weight handed to Conv2d as a float OIHW tensor.
   //   Per-tensor:  static int8/uint8 weight + Dequantize op produces a NATIVE float weight.
   //   Per-channel: QNN's Dequantize op does not accept per-channel quantized inputs;
   //                pre-dequantize int8/uint8 -> float offline and emit a STATIC float weight directly.
   std::vector<uint8_t> per_channel_float_bytes;  // populated only on per-channel + validate
   if (!is_per_channel) {
-    QnnTensorWrapper w_quant(w_hwcn_quant_name, QNN_TENSOR_TYPE_STATIC,
+    QnnTensorWrapper w_quant(w_oihw_quant_name, QNN_TENSOR_TYPE_STATIC,
                              weight_quant_qnn_type, weight_qparams.Copy(),
-                             std::vector<uint32_t>(hwcn_weight_shape),
-                             std::move(hwcn_weight_bytes));
-    QnnTensorWrapper w_float_native(w_hwcn_f32_name, QNN_TENSOR_TYPE_NATIVE,
+                             std::vector<uint32_t>(oihw_weight_shape),
+                             std::move(oihw_weight_bytes));
+    QnnTensorWrapper w_float_native(w_oihw_f32_name, QNN_TENSOR_TYPE_NATIVE,
                                     QNN_DATATYPE_FLOAT_32, QnnQuantParamsWrapper(),
-                                    std::vector<uint32_t>(hwcn_weight_shape));
+                                    std::vector<uint32_t>(oihw_weight_shape));
     if (validate) {
       RETURN_IF_ERROR(qmw.ValidateQnnNode(deq_node_name, QNN_OP_PACKAGE_NAME_QTI_AISW,
                                           QNN_OP_DEQUANTIZE,
@@ -496,7 +493,7 @@ Ort::Status DQConvIntegerFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, boo
                     "Failed to add float weight tensor");
       RETURN_IF_NOT(qmw.CreateQnnNode(deq_node_name, QNN_OP_PACKAGE_NAME_QTI_AISW,
                                       QNN_OP_DEQUANTIZE,
-                                      {w_hwcn_quant_name}, {w_hwcn_f32_name},
+                                      {w_oihw_quant_name}, {w_oihw_f32_name},
                                       {}, /*do_op_validation=*/false),
                     "Failed to create weight Dequantize node");
     }
@@ -504,15 +501,16 @@ Ort::Status DQConvIntegerFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, boo
     std::vector<uint8_t> float_bytes;
     RETURN_IF_ERROR(PreDequantizePerChannelWeight(qmw, *b_scale_iodef_, b_zp_iodef,
                                                   is_signed_weight,
-                                                  b_info.shape[0], hwcn_weight_bytes,
-                                                  float_bytes));
+                                                  b_info.shape[0], oihw_weight_bytes,
+                                                  float_bytes,
+                                                  /*channel_axis_is_first=*/true));
     if (validate) {
       // Bytes are needed below to construct a STATIC handle for QNN's type check.
       per_channel_float_bytes = std::move(float_bytes);
     } else {
-      QnnTensorWrapper w_float_static(w_hwcn_f32_name, QNN_TENSOR_TYPE_STATIC,
+      QnnTensorWrapper w_float_static(w_oihw_f32_name, QNN_TENSOR_TYPE_STATIC,
                                       QNN_DATATYPE_FLOAT_32, QnnQuantParamsWrapper(),
-                                      std::vector<uint32_t>(hwcn_weight_shape),
+                                      std::vector<uint32_t>(oihw_weight_shape),
                                       std::move(float_bytes));
       RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(w_float_static)),
                     "Failed to add pre-dequantized float weight tensor");
@@ -549,8 +547,9 @@ Ort::Status DQConvIntegerFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, boo
   const bool is_depthwise = (group == in_channels) && (group == out_channels);
   const char* conv_qnn_op = is_depthwise ? QNN_OP_DEPTH_WISE_CONV_2D : QNN_OP_CONV_2D;
 
-  // Conv output NHWC shape derived from the terminator's NCHW shape (downstream consumers
-  // expect NCHW; the Add/Mul preserve shape, so terminator NCHW == Conv output NCHW).
+  // Conv output NCHW shape, taken from the terminator (the Add/Mul preserve shape, so terminator
+  // NCHW == Conv output NCHW). The Conv writes the terminator output directly when there is no
+  // trailing Add; otherwise it writes an intermediate tensor that the Add then consumes.
   const OrtNodeUnitIODef& terminator_def = has_bias ? add_bias_->Outputs()[0]
                                                     : requant_mul_->Outputs()[0];
   std::vector<uint32_t> terminator_nchw_shape;
@@ -558,17 +557,18 @@ Ort::Status DQConvIntegerFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, boo
                 "Failed to get Conv output shape from ONNX graph");
   RETURN_IF_NOT(terminator_nchw_shape.size() == 4, "Conv output must be rank-4");
 
-  std::vector<uint32_t> conv_out_nhwc_shape(4);
-  RETURN_IF_ERROR(utils::NchwShapeToNhwc<uint32_t>(terminator_nchw_shape, conv_out_nhwc_shape));
-
-  QnnTensorWrapper conv_out_tensor(conv_out_nhwc_name, QNN_TENSOR_TYPE_NATIVE,
+  const std::string conv_out_nchw_name = has_bias ? (node_base + "_conv_nchw")
+                                                  : terminator_output_name_;
+  const Qnn_TensorType_t conv_out_type = has_bias ? QNN_TENSOR_TYPE_NATIVE
+                                                  : qmw.GetTensorType(terminator_output_name_);
+  QnnTensorWrapper conv_out_tensor(conv_out_nchw_name, conv_out_type,
                                    QNN_DATATYPE_FLOAT_32, QnnQuantParamsWrapper(),
-                                   std::vector<uint32_t>(conv_out_nhwc_shape));
+                                   std::vector<uint32_t>(terminator_nchw_shape));
 
-  // Activation handle (NHWC) - validate-time only; emit references it by name.
-  QnnTensorWrapper conv_in_activation(t_in_name, QNN_TENSOR_TYPE_NATIVE,
+  // Activation handle (NCHW) - validate-time only; emit references it by name.
+  QnnTensorWrapper conv_in_activation(float_input_name_, QNN_TENSOR_TYPE_NATIVE,
                                       QNN_DATATYPE_FLOAT_32, QnnQuantParamsWrapper(),
-                                      std::vector<uint32_t>(nhwc_in_shape));
+                                      std::vector<uint32_t>(nchw_in_shape));
 
   // Weight handle for Conv2d.
   //   Per-tensor: NATIVE (Dequantize produces it).
@@ -576,9 +576,9 @@ Ort::Status DQConvIntegerFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, boo
   //                type check sees a fully-formed STATIC tensor.
   const Qnn_TensorType_t conv_weight_type = is_per_channel ? QNN_TENSOR_TYPE_STATIC
                                                            : QNN_TENSOR_TYPE_NATIVE;
-  QnnTensorWrapper conv_in_weight(w_hwcn_f32_name, conv_weight_type, QNN_DATATYPE_FLOAT_32,
+  QnnTensorWrapper conv_in_weight(w_oihw_f32_name, conv_weight_type, QNN_DATATYPE_FLOAT_32,
                                   QnnQuantParamsWrapper(),
-                                  std::vector<uint32_t>(hwcn_weight_shape),
+                                  std::vector<uint32_t>(oihw_weight_shape),
                                   std::move(per_channel_float_bytes));
 
   std::vector<Qnn_Param_t> conv_qparams = {stride_param.GetQnnParam(),
@@ -608,30 +608,14 @@ Ort::Status DQConvIntegerFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, boo
       qmw.AddParamWrapper(std::move(group_param));
     }
     RETURN_IF_NOT(qmw.CreateQnnNode(conv_node_name, QNN_OP_PACKAGE_NAME_QTI_AISW, conv_qnn_op,
-                                    {t_in_name, w_hwcn_f32_name},
-                                    {conv_out_nhwc_name},
+                                    {float_input_name_, w_oihw_f32_name},
+                                    {conv_out_nchw_name},
                                     std::move(param_names),
                                     /*do_op_validation=*/false),
                   "Failed to create Conv2D node");
   }
 
-  // Step 4: output Transpose NHWC -> NCHW. Writes the terminator output directly when there is
-  // no trailing Add; otherwise writes an intermediate tensor that the Add then consumes.
-  const std::string conv_out_nchw_name = has_bias ? (node_base + "_conv_nchw")
-                                                  : terminator_output_name_;
-  {
-    std::vector<uint32_t> perm(kPermNhwcToNchw.begin(), kPermNhwcToNchw.end());
-    const bool is_graph_output = !has_bias && qmw.IsGraphOutput(terminator_output_name_);
-    RETURN_IF_ERROR(qmw.AddTransposeNode(conv_integer.Index(),
-                                         conv_out_nhwc_name, conv_out_nchw_name,
-                                         conv_out_nhwc_shape, perm, terminator_nchw_shape,
-                                         QNN_DATATYPE_FLOAT_32, QnnQuantParamsWrapper(),
-                                         validate,
-                                         /*is_for_input=*/false,
-                                         /*is_for_output=*/is_graph_output));
-  }
-
-  // Step 5: optional bias Add. Mirrors the original ONNX Add(requant_out, bias). Bias keeps its
+  // Step 4: optional bias Add. Mirrors the original ONNX Add(requant_out, bias). Bias keeps its
   // original ONNX shape so QNN broadcasting matches ONNX semantics.
   if (has_bias) {
     const auto& add_inputs = add_bias_->Inputs();

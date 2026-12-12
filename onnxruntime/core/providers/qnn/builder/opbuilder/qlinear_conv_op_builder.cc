@@ -41,18 +41,25 @@ static constexpr size_t kIdxBias = 8;
  * QLinearConv carries quantization parameters as explicit op inputs (x/w/y scale and zero_point)
  * rather than as QDQ node metadata, and its activation is a bare quantized integer tensor.
  *
- * QNN's Conv ops require channel-last layout (NHWC for 2D, NDHWC for 3D), while ONNX Conv is
- * channel-first (NCHW). Because the activation carries no quant metadata of its own, we cannot let
- * ORT's layout transformer insert a Transpose on it (that Transpose would be an unquantized
- * uint8/int8 node, which HTP rejects). Instead ShouldConvertDataLayoutForOp suppresses the layout
- * transform for QLinearConv, and this builder performs the layout conversion internally:
+ * QNN's Conv ops want channel-last layout (NHWC for 2D, NDHWC for 3D), but producing that is the
+ * consumer's job, not ours. This builder hands over the ONNX layout untouched:
  *
- *   x (NCHW, quant_x) --Transpose--> x_nhwc (quant_x)  --\
- *   w (OIHW)          --transpose bytes--> w_hwio (quant_w) --Conv2d--> y_nhwc (quant_y)
- *   B (int32, quant_bias) ----------------------------/        |
- *                                                              Transpose
- *                                                              v
- *                                                       y (NCHW, quant_y)
+ *   x (NCHW, quant_x)     --\
+ *   w (OIHW, quant_w)     ----Conv2d--> y (NCHW, quant_y)
+ *   B (int32, quant_bias) --/
+ *
+ * The layout conversion is done downstream by IrOptimizer's TransformLayout pass, which permutes
+ * both the activations and the weight (including remapping a per-channel quant axis) under
+ * setUnannotatedTensorLayout(SpatialLast). Inserting Transposes here as well transposes twice: the
+ * pass has no way to tell an already-channel-last activation apart from an NCHW one, so it permutes
+ * our NHWC tensors again and every dim comes out scrambled (Conv2dValidator / the post-pass
+ * validate_graph then rejects the graph).
+ *
+ * Note this is independent of ORT's layout transformer, which never runs on this path:
+ * GetPreferredDataLayoutImpl reports NCHW, and ShouldConvertDataLayoutForOp additionally suppresses
+ * the transform for QLinearConv (an ORT-inserted Transpose on a bare quantized activation would be
+ * an unquantized uint8/int8 node, which HTP rejects). Handing over ONNX layout is therefore both
+ * correct here and exactly what native qairt-converter feeds TransformLayout.
  *
  * Every QNN tensor gets its quant params attached, so HTP sees UFIXED_POINT_8 / SFIXED_POINT_8
  * throughout (the same strategy DQConvIntegerFusion uses for ConvInteger).
@@ -67,10 +74,10 @@ class QLinearConvOpBuilder : public BaseOpBuilder {
                             const Ort::Logger& logger) const override final ORT_MUST_USE_RESULT;
 
  protected:
-  // The whole QNN subgraph (input Transpose -> Conv -> output Transpose) is emitted in ProcessInputs
-  // because the internal Transpose nodes tie input and output handling together. The base
-  // AddToModelBuilder is final, so we cannot override it; instead ProcessAttributesAndOutputs is a
-  // no-op and all work happens in ProcessInputs (which receives do_op_validation).
+  // The whole QNN subgraph (the Conv plus, for 1D, the surrounding Reshapes) is emitted in
+  // ProcessInputs because input and output handling are tied together. The base AddToModelBuilder
+  // is final, so we cannot override it; instead ProcessAttributesAndOutputs is a no-op and all work
+  // happens in ProcessInputs (which receives do_op_validation).
   Ort::Status ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
                             const OrtNodeUnit& node_unit,
                             const Ort::Logger& logger,
@@ -293,7 +300,7 @@ Ort::Status QLinearConvOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapp
     }
   }
 
-  // Validate the full QNN graph (internal transposes + Conv) via the QNN validation API.
+  // Validate the full QNN graph (the Conv plus, for 1D, its Reshapes) via the QNN validation API.
   return AddToModelBuilder(qnn_model_wrapper, node_unit, logger, /*do_op_validation=*/true);
 }
 
@@ -342,13 +349,11 @@ Ort::Status QLinearConvOpBuilder::CreateOrValidate(QnnModelWrapper& qnn_model_wr
   const bool is_3d = (onnx_rank == 5);
 
   // For 1D conv we operate as 2D by inserting H=1: NCW -> NC1W, weight [M,C,W] -> [M,C,1,W].
-  // conv_rank is the spatial+2 rank used for the QNN Conv (always 4 for 1D/2D, 5 for 3D).
-  const size_t conv_rank = is_3d ? 5 : 4;
 
   const std::string node_base = utils::UniqueNameGenerator().New(node_unit);
 
   // -------------------------------------------------------------------------
-  // Activation x: build quant params, reshape (1D), then Transpose NCHW->NHWC.
+  // Activation x: build quant params, reshape (1D only). Layout is left as ONNX's NCHW.
   // -------------------------------------------------------------------------
   QnnQuantParamsWrapper quant_x;
   RETURN_IF_ERROR(BuildPerTensorQuantParam(qnn_model_wrapper, inputs[kIdxXScale], inputs[kIdxXZeroPoint], quant_x));
@@ -357,7 +362,7 @@ Ort::Status QLinearConvOpBuilder::CreateOrValidate(QnnModelWrapper& qnn_model_wr
 
   const std::string& x_name = inputs[kIdxX].name;
 
-  // Channel-first shape used as the Transpose input (rank 4 or 5). For 1D, insert H=1.
+  // Channel-first shape fed straight to the Conv (rank 4 or 5). For 1D, insert H=1.
   std::vector<uint32_t> x_cf_shape;  // NCHW or NCDHW
   if (is_1d) {
     x_cf_shape = {x_shape_nchw[0], x_shape_nchw[1], 1, x_shape_nchw[2]};
@@ -402,18 +407,9 @@ Ort::Status QLinearConvOpBuilder::CreateOrValidate(QnnModelWrapper& qnn_model_wr
     }
   }
 
-  // Transpose NCHW->NHWC (or NCDHW->NDHWC). Quant params attached on both ends.
-  const std::vector<uint32_t> cf_to_cl = utils::ChannelFirstToLastPerm(conv_rank);
-  const std::vector<uint32_t> x_cl_shape = utils::ApplyPermToShape(x_cf_shape, cf_to_cl);
-  const std::string x_cl_name = node_base + "_x_nhwc";
-  RETURN_IF_ERROR(qnn_model_wrapper.AddTransposeNode(node_unit.Index(), x_cf_name, x_cl_name,
-                                                     x_cf_shape, cf_to_cl, x_cl_shape,
-                                                     qnn_dtype_x, quant_x,
-                                                     do_op_validation,
-                                                     /*is_for_input=*/false, /*is_for_output=*/false));
-
   // -------------------------------------------------------------------------
-  // Weight w: OIHW -> HWIO (transpose bytes for initializer). Per-channel axis follows.
+  // Weight w: kept in ONNX OIHW order; TransformLayout permutes it to HWIO downstream, together
+  // with the per-channel quant axis.
   // -------------------------------------------------------------------------
   TensorInfo w_info = {};
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[kIdxW], w_info));
@@ -434,38 +430,19 @@ Ort::Status QLinearConvOpBuilder::CreateOrValidate(QnnModelWrapper& qnn_model_wr
     w_work_shape = w_info.shape;
   }
 
-  std::vector<uint32_t> hwcn_shape(w_work_shape.size());
-  RETURN_IF_ERROR(utils::NchwShapeToHwcn<uint32_t>(w_work_shape, hwcn_shape));
-
+  // No byte transpose and no quant-axis move: the weight goes in as OIHW with its per-channel axis
+  // still on dim 0. For 1D, w_work_shape is the [M,C,1,kW] view of the [M,C,kW] initializer, which
+  // is the same byte layout, so the raw bytes serve both.
   std::vector<uint8_t> w_bytes;
-  if (is_1d) {
-    // Transpose a [M,C,1,kW] view of the [M,C,kW] initializer to HWCN.
-    std::vector<int64_t> w_work_i64(w_work_shape.begin(), w_work_shape.end());
-    std::vector<uint8_t> orig_bytes;
-    RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(w_info.initializer_tensor, orig_bytes));
-    w_bytes.resize(orig_bytes.size());
+  RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(w_info.initializer_tensor, w_bytes));
 
-    const size_t elem_byte_size = utils::GetElementSizeByType(inputs[kIdxW].type);
-    RETURN_IF(elem_byte_size == 0, "QLinearConv 1D: cannot get weight element byte size.");
-    RETURN_IF_ERROR(utils::TransposeFromNchwToHwcn(std::move(w_work_i64), elem_byte_size,
-                                                   orig_bytes, w_bytes, /*is_3d=*/false));
-  } else {
-    RETURN_IF_ERROR(utils::TransposeFromNchwToHwcn(qnn_model_wrapper, w_info.initializer_tensor,
-                                                   w_bytes, is_3d));
-  }
-
-  // Move the per-channel quant axis through the OIHW->HWIO transpose.
-  if (quant_w.IsPerChannel()) {
-    const std::vector<size_t>& perm = is_3d ? nchw2hwcn_perm_3d : nchw2hwcn_perm;
-    std::vector<size_t> perm_inv(perm.size());
-    RETURN_IF_ERROR(utils::InvertPerm<size_t>(perm, perm_inv));
-    RETURN_IF_ERROR(quant_w.HandleTranspose<size_t>(perm_inv));
-  }
-
-  const std::string w_hwcn_name = node_base + "_w_hwcn";
+  // Keep a per-node tensor name rather than reusing the ONNX initializer name: w_scale/w_zero_point
+  // are per-node inputs of QLinearConv, so two nodes sharing one weight initializer need not share
+  // quant params.
+  const std::string w_conv_name = node_base + "_w_oihw";
   {
-    QnnTensorWrapper w_tensor(w_hwcn_name, QNN_TENSOR_TYPE_STATIC, qnn_dtype_w, quant_w.Copy(),
-                              std::vector<uint32_t>(hwcn_shape), std::vector<uint8_t>(w_bytes));
+    QnnTensorWrapper w_tensor(w_conv_name, QNN_TENSOR_TYPE_STATIC, qnn_dtype_w, quant_w.Copy(),
+                              std::vector<uint32_t>(w_work_shape), std::move(w_bytes));
     RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(w_tensor)), "Failed to add weight tensor.");
   }
 
@@ -537,7 +514,7 @@ Ort::Status QLinearConvOpBuilder::CreateOrValidate(QnnModelWrapper& qnn_model_wr
     qnn_model_wrapper.AddParamWrapper(std::move(p));
   }
 
-  // Pads / auto_pad. Channel-last spatial dims of x and y for SAME computation.
+  // Pads / auto_pad. Channel-first spatial dims of x and y for SAME computation.
   {
     std::vector<uint32_t> pads = node_helper.Get("pads", std::vector<uint32_t>(spatial_rank * 2, 0));
     if (is_1d && pads.size() == 2) {
@@ -547,16 +524,9 @@ Ort::Status QLinearConvOpBuilder::CreateOrValidate(QnnModelWrapper& qnn_model_wr
     auto auto_pad = node_helper.Get("auto_pad", std::string("NOTSET"));
     if (auto_pad != "NOTSET" && auto_pad != "VALID") {
       auto pad_type = qnn::StringToAutoPadType(auto_pad);
-      // Channel-last spatial dims: x_cl_shape is [N, <spatial>, C].
-      std::vector<uint32_t> in_spatial(x_cl_shape.begin() + 1, x_cl_shape.end() - 1);
-      std::vector<uint32_t> y_cl_shape;  // derive output spatial from ONNX y (NCHW) -> channel-last
-      {
-        std::vector<uint32_t> y_cf = is_1d
-                                         ? std::vector<uint32_t>{y_shape_nchw[0], y_shape_nchw[1], 1, y_shape_nchw[2]}
-                                         : y_shape_nchw;
-        y_cl_shape = utils::ApplyPermToShape(y_cf, utils::ChannelFirstToLastPerm(conv_rank));
-      }
-      std::vector<uint32_t> out_spatial(y_cl_shape.begin() + 1, y_cl_shape.end() - 1);
+      // Channel-first spatial dims: x_cf_shape is [N, C, <spatial>]. ComputePad derives the output
+      // extent itself, so only the input spatial dims are needed here.
+      std::vector<uint32_t> in_spatial(x_cf_shape.begin() + 2, x_cf_shape.end());
       for (size_t dim = 0; dim < spatial_rank; ++dim) {
         int64_t pad_head = pads[dim];
         int64_t pad_tail = pads[spatial_rank + dim];
@@ -593,57 +563,46 @@ Ort::Status QLinearConvOpBuilder::CreateOrValidate(QnnModelWrapper& qnn_model_wr
   const char* qnn_op = is_3d ? QNN_OP_CONV_3D : (is_depthwise ? QNN_OP_DEPTH_WISE_CONV_2D : QNN_OP_CONV_2D);
 
   // -------------------------------------------------------------------------
-  // Conv output (channel-last) + Transpose back to NCHW (+ Reshape for 1D).
+  // Conv output (channel-first) (+ Reshape NC1W->NCW for 1D).
   // -------------------------------------------------------------------------
   QnnQuantParamsWrapper quant_y;
   RETURN_IF_ERROR(BuildPerTensorQuantParam(qnn_model_wrapper, inputs[kIdxYScale], inputs[kIdxYZeroPoint], quant_y));
   Qnn_DataType_t qnn_dtype_y = QNN_DATATYPE_UNDEFINED;
   RETURN_IF_ERROR(utils::GetQnnDataType(/*is_quantized=*/true, outputs[0].type, qnn_dtype_y));
 
-  // Channel-first output shape used after transpose-back (NCHW or NC1W for 1D, NCDHW for 3D).
-  std::vector<uint32_t> y_cf_shape = is_1d
-                                         ? std::vector<uint32_t>{y_shape_nchw[0], y_shape_nchw[1], 1, y_shape_nchw[2]}
-                                         : y_shape_nchw;
-  const std::vector<uint32_t> y_cl_shape = utils::ApplyPermToShape(y_cf_shape, utils::ChannelFirstToLastPerm(conv_rank));
+  // Channel-first Conv output shape (NCHW, or NC1W for 1D, NCDHW for 3D).
+  const std::vector<uint32_t> y_cf_shape = is_1d
+                                               ? std::vector<uint32_t>{y_shape_nchw[0], y_shape_nchw[1], 1, y_shape_nchw[2]}
+                                               : y_shape_nchw;
 
-  const std::string y_cl_name = node_base + "_y_nhwc";
+  const std::string& y_name = outputs[0].name;
+  const bool y_is_graph_output = qnn_model_wrapper.IsGraphOutput(y_name);
+
+  // For 1D the Conv writes an intermediate NC1W tensor that a Reshape squeezes to the ONNX NCW
+  // output; otherwise the Conv writes the ONNX output directly.
+  const std::string y_conv_name = is_1d ? (node_base + "_y_nc1w") : y_name;
   {
-    QnnTensorWrapper y_cl_tensor(y_cl_name, QNN_TENSOR_TYPE_NATIVE, qnn_dtype_y, quant_y.Copy(),
-                                 std::vector<uint32_t>(y_cl_shape));
-    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(y_cl_tensor)), "Failed to add Conv output tensor.");
+    const Qnn_TensorType_t y_conv_type = is_1d ? QNN_TENSOR_TYPE_NATIVE
+                                               : qnn_model_wrapper.GetTensorType(y_name);
+    QnnTensorWrapper y_conv_tensor(y_conv_name, y_conv_type, qnn_dtype_y, quant_y.Copy(),
+                                   std::vector<uint32_t>(y_cf_shape));
+    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(y_conv_tensor)),
+                  "Failed to add Conv output tensor.");
   }
 
-  std::vector<std::string> conv_inputs = {x_cl_name, w_hwcn_name};
+  std::vector<std::string> conv_inputs = {x_cf_name, w_conv_name};
   if (has_bias) {
     conv_inputs.push_back(bias_name);
   }
   RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(node_base, QNN_OP_PACKAGE_NAME_QTI_AISW, qnn_op,
-                                                std::vector<std::string>(conv_inputs), {y_cl_name},
+                                                std::vector<std::string>(conv_inputs), {y_conv_name},
                                                 std::vector<std::string>(param_names), do_op_validation),
                 "Failed to create QLinearConv node.");
 
-  // Transpose channel-last Conv output back to channel-first.
-  const std::vector<uint32_t> cl_to_cf = utils::ChannelLastToFirstPerm(conv_rank);
-  const std::string& y_name = outputs[0].name;
-  const bool y_is_graph_output = qnn_model_wrapper.IsGraphOutput(y_name);
-
   if (is_1d) {
-    // Transpose NHWC->NC1W (intermediate), then Reshape NC1W->NCW (final ONNX output).
-    const std::string y_cf_name = node_base + "_y_nchw";
-    RETURN_IF_ERROR(qnn_model_wrapper.AddTransposeNode(node_unit.Index(), y_cl_name, y_cf_name,
-                                                       y_cl_shape, cl_to_cf, y_cf_shape,
-                                                       qnn_dtype_y, quant_y,
-                                                       do_op_validation,
-                                                       /*is_for_input=*/false, /*is_for_output=*/false));
-    RETURN_IF_ERROR(qnn_model_wrapper.AddReshapeNode(y_cf_name, y_name, y_cf_shape, y_shape_nchw,
+    RETURN_IF_ERROR(qnn_model_wrapper.AddReshapeNode(y_conv_name, y_name, y_cf_shape, y_shape_nchw,
                                                      qnn_dtype_y, quant_y, do_op_validation,
                                                      /*is_for_input=*/false, /*is_for_output=*/y_is_graph_output));
-  } else {
-    RETURN_IF_ERROR(qnn_model_wrapper.AddTransposeNode(node_unit.Index(), y_cl_name, y_name,
-                                                       y_cl_shape, cl_to_cf, y_cf_shape,
-                                                       qnn_dtype_y, quant_y,
-                                                       do_op_validation,
-                                                       /*is_for_input=*/false, /*is_for_output=*/y_is_graph_output));
   }
 
   return Ort::Status();

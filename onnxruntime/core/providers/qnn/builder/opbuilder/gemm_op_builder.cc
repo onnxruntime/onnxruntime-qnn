@@ -367,12 +367,22 @@ Ort::Status GemmOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
   const bool use_matmul_path = plan.use_matmul;
   const int64_t transA = node_helper.Get("transA", (int64_t)0);
   auto transB = node_helper.Get("transB", (int64_t)0);
-  // FC path needs weight in [N,K]; MatMul path keeps weight in [K,N] and expresses the
-  // transpose via QNN_OP_MAT_MUL_PARAM_TRANSPOSE_IN1 instead of a host-side data transpose.
-  // Similarly, transA is handled by QNN_OP_MAT_MUL_PARAM_TRANSPOSE_IN0 on the MatMul path;
-  // suppress host-side data transposition for input A when use_native_matmul is set.
+  // transA is handled by QNN_OP_MAT_MUL_PARAM_TRANSPOSE_IN0 on the MatMul path; suppress
+  // host-side data transposition for input A when use_native_matmul is set. Input A is the
+  // activation, which the consumer's layout pass only permutes spatially, so transA stays
+  // our job on the FC path.
   input_trans_flag.at(0) = (!use_matmul_path && transA != 0) ? 1 : 0;
-  input_trans_flag.at(1) = (!use_matmul_path && transB == 0) ? 1 : 0;
+  // Weight (input B): ownership of the [K,N] -> [N,K] flip belongs to the consumer's layout
+  // transform, not to us. IrOptimizer's FullyConnectedInferer applies perm {1,0} to the weight
+  // unconditionally (LayoutInfererUntrackable.cpp, "perm for weight tensor OC,IC") and then
+  // force-clears transpose_b, so its contract is that the weight reaches it in ONNX [K,N]
+  // order and it emits the QNN [N,K] order. Transposing here as well transposes twice, and the
+  // graph then fails FullyConnectedValidator's `totalN % n` and bias-length-vs-m checks.
+  // So hand over [K,N]: no flip when ONNX already gives [K,N] (transB == 0), flip when it
+  // gives [N,K] (transB != 0). The MatMul path is exempt -- it keeps [K,N] and expresses the
+  // transpose via QNN_OP_MAT_MUL_PARAM_TRANSPOSE_IN1, and QNN_OP_MAT_MUL is registered with
+  // the plain base inferer, which does not permute weights.
+  input_trans_flag.at(1) = (!use_matmul_path && transB != 0) ? 1 : 0;
 
   // Convert activation before encoding bias, which must use the activation's scale.
   RETURN_IF_ERROR(RegisterGemmInput(qnn_model_wrapper, node_unit, 0, input_trans_flag, logger, input_names,

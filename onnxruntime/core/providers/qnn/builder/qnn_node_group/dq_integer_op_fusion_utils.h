@@ -71,16 +71,20 @@ Ort::Status BuildWeightQuantParams(const QnnModelWrapper& qmw,
                                    int32_t per_channel_axis,
                                    QnnQuantParamsWrapper& out_params);
 
-// Pre-dequantizes per-channel int8 / uint8 weight bytes to float32 bytes. Per-channel scales /
-// zps are applied along the LAST axis of the byte buffer (used by both Conv's HWCN weight and
-// MatMul's [K,N] weight, where the output-channel dimension is last in both cases).
+// Pre-dequantizes per-channel int8 / uint8 weight bytes to float32 bytes.
+//
+// `channel_axis_is_first` selects which axis of the byte buffer the output-channel dimension sits
+// on: false (default) applies the scales / zps along the LAST axis, which is what MatMul's [K,N]
+// weight needs; true applies them along the FIRST axis, which is what Conv's ONNX [O,I,H,W]
+// weight needs.
 Ort::Status PreDequantizePerChannelWeight(const QnnModelWrapper& qmw,
                                           const OrtNodeUnitIODef& b_scale_iodef,
                                           const OrtNodeUnitIODef* b_zp_iodef,
                                           bool is_signed_weight,
                                           uint32_t out_channels,
                                           const std::vector<uint8_t>& quant_bytes,
-                                          std::vector<uint8_t>& out_float_bytes);
+                                          std::vector<uint8_t>& out_float_bytes,
+                                          bool channel_axis_is_first = false);
 
 }  // namespace qnn
 }  // namespace onnxruntime

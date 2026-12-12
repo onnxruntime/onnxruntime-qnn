@@ -198,7 +198,8 @@ Ort::Status PreDequantizePerChannelWeight(const QnnModelWrapper& qmw,
                                           bool is_signed_weight,
                                           uint32_t out_channels,
                                           const std::vector<uint8_t>& quant_bytes,
-                                          std::vector<uint8_t>& out_float_bytes) {
+                                          std::vector<uint8_t>& out_float_bytes,
+                                          bool channel_axis_is_first) {
   std::vector<float> scales;
   RETURN_IF_ERROR(ReadFloatInitializer(qmw, b_scale_iodef, scales));
   RETURN_IF_NOT(scales.size() == static_cast<size_t>(out_channels),
@@ -220,21 +221,22 @@ Ort::Status PreDequantizePerChannelWeight(const QnnModelWrapper& qmw,
   RETURN_IF_NOT(n > 0 && num_elems % n == 0,
                 "Weight byte count not divisible by out_channels");
 
-  // Dequantize into a typed float buffer first to avoid uint8_t-to-float aliasing issues,
-  // then memcpy out to the byte buffer that QnnTensorWrapper expects. Per-channel scales / zps
-  // are applied along the LAST axis of the byte buffer, which holds for both Conv's HWCN
-  // weight and MatMul's [K,N] weight.
+  // Dequantize into a typed float buffer first to avoid uint8_t-to-float aliasing issues, then
+  // memcpy out to the byte buffer that QnnTensorWrapper expects. `channel_block_elems` turns a
+  // flat element index into an output-channel index: 1 when the channel dim is the last axis
+  // (MatMul's [K,N] weight), num_elems/n when it is the first (Conv's ONNX [O,I,H,W] weight).
+  const size_t channel_block_elems = channel_axis_is_first ? (num_elems / n) : 1;
   std::vector<float> floats(num_elems);
   if (is_signed_weight) {
     const int8_t* src = reinterpret_cast<const int8_t*>(quant_bytes.data());
     for (size_t i = 0; i < num_elems; ++i) {
-      const size_t c = i % n;
+      const size_t c = (i / channel_block_elems) % n;
       floats[i] = scales[c] * static_cast<float>(static_cast<int32_t>(src[i]) - zps_onnx[c]);
     }
   } else {
     const uint8_t* src = quant_bytes.data();
     for (size_t i = 0; i < num_elems; ++i) {
-      const size_t c = i % n;
+      const size_t c = (i / channel_block_elems) % n;
       floats[i] = scales[c] * static_cast<float>(static_cast<int32_t>(src[i]) - zps_onnx[c]);
     }
   }

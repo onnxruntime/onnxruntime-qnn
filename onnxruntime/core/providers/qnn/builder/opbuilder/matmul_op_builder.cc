@@ -469,36 +469,33 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnFullyConnected(QnnModelWrapper& 
   std::string input_1_name = org_input_1_name;
   std::vector<uint32_t> shape_2d;
   QnnQuantParamsWrapper quant_param_2d = input_info_1.quant_param.Copy();
+  // QNN FullyConnected wants input_1 as [n, k], but producing that here is the consumer's job, not
+  // ours: IrOptimizer's FullyConnectedInferer applies perm {1, 0} to the weight unconditionally
+  // (LayoutInfererUntrackable.cpp, "perm for weight tensor OC,IC"). So hand the weight over one
+  // transpose short of [n, k] and let the layout pass land it. Doing the flip here as well
+  // transposes twice and the graph then fails FullyConnectedValidator's batch and
+  // `out[0][outIdx] == m` checks. Handing over ONNX order also puts this weight on exactly the
+  // path native qairt-converter exercises, including per-channel quant-axis remapping.
   if (reshape_input_1) {
-    // Input[1] is a rank 1 tensor that needs to be reshaped.
+    // Input[1] is a rank 1 tensor that needs to be reshaped: [k] -> [k, n=1], which the layout
+    // pass turns into the [n=1, k] that FullyConnected needs.
     input_1_name = utils::UniqueNameGenerator().New(org_input_1_name, "_reshape");
 
-    // FullyConnected requires input_1's shape to be [n, k].
-    shape_2d = {1, input_info_1.shape[0]};
+    shape_2d = {input_info_1.shape[0], 1};
     RETURN_IF_ERROR(quant_param_2d.HandleUnsqueeze<uint32_t>(input_info_1.shape, shape_2d));
   } else {
+    // Rank 2 initializer: keep ONNX's [k, n]; the layout pass transposes it to [n, k].
     assert(input_info_1.shape.size() == 2);
-    input_1_name = utils::UniqueNameGenerator().New(org_input_1_name, "_transpose");
-    shape_2d = {input_info_1.shape[1], input_info_1.shape[0]};
-    RETURN_IF_ERROR(quant_param_2d.HandleTranspose<uint32_t>(std::vector<uint32_t>({1, 0})));
+    input_1_name = utils::UniqueNameGenerator().New(org_input_1_name, "_fcweight");
+    shape_2d = input_info_1.shape;
   }
 
   // If input_1 is initializer, unpack it and add the tensor with new quantization parameter and shape.
-  // Otherwise, add a Reshape node.
+  // Otherwise, add a Reshape node. (CheckInputs only selects FullyConnected for a rank 2 input_1
+  // when it is an initializer, so the Reshape branch below is the rank 1 case only.)
   if (input_info_1.is_initializer) {
     std::vector<uint8_t> unpacked_tensor;
-    if (!reshape_input_1) {
-      // 2D initializer should be transposed to [n, k].
-      std::vector<uint32_t> original_shape_copy = input_info_1.shape;
-      RETURN_IF_ERROR(utils::TwoDimensionTranspose(qnn_model_wrapper,
-                                                   original_shape_copy,  // Will be modified to new shape (unnecessary)
-                                                   input_info_1.initializer_tensor,
-                                                   unpacked_tensor,
-                                                   logger,
-                                                   do_op_validation));
-    } else {
-      RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(input_info_1.initializer_tensor, unpacked_tensor));
-    }
+    RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(input_info_1.initializer_tensor, unpacked_tensor));
 
     Qnn_TensorType_t tensor_type = qnn_model_wrapper.GetTensorType(org_input_1_name);
     QnnTensorWrapper input_tensorwrapper(input_1_name, tensor_type, input_info_1.qnn_data_type,
