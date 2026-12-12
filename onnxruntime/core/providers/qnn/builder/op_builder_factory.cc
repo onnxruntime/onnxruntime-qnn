@@ -86,26 +86,26 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateRMSNormalizationOpBuilder("SimplifiedLayerNormalization", *this);
   CreateRoiAlignOpBuilder("RoiAlign", *this);
   CreateRotaryEmbeddingOpBuilder("RotaryEmbedding", *this);
-  CreateSimpleOpBuilder("Abs", *this);
+  CreateSimpleOpBuilder("Abs", *this, RankCompactionPolicy::PointwiseUnary);
   CreateSimpleOpBuilder("Add", *this);
   CreateSimpleOpBuilder("And", *this);
   CreateSimpleOpBuilder("Asin", *this);
   CreateSimpleOpBuilder("Atan", *this);
-  CreateSimpleOpBuilder("Ceil", *this);
+  CreateSimpleOpBuilder("Ceil", *this, RankCompactionPolicy::PointwiseUnary);
   CreateSimpleOpBuilder("Cos", *this);
   CreateSimpleOpBuilder("DequantizeLinear", *this);
   CreateSimpleOpBuilder("DepthToSpace", *this);
   CreateSimpleOpBuilder("Div", *this);
-  CreateSimpleOpBuilder("Elu", *this);
+  CreateSimpleOpBuilder("Elu", *this, RankCompactionPolicy::PointwiseUnary);
   CreateSimpleOpBuilder("Equal", *this);
   CreateSimpleOpBuilder("Exp", *this);
-  CreateSimpleOpBuilder("Floor", *this);
+  CreateSimpleOpBuilder("Floor", *this, RankCompactionPolicy::PointwiseUnary);
   CreateSimpleOpBuilder("Gelu", *this);
   CreateSimpleOpBuilder("Greater", *this);
   CreateSimpleOpBuilder("GreaterOrEqual", *this);
   CreateSimpleOpBuilder("HardSigmoid", *this);
   CreateSimpleOpBuilder("HardSwish", *this);
-  CreateSimpleOpBuilder("LeakyRelu", *this);
+  CreateSimpleOpBuilder("LeakyRelu", *this, RankCompactionPolicy::PointwiseUnary);
   CreateSimpleOpBuilder("Less", *this);
   CreateSimpleOpBuilder("LessOrEqual", *this);
   CreateSimpleOpBuilder("Log", *this);
@@ -113,14 +113,14 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateSimpleOpBuilder("Max", *this);
   CreateSimpleOpBuilder("Min", *this);
   CreateSimpleOpBuilder("Mul", *this);
-  CreateSimpleOpBuilder("Neg", *this);
+  CreateSimpleOpBuilder("Neg", *this, RankCompactionPolicy::PointwiseUnary);
   CreateSimpleOpBuilder("Not", *this);
   CreateSimpleOpBuilder("Or", *this);
   CreateSimpleOpBuilder("Pow", *this);
   CreateSimpleOpBuilder("PRelu", *this);
   CreateSimpleOpBuilder("QuantizeLinear", *this);
-  CreateSimpleOpBuilder("Relu", *this);
-  CreateSimpleOpBuilder("Round", *this);
+  CreateSimpleOpBuilder("Relu", *this, RankCompactionPolicy::PointwiseUnary);
+  CreateSimpleOpBuilder("Round", *this, RankCompactionPolicy::PointwiseUnary);
   CreateScatterElementsOpBuilder("ScatterElements", *this);
   CreateScatterNDOpBuilder("ScatterND", *this);
   CreateSeluOpBuilder("Selu", *this);
@@ -130,7 +130,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateSimpleOpBuilder("Sin", *this);
   CreateSimpleOpBuilder("Softplus", *this);
   CreateSimpleOpBuilder("SpaceToDepth", *this);
-  CreateSimpleOpBuilder("Sqrt", *this);
+  CreateSimpleOpBuilder("Sqrt", *this, RankCompactionPolicy::PointwiseUnary);
   CreateSimpleOpBuilder("Sub", *this);
   CreateSimpleOpBuilder("Sum", *this);
   CreateSimpleOpBuilder("Tanh", *this);
@@ -151,9 +151,19 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateUpsampleOpBuilder("Upsample", *this);
 }
 
-const IOpBuilder* GetOpBuilder(const std::string& onnx_op_type) {
+namespace {
+const OpBuilderRegistrations& GetOpBuilderRegistrations() {
   static const OpBuilderRegistrations op_registrations;
-  return op_registrations.GetOpBuilderByOnnxOpType(onnx_op_type);
+  return op_registrations;
+}
+}  // namespace
+
+const IOpBuilder* GetOpBuilder(const std::string& onnx_op_type) {
+  return GetOpBuilderRegistrations().GetOpBuilderByOnnxOpType(onnx_op_type);
+}
+
+RankCompactionPolicy GetRankCompactionPolicy(const std::string& onnx_op_type) {
+  return GetOpBuilderRegistrations().GetRankCompactionPolicy(onnx_op_type);
 }
 
 }  // namespace qnn

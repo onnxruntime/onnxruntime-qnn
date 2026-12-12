@@ -5,16 +5,22 @@
 #if !defined(ORT_MINIMAL_BUILD)
 
 #include <gsl/gsl>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <filesystem>
 #include <fstream>
+#include <type_traits>
 #include <variant>
 
 #include "nlohmann/json.hpp"
 
 #include "onnxruntime_session_options_config_keys.h"
 
+#include "core/providers/qnn/builder/opbuilder/rank_compaction_utils.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
 #include "test/unittest_util/qdq_test_utils.h"
@@ -575,7 +581,7 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Tan_fp) {
                    13,
                    ExpectedEPNodeAssignment::All,
                    kOnnxDomain,
-                   1E-05,
+                   1E-05f,
                    true,
                    std::to_string(QNN_SOC_MODEL_SM8350)  // This test fails with QNN_SOC_MODEL_SM8850 due to a known HTP issue
   );
@@ -1023,6 +1029,503 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Log_U16) {
                          true);        // Use com.microsoft domain for Q/DQ ops
 }
 
+TEST(QnnUnit_RankCompaction_PlanTest, PreservesOriginalShapeAndAxisOrder) {
+  const std::vector<uint32_t> shape{2, 1, 4, 1, 3, 1};
+  const auto plan = qnn::utils::GetSingletonDimensionCompactionPlan(shape);
+  ASSERT_TRUE(plan.has_value());
+  EXPECT_EQ(plan->original_shape, shape);
+  EXPECT_EQ(plan->compact_shape, (std::vector<uint32_t>{2, 4, 3}));
+  EXPECT_EQ(plan->removed_axes, (std::vector<size_t>{1, 3, 5}));
+  EXPECT_EQ(shape, (std::vector<uint32_t>{2, 1, 4, 1, 3, 1}));
+}
+
+TEST(QnnUnit_RankCompaction_PlanTest, HandlesLeadingMiddleAndTrailingUnitAxes) {
+  for (size_t axis = 0; axis < 6; ++axis) {
+    std::vector<uint32_t> shape(6, 2);
+    shape[axis] = 1;
+    const auto plan = qnn::utils::GetSingletonDimensionCompactionPlan(shape);
+    ASSERT_TRUE(plan.has_value());
+    EXPECT_EQ(plan->compact_shape, (std::vector<uint32_t>{2, 2, 2, 2, 2}));
+    EXPECT_EQ(plan->removed_axes, (std::vector<size_t>{axis}));
+  }
+}
+
+TEST(QnnUnit_RankCompaction_PlanTest, KeepsOneAxisForAllUnitDimensions) {
+  const auto plan = qnn::utils::GetSingletonDimensionCompactionPlan({1, 1, 1, 1, 1, 1});
+  ASSERT_TRUE(plan.has_value());
+  EXPECT_EQ(plan->compact_shape, (std::vector<uint32_t>{1}));
+  EXPECT_EQ(plan->removed_axes, (std::vector<size_t>{1, 2, 3, 4, 5}));
+}
+
+TEST(QnnUnit_RankCompaction_PlanTest, DeclinesScalarEmptyAndUnchangedShapes) {
+  for (const auto& shape : {std::vector<uint32_t>{}, std::vector<uint32_t>{1},
+                            std::vector<uint32_t>{2, 2, 2, 2, 2, 2},
+                            std::vector<uint32_t>{2, 1, 0, 1, 3, 1}}) {
+    EXPECT_FALSE(qnn::utils::GetSingletonDimensionCompactionPlan(shape).has_value());
+  }
+}
+
+TEST(QnnUnit_RankCompaction_PlanTest, KeepsCanonicalPointwisePhysicalShape) {
+  const auto shape = qnn::utils::GetPointwiseUnaryPhysicalShape({2, 1, 4, 1, 3, 1});
+  ASSERT_TRUE(shape.has_value());
+  EXPECT_EQ(*shape, (std::vector<uint32_t>{2, 4, 3}));
+}
+
+TEST(QnnUnit_RankCompaction_PlanTest, CollapsesLeadingDimensionsWithoutChangingElementOrder) {
+  const auto shape = qnn::utils::GetPointwiseUnaryPhysicalShape({1, 2, 3, 4, 5, 6});
+  ASSERT_TRUE(shape.has_value());
+  EXPECT_EQ(*shape, (std::vector<uint32_t>{24, 5, 6}));
+  EXPECT_EQ(static_cast<uint64_t>((*shape)[0]) * (*shape)[1] * (*shape)[2], 720u);
+}
+
+TEST(QnnUnit_RankCompaction_PlanTest, RejectsOverflowInPointwiseDimensionMerge) {
+  EXPECT_FALSE(qnn::utils::GetPointwiseUnaryPhysicalShape(
+                   {1, std::numeric_limits<uint32_t>::max(), 2, 2, 2, 2})
+                   .has_value());
+}
+
+namespace {
+
+// Use the same exactly representable values as the optional WebNN FP16 rank-6 case.
+std::vector<float> AbsRank6WptValues() {
+  return {49.84375f, 82.0625f, 3.19921875f, 85.1875f, 88.9375f, -91.0625f,
+          31.453125f, -29.3125f, -92.4375f, -15.5234375f, 80.9375f, -38.21875f,
+          53.0625f, 99.625f, -21.28125f, 90.0f, 18.328125f, -33.0625f,
+          30.09375f, -74.1875f, 95.625f, 6.61328125f, 31.28125f, -53.21875f};
+}
+
+std::vector<float> AbsRank6NonFiniteValues() {
+  return {-0.0f, 0.0f, -65504.0f, 65504.0f, -1.0f,
+          -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(),
+          std::numeric_limits<float>::quiet_NaN()};
+}
+
+template <typename T>
+void RunAbsRank6Test(const std::vector<int64_t>& shape, const std::vector<float>& values,
+                     bool intermediate_output = false, bool shared_initializer = false,
+                     bool embedded_context = false) {
+  std::vector<T> input_data;
+  input_data.reserve(values.size());
+  for (float value : values) {
+    input_data.emplace_back(value);
+  }
+  const auto build = [shape, input_data, intermediate_output, shared_initializer](ModelTestBuilder& builder) {
+    MakeTestInput<T>(builder, "input", TestInputDef<T>(shape, false, input_data));
+    builder.AddNode("Abs", "Abs", {"input"}, {"output"});
+    builder.MakeOutput("output");
+    if (intermediate_output) {
+      builder.AddNode("Abs_after_Abs", "Abs", {"output"}, {"second_output"});
+      builder.MakeOutput("second_output");
+    }
+    if (shared_initializer) {
+      MakeTestInput<T>(builder, "shared_initializer", TestInputDef<T>(shape, true, input_data));
+      builder.AddNode("Abs_first_static", "Abs", {"shared_initializer"}, {"first_static_output"});
+      builder.AddNode("Abs_second_static", "Abs", {"shared_initializer"}, {"second_static_output"});
+      builder.MakeOutput("first_static_output");
+      builder.MakeOutput("second_static_output");
+    }
+  };
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(model, build, 13);
+  std::vector<Ort::Value> cpu_outputs;
+  InferenceModelCPU(model->model_data, "AbsRank6_CPU", model->builder.feeds_, cpu_outputs);
+  std::vector<Ort::Value> qnn_outputs;
+  std::unordered_map<std::string, std::string> session_options{{kOrtSessionOptionsDisableCPUEPFallback, "1"}};
+  std::unique_ptr<QnnScopedTempDir> context_folder;
+  std::filesystem::path context_path;
+  if (embedded_context) {
+    context_folder = std::make_unique<QnnScopedTempDir>();
+    context_path = context_folder->path() / "abs_ctx.onnx";
+    session_options.emplace(kOrtSessionOptionEpContextEnable, "1");
+    session_options.emplace(kOrtSessionOptionEpContextEmbedMode, "1");
+    session_options.emplace(kOrtSessionOptionEpContextFilePath, context_path.string());
+  }
+  ASSERT_NO_FATAL_FAILURE(InferenceModel(
+      model->model_data, "AbsRank6_QNN", ProviderOptions{{"backend_type", "htp"}},
+      ExpectedEPNodeAssignment::All, model->builder.feeds_, qnn_outputs,
+      ORT_LOGGING_LEVEL_ERROR, session_options,
+      shared_initializer ? std::optional<GraphOptimizationLevel>{ORT_DISABLE_ALL} : std::nullopt));
+  ASSERT_EQ(qnn_outputs.size(), shared_initializer ? 3u : intermediate_output ? 2u
+                                                                              : 1u);
+  ASSERT_EQ(qnn_outputs.size(), cpu_outputs.size());
+  if (embedded_context) {
+    std::ifstream stream(context_path, std::ios::binary);
+    ASSERT_TRUE(stream.good());
+    ONNX_NAMESPACE::ModelProto context_model;
+    ASSERT_TRUE(context_model.ParseFromIstream(&stream));
+    stream.close();
+    ASSERT_EQ(context_model.graph().input_size(), 1);
+    ASSERT_EQ(context_model.graph().output_size(), 1);
+    for (const auto* value_info : {&context_model.graph().input(0), &context_model.graph().output(0)}) {
+      const auto& tensor_shape = value_info->type().tensor_type().shape();
+      ASSERT_EQ(static_cast<size_t>(tensor_shape.dim_size()), shape.size());
+      for (size_t axis = 0; axis < shape.size(); ++axis) {
+        EXPECT_EQ(tensor_shape.dim(static_cast<int>(axis)).dim_value(), shape[axis]);
+      }
+    }
+    bool has_ep_context = false;
+    for (const auto& node : context_model.graph().node()) has_ep_context |= node.op_type() == "EPContext";
+    EXPECT_TRUE(has_ep_context);
+    std::string cached_model;
+    ASSERT_TRUE(context_model.SerializeToString(&cached_model));
+    std::vector<Ort::Value> cached_outputs;
+    ASSERT_NO_FATAL_FAILURE(InferenceModel(
+        cached_model, "AbsRank6_Cached_QNN", ProviderOptions{{"backend_type", "htp"}},
+        ExpectedEPNodeAssignment::All, model->builder.feeds_, cached_outputs,
+        ORT_LOGGING_LEVEL_ERROR, {{kOrtSessionOptionsDisableCPUEPFallback, "1"}}));
+    ASSERT_EQ(cached_outputs.size(), qnn_outputs.size());
+    const auto cached_info = cached_outputs[0].GetTensorTypeAndShapeInfo();
+    EXPECT_EQ(cached_info.GetShape(), shape);
+    EXPECT_EQ(cached_info.GetElementType(), qnn_outputs[0].GetTensorTypeAndShapeInfo().GetElementType());
+    ASSERT_EQ(cached_info.GetElementCount(), input_data.size());
+    EXPECT_EQ(std::memcmp(cached_outputs[0].GetTensorRawData(), qnn_outputs[0].GetTensorRawData(),
+                          input_data.size() * sizeof(T)),
+              0);
+  }
+  for (size_t output_index = 0; output_index < qnn_outputs.size(); ++output_index) {
+    const auto info = qnn_outputs[output_index].GetTensorTypeAndShapeInfo();
+    EXPECT_EQ(info.GetShape(), shape);
+    constexpr auto expected_type = std::is_same_v<T, float> ? ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                                                            : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+    EXPECT_EQ(info.GetElementType(), expected_type);
+    ASSERT_EQ(info.GetElementCount(), input_data.size());
+    const auto* actual = qnn_outputs[output_index].template GetTensorData<T>();
+    const auto* reference = cpu_outputs[output_index].template GetTensorData<T>();
+    for (size_t i = 0; i < input_data.size(); ++i) {
+      SCOPED_TRACE(i);
+      if constexpr (std::is_same_v<T, float>) {
+        if (std::isnan(input_data[i])) {
+          EXPECT_TRUE(std::isnan(actual[i]));
+        } else {
+          EXPECT_EQ(actual[i], std::fabs(input_data[i]));
+          EXPECT_EQ(actual[i], reference[i]);
+          if (actual[i] == 0.0f) EXPECT_FALSE(std::signbit(actual[i]));
+        }
+      } else {
+        if (std::isnan(input_data[i].ToFloat())) {
+          EXPECT_TRUE(std::isnan(actual[i].ToFloat()));
+        } else {
+          EXPECT_EQ(actual[i].val, static_cast<uint16_t>(input_data[i].val & 0x7fff));
+          EXPECT_EQ(actual[i].val, reference[i].val);
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Abs_Rank6_FP16_Wpt) {
+  RunAbsRank6Test<Ort::Float16_t>({2, 1, 4, 1, 3, 1}, AbsRank6WptValues());
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Abs_Rank6_FP32_Wpt) {
+  RunAbsRank6Test<float>({2, 1, 4, 1, 3, 1}, AbsRank6WptValues());
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Abs_Rank6_FP16_CompactControl) {
+  RunAbsRank6Test<Ort::Float16_t>({2, 4, 3}, AbsRank6WptValues());
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Abs_Rank6_FP32_CompactControl) {
+  RunAbsRank6Test<float>({2, 4, 3}, AbsRank6WptValues());
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Abs_Rank6_FP16_AllUnitDimensions) {
+  RunAbsRank6Test<Ort::Float16_t>({1, 1, 1, 1, 1, 1}, {-7.5f});
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Abs_Rank6_FP32_SingleUnitAxes) {
+  std::vector<float> data(32);
+  for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<float>(static_cast<int>(i) - 16) * 0.5f;
+  for (size_t axis : {size_t{0}, size_t{2}, size_t{5}}) {
+    SCOPED_TRACE(axis);
+    std::vector<int64_t> shape(6, 2);
+    shape[axis] = 1;
+    RunAbsRank6Test<float>(shape, data);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Abs_Rank6_FP16_IntermediateGraphOutput) {
+  RunAbsRank6Test<Ort::Float16_t>({2, 1, 4, 1, 3, 1}, AbsRank6WptValues(), true);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Abs_Rank6_FP16_SharedInitializer) {
+  RunAbsRank6Test<Ort::Float16_t>({2, 1, 4, 1, 3, 1}, AbsRank6WptValues(), false, true);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Abs_Rank6_FP16_EmbeddedContextRoundTrip) {
+  RunAbsRank6Test<Ort::Float16_t>({2, 1, 4, 1, 3, 1}, AbsRank6WptValues(), false, false, true);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Abs_Rank6_FP16_NonFiniteAndSignedZero) {
+  RunAbsRank6Test<Ort::Float16_t>({2, 1, 2, 1, 2, 1}, AbsRank6NonFiniteValues());
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Abs_Rank6_FP16_NonFiniteCompactControl) {
+  RunAbsRank6Test<Ort::Float16_t>({2, 2, 2}, AbsRank6NonFiniteValues());
+}
+
+namespace {
+
+struct UnaryRankCompactionCase {
+  const char* op;
+  bool fp16;
+};
+
+std::vector<UnaryRankCompactionCase> UnaryRankCompactionCases() {
+  std::vector<UnaryRankCompactionCase> cases;
+  for (const char* op : {"Abs", "Neg", "Ceil", "Floor", "Round", "Relu", "Sqrt", "Elu", "LeakyRelu"}) {
+    for (bool fp16 : {true, false}) cases.push_back({op, fp16});
+  }
+  return cases;
+}
+
+std::vector<float> UnaryRankCompactionValues(const std::string& op, bool round_ties = false) {
+  const std::vector<float> values = op == "Sqrt" ? std::vector<float>{0.0f, 1.0f, 4.0f, 9.0f, 16.0f, 25.0f, 36.0f, 49.0f}
+                                    : round_ties ? std::vector<float>{-3.5f, -2.5f, -1.5f, -0.5f, 0.5f, 1.5f, 2.5f, 3.5f}
+                                                 : std::vector<float>{-7.25f, -4.75f, -2.25f, -1.75f, -1.25f, -0.25f, -0.0f, 0.0f,
+                                                                      0.25f, 0.75f, 1.25f, 2.75f};
+  std::vector<float> result;
+  result.reserve(24);
+  for (size_t index = 0; index < 24; ++index) result.push_back(values[index % values.size()]);
+  return result;
+}
+
+struct UnaryRankOutputs {
+  std::vector<Ort::Value> qnn;
+  std::vector<Ort::Value> cpu;
+};
+
+void RunUnaryRankModel(const GetTestModelFn& build, const std::vector<int64_t>& shape,
+                       UnaryRankOutputs& outputs, bool disable_optimizations = false,
+                       bool embedded_context = false) {
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(model, build, 13);
+  InferenceModelCPU(model->model_data, "UnaryRank_CPU", model->builder.feeds_, outputs.cpu);
+  std::unordered_map<std::string, std::string> options{{kOrtSessionOptionsDisableCPUEPFallback, "1"}};
+  std::unique_ptr<QnnScopedTempDir> context_folder;
+  std::filesystem::path context_path;
+  if (embedded_context) {
+    context_folder = std::make_unique<QnnScopedTempDir>();
+    context_path = context_folder->path() / "unary_ctx.onnx";
+    options.emplace(kOrtSessionOptionEpContextEnable, "1");
+    options.emplace(kOrtSessionOptionEpContextEmbedMode, "1");
+    options.emplace(kOrtSessionOptionEpContextFilePath, context_path.string());
+  }
+  ASSERT_NO_FATAL_FAILURE(InferenceModel(
+      model->model_data, "UnaryRank_QNN", ProviderOptions{{"backend_type", "htp"}},
+      ExpectedEPNodeAssignment::All, model->builder.feeds_, outputs.qnn, ORT_LOGGING_LEVEL_ERROR,
+      options, disable_optimizations ? std::optional<GraphOptimizationLevel>{ORT_DISABLE_ALL} : std::nullopt));
+  ASSERT_EQ(outputs.qnn.size(), outputs.cpu.size());
+  ASSERT_FALSE(outputs.qnn.empty());
+  for (const auto& value : outputs.qnn) EXPECT_EQ(value.GetTensorTypeAndShapeInfo().GetShape(), shape);
+  if (embedded_context) {
+    std::ifstream stream(context_path, std::ios::binary);
+    ASSERT_TRUE(stream.good());
+    ONNX_NAMESPACE::ModelProto cached_model;
+    ASSERT_TRUE(cached_model.ParseFromIstream(&stream));
+    stream.close();
+    ASSERT_EQ(cached_model.graph().input_size(), 1);
+    ASSERT_EQ(cached_model.graph().output_size(), 1);
+    for (const auto* info : {&cached_model.graph().input(0), &cached_model.graph().output(0)}) {
+      const auto& declared_shape = info->type().tensor_type().shape();
+      ASSERT_EQ(static_cast<size_t>(declared_shape.dim_size()), shape.size());
+      for (size_t axis = 0; axis < shape.size(); ++axis) EXPECT_EQ(declared_shape.dim(static_cast<int>(axis)).dim_value(), shape[axis]);
+    }
+    std::string cache;
+    ASSERT_TRUE(cached_model.SerializeToString(&cache));
+    std::vector<Ort::Value> loaded;
+    ASSERT_NO_FATAL_FAILURE(InferenceModel(
+        cache, "UnaryRank_Cached_QNN", ProviderOptions{{"backend_type", "htp"}}, ExpectedEPNodeAssignment::All,
+        model->builder.feeds_, loaded, ORT_LOGGING_LEVEL_ERROR, {{kOrtSessionOptionsDisableCPUEPFallback, "1"}}));
+    ASSERT_EQ(loaded.size(), outputs.qnn.size());
+    const auto info = loaded[0].GetTensorTypeAndShapeInfo();
+    EXPECT_EQ(info.GetShape(), shape);
+    EXPECT_EQ(info.GetElementType(), outputs.qnn[0].GetTensorTypeAndShapeInfo().GetElementType());
+    EXPECT_EQ(std::memcmp(loaded[0].GetTensorRawData(), outputs.qnn[0].GetTensorRawData(),
+                          info.GetElementCount() * (info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ? sizeof(uint16_t) : sizeof(float))),
+              0);
+  }
+}
+
+template <typename T>
+GetTestModelFn BuildUnaryRankModel(const std::string& op, const std::vector<int64_t>& shape,
+                                   const std::vector<float>& values) {
+  std::vector<T> input;
+  input.reserve(values.size());
+  for (float value : values) input.emplace_back(value);
+  std::vector<ONNX_NAMESPACE::AttributeProto> attributes;
+  if (op == "Elu") attributes.push_back(test::MakeAttribute("alpha", 2.0f));
+  if (op == "LeakyRelu") attributes.push_back(test::MakeAttribute("alpha", 0.5f));
+  return [op, shape, input, attributes](ModelTestBuilder& builder) {
+    MakeTestInput<T>(builder, "input", TestInputDef<T>(shape, false, input));
+    builder.AddNode("unary", op, {"input"}, {"output"}, kOnnxDomain, attributes);
+    builder.MakeOutput("output");
+  };
+}
+
+template <typename T>
+void VerifyUnaryCpuReference(const UnaryRankOutputs& outputs, const std::string& op, bool diagnostic_only = false) {
+  double max_error = 0.0;
+  for (size_t output = 0; output < outputs.qnn.size(); ++output) {
+    const auto info = outputs.qnn[output].GetTensorTypeAndShapeInfo();
+    constexpr auto expected_type = std::is_same_v<T, float> ? ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+    ASSERT_EQ(info.GetElementType(), expected_type);
+    const auto* actual = outputs.qnn[output].template GetTensorData<T>();
+    const auto* reference = outputs.cpu[output].template GetTensorData<T>();
+    for (size_t index = 0; index < info.GetElementCount(); ++index) {
+      const auto to_float = [](T value) {
+        if constexpr (std::is_same_v<T, float>)
+          return value;
+        else
+          return value.ToFloat();
+      };
+      const float value = to_float(actual[index]);
+      const float expected = to_float(reference[index]);
+      const double error = std::fabs(static_cast<double>(value) - expected);
+      max_error = std::max(max_error, error);
+      if (diagnostic_only) continue;
+      if (op == "Elu") {
+        // Allow approximation error in Elu's exponential for alpha=2.
+        EXPECT_NEAR(value, expected, 2e-3f);
+      } else {
+        EXPECT_EQ(value, expected) << op << " output " << output << " element " << index;
+        // CPU and HTP may produce different zero signs for Relu.
+        // QNN rank-6/compact comparisons still require identical bytes.
+        if (op != "Relu" && value == 0.0f && expected == 0.0f) EXPECT_EQ(std::signbit(value), std::signbit(expected));
+      }
+    }
+  }
+  ::testing::Test::RecordProperty("cpu_max_absolute_error", std::to_string(max_error));
+}
+
+template <typename T>
+void RunUnaryRankPair(const std::string& op, const std::vector<float>& values, bool diagnostic_only = false,
+                      const std::vector<int64_t>& original_shape = {2, 1, 4, 1, 3, 1},
+                      const std::vector<int64_t>& compact_shape = {2, 4, 3}) {
+  UnaryRankOutputs rank6;
+  UnaryRankOutputs compact;
+  ASSERT_NO_FATAL_FAILURE(RunUnaryRankModel(BuildUnaryRankModel<T>(op, original_shape, values), original_shape, rank6));
+  ASSERT_NO_FATAL_FAILURE(RunUnaryRankModel(BuildUnaryRankModel<T>(op, compact_shape, values), compact_shape, compact));
+  ASSERT_EQ(rank6.qnn.size(), 1u);
+  ASSERT_EQ(compact.qnn.size(), 1u);
+  ASSERT_EQ(rank6.qnn[0].GetTensorTypeAndShapeInfo().GetElementCount(), values.size());
+  ASSERT_EQ(compact.qnn[0].GetTensorTypeAndShapeInfo().GetElementCount(), values.size());
+  const bool parity = std::memcmp(rank6.qnn[0].GetTensorRawData(), compact.qnn[0].GetTensorRawData(), values.size() * sizeof(T)) == 0;
+  ::testing::Test::RecordProperty("qnn_shape_equivalence", parity ? "PASS" : "FAIL");
+  EXPECT_TRUE(parity);
+  ASSERT_NO_FATAL_FAILURE(VerifyUnaryCpuReference<T>(rank6, op, diagnostic_only));
+}
+
+template <typename T>
+void RunMixedUnaryRankTest(const std::vector<int64_t>& shape, bool shared_static = false, bool embedded_context = false) {
+  std::vector<T> values;
+  size_t count = 1;
+  for (int64_t dimension : shape) count *= static_cast<size_t>(dimension);
+  for (size_t index = 0; index < count; ++index) {
+    const float root = static_cast<float>(index % 8);
+    values.emplace_back(root * root);
+  }
+  const auto build = [shape, values, shared_static](ModelTestBuilder& builder) {
+    MakeTestInput<T>(builder, "input", TestInputDef<T>(shape, false, values));
+    builder.AddNode("neg", "Neg", {"input"}, {"negative"});
+    builder.AddNode("abs", "Abs", {"negative"}, {"absolute"});
+    builder.AddNode("sqrt", "Sqrt", {"absolute"}, {"output"});
+    builder.MakeOutput("output");
+    if (shared_static) {
+      MakeTestInput<T>(builder, "shared", TestInputDef<T>(shape, true, values));
+      builder.AddNode("neg_static", "Neg", {"shared"}, {"negative_static"});
+      builder.AddNode("sqrt_static", "Sqrt", {"shared"}, {"root_static"});
+      builder.MakeOutput("negative_static");
+      builder.MakeOutput("root_static");
+    }
+  };
+  UnaryRankOutputs outputs;
+  ASSERT_NO_FATAL_FAILURE(RunUnaryRankModel(build, shape, outputs, shared_static, embedded_context));
+  ASSERT_EQ(outputs.qnn.size(), shared_static ? 3u : 1u);
+  ASSERT_NO_FATAL_FAILURE(VerifyUnaryCpuReference<T>(outputs, "mixed"));
+}
+
+}  // namespace
+
+class QnnUnaryRankCompactionTests : public QnnHTPBackendTests,
+                                    public ::testing::WithParamInterface<UnaryRankCompactionCase> {};
+
+TEST_P(QnnUnaryRankCompactionTests, Rank6MatchesCompactQnn) {
+  const auto& test = GetParam();
+  const auto values = UnaryRankCompactionValues(test.op);
+  if (test.fp16)
+    RunUnaryRankPair<Ort::Float16_t>(test.op, values);
+  else
+    RunUnaryRankPair<float>(test.op, values);
+}
+
+TEST_P(QnnUnaryRankCompactionTests, SingleUnitRank6MatchesCompactQnn) {
+  const auto& test = GetParam();
+  const auto values = UnaryRankCompactionValues(test.op);
+  std::vector<float> inputs;
+  inputs.reserve(32);
+  for (size_t index = 0; index < 32; ++index) inputs.push_back(values[index % values.size()]);
+  // The control is independent of the production shape helper.
+  const std::vector<int64_t> original_shape{1, 2, 2, 2, 2, 2};
+  const std::vector<int64_t> compact_shape{8, 2, 2};
+  if (test.fp16)
+    RunUnaryRankPair<Ort::Float16_t>(test.op, inputs, false, original_shape, compact_shape);
+  else
+    RunUnaryRankPair<float>(test.op, inputs, false, original_shape, compact_shape);
+}
+
+INSTANTIATE_TEST_SUITE_P(PlainFloatUnary, QnnUnaryRankCompactionTests,
+                         ::testing::ValuesIn(UnaryRankCompactionCases()),
+                         [](const ::testing::TestParamInfo<UnaryRankCompactionCase>& info) {
+                           return std::string(info.param.op) + (info.param.fp16 ? "_FP16" : "_FP32");
+                         });
+
+TEST_F(QnnHTPBackendTests, PointwiseUnaryRank6_FP16_MixedChain) {
+  RunMixedUnaryRankTest<Ort::Float16_t>({2, 1, 4, 1, 3, 1});
+}
+
+TEST_F(QnnHTPBackendTests, PointwiseUnaryRank6_FP32_MixedChain) {
+  RunMixedUnaryRankTest<float>({2, 1, 4, 1, 3, 1});
+}
+
+TEST_F(QnnHTPBackendTests, PointwiseUnaryRank6_FP16_SharedStaticInput) {
+  RunMixedUnaryRankTest<Ort::Float16_t>({2, 1, 4, 1, 3, 1}, true);
+}
+
+TEST_F(QnnHTPBackendTests, PointwiseUnaryRank6_FP32_SharedStaticInput) {
+  RunMixedUnaryRankTest<float>({2, 1, 4, 1, 3, 1}, true);
+}
+
+TEST_F(QnnHTPBackendTests, PointwiseUnaryRank6_FP16_EmbeddedContextChain) {
+  RunMixedUnaryRankTest<Ort::Float16_t>({2, 1, 4, 1, 3, 1}, false, true);
+}
+
+TEST_F(QnnHTPBackendTests, PointwiseUnaryRank6_FP32_EmbeddedContextChain) {
+  RunMixedUnaryRankTest<float>({2, 1, 4, 1, 3, 1}, false, true);
+}
+
+TEST_F(QnnHTPBackendTests, PointwiseUnaryRank6_FP32_UnitDimensionPositions) {
+  for (size_t axis : {size_t{0}, size_t{2}, size_t{5}}) {
+    std::vector<int64_t> shape(6, 2);
+    shape[axis] = 1;
+    RunMixedUnaryRankTest<float>(shape);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, PointwiseUnaryRank6_FP16_AllUnitDimensions) {
+  RunMixedUnaryRankTest<Ort::Float16_t>({1, 1, 1, 1, 1, 1});
+}
+
+TEST_F(QnnHTPBackendTests, PointwiseUnaryRank6_FP16_RoundTiesDiagnostic) {
+  RunUnaryRankPair<Ort::Float16_t>("Round", UnaryRankCompactionValues("Round", true), true);
+}
+
+TEST_F(QnnHTPBackendTests, PointwiseUnaryRank6_FP32_RoundTiesDiagnostic) {
+  RunUnaryRankPair<float>("Round", UnaryRankCompactionValues("Round", true), true);
+}
+
 // Test accuracy of QDQ Abs op.
 TEST_F(QnnHTPBackendTests, UnaryOp_Abs) {
   RunQDQOpTest<uint8_t>("Abs",
@@ -1357,7 +1860,7 @@ TEST_F(QnnHTPBackendTests, BinaryOp_Add4D_FP64) {
   RunQnnModelTest(builder,
                   provider_options,
                   17,
-                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-3)});
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-3f)});
 }
 
 // Variadic (>2 input) Sum decomposed into a QNN binary-op chain.

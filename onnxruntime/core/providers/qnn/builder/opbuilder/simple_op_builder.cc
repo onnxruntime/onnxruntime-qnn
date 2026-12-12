@@ -625,8 +625,9 @@ Ort::Status SimpleOpBuilder::OverrideOutputQuantParam(QnnModelWrapper& qnn_model
   return Ort::Status();
 }
 
-void CreateSimpleOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations) {
-  op_registrations.AddOpBuilder(op_type, std::make_unique<SimpleOpBuilder>());
+void CreateSimpleOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations,
+                           RankCompactionPolicy rank_compaction_policy) {
+  op_registrations.AddOpBuilder(op_type, std::make_unique<SimpleOpBuilder>(), rank_compaction_policy);
 }
 
 }  // namespace qnn

@@ -4,6 +4,7 @@
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
 
 #include <unordered_set>
+#include <memory>
 #include <utility>
 
 #include "core/providers/qnn/builder/opbuilder/mixed_precision_convert_utils.h"
@@ -38,6 +39,12 @@ Ort::Status BaseOpBuilder::AddToModelBuilder(QnnModelWrapper& qnn_model_wrapper,
                                              const OrtNodeUnit& node_unit,
                                              const Ort::Logger& logger,
                                              bool do_op_validation) const {
+  const bool rank_compaction_enabled = qnn_model_wrapper.IsRankCompactionEnabled(node_unit);
+  std::unique_ptr<QnnModelWrapper::FusionValidationGuard> validation_guard;
+  if (do_op_validation && rank_compaction_enabled &&
+      !qnn_model_wrapper.IsValidationGuardActive()) {
+    validation_guard = std::make_unique<QnnModelWrapper::FusionValidationGuard>(qnn_model_wrapper);
+  }
   ORT_CXX_LOG(logger,
               ORT_LOGGING_LEVEL_VERBOSE,
               ("QNN node builder is trying to add node. Onnx node name: [" + node_unit.Name() +
@@ -51,6 +58,9 @@ Ort::Status BaseOpBuilder::AddToModelBuilder(QnnModelWrapper& qnn_model_wrapper,
   RETURN_IF_ERROR(ProcessInt64Tensors(qnn_model_wrapper, node_unit, input_names));
   RETURN_IF_ERROR(ProcessAttributesAndOutputs(qnn_model_wrapper, node_unit, std::move(input_names),
                                               logger, do_op_validation));
+  if (validation_guard) {
+    validation_guard->Commit();
+  }
   return Ort::Status();
 }
 
@@ -111,6 +121,9 @@ Ort::Status BaseOpBuilder::ProcessInput(QnnModelWrapper& qnn_model_wrapper,
   const std::string& input_name = input.name;
 
   if (qnn_model_wrapper.IsQnnTensorWrapperExist(input_name)) {
+    RETURN_IF_NOT(qnn_model_wrapper.IsTensorCompatibleWithRankCompaction(
+                      qnn_model_wrapper.GetQnnTensorWrapper(input_name)),
+                  "Existing QNN input does not match the rank-compaction plan.");
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("Tensor already added, skip it: " + input_name).c_str());
     input_names.push_back(input_name);
     return Ort::Status();
@@ -277,6 +290,8 @@ Ort::Status BaseOpBuilder::ProcessOutputs(QnnModelWrapper& qnn_model_wrapper,
 
     TensorInfo output_info = {};
     RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(outputs[output_idx], output_info));
+    std::vector<uint32_t> physical_output_shape;
+    RETURN_IF_ERROR(qnn_model_wrapper.GetPhysicalTensorShape(output_name, output_info, physical_output_shape));
 
     if (output_info.quant_param.IsQuantized()) {
       RETURN_IF_ERROR(OverrideOutputQuantParam(qnn_model_wrapper, node_unit, logger, input_names,
@@ -334,7 +349,7 @@ Ort::Status BaseOpBuilder::ProcessOutputs(QnnModelWrapper& qnn_model_wrapper,
                                           tensor_type,
                                           output_info.qnn_data_type,
                                           std::move(output_info.quant_param),
-                                          std::move(output_info.shape));
+                                          std::move(physical_output_shape));
     RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(output_tensorwrapper)), "Failed to add tensor.");
   }
 
