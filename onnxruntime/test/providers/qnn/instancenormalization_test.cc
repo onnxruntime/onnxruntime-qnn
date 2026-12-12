@@ -212,6 +212,55 @@ TEST_F(QnnHTPBackendTests, InstanceNormU8U8Rank5_BatchSizeNot1) {
                          ExpectedEPNodeAssignment::All);
 }
 
+// Run a floating-point InstanceNormalization model on the QNN GPU backend and compare with CPU EP.
+static void RunInstanceNormGpuTest(const TestInputDef<float>& input_def,
+                                   const TestInputDef<float>& scale_def,
+                                   const TestInputDef<float>& bias_def) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "gpu";
+
+  RunQnnModelTest(BuildOpTestCase<float>("InstanceNormalization_node", "InstanceNormalization",
+                                         {input_def, scale_def, bias_def}, {}, {}),
+                  provider_options,
+                  18,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All});
+}
+
+// Rank-3 input with a batch size of 1
+TEST_F(QnnGPUBackendTests, InstanceNormRank3) {
+  RunInstanceNormGpuTest(TestInputDef<float>({1, 2, 3}, false, {6.0f, 4.0f, 2.0f, 6.0f, 8.0f, 2.0f}),
+                         TestInputDef<float>({2}, true, {1.0f, 2.0f}),
+                         TestInputDef<float>({2}, true, {1.0f, 3.0f}));
+}
+
+// Rank-3 inputs with batch size > 1
+TEST_F(QnnGPUBackendTests, InstanceNormRank3_BatchSizeNot1) {
+  RunInstanceNormGpuTest(TestInputDef<float>({2, 2, 3}, false, {6.0f, 4.0f, 2.0f, 6.0f, 8.0f, 2.0f, -8.0f, -6.0f, 0.0f, 1.0f, 3.0f, 6.0f}),
+                         TestInputDef<float>({2}, true, {1.0f, 2.0f}),
+                         TestInputDef<float>({2}, true, {1.0f, 3.0f}));
+}
+
+// Rank-3 inputs with batch size > 1 with initializer input
+TEST_F(QnnGPUBackendTests, InstanceNormRank3_BatchSizeNot1_Initializer) {
+  RunInstanceNormGpuTest(TestInputDef<float>({2, 2, 3}, true, {6.0f, 4.0f, 2.0f, 6.0f, 8.0f, 2.0f, -8.0f, -6.0f, 0.0f, 1.0f, 3.0f, 6.0f}),
+                         TestInputDef<float>({2}, true, {1.0f, 2.0f}),
+                         TestInputDef<float>({2}, true, {1.0f, 3.0f}));
+}
+
+// Rank-4 input
+TEST_F(QnnGPUBackendTests, InstanceNormRank4) {
+  RunInstanceNormGpuTest(TestInputDef<float>({1, 2, 3, 3}, false, -10.0f, 10.0f),
+                         TestInputDef<float>({2}, true, {1.0f, 2.0f}),
+                         TestInputDef<float>({2}, true, {1.0f, 3.0f}));
+}
+
+// Rank-5 input
+TEST_F(QnnGPUBackendTests, InstanceNormRank5_BatchSizeNot1) {
+  RunInstanceNormGpuTest(TestInputDef<float>({2, 2, 3, 3, 3}, false, -10.0f, 10.0f),
+                         TestInputDef<float>({2}, true, -2.0f, 2.0f),
+                         TestInputDef<float>({2}, true, -3.0f, 3.0f));
+}
+
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 }  // namespace test
