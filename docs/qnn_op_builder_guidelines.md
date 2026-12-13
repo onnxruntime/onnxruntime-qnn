@@ -62,6 +62,8 @@ All file paths are relative to the repo root.
 - Use the macros: `RETURN_IF`, `RETURN_IF_NOT`, `RETURN_IF_ERROR`, `MAKE_EP_FAIL`.
 - For most ops the base `IsOpSupported` suffices — it dry-runs the build and lets QNN's validation API reject.
 - Override it to reject up front: bad rank/shape, unsupported attribute values, dynamic-vs-constant input mismatches, backend restrictions.
+- **An override replaces the base dry-run.** The base `IsOpSupported` is `ProcessDataTypes` followed by `AddToModelBuilder(..., do_op_validation=true)`, and it is not `final`. An override that only checks metadata and returns OK never reaches QNN's backend validation. The node is then claimed during partitioning, and an unsupported configuration fails later in `ComposeGraph`, where there is no CPU fallback. **Do your cheap early rejections, then end with `return BaseOpBuilder::IsOpSupported(qnn_model_wrapper, node_unit, logger);`.** Return OK directly only where validation must be skipped on purpose (e.g. the NCHW form in §10).
+- Backend capability gaps (an op with no BF16 configuration when `htp_bf16_enable` is set, an op unavailable on a given HTP arch) are caught only by that validation. For a decomposition, validation runs on every emitted node. Don't hand-write checks for what the validator already reports. Hand-written checks are for the cases it gets wrong (§12.5).
 
 ## 7. Inputs, Initializers & Params
 
@@ -102,6 +104,7 @@ All file paths are relative to the repo root.
 - **Your hooks run in BOTH passes** (support-check and real build). Guard one-time / irreversible work with `if (do_op_validation)` (e.g. Tile's constant-input check, [tile_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/tile_op_builder.cc)).
 - The int64 *output* cast is intentionally suppressed during validation (`... && !do_op_validation`, [base_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/base_op_builder.cc)).
 - When decomposing, **thread the same `do_op_validation`** into every `CreateQnnNode` / `AddTransposeNode` call.
+- With BF16 enabled, validation temporarily converts FP32 tensors to BF16 (`ApplyBF16ConversionForValidation`, [qnn_model_wrapper.cc](../onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc)), so a decomposed op that has no BF16 configuration is rejected here. This only happens if `IsOpSupported` reaches the base implementation (§6).
 
 ## 11. Quantization / QDQ (HTP)
 
@@ -135,7 +138,7 @@ When a **graph output**'s QNN dtype is narrower than the ONNX dtype — int64→
 
 ### "The QNN validator lies" — reject in `IsOpSupported` to keep CPU fallback working
 
-The QNN op-config validation API sometimes **accepts** a node that later fails at `graphFinalize`. If you let such a node be claimed during partitioning, the whole partition's Compile aborts (no fallback at that stage). The fix is to **preemptively reject the unsupported case in `IsOpSupported`** so it cleanly falls back to CPU. Canonical example with the full explanation in-comment: [isinf_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/isinf_op_builder.cc) ("validator accepts the node... graphFinalize then fails with error 1002"). The same defensive rejection recurs in nonzero, gemm, matmul, scatternd, rotary, and stft builders. **Rule of thumb:** if you know a config the backend can't actually finalize, reject it up front rather than trusting the validator.
+The QNN op-config validation API sometimes **accepts** a node that later fails at `graphFinalize`. If you let such a node be claimed during partitioning, the whole partition's Compile aborts (no fallback at that stage). The fix is to **preemptively reject the unsupported case in `IsOpSupported`** so it cleanly falls back to CPU. Canonical example with the full explanation in-comment: [isinf_op_builder.cc](../onnxruntime/core/providers/qnn/builder/opbuilder/isinf_op_builder.cc) ("validator accepts the node... graphFinalize then fails with error 1002"). The same defensive rejection recurs in nonzero, gemm, matmul, scatternd, rotary, and stft builders. **Rule of thumb:** if you know a config the backend can't actually finalize, reject it up front rather than trusting the validator. The opposite failure is also real: an `IsOpSupported` override that never calls the validator at all (§6) claims configs the validator would have rejected. Add your known-bad rejections *and* finish with the base `IsOpSupported`.
 
 ### Negative / int64 indices silently fall back to CPU — normalize them
 
@@ -180,12 +183,16 @@ The basic doc covers `AddZeroBiasInput` and output-qparam override. Quantized **
 - CPU/float path: `BuildOpTestCase` + `RunQnnModelTest`.
 - HTP/QDQ path: `TestQDQModelAccuracy` — cover **both** uint8 and uint16 (uint16 with `use_contrib_qdq=true`).
 - Always include a negative test asserting `ExpectedEPNodeAssignment::None` for configs your `IsOpSupported` rejects.
+- Component (device-free) tests that call `IsOpSupported` on an `OpBuilderTestContext` must set `ctx.qnn_interface.backendValidateOpConfig` to a captureless function (accept-all is fine), because `IsOpSupported` now reaches backend validation and the stub's pointer is null by default. See [reshape_op_test.cc](../onnxruntime/test/providers/qnn/component/builder/opbuilder/reshape_op_test.cc) (`CheckAllowZero`).
+- For a builder that emits several QNN nodes (a decomposition with per-dtype paths), add one rejection test per path: swap in a validator that rejects a single QNN op type (compare `op.v1.typeName`) and assert `IsOpSupported` returns non-OK. This proves the builder defers to the backend. It does not prove session creation succeeds, so keep an end-to-end `ExpectedEPNodeAssignment::None` test where the HTP backend allows one.
+- Keep host-built static tables (e.g. a lookup table baked into a Gather input) in a header so they can be unit tested without a device.
 - Run `onnxruntime_test_all --gtest_filter="*QNN*MyOp*"` (run the full `*QNN*` suite if you changed `base_op_builder.*`).
 
 ## 14. Common Pitfalls
 
 - Missing `GetQnnOpType` entry → **throws** (only if the builder actually calls it; decomposing builders that pass explicit QNN op strings don't need one).
 - Overriding `AddToModelBuilder` (it's `final`).
+- Overriding `IsOpSupported` with metadata checks only and returning OK — skips backend validation, so unsupported configs (BF16, arch gaps) are claimed and fail in `ComposeGraph` with no CPU fallback. End the override with `BaseOpBuilder::IsOpSupported(...)` (§6).
 - Treating an attribute-as-input as a graph tensor → spurious extra QNN graph input.
 - int64 initializer data not downcast when building a **param** tensor (dynamic int64 tensor in/out is cast for you by the base pipeline).
 - Running QNN validation on the NCHW form (must branch on `kMSInternalNHWCDomain`).
