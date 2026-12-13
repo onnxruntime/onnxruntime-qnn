@@ -24,17 +24,10 @@ nuget_root/
 *.code-workspace
 __pycache__
 onnxruntime_profile*.json
-/docs/python/inference/*.md
-/docs/python/inference/auto_examples/*
-/docs/python/inference/media/*
-/docs/python/inference/examples/*.onnx
-/docs/python/inference/examples/graph.*
-/docs/python/*_LICENSE
 /LICENSE.txt
 /csharp/**/obj/
 /csharp/**/bin/
 /csharp/Directory.Build.props
-docs/python/inference/*.onnx
 *.onnx
 onnxprofile_profile_test_*.json
 /csharp/packages
@@ -132,9 +125,6 @@ instance/
 
 # Scrapy stuff:
 .scrapy
-
-# Sphinx documentation
-docs/_build/
 
 # PyBuilder
 .pybuilder/
