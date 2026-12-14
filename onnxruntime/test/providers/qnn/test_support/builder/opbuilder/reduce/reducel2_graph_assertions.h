@@ -3,14 +3,15 @@
 
 #pragma once
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
-
+#include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 #include "gtest/gtest.h"
 #include "nlohmann/json.hpp"
 #include "QnnInterface.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/reduce_specs.h"
+#include "test/providers/qnn/infra/specs/builder/opbuilder/reducel2_specs.h"
 
 namespace onnxruntime {
 namespace test {
@@ -209,7 +210,35 @@ inline void AssertReduceL2SharedAxesGraph(const nlohmann::json& graph) {
   AssertReduceFloatTensor(tensors.at("output"), {2});
 }
 
+// Public JSON/Ort assertions also compile in Accuracy builds without internal-symbol access.
+template <typename AssertGraph>
+inline void AssertReduceGraphDump(const std::filesystem::path& dump_dir, AssertGraph assert_graph) {
+  std::vector<std::filesystem::path> graphs;
+  for (const auto& entry : std::filesystem::directory_iterator(dump_dir)) {
+    const auto name = entry.path().filename().string();
+    if (entry.path().extension() == ".json" && name.find("_tensor_log.") == std::string::npos) {
+      graphs.push_back(entry.path());
+    }
+  }
+  ASSERT_EQ(graphs.size(), 1u) << "Expected the current inference to emit exactly one QNN graph in " << dump_dir;
+  std::ifstream input(graphs[0]);
+  ASSERT_TRUE(input.is_open());
+  const auto graph = nlohmann::json::parse(input);
+  assert_graph(graph);
+}
+
+inline void AssertReduceL2SharedAxesOutput(const std::vector<Ort::Value>& outputs) {
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+  ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  ASSERT_EQ(info.GetShape(), (std::vector<int64_t>{2}));
+  ASSERT_EQ(info.GetElementCount(), 2u);
+  const float* data = outputs[0].GetTensorData<float>();
+  for (size_t i = 0; i < 2; ++i) {
+    EXPECT_TRUE(std::isfinite(data[i]));
+    EXPECT_NEAR(data[i], i == 0 ? 22.0f : 38.0f, 1e-4f);
+  }
+}
+
 }  // namespace test
 }  // namespace onnxruntime
-
-#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS

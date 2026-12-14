@@ -3,21 +3,16 @@
 
 #pragma once
 
-#include <cmath>
-#include <functional>
-#include <numeric>
-#include <stdexcept>
 #include <type_traits>
 
 #include "nlohmann/json.hpp"
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/reduce_specs.h"
 
 namespace onnxruntime {
 namespace test {
 
 // Evidence metadata only: input generation, models, defaults and inference remain unchanged.
-inline void RecordReduceL2Input(const ModelTestBuilder& builder) {
+inline void RecordReduceTestInput(const ModelTestBuilder& builder) {
   const auto& input = builder.feeds_.at("input");
   const auto count = input.GetTensorTypeAndShapeInfo().GetElementCount();
   const float* data = input.GetTensorData<float>();
@@ -49,7 +44,7 @@ static GetTestModelFn BuildReduceOpTestCase(const std::string& reduce_op_type,
     // Inputs
     MakeTestInput<DataType>(builder, "input", input_def);
     if constexpr (std::is_same_v<DataType, float>) {
-      if (reduce_op_type == "ReduceL2") RecordReduceL2Input(builder);
+      if (reduce_op_type == "ReduceL2") RecordReduceTestInput(builder);
     }
 
     std::vector<std::string> input_names;
@@ -151,7 +146,7 @@ GetTestQDQModelFn<QuantType> BuildQDQReduceOpTestCase(const std::string& reduce_
     MakeTestInput<float>(builder, "input", input_def);
     const QuantParams<QuantType> input_qparams = GetTestInputQuantParams<QuantType>(input_def);
     if (reduce_op_type == "ReduceL2") {
-      RecordReduceL2Input(builder);
+      RecordReduceTestInput(builder);
       ASSERT_EQ(output_qparams.size(), 1u);
       ::testing::Test::RecordProperty("reduce_quantization", nlohmann::json{
                                                                  {"input", {{"scale", input_qparams.scale}, {"zero_point", static_cast<int64_t>(input_qparams.zero_point)}}},
@@ -211,10 +206,14 @@ static void RunReduceOpQDQTest(const std::string& op_type,
                                int opset,
                                ExpectedEPNodeAssignment expected_ep_assignment,
                                bool use_ms_domain_qdq = false,
-                               QDQTolerance tolerance = QDQTolerance()) {
+                               QDQTolerance tolerance = QDQTolerance(),
+                               const std::string& graph_dump_dir = "") {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
+
+  // Optional evidence output only; legacy callers keep their original options/defaults.
+  if (!graph_dump_dir.empty()) provider_options["json_qnn_graph_dir"] = graph_dump_dir;
 
   constexpr bool noop_with_empty_axes = false;
   const bool axes_as_input = ReduceOpHasAxesInput(op_type, opset);  // Later opsets have "axes" as an input.
@@ -227,84 +226,6 @@ static void RunReduceOpQDQTest(const std::string& op_type,
                        opset,
                        expected_ep_assignment,
                        tolerance);
-}
-
-inline TestInputDef<float> MakeReduceL2InputDef(const ReduceL2Spec& spec) {
-  if (spec.random_input) return TestInputDef<float>(spec.input_shape, false, spec.minimum, spec.maximum);
-  const auto count = std::accumulate(spec.input_shape.begin(), spec.input_shape.end(), int64_t{1}, std::multiplies<>{});
-  return TestInputDef<float>(spec.input_shape, false, GetFloatDataInRange(spec.minimum, spec.maximum, static_cast<size_t>(count)));
-}
-
-inline GetTestModelFn BuildReduceL2Float(const ReduceL2Spec& spec) {
-  return BuildReduceOpTestCase<float>("ReduceL2", MakeReduceL2InputDef(spec), ReduceOpHasAxesInput("ReduceL2", spec.opset),
-                                      spec.axes, spec.keepdims, false);
-}
-
-// Same CPU reference and quantization derivation used by TestQDQModelAccuracy.
-template <typename QType>
-inline std::vector<QuantParams<QType>> GetReduceL2OutputQuantParams(const ReduceL2Spec& spec) {
-  ModelTestBuilder builder;
-  BuildReduceL2Float(spec)(builder);
-  const std::unordered_map<std::string, int> versions{{"", spec.opset}, {kMSDomain, 1}};
-  for (const auto& [domain, version] : versions) {
-    auto* entry = builder.model_.add_opset_import();
-    entry->set_domain(domain);
-    entry->set_version(version);
-  }
-  builder.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-  std::string model_data;
-  builder.model_.SerializeToString(&model_data);
-  std::vector<Ort::Value> outputs;
-  InferenceModelCPU(model_data, "ReduceL2_reference", builder.feeds_, outputs);
-  if (outputs.size() != 1u) throw std::runtime_error("ReduceL2 reference must have one output");
-  const auto info = outputs[0].GetTensorTypeAndShapeInfo();
-  if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) throw std::runtime_error("ReduceL2 reference must be float32");
-  const float* data = outputs[0].GetTensorData<float>();
-  ::testing::Test::RecordProperty("reduce_float_reference", nlohmann::json(std::vector<float>(data, data + info.GetElementCount())).dump());
-  return {GetDataQuantParams<QType>(gsl::span<const float>(data, info.GetElementCount()))};
-}
-
-template <typename QType>
-inline GetTestModelFn BuildReduceL2QDQ(const ReduceL2Spec& spec, std::vector<QuantParams<QType>> output_params) {
-  auto build = BuildQDQReduceOpTestCase<QType>("ReduceL2", MakeReduceL2InputDef(spec), ReduceOpHasAxesInput("ReduceL2", spec.opset),
-                                               spec.axes, spec.keepdims, false, spec.use_ms_domain_qdq);
-  return [build = std::move(build), output_params = std::move(output_params)](ModelTestBuilder& builder) mutable {
-    build(builder, output_params);
-  };
-}
-
-inline GetTestModelFn BuildReduceL2SharedAxes() {
-  return [](ModelTestBuilder& builder) {
-    builder.MakeInput<float>("A", {2, 2}, {3.0f, 4.0f, 5.0f, 12.0f});
-    builder.MakeInput<float>("B", {2, 2}, {8.0f, 15.0f, 7.0f, 24.0f});
-    builder.MakeInitializer<int64_t>("axes", {1}, {1});
-    const std::vector<ONNX_NAMESPACE::AttributeProto> attrs{MakeAttribute("keepdims", int64_t{0}), MakeAttribute("noop_with_empty_axes", int64_t{0})};
-    builder.AddNode("reduce_A", "ReduceL2", {"A", "axes"}, {"norm_A"}, "", attrs);
-    builder.AddNode("reduce_B", "ReduceL2", {"B", "axes"}, {"norm_B"}, "", attrs);
-    builder.AddNode("add", "Add", {"norm_A", "norm_B"}, {"output"});
-    builder.MakeOutput("output");
-    // The ONNX initializer is shared; each builder may materialize its own QNN axes parameter.
-    ASSERT_EQ(builder.graph_->initializer_size(), 1);
-    EXPECT_EQ(builder.graph_->initializer(0).name(), "axes");
-    ASSERT_EQ(builder.graph_->node_size(), 3);
-    EXPECT_EQ(builder.graph_->node(0).input(1), "axes");
-    EXPECT_EQ(builder.graph_->node(1).input(1), "axes");
-    EXPECT_EQ(builder.graph_->node(0).input(0), "A");
-    EXPECT_EQ(builder.graph_->node(1).input(0), "B");
-  };
-}
-
-inline void AssertReduceL2SharedAxesOutput(const std::vector<Ort::Value>& outputs) {
-  ASSERT_EQ(outputs.size(), 1u);
-  const auto info = outputs[0].GetTensorTypeAndShapeInfo();
-  ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
-  ASSERT_EQ(info.GetShape(), (std::vector<int64_t>{2}));
-  ASSERT_EQ(info.GetElementCount(), 2u);
-  const float* data = outputs[0].GetTensorData<float>();
-  for (size_t i = 0; i < 2; ++i) {
-    EXPECT_TRUE(std::isfinite(data[i]));
-    EXPECT_NEAR(data[i], i == 0 ? 22.0f : 38.0f, 1e-4f);
-  }
 }
 
 }  // namespace test

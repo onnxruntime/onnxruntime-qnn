@@ -5,9 +5,9 @@
 
 #include <cstring>
 #include "core/providers/qnn/builder/op_builder_factory.h"
-#include "test/providers/qnn/infra/reduce_test_utils.h"
+#include "test/providers/qnn/infra/specs/builder/opbuilder/reducel2_specs.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/infra/reduce_graph_assertions.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_graph_assertions.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
 
 namespace onnxruntime {
@@ -75,37 +75,6 @@ void RunReduceQDQSnapshot(const ReduceL2Spec& s) {
 }
 
 }  // namespace
-
-class QnnSnapshot_ReduceL2_OpBuilder_FloatTest : public ::testing::TestWithParam<ReduceL2Spec> {};
-
-TEST_P(QnnSnapshot_ReduceL2_OpBuilder_FloatTest, Case) {
-  const auto& s = GetParam();
-  g_mock_init_reg.clear();
-  RegisterAxes(s);
-  OpBuilderTestContext ctx;
-  SetupMockInitRegistryStubs(ctx);
-  QnnRealHtpBackendManagerContext htp;
-  if (!htp.IsValid()) GTEST_SKIP() << "QNN HTP backend unavailable";
-  auto wrapper = MakeSnapshotWrapperHtpJson(ctx, htp, {"input"}, {"output"});
-  ASSERT_NE(wrapper, nullptr);
-  std::vector<OrtNodeUnitIODef> inputs{MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, s.input_shape)};
-  if (s.opset >= 18) inputs.push_back(MakeMockIODef("axes", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
-                                                    std::vector<int64_t>{static_cast<int64_t>(s.axes.size())}));
-  auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, ReduceL2OutputShape(s));
-  auto unit = MakeMockNodeUnit("ReduceL2", inputs, {output}, "reduce", "", s.opset, 0, ReduceAttributes(s));
-  const auto* builder = qnn::GetOpBuilder("ReduceL2");
-  ASSERT_NE(builder, nullptr);
-  const auto status = builder->AddToModelBuilder(*wrapper, unit, ctx.ort_logger, false);
-  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
-  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
-  AssertReduceL2Graph(wrapper->GetQnnJSONGraph(), s);
-  ASSERT_FALSE(::testing::Test::HasFatalFailure());
-  AssertSnapshotJson(*wrapper, s.name);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_ReduceL2_OpBuilder_FloatTest, ::testing::ValuesIn(kReduceL2FloatSpecs),
-    [](const ::testing::TestParamInfo<ReduceL2Spec>& info) { return std::string(info.param.name); });
 
 class QnnSnapshot_ReduceL2_OpBuilder_QDQTest : public ::testing::TestWithParam<ReduceL2Spec> {};
 

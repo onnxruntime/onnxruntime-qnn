@@ -3,8 +3,8 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
-#include "test/providers/qnn/infra/reduce_test_utils.h"
-#include "test/providers/qnn/infra/reduce_graph_assertions.h"
+#include "test/providers/qnn/infra/specs/builder/opbuilder/reducel2_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_graph_assertions.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 
 namespace onnxruntime {
@@ -30,10 +30,10 @@ void RunReduceSessionSnapshot(const ReduceL2Spec& s) {
 
 }  // namespace
 
-class QnnSnapshot_ReduceL2_SessionTest : public QnnHTPBackendTests,
-                                         public ::testing::WithParamInterface<ReduceL2Spec> {};
+class QnnSnapshot_ReduceL2_Session_QDQTest : public QnnHTPBackendTests,
+                                             public ::testing::WithParamInterface<ReduceL2Spec> {};
 
-TEST_P(QnnSnapshot_ReduceL2_SessionTest, Case) {
+TEST_P(QnnSnapshot_ReduceL2_Session_QDQTest, Case) {
   const auto& s = GetParam();
   switch (s.qdq_dtype) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
@@ -51,35 +51,12 @@ TEST_P(QnnSnapshot_ReduceL2_SessionTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_ReduceL2_SessionTest, ::testing::ValuesIn(kReduceL2QDQSpecs),
+    , QnnSnapshot_ReduceL2_Session_QDQTest, ::testing::ValuesIn(kReduceL2QDQSpecs),
     [](const ::testing::TestParamInfo<ReduceL2Spec>& info) { return std::string(info.param.name); });
 
-// Preserve common float admission and standalone selector/fusion behavior from
-// the CPU legacy cases without migrating the retiring CPU backend runtime.
-class QnnSnapshot_ReduceL2_FloatSessionTest : public QnnHTPBackendTests,
-                                              public ::testing::WithParamInterface<ReduceL2Spec> {};
+class QnnSnapshot_ReduceL2_Session_SharedAxesTest : public QnnHTPBackendTests {};
 
-TEST_P(QnnSnapshot_ReduceL2_FloatSessionTest, Case) {
-  const auto& s = GetParam();
-  ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
-  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
-  options["num_graph_prepare_threads"] = "1";
-#endif
-  AssertSessionSnapshotJson(BuildReduceOpTestCase<float>("ReduceL2", MakeReduceL2InputDef(s),
-                                                         ReduceOpHasAxesInput("ReduceL2", s.opset),
-                                                         s.axes, s.keepdims, false),
-                            options, s.opset, s.name, "", __FILE__,
-                            [&](const nlohmann::json& graph) { AssertReduceL2Graph(graph, s); });
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_ReduceL2_FloatSessionTest, ::testing::ValuesIn(kReduceL2FloatSpecs),
-    [](const ::testing::TestParamInfo<ReduceL2Spec>& info) { return std::string(info.param.name); });
-
-class QnnSnapshot_ReduceL2_SharedAxesSessionTest : public QnnHTPBackendTests {};
-
-TEST_F(QnnSnapshot_ReduceL2_SharedAxesSessionTest, SharedAxesInitializer_TwoReductions) {
+TEST_F(QnnSnapshot_ReduceL2_Session_SharedAxesTest, SharedAxesInitializer_TwoReductions) {
   ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
