@@ -22,6 +22,7 @@ inline constexpr char kOpFlatten[] = "Flatten";
 inline constexpr char kOpGather[] = "Gather";
 inline constexpr char kOpGemm[] = "Gemm";
 inline constexpr char kOpHardSigmoid[] = "HardSigmoid";
+inline constexpr char kOpLayerNormalization[] = "LayerNormalization";
 inline constexpr char kOpMatMul[] = "MatMul";
 inline constexpr char kOpMatMulInteger[] = "MatMulInteger";
 inline constexpr char kOpMul[] = "Mul";

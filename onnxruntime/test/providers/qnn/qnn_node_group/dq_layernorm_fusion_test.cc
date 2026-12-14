@@ -20,26 +20,8 @@ namespace test {
 
 namespace {
 
-// Builds a QDQ LayerNormalization pattern:
-//   input_q --> DequantizeLinear --> x_f32 --+
-//   scale_q --> DequantizeLinear --> scale_f32 --+--> LayerNormalization --> y_f32 --> QuantizeLinear --> output
-//   [bias]  --> [DequantizeLinear] --> [bias_f32] ---+
-//
-// `x_signed`/`scale_signed` select SFIXED_POINT_8 (signed, zp=0) vs UFIXED_POINT_8 (unsigned,
-// zp=128) for X and scale independently, reproducing the exact sign-mismatch QNN's HTP LayerNorm
-// validator rejects (e.g. an unsigned/asymmetric X paired with a signed/symmetric scale -- the
-// standard output of most QDQ quantization tooling). `scale_per_channel` gives the scale a
-// per-axis DequantizeLinear, which the fusion must reject when mismatched (no offline byte-flip
-// possible), falling back to CPU EP. `bias_kind` selects the bias operand: kNone (omit it) or
-// kInt32 (a plain SFIXED_POINT_32-style quantized bias via DequantizeLinear from int32, matching
-// what real QDQ tooling emits for LayerNorm bias) are both, empirically, unreliable on this HTP
-// SDK/data range -- real device runs show correct EP assignment but silently wrong output values
-// for *any* test using either, even ones that never touch DQLayerNormFusion at all. This looks
-// like a QNN-side precision issue specific to the SFIXED_POINT_32/implicit-bias path at these
-// scales, not a bug in the fusion or in this test's quantization math, so the scale-focused tests
-// below use kMatched8Bit instead (bias is 8-bit and the *same* sign as X -- a plain pass-through,
-// no resign needed -- which is empirically reliable). kMismatched8Bit (bias is 8-bit and the
-// *opposite* sign of X) exercises the fusion's bias-resign path specifically.
+// Test case builder for QDQ LayerNormalization pattern.
+// Tests sign mismatch between X and scale/bias (key issue the fusion addresses).
 enum class BiasKind { kNone,
                       kInt32,
                       kMatched8Bit,
@@ -184,14 +166,8 @@ ProviderOptions GetProviderOptions() {
   return provider_options;
 }
 
-// RunQnnModelTest's built-in output comparison does an exact EXPECT_EQ byte compare for int8/uint8
-// graph outputs (ElementwiseAbsoluteVerifier's tolerance only applies to FLOAT/FLOAT16 -- see
-// test_utils.cc's VerifyOutput switch), which is too strict for a quantized LayerNorm: a benign
-// +/-1 LSB rounding-tie difference between the CPU reference and the target backend's kernel is
-// expected and not a correctness issue. This runs the actual CPU reference and the actual QNN
-// execution directly (bypassing RunQnnModelTest's comparison) and compares them itself with a
-// small integer tolerance, so a real bug in the resign math (e.g. a wrong zero-point shift) still
-// fails loudly, while a harmless +/-1 LSB tie does not.
+// Compare CPU vs QNN outputs with ±1 LSB tolerance for quantized LayerNorm.
+// Tolerance accounts for benign rounding differences between CPU and HTP kernels.
 void RunAndVerifyLayerNormOutput(const GetTestModelFn& build_test_case, ProviderOptions provider_options,
                                  int opset_version, ExpectedEPNodeAssignment expected_ep_assignment,
                                  int max_abs_diff = 1) {
