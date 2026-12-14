@@ -14,7 +14,6 @@
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_node_group/transpose_reshape_transpose_fusion.h"
-#include "core/providers/qnn/builder/qnn_node_group/transpose_reshape_transpose_fusion_utils.h"
 #include "core/providers/qnn/builder/qnn_node_group/utils.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/ort_api.h"
@@ -31,20 +30,28 @@ using MapNodeUnitToGroup = std::unordered_map<const OrtNodeUnit*, const IQnnNode
 /// @brief Get and validate a transpose permutation, applying the ONNX default when absent.
 std::optional<std::vector<int64_t>> GetTransposePerm(const OrtNodeUnit& transpose,
                                                      size_t input_rank, size_t output_rank) {
-  if (transpose.OpType() != kOpTranspose) {
+  if (transpose.OpType() != kOpTranspose || input_rank != output_rank) {
     return std::nullopt;
   }
 
   OrtNodeAttrHelper helper(transpose);
-  std::optional<std::vector<int64_t>> perm;
-  if (helper.HasAttr(kAttrTransposePerm)) {
-    perm = helper.GetInt64s(kAttrTransposePerm);
-    if (!perm.has_value()) {
-      return std::nullopt;
+  // Shape inference computes this default without adding a perm attribute to the node.
+  if (!helper.HasAttr(kAttrTransposePerm)) {
+    std::vector<int64_t> default_perm(input_rank);
+    for (size_t i = 0; i < input_rank; ++i) {
+      default_perm[i] = static_cast<int64_t>(input_rank - 1 - i);
     }
+    return default_perm;
   }
 
-  return utils::GetTransposePerm(std::move(perm), input_rank, output_rank);
+  // Axis values are already validated by ONNX shape inference. A short or explicitly
+  // empty permutation must not be interpreted as the default.
+  auto perm = helper.GetInt64s(kAttrTransposePerm);
+  if (!perm.has_value() || perm->size() != input_rank) {
+    return std::nullopt;
+  }
+
+  return perm;
 }
 
 // Match pattern: Transpose -> Reshape -> Transpose
