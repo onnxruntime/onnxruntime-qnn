@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -2295,9 +2296,13 @@ void QnnEp::AcquireSharedContext(const OrtGraph* graph) {
     if (ec) {
       return;
     }
+    // libc++ can use a 128-bit file clock. Preserve subsecond precision without streaming its native count.
+    const auto elapsed = modified.time_since_epoch();
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed);
+    const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed - seconds);
     std::ostringstream binary;
     binary << std::quoted(path.generic_u8string()) << ' ' << size << ' '
-           << modified.time_since_epoch().count();
+           << seconds.count() << ' ' << nanoseconds.count();
     binaries.insert(binary.str());
   }
   if (graph_names.empty() || binaries.empty()) {
