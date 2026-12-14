@@ -112,7 +112,11 @@ inline void AssertModGraph(qnn::QnnModelWrapper& wrapper, const ModSpec& spec) {
     EXPECT_EQ(narrowed_b, "divisor");
     const auto& tensor = wrapper.GetQnnTensorWrapper("divisor").GetQnnTensor();
     const auto& buffer = qnn::GetQnnTensorClientBuf(tensor);
-    std::vector<int32_t> expected(spec.divisor.begin(), spec.divisor.end());
+    std::vector<int32_t> expected;
+    expected.reserve(spec.divisor.size());
+    for (const auto value : spec.divisor) {
+      expected.push_back(static_cast<int32_t>(value));
+    }
     ASSERT_EQ(buffer.dataSize, expected.size() * sizeof(int32_t));
     ASSERT_NE(buffer.data, nullptr);
     EXPECT_EQ(std::memcmp(buffer.data, expected.data(), buffer.dataSize), 0);
