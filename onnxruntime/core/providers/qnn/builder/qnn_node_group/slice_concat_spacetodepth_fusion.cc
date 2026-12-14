@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/slice_concat_spacetodepth_fusion.h"
 
 #include <algorithm>
@@ -45,11 +46,11 @@ constexpr std::array<SlicePhase, 4> kCanonicalDcrPhases = {
 constexpr std::array<int64_t, 4> kWidthMajorPermutation = {0, 2, 1, 3};
 
 [[nodiscard]] bool IsSliceUnit(const OrtNodeUnit* node_unit) {
-  return node_unit != nullptr && node_unit->OpType() == "Slice";
+  return node_unit != nullptr && node_unit->OpType() == kOpSlice;
 }
 
 [[nodiscard]] bool IsConcatUnit(const OrtNodeUnit* node_unit) {
-  return node_unit != nullptr && node_unit->OpType() == "Concat";
+  return node_unit != nullptr && node_unit->OpType() == kOpConcat;
 }
 
 // Slice starts/ends/axes/steps are inputs of the Slice target node itself. For

@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
@@ -22,8 +23,6 @@ namespace qnn {
 namespace {
 
 constexpr char kAttrTransposePerm[] = "perm";
-constexpr char kOpTranspose[] = "Transpose";
-constexpr char kOpReshape[] = "Reshape";
 
 using MapNodeToNodeUnit = std::unordered_map<const OrtNode*, const OrtNodeUnit*>;
 using MapNodeUnitToGroup = std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>;

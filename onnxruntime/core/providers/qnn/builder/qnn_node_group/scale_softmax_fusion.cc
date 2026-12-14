@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/scale_softmax_fusion.h"
 
 #include <array>
@@ -22,9 +23,6 @@
 namespace onnxruntime {
 namespace qnn {
 namespace {
-
-constexpr char kOpMul[] = "Mul";
-constexpr char kOpSoftmax[] = "Softmax";
 
 // Forward declarations.
 #define ValidateOnQnn(qnn_model_wrapper, mul_node_unit, softmax_node_unit) \

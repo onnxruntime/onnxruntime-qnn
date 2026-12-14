@@ -50,9 +50,9 @@ jobs:
       build_android_aarch64: true
       build_android_aarch64_aar: true
       build_linux_aarch64_oe_gcc11_2: true
-      linux_target_py_vsns: "['3.11','3.12','3.13','3.14']"
+      linux_target_py_vsns: "['3.12']"
       windows_target_archs: "['arm64', 'arm64ec', 'x86_64']"
-      windows_target_py_vsns: "['3.11','3.12','3.13','3.14']"
+      windows_target_py_vsns: "['3.12']"
       build_windows_arm64_debug: ${{ inputs.build_windows_arm64_debug }}
       build_windows_arm64_relwithdebinfo: ${{ inputs.build_windows_arm64_relwithdebinfo }}
 
@@ -130,105 +130,30 @@ jobs:
       # Download wheels
       # ---------------
 
-      - name: Download Linux Aarch64 manylinux_2_34 Python 3.11 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: linux-aarch64_manylinux_2_34-py3.11-wheels
-
       - name: Download Linux Aarch64 manylinux_2_34 Python 3.12 Wheel from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
           name: linux-aarch64_manylinux_2_34-py3.12-wheels
-
-      - name: Download Linux Aarch64 manylinux_2_34 Python 3.13 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: linux-aarch64_manylinux_2_34-py3.13-wheels
-
-      - name: Download Linux Aarch64 manylinux_2_34 Python 3.14 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: linux-aarch64_manylinux_2_34-py3.14-wheels
-
-      - name: Download Linux x86_64 Ubuntu 22.04 Python 3.11 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: linux-x86_64_ubuntu_22_04-py3.11-wheels
 
       - name: Download Linux x86_64 Ubuntu 22.04 Python 3.12 Wheel from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
           name: linux-x86_64_ubuntu_22_04-py3.12-wheels
 
-      - name: Download Linux x86_64 Ubuntu 22.04 Python 3.13 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: linux-x86_64_ubuntu_22_04-py3.13-wheels
-
-      - name: Download Linux x86_64 Ubuntu 22.04 Python 3.14 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: linux-x86_64_ubuntu_22_04-py3.14-wheels
-
-      - name: Download Windows ARM64 Python 3.11 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: windows-arm64-py3.11-wheels
-
       - name: Download Windows ARM64 Python 3.12 Wheel from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
           name: windows-arm64-py3.12-wheels
-
-      - name: Download Windows ARM64 Python 3.13 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: windows-arm64-py3.13-wheels
-
-      - name: Download Windows ARM64 Python 3.14 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: windows-arm64-py3.14-wheels
-
-      - name: Download Windows ARM64EC Python 3.11 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: windows-arm64ec-py3.11-wheels
 
       - name: Download Windows ARM64EC Python 3.12 from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
           name: windows-arm64ec-py3.12-wheels
 
-      - name: Download Windows ARM64EC Python 3.13 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: windows-arm64ec-py3.13-wheels
-
-      - name: Download Windows ARM64EC Python 3.14 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: windows-arm64ec-py3.14-wheels
-
-      - name: Download Windows x86_64 Python 3.11 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: windows-x86_64-py3.11-wheels
-
       - name: Download Windows x86_64 Python 3.12 Wheel from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
           name: windows-x86_64-py3.12-wheels
-
-      - name: Download Windows x86_64 Python 3.13 Wheel from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: windows-x86_64-py3.13-wheels
-
-      - name: Download Windows x86_64 Python 3.14 from Artifactory
-        uses: ./.github/actions/download-ci-artifact
-        with:
-          name: windows-x86_64-py3.14-wheels
 
       # ----------------------
       # Download test archives
@@ -237,12 +162,12 @@ jobs:
       - name: Download Linux Aarch64 manylinux_2_34 Tests from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: linux-aarch64_manylinux_2_34-py3.11-tests
+          name: linux-aarch64_manylinux_2_34-py3.12-tests
 
       - name: Download Linux x86_64 Ubuntu 22.04 Tests from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: linux-x86_64_ubuntu_22_04-py3.11-tests
+          name: linux-x86_64_ubuntu_22_04-py3.12-tests
 
       - name: Download Android Aarch64 Tests from Artifactory
         uses: ./.github/actions/download-ci-artifact
@@ -257,17 +182,17 @@ jobs:
       - name: Download Windows ARM64 Tests from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-arm64-py3.11-tests
+          name: windows-arm64-py3.12-tests
 
       - name: Download Windows ARM64EC Tests from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-arm64ec-py3.11-tests
+          name: windows-arm64ec-py3.12-tests
 
       - name: Download Windows x86_64 Tests from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-x86_64-py3.11-tests
+          name: windows-x86_64-py3.12-tests
 
       # --------------------------
       # Download testdata archives
@@ -300,73 +225,74 @@ jobs:
       - name: Download Windows x86_64 NuGet Package from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-x86_64-py3.11-nuget
+          name: windows-x86_64-py3.12-nuget
+
       - name: Download Windows ARM64 (ARM64x) NuGet Package from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-arm64x-py3.11-nuget
+          name: windows-arm64x-py3.12-nuget
 
       - name: Download Windows ARM64 Zip Package from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-arm64-py3.11-zip
+          name: windows-arm64-py3.12-zip
 
       - name: Download Windows ARM64EC Zip Package from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-arm64ec-py3.11-zip
+          name: windows-arm64ec-py3.12-zip
 
       - name: Download Windows x86_64 Zip Package from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-x86_64-py3.11-zip
+          name: windows-x86_64-py3.12-zip
 
       - name: Download Windows ARM64 (ARM64x) Zip from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-arm64x-py3.11-zip
+          name: windows-arm64x-py3.12-zip
 
       - name: Download Windows ARM64 Debug Zip Package from Artifactory
         if: ${{ inputs.build_windows_arm64_debug }}
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-arm64-py3.11-Debug-zip
+          name: windows-arm64-py3.12-Debug-zip
 
       - name: Download Windows ARM64 RelWithDebInfo Zip Package from Artifactory
         if: ${{ inputs.build_windows_arm64_relwithdebinfo }}
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-arm64-py3.11-RelWithDebInfo-zip
+          name: windows-arm64-py3.12-RelWithDebInfo-zip
 
       - name: Download Windows ARM64 PDB Archive from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-arm64-py3.11-pdb-zip
+          name: windows-arm64-py3.12-pdb-zip
 
       - name: Download Windows ARM64EC PDB Archive from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-arm64ec-py3.11-pdb-zip
+          name: windows-arm64ec-py3.12-pdb-zip
 
       - name: Download Windows x86_64 PDB Archive from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-x86_64-py3.11-pdb-zip
+          name: windows-x86_64-py3.12-pdb-zip
 
       - name: Download Windows ARM64 (ARM64x) PDB Archive from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: windows-arm64x-py3.11-pdb-zip
+          name: windows-arm64x-py3.12-pdb-zip
 
       - name: Download Linux Aarch64 manylinux_2_34 TGZ Package from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: linux-aarch64_manylinux_2_34-py3.11-tgz
+          name: linux-aarch64_manylinux_2_34-py3.12-tgz
 
       - name: Download Linux x86_64 Ubuntu 22.04 TGZ Package from Artifactory
         uses: ./.github/actions/download-ci-artifact
         with:
-          name: linux-x86_64_ubuntu_22_04-py3.11-tgz
+          name: linux-x86_64_ubuntu_22_04-py3.12-tgz
 
       - name: Merge AMD Wheels
         run: |
@@ -390,11 +316,11 @@ jobs:
 
       - name: Verify Wheel artifacts
         run: |
-          # After merge: 4 Linux Aarch64 manylinux_2_34 + 4 Linux x86_64 Ubuntu 22.04 + 4 Windows ARM64 + 4 merged AMD = 16 wheels
+          # After merge: 1 Linux Aarch64 manylinux_2_34 + 1 Linux x86_64 Ubuntu 22.04 + 1 Windows ARM64 + 1 merged AMD = 4 wheels
           # (arm64ec and x86_64 originals are deleted by the merge step above)
           count=$(find "${{ github.workspace }}/build" -name "*.whl" | wc -l)
           echo "Found $count wheel(s)"
-          [ "$count" -eq 16 ] || { echo "ERROR: Expected 16 wheels, found $count"; exit 1; }
+          [ "$count" -eq 4 ] || { echo "ERROR: Expected 4 wheels, found $count"; exit 1; }
 
       - name: Merge Windows x86_64 and Windows ARM64 (ARM64x) NuGet packages into single NuGet package
         run: |

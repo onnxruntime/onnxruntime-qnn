@@ -12,7 +12,7 @@ on:
   push:
     branches: [main, rel-*, rel/**/*]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
     branches: [main, rel-*, rel/**/*]
   merge_group:
     types: [checks_requested]
@@ -34,10 +34,14 @@ on:
         required: false
         type: string
 
-# only one active job per PR. this will cause jobs to be immediately cancelled on subsequent pushes in PRs.
+# Concurrency rules (cancel-in-progress: true throughout):
+#   pull_request / merge_group  → github.head_ref (branch / queue-entry ref)
+#   workflow_dispatch /approve-ci → approved-pr-<N> (groups re-approvals of the same PR)
+#   workflow_dispatch /ci        → github.ref_name (the dispatched branch; shares group with an open PR on the same branch)
+#   push to main/rel-*           → github.run_id (each push is independent; no cancellation)
 # ref: https://docs.github.com/en/actions/using-jobs/using-concurrency#example-using-a-fallback-value
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.head_ref || (inputs.approved_pr_number && format('approved-pr-{0}', inputs.approved_pr_number)) || (github.event_name != 'push' && github.ref_name) || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -51,7 +55,12 @@ jobs:
         id: tier
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ] && \
+          if [ "${{ github.event.action }}" = "closed" ]; then
+            # PR was merged or abandoned. Emit tier=none so all CI jobs skip.
+            # The closed event's shared concurrency group cancels any in-progress
+            # run for this PR branch before this run reaches any jobs.
+            echo "tier=none" >> "${GITHUB_OUTPUT}"
+          elif [ "${{ github.event_name }}" = "pull_request" ] && \
              [ "${{ github.event.pull_request.head.repo.fork }}" = "true" ]; then
             echo "tier=sanity" >> "${GITHUB_OUTPUT}"
           else

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/udo_fusion.h"
 
 #include <algorithm>
@@ -56,7 +57,7 @@ Ort::Status GetInputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
 
       // Check if input quant node has already been handled. Should not be the case if the calling
       // fusion function has been called in topological order, but check to be safe.
-      RETURN_IF(input_node_unit->OpType() == DEQUANTIZE_LINEAR && qnn_node_group_map.count(input_node_unit) != 0,
+      RETURN_IF(input_node_unit->OpType() == kOpDequantizeLinear && qnn_node_group_map.count(input_node_unit) != 0,
                 "Input quant node has been added");
 
       RETURN_IF(input_node_unit->UnitType() != OrtNodeUnit::Type::SingleNode, "Input node is not in single format.");
@@ -132,7 +133,7 @@ static Ort::Status CreateOrValidateOnQnn(
     // we have to compare the name to get the correct order
     std::string input_name = inputs[i].name;
     const OrtNodeUnitIODef* input_def = &inputs[i];
-    if (input_edge_src_node_unit && input_edge_src_node_unit->OpType() == DEQUANTIZE_LINEAR) {
+    if (input_edge_src_node_unit && input_edge_src_node_unit->OpType() == kOpDequantizeLinear) {
       input_name = input_edge_src_node_unit->Inputs()[0].name;
       input_def = &(input_edge_src_node_unit->Inputs()[0]);
     }
@@ -162,7 +163,7 @@ static Ort::Status CreateOrValidateOnQnn(
     }
     std::string output_name = outputs[i].name;
     const OrtNodeUnitIODef* output_def = &outputs[i];
-    if (output_edge_dst_node_unit && output_edge_dst_node_unit->OpType() == QUANTIZE_LINEAR) {
+    if (output_edge_dst_node_unit && output_edge_dst_node_unit->OpType() == kOpQuantizeLinear) {
       output_name = output_edge_dst_node_unit->Outputs()[0].name;
       output_def = &(output_edge_dst_node_unit->Outputs()[0]);
     }
@@ -334,13 +335,13 @@ UDOQDQFusion::UDOQDQFusion(
       output_node_units_(output_node_units) {
   // only return input dq nodes / node unit / output q nodes since they are the same group
   for (auto& input_node_unit : input_node_units_) {
-    if (input_node_unit.second->OpType() == DEQUANTIZE_LINEAR) {
+    if (input_node_unit.second->OpType() == kOpDequantizeLinear) {
       all_nodes_.push_back(input_node_unit.second);
     }
   }
   all_nodes_.push_back(node_unit_);
   for (auto& output_node_unit : output_node_units_) {
-    if (output_node_unit.second->OpType() == QUANTIZE_LINEAR) {
+    if (output_node_unit.second->OpType() == kOpQuantizeLinear) {
       all_nodes_.push_back(output_node_unit.second);
     }
   }

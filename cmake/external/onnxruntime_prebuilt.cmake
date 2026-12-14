@@ -48,10 +48,6 @@ else()
         message(FATAL_ERROR "Python3_EXECUTABLE is required when BUILD_ONNXRUNTIME_FROM_SOURCE is ON")
     endif()
 
-    if(NOT onnxruntime_QNN_HOME)
-        message(FATAL_ERROR "onnxruntime_QNN_HOME is required when BUILD_ONNXRUNTIME_FROM_SOURCE is ON")
-    endif()
-
     string(TOLOWER ${onnxruntime_target_platform} ORT_PLATFORM)
 
     # Print configuration information
@@ -59,15 +55,8 @@ else()
     message(STATUS "  Build Directory: ${ORT_BUILD_DIR}")
     message(STATUS "  Build Config: ${CMAKE_BUILD_TYPE}")
     message(STATUS "  Architecture: ${ORT_PLATFORM}")
-    message(STATUS "  QNN Home: ${onnxruntime_QNN_HOME}")
     message(STATUS "  Python Executable: ${Python3_EXECUTABLE}")
     message(STATUS "  CMake Generator: ${CMAKE_GENERATOR}")
-
-    if (${CMAKE_SYSTEM_NAME} STREQUAL "Android")
-        set(QNN_LIBRARY_KIND static_lib)
-    else()
-        set(QNN_LIBRARY_KIND shared_lib)
-    endif()
 
     # Build ONNX Runtime from source using the provided build.py command
     set(ORT_BUILD_COMMAND
@@ -79,8 +68,7 @@ else()
         --parallel
         --skip_tests
         --cmake_generator "${CMAKE_GENERATOR}"
-        --use_qnn "${QNN_LIBRARY_KIND}"
-        --qnn_home "${onnxruntime_QNN_HOME}"
+        --cmake_extra_defines onnxruntime_USE_QNN=OFF
         --no_kleidiai
     )
     # ort_core is fetched as a URL archive (zip), not a git clone, so there is no

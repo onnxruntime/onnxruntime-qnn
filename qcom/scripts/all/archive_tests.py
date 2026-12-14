@@ -15,6 +15,22 @@ from pathlib import Path
 QCOM_ROOT = Path(__file__).parent.parent.parent
 REPO_ROOT = QCOM_ROOT.parent
 
+_TARGET_PLATFORMS = (
+    "android-aarch64",
+    "linux-x86_64",
+    "linux-x86_64_ubuntu_22_04",
+    "linux-x86_64_ubuntu_22_04-internal-symbols",
+    "linux-aarch64_manylinux_2_34",
+    "linux-aarch64_manylinux_2_34-internal-symbols",
+    "linux-aarch64_oe_gcc11_2",
+    "windows-arm64",
+    "windows-arm64-internal-symbols",
+    "windows-arm64ec",
+    "windows-arm64x",
+    "windows-x86_64",
+    "windows-x86_64-internal-symbols",
+)
+
 # Top-level files inside Release/ accepted purely by extension or exact name.
 _TOP_LEVEL_EXT_RE = re.compile(r"\.(dll|exe|cat|so|so\.[0-9.]+)$")
 _TOP_LEVEL_EXACT_NAMES = {
@@ -24,9 +40,11 @@ _TOP_LEVEL_EXACT_NAMES = {
     "ctest",
     "ctest.exe",
     "python_test_files.txt",
+    "custom_op_policy.txt",
 }
 _TOP_LEVEL_PYTHON_TEST_RE = re.compile(r"^onnxruntime_test_python.*\.py$")
 _QCOM_SCRIPTS_RE = re.compile(r"^qcom/scripts/")
+_CUSTOM_OP_RE = re.compile(r"^custom_op/")
 _QUANTIZATION_RE = re.compile(r"^quantization/")
 _PROVIDERS_QNN_RE = re.compile(r".*onnxruntime_providers_qnn[^/]*\.(so|so\.[0-9.]+|dll)$")
 # AAR-build APKs consumed by qcom/scripts/linux/appium/tests/test_aar.py. These live under
@@ -104,6 +122,8 @@ class PerArchAcceptRules:
         s = rel.as_posix()
         if _QCOM_SCRIPTS_RE.match(s):
             return True
+        if _CUSTOM_OP_RE.match(s):
+            return True
         if _QUANTIZATION_RE.match(s):
             return True
         if _PROVIDERS_QNN_RE.match(s):
@@ -142,7 +162,7 @@ def _iter_msvc_redist(vc_redist_dir: Path, target_platform: str):
     'C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Redist/MSVC/14.40.33807'.
     Under it, each arch has a 'Microsoft.VC<NNN>.CRT' folder holding the runtime DLLs.
     """
-    arch_subdir = _MSVC_REDIST_ARCH_SUBDIR.get(target_platform)
+    arch_subdir = _MSVC_REDIST_ARCH_SUBDIR.get(target_platform.removesuffix("-internal-symbols"))
     if arch_subdir is None:
         logging.warning("No MSVC redist arch mapping for %s; no redist DLLs found.", target_platform)
         return
@@ -181,7 +201,7 @@ def _add_msvc_redist(zf: zipfile.ZipFile, vc_redist_dir: Path | None, target_pla
     for p in _iter_msvc_redist(vc_redist_dir, target_platform):
         zf.write(p, str(arc_root / p.name))
         bundled.add(p.name.lower())
-    required = _MSVC_REDIST_REQUIRED.get(target_platform, ())
+    required = _MSVC_REDIST_REQUIRED.get(target_platform.removesuffix("-internal-symbols"), ())
     missing = {n.lower() for n in required} - bundled
     if missing:
         raise RuntimeError(
@@ -193,8 +213,12 @@ def _add_msvc_redist(zf: zipfile.ZipFile, vc_redist_dir: Path | None, target_pla
 
 def _select_release_entries(release_dir: Path, rules: PerArchAcceptRules, repo_root: Path = REPO_ROOT):
     """Yield (filesystem_path, arcname_relative_to_REPO_ROOT) for accepted Release/ files."""
+    policy = release_dir / "custom_op_policy.txt"
+    include_custom_op = not policy.is_file() or policy.read_text().strip() != "OFF"
     for p in _iter_release_files(release_dir):
         rel_to_release = p.relative_to(release_dir)
+        if not include_custom_op and rel_to_release.parts[0] == "custom_op":
+            continue
         if rel_to_release.parent == Path("."):
             # Top-level under Release/
             if rules.accept_top_level_with_path(p):
@@ -298,17 +322,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--target-platform",
         required=True,
-        choices=[
-            "android-aarch64",
-            "linux-x86_64",
-            "linux-x86_64_ubuntu_22_04",
-            "linux-aarch64_manylinux_2_34",
-            "linux-aarch64_oe_gcc11_2",
-            "windows-arm64",
-            "windows-arm64ec",
-            "windows-arm64x",
-            "windows-x86_64",
-        ],
+        choices=_TARGET_PLATFORMS,
     )
     parser.add_argument("--qairt-sdk-root", type=Path, required=True)
     parser.add_argument(

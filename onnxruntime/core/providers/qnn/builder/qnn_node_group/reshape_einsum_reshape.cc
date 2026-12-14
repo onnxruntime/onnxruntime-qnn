@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/reshape_einsum_reshape.h"
 
 #include <array>
@@ -326,7 +327,7 @@ std::unique_ptr<IQnnNodeGroup> ReshapeEinsumReshapeNodeGroup::TryFusion(
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
-  if (einsum_node_unit.OpType() != "Einsum" || einsum_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
+  if (einsum_node_unit.OpType() != kOpEinsum || einsum_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
     return nullptr;
   }
 
@@ -347,7 +348,7 @@ std::unique_ptr<IQnnNodeGroup> ReshapeEinsumReshapeNodeGroup::TryFusion(
                                                                     einsum_node_unit.Inputs()[0].name,
                                                                     node_to_node_unit,
                                                                     node_unit_to_qnn_node_group);
-  if (pre_reshape_node_unit == nullptr || pre_reshape_node_unit->OpType() != "Reshape") {
+  if (pre_reshape_node_unit == nullptr || pre_reshape_node_unit->OpType() != kOpReshape) {
     return nullptr;
   }
 
@@ -366,7 +367,7 @@ std::unique_ptr<IQnnNodeGroup> ReshapeEinsumReshapeNodeGroup::TryFusion(
                                                                    einsum_node_unit.Outputs()[0],
                                                                    node_to_node_unit,
                                                                    node_unit_to_qnn_node_group);
-  if (post_reshape_node_unit == nullptr || post_reshape_node_unit->OpType() != "Reshape") {
+  if (post_reshape_node_unit == nullptr || post_reshape_node_unit->OpType() != kOpReshape) {
     return nullptr;
   }
 
