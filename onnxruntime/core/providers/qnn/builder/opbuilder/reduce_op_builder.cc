@@ -107,17 +107,15 @@ Ort::Status ReduceOpBuilder::GetAxesSet(QnnModelWrapper& qnn_model_wrapper, cons
   const int opset_axes_as_input = ReduceOpBuilder::opset_with_axes_as_input[reduce_op_type];
   const int opset = node_unit.SinceVersion();
   OrtNodeAttrHelper node_helper(node_unit);
-  const bool square_without_reduction =
-      reduce_op_type == REDUCE_OP_TYPE_SUM_SQUARE && opset >= opset_axes_as_input &&
-      node_helper.Get("noop_with_empty_axes", int64_t{0}) != 0;
+  if (reduce_op_type == REDUCE_OP_TYPE_SUM_SQUARE && opset >= opset_axes_as_input &&
+      node_helper.Get("noop_with_empty_axes", int64_t{0}) != 0 && inputs.size() == 1) {
+    // ONNX ReduceSumSquare-18 still squares its input when the reduction axes are omitted.
+    return Ort::Status();
+  }
+
   // Extract the axes values from either the attribute or initializer input (depending on opset).
   if (opset < opset_axes_as_input) {  // Axes is in ONNX node attribute.
     reduce_axes = node_helper.Get(QNN_OP_REDUCE_MAX_PARAM_AXES, reduce_axes);
-  } else if (inputs.size() == 1) {  // Axes input is omitted.
-    if (square_without_reduction) {
-      // ONNX ReduceSumSquare-18 still squares its input when the reduction axes are omitted.
-      return Ort::Status();
-    }
   } else if (inputs.size() > 1) {  // Axes is in ONNX input[1] initializer.
     const auto& axes_input = inputs[1];
 
@@ -127,7 +125,7 @@ Ort::Status ReduceOpBuilder::GetAxesSet(QnnModelWrapper& qnn_model_wrapper, cons
     RETURN_IF(axes_shape.size() != 1, "QNN EP: \"axes\" input must have shape [M] where 0 < M <= rank(input[0])");
 
     bool noop_with_empty_axes = static_cast<bool>(node_helper.Get("noop_with_empty_axes", (int64_t)0));
-    if (axes_shape[0] == 0 && square_without_reduction) {
+    if (axes_shape[0] == 0 && reduce_op_type == REDUCE_OP_TYPE_SUM_SQUARE && noop_with_empty_axes) {
       return Ort::Status();
     }
     RETURN_IF(axes_shape[0] == 0 && noop_with_empty_axes,
