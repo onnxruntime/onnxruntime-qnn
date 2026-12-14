@@ -125,9 +125,6 @@ Ort::Status ReduceOpBuilder::GetAxesSet(QnnModelWrapper& qnn_model_wrapper, cons
     RETURN_IF(axes_shape.size() != 1, "QNN EP: \"axes\" input must have shape [M] where 0 < M <= rank(input[0])");
 
     bool noop_with_empty_axes = static_cast<bool>(node_helper.Get("noop_with_empty_axes", (int64_t)0));
-    if (axes_shape[0] == 0 && reduce_op_type == REDUCE_OP_TYPE_SUM_SQUARE && noop_with_empty_axes) {
-      return Ort::Status();
-    }
     RETURN_IF(axes_shape[0] == 0 && noop_with_empty_axes,
               "QNN EP: does not support NoOp for reduction operators with empty axes.");
 
