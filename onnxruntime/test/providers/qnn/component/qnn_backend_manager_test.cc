@@ -124,6 +124,44 @@ TEST(QnnUnit_BackendManagerTest, BuildContextBinaryConfigs_ContextInitAccelerati
   }
 }
 
+// htp_context_load_used_graphs_only: SelectUsedGraphs returns the used graphs present in the binary (binary order),
+// or empty (= enable all graphs) when the option is off, nothing is set, the binary has one graph or every graph is used.
+TEST(QnnUnit_BackendManagerTest, SelectUsedGraphs_ReturnsOnlyUsedGraphsPresentInBinary) {
+  std::vector<QnnSystemContext_GraphInfo_t> graphs(3, QNN_SYSTEM_CONTEXT_GRAPH_INFO_INIT);
+  const char* names[] = {"graph_a", "graph_b", "graph_c"};
+  for (size_t i = 0; i < graphs.size(); ++i) {
+    graphs[i].version = QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1;
+    graphs[i].graphInfoV1.graphName = names[i];
+  }
+  const uint32_t count = static_cast<uint32_t>(graphs.size());
+  using Names = std::vector<std::string>;
+
+  {
+    StubApiEnv env;
+    qnn::QnnBackendManagerConfig config{};
+    auto manager = qnn::QnnBackendManager::Create(config, env.api_ptrs, env.logger);
+    manager->SetUsedGraphNames({"graph_b"});
+    EXPECT_TRUE(manager->SelectUsedGraphs(graphs.data(), count).empty());  // option off
+  }
+
+  StubApiEnv env;
+  qnn::QnnBackendManagerConfig config{};
+  config.context_load_used_graphs_only = true;
+  auto manager = qnn::QnnBackendManager::Create(config, env.api_ptrs, env.logger);
+  EXPECT_TRUE(manager->SelectUsedGraphs(graphs.data(), count).empty());  // no used names set
+
+  manager->SetUsedGraphNames({"graph_c", "graph_a", "not_in_binary"});
+  EXPECT_EQ(manager->SelectUsedGraphs(graphs.data(), count), (Names{"graph_a", "graph_c"}));
+  EXPECT_TRUE(manager->SelectUsedGraphs(graphs.data(), 1).empty());  // single-graph binary
+  EXPECT_TRUE(manager->SelectUsedGraphs(nullptr, count).empty());
+
+  manager->SetUsedGraphNames({"graph_a", "graph_b", "graph_c"});
+  EXPECT_TRUE(manager->SelectUsedGraphs(graphs.data(), count).empty());  // every graph used
+
+  manager->SetUsedGraphNames({});
+  EXPECT_TRUE(manager->SelectUsedGraphs(graphs.data(), count).empty());
+}
+
 // ---------------------------------------------------------------------------
 // Group 0: IsBackendHostMode — pure getter, no QNN lib needed
 // ---------------------------------------------------------------------------
