@@ -140,6 +140,11 @@ inline bool IsQuant4bit(Qnn_DataType_t qnn_data_type) {
          qnn_data_type == QNN_DATATYPE_SFIXED_POINT_4;
 }
 
+// Returns true if the QNN data type is a 32- or 16-bit floating-point type.
+inline bool IsQnnFloatDataType(Qnn_DataType_t qnn_data_type) {
+  return qnn_data_type == QNN_DATATYPE_FLOAT_32 || qnn_data_type == QNN_DATATYPE_FLOAT_16;
+}
+
 // Bit width (4, 8, 16) of a fixed-point QNN type, or 0 if not fixed-point.
 inline int FixedPointBitWidth(Qnn_DataType_t qnn_data_type) {
   if (IsQuant4bit(qnn_data_type)) return 4;
@@ -1071,26 +1076,15 @@ Ort::Status ProcessBiasForQuantizedOp(QnnModelWrapper& qnn_model_wrapper,
                                       std::vector<std::string>& input_names,
                                       bool& was_handled);
 
-// Returns true when the input at `idx` for `op_type` is an internal-use parameter whose builder
-// converts or discards it without registering a floating QNN tensor. Only meaningful when
-// `i > 0`, `is_initializer`, and the primary data input (index 0) is non-float. Used by both
-// RejectIfV68Float (node-group dispatch gate) and BaseOpBuilder::ProcessDataTypes to enforce a
-// consistent input-role policy on HTP v68.
-//   - QLinearConv/QLinearMatMul: scales at indices 1, 4, 6 (quantization metadata)
-//   - Conv/ConvTranspose: FP32 bias at index 2 only (converted to SFIXED_POINT_32 when activation
-//     and weight are quantized via QDQ). Weight (index 1) is a compute tensor and is NOT exempt.
-//   - Clip: min/max at indices 1, 2 (scalar threshold parameters)
-inline bool IsV68ExemptFloatInput(std::string_view op_type, size_t idx) {
-  if (op_type == "QLinearConv" || op_type == "QLinearMatMul") {
-    return idx == 1 || idx == 4 || idx == 6;
-  }
-  if (op_type == "Conv" || op_type == "ConvTranspose") {
-    return idx == 2;  // bias only; weight (idx 1) is a compute tensor, not exempt
-  }
-  if (op_type == "Clip") {
-    return idx == 1 || idx == 2;
-  }
-  return false;
+// Returns true when the HTP v68 float-rejection check applies to this node.
+// QuantizeLinear and DequantizeLinear are always exempt as type-bridging ops.
+// Callers should pass the result to RejectV68IncompatibleFloatTensors and consult
+// IOpBuilder::IsValidV68FloatInput per input to allow builder-internal float initializers.
+inline bool IsV68FloatCheckRequired(const QnnModelWrapper& qmw, std::string_view op_type) {
+  return IsNpuBackend(qmw.GetQnnBackendType()) &&
+         qmw.GetHtpArch() == QNN_HTP_DEVICE_ARCH_V68 &&
+         op_type != "QuantizeLinear" &&
+         op_type != "DequantizeLinear";
 }
 
 }  // namespace utils

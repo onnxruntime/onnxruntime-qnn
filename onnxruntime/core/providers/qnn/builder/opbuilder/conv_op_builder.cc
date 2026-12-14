@@ -43,6 +43,10 @@ class ConvOpBuilder : public BaseOpBuilder {
                             const OrtNodeUnit& node_unit,
                             const Ort::Logger& logger) const override final ORT_MUST_USE_RESULT;
 
+  // FP32 bias (index 2) is converted to SFIXED_POINT_32 in the QDQ path; it is never
+  // registered as a floating QNN tensor. Weight (index 1) is a compute tensor and is not exempt.
+  bool IsValidV68FloatInput(size_t idx) const override { return idx == 2; }
+
  protected:
   Ort::Status ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
                             const OrtNodeUnit& node_unit,

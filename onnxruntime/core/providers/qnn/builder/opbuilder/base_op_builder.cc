@@ -61,24 +61,21 @@ Ort::Status BaseOpBuilder::ProcessDataTypes(QnnModelWrapper& qnn_model_wrapper,
   const auto& inputs = node_unit.Inputs();
   const auto& outputs = node_unit.Outputs();
 
-  // Determine whether the V68 float check is active for this node.
-  // QuantizeLinear and DequantizeLinear are exempt as type-bridging ops.
-  const bool check_v68 = IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
-                         qnn_model_wrapper.GetHtpArch() == QNN_HTP_DEVICE_ARCH_V68 &&
-                         node_unit.OpType() != "QuantizeLinear" &&
-                         node_unit.OpType() != "DequantizeLinear";
-  auto is_float_dt = [](Qnn_DataType_t dt) {
-    return dt == QNN_DATATYPE_FLOAT_32 || dt == QNN_DATATYPE_FLOAT_16;
-  };
+  const bool check_v68 = utils::IsV68FloatCheckRequired(qnn_model_wrapper, node_unit.OpType());
 
+  // Belt-and-suspenders v68 check: the primary gate is in QnnNodeUnitWrapper::IsSupported (via
+  // RejectV68IncompatibleFloatTensors), which runs for every op builder — including those that
+  // override IsOpSupported without calling BaseOpBuilder::IsOpSupported. This secondary check
+  // catches the same condition for builders that DO go through the base.
+  //
   // Determine whether the primary data input (index 0) is floating point.
-  // The exemption for specific per-op initializer inputs (utils::IsV68ExemptFloatInput) is
-  // only applied when the primary data input is non-float (integer-quantized path).
+  // The IOpBuilder::IsValidV68FloatInput exemption is only applied when the primary data input
+  // is non-float (integer-quantized path).
   bool primary_data_is_float = false;
   if (check_v68 && !inputs.empty() && !IsOptionalOrtNodeUnitIODef(inputs[0])) {
     TensorInfo primary_info = {};
     RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[0], primary_info));
-    primary_data_is_float = is_float_dt(primary_info.qnn_data_type);
+    primary_data_is_float = utils::IsQnnFloatDataType(primary_info.qnn_data_type);
   }
 
   for (size_t i = 0; i < inputs.size(); ++i) {
@@ -90,10 +87,10 @@ Ort::Status BaseOpBuilder::ProcessDataTypes(QnnModelWrapper& qnn_model_wrapper,
     RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input, tensor_info));
     Qnn_DataType_t qnn_data_type = tensor_info.qnn_data_type;
     input_qnn_dtypes.push_back(qnn_data_type);
-    if (check_v68 && is_float_dt(qnn_data_type)) {
+    if (check_v68 && utils::IsQnnFloatDataType(qnn_data_type)) {
       // Exempt only the specific initializer inputs the builder converts internally (shared policy).
       if (i > 0 && tensor_info.is_initializer && !primary_data_is_float &&
-          utils::IsV68ExemptFloatInput(node_unit.OpType(), i)) continue;
+          IsValidV68FloatInput(i)) continue;
       return MAKE_EP_FAIL("QNN EP does not support FP32 or FP16 tensors on HTP v68.");
     }
   }
@@ -105,7 +102,7 @@ Ort::Status BaseOpBuilder::ProcessDataTypes(QnnModelWrapper& qnn_model_wrapper,
     RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(output, tensor_info));
     Qnn_DataType_t qnn_data_type = tensor_info.qnn_data_type;
     output_qnn_dtypes.push_back(qnn_data_type);
-    if (check_v68 && is_float_dt(qnn_data_type)) {
+    if (check_v68 && utils::IsQnnFloatDataType(qnn_data_type)) {
       return MAKE_EP_FAIL("QNN EP does not support FP32 or FP16 tensors on HTP v68.");
     }
   }

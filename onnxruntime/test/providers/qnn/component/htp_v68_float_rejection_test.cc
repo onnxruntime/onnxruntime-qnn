@@ -32,6 +32,7 @@
 #include "test/providers/qnn/infra/backend_contexts.h"
 #include "test/providers/qnn/infra/mock_node_unit.h"
 #include "test/providers/qnn/infra/qnn_fake_ort_graph.h"
+#include "test/providers/qnn/infra/qnn_node_group_test_base.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
 namespace onnxruntime {
@@ -195,10 +196,10 @@ OrtStatus* CopyAttrPayload(const void* data, size_t size, void* buffer, size_t b
   return nullptr;
 }
 
-class HtpV68FusionTestBase : public ::testing::Test {
+class HtpV68FusionTestBase : public QnnNodeGroupTestBase {
  protected:
   void SetUp() override {
-    InstallFakeGraphApiStubs(ctx_.stub_ort_api);
+    QnnNodeGroupTestBase::SetUp();
     ctx_.stub_ort_api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo* vi, bool* out) noexcept -> OrtStatus* {
       const auto& name = reinterpret_cast<const FakeValueInfo*>(vi)->name;
       *out = name == "shape1" || name == "shape2";
@@ -223,8 +224,6 @@ class HtpV68FusionTestBase : public ::testing::Test {
       *out_size = 0;
       return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "Unexpected attribute read");
     };
-    api_guard_ = std::make_unique<OrtGlobalApiOverride>(&ctx_.stub_ort_api);
-    backend_ = std::make_unique<StubBackendManager>(ctx_.MakeApiPtrs(), logger_);
     backend_->BackendType() = qnn::QnnBackendType::HTP;
     backend_->QnnInterface().backendValidateOpConfig = CountFusionValidateCalls;
     fusion_validate_calls = 0;
@@ -235,66 +234,12 @@ class HtpV68FusionTestBase : public ::testing::Test {
     outputs_.indices = {{"y", 0}};
   }
 
-  // Sets the activation element type and HTP arch, then groups the graph through GetQnnNodeGroups.
-  void GroupGraph(const FakeGraph& graph, const std::vector<FakeValueInfo*>& activations,
-                  ONNXTensorElementDataType elem_type, QnnHtpDevice_Arch_t htp_arch) {
-    for (FakeValueInfo* vi : activations) {
-      vi->elem_type = elem_type;
-    }
-    backend_->HtpArch() = htp_arch;
-
-    for (const auto& node : graph.nodes) {
-      node_units_.push_back(std::make_unique<OrtNodeUnit>(node.AsNode(), ctx_.stub_ort_api));
-      node_unit_map_.emplace(node.AsNode(), node_units_.back().get());
-    }
-    wrapper_ = std::make_unique<qnn::QnnModelWrapper>(*graph.AsGraph(), ctx_.MakeApiPtrs(), logger_,
-                                                      *backend_->Get(), inputs_, outputs_, settings_);
-    const Ort::Status status = qnn::GetQnnNodeGroups(groups_, *wrapper_, node_unit_map_, node_units_.size(), logger_);
-    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
-  }
-
-  void ExpectFused(const char* fusion_type) {
-    ASSERT_EQ(groups_.size(), 1u);
-    EXPECT_EQ(groups_[0]->Type(), fusion_type);
-    EXPECT_EQ(groups_[0]->GetNodeUnits().size(), node_units_.size());
-  }
-
   // `fusion_validate_count` is the number of backend validations the fusion performs; seeing all of them proves
   // the fusion matched and passed validation, so only the v68 check could have rejected it.
   void ExpectRejectedFusionFallsBack(int fusion_validate_count) {
-    EXPECT_EQ(fusion_validate_calls, fusion_validate_count);
-
-    // Each member falls back to its own node unit, and the rejected fusion's validation tensors are rolled back.
-    ASSERT_EQ(groups_.size(), node_units_.size());
-    for (size_t i = 0; i < groups_.size(); ++i) {
-      EXPECT_EQ(groups_[i]->Type(), "OrtNodeUnit");
-      EXPECT_EQ(groups_[i]->GetTargetNodeUnit(), node_units_[i].get());
-    }
-    EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
-
-    // The fallback node units hit the same gate in QnnNodeUnitWrapper::IsSupported before reaching an op builder.
-    for (const auto& group : groups_) {
-      const Ort::Status status = group->IsSupported(*wrapper_, logger_);
-      ASSERT_FALSE(status.IsOK()) << group->GetTargetNodeUnit()->Name();
-      EXPECT_NE(status.GetErrorMessage().find(kV68FloatRejection), std::string::npos) << status.GetErrorMessage();
-    }
-    EXPECT_EQ(fusion_validate_calls, fusion_validate_count)
-        << "An op builder ran; the v68 gate must reject before dispatch.";
+    QnnNodeGroupTestBase::ExpectRejectedFusionFallsBack(fusion_validate_calls, fusion_validate_count,
+                                                        kV68FloatRejection);
   }
-
-  // These dependencies outlive the graph and model objects below.
-  OrtApiStubContext ctx_;
-  std::unique_ptr<OrtGlobalApiOverride> api_guard_;
-  Ort::Logger logger_{MakeNullLogger()};
-  std::unique_ptr<StubBackendManager> backend_;
-
-  std::vector<std::unique_ptr<OrtNodeUnit>> node_units_;
-  std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_unit_map_;
-  qnn::GraphInputOutputInfo inputs_;
-  qnn::GraphInputOutputInfo outputs_;
-  qnn::ModelSettings settings_;
-  std::unique_ptr<qnn::QnnModelWrapper> wrapper_;
-  std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> groups_;
 };
 
 // Rank6ToRank5Fusion has no dtype constraint of its own, so it also covers the non-float case:

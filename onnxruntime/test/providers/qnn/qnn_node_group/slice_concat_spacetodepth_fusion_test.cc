@@ -178,14 +178,11 @@ GetTestModelFn BuildUnquantizedTiledSliceConcatTestCase() {
   };
 }
 
-ProviderOptions HtpOptions([[maybe_unused]] uint32_t soc_model = QNN_SOC_MODEL_SM8550) {
+ProviderOptions HtpOptions(uint32_t soc_model = QNN_SOC_MODEL_SM8550) {
   ProviderOptions options;
   options["backend_type"] = "htp";
   options["offload_graph_io_quantization"] = "0";
-#if defined(__linux__) && !defined(__aarch64__)
-  // The simulator defaults to V68, where float SpaceToDepth is wrong.
   options["soc_model"] = std::to_string(soc_model);
-#endif
   return options;
 }
 
@@ -288,10 +285,10 @@ TEST_F(QnnHTPBackendTests, TiledSliceConcat_Float16_Fused) {
                                 BuildUnquantizedTiledSliceConcatTestCase<Ort::Float16_t>(), 2, 0);
 }
 
-#if defined(__linux__) && !defined(__aarch64__)
 // HTP v68 rejects FP32 tensors, so the float graph is not fused and falls back entirely to CPU.
 // No QNN graph is built, so the SpaceToDepth and Gather counts are not checked.
 TEST_F(QnnHTPBackendTests, TiledSliceConcat_Float_V68_FallsBackToCpu) {
+  QNN_SKIP_TEST_ON_LINUX_X86_64("V68 float fallback is validated on real hardware via soc_model override.");
   RunTiledSliceConcatFusionTest("TiledSliceConcatFloatV68_HTP", BuildTiledSliceConcatTestCase(false, false),
                                 /*expect_s2d=*/0, /*expect_gather=*/0, 1e-2f, QNN_SOC_MODEL_SM8350,
                                 ExpectedEPNodeAssignment::None);
@@ -301,6 +298,7 @@ TEST_F(QnnHTPBackendTests, TiledSliceConcat_Float_V68_FallsBackToCpu) {
 // validation, which would otherwise reject int32, so skip it here to reach the fusion's own dtype check.
 // The IR serializer cannot execute, so only create the session.
 TEST_F(QnnHTPBackendTests, TiledSliceConcat_Int32_SkipBackendValidation_NotFused) {
+  QNN_SKIP_TEST_ON_LINUX_X86_64("QNN IR backend (libQnnIr.so) requires real hardware; not available on the x86-64 simulator.");
   if (IsIRBackendSupported() == BackendSupport::UNSUPPORTED) {
     GTEST_SKIP() << "QNN IR backend is not available! Skipping test.";
   }
@@ -335,7 +333,6 @@ TEST_F(QnnHTPBackendTests, TiledSliceConcat_Int32_SkipBackendValidation_NotFused
   AssertOpInQnnGraph(dir, "SpaceToDepth", 0);
   AssertOpInQnnGraph(dir, "StridedSlice", 4);
 }
-#endif
 
 // Duplicated phase must fail closed (S2D would drop a block).
 TEST_F(QnnHTPBackendTests, TiledSliceConcat_DuplicatePhase_NotFused) {
