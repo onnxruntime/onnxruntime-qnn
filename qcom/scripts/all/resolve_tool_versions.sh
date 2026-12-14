@@ -5,7 +5,7 @@
 # Single source of truth for the QAIRT + ORT version strings that stamp the QNN
 # EP unit-test golden store. Shared by the manifest WRITER (publish_goldens.sh)
 # and — once it rebases on top of this script — the gate READER
-# (accuracy_gate.py). Keeping one resolver on both sides guarantees the manifest
+# (the shared verdict selector). Keeping one resolver on both sides guarantees the manifest
 # is stamped with the same version string the gate later compares against.
 #
 # This file is dual-mode:
@@ -41,7 +41,8 @@
 #   1. <bin_dir>/CMakeCache.txt's `onnxruntime_QNN_HOME` entry -> that root's
 #      sdk.yaml `version:` key (see cmake/onnxruntime_providers_qnn.cmake,
 #      which extracts the same value the same way at configure time).
-#   2. otherwise undeterminable.
+#   2. the configured build's qairt-sdk.yaml copy, for container-local SDK paths.
+#   3. otherwise undeterminable.
 #
 # ORT version precedence:
 #   1. <bin_dir>/CMakeCache.txt's `onnxruntime_ORT_HOME` entry (set only when
@@ -135,7 +136,11 @@ resolve_qairt_version() {
     local cache qnn_home
     cache="$(_rtv_find_cmake_cache "${bin_dir}")" || return 1
     qnn_home="$(_rtv_read_cmake_cache_var "${cache}" "onnxruntime_QNN_HOME")" || return 1
-    _rtv_parse_sdk_yaml_version "${qnn_home}/sdk.yaml"
+    if [ -f "${qnn_home}/sdk.yaml" ]; then
+        _rtv_parse_sdk_yaml_version "${qnn_home}/sdk.yaml"
+    else
+        _rtv_parse_sdk_yaml_version "$(dirname "${cache}")/qairt-sdk.yaml"
+    fi
 }
 
 # ---------------------------------------------------------------------------
