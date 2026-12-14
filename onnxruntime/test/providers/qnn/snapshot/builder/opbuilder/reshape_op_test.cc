@@ -13,7 +13,7 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/flatten_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_specs.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_graph_assertions.h"
 
@@ -25,15 +25,14 @@ class QnnSnapshot_Flatten_OpBuilderTest : public ::testing::TestWithParam<Flatte
 TEST_P(QnnSnapshot_Flatten_OpBuilderTest, Case) {
   const auto& s = GetParam();
   const bool u16 = s.profile == FlattenProfile::QdqU16;
-  const bool qdq = u16 || s.profile == FlattenProfile::QdqU8 || s.profile == FlattenProfile::QdqU8GraphIO;
+  const bool qdq = u16 || s.profile == FlattenProfile::QdqU8;
   const auto dtype = qdq ? (u16 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16 : ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8)
                          : (s.profile == FlattenProfile::Int32 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
                                                                : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
 
-  const bool graph_io = s.profile == FlattenProfile::QdqU8GraphIO;
   QnnTestQparams input_qparams{1.0f, 0};
   QnnTestQparams output_qparams{1.0f, 0};
-  if (qdq && !graph_io) {
+  if (qdq) {
     const auto quant_type = u16 ? QnnTestQuantType::UInt16 : QnnTestQuantType::UInt8;
     const auto values = MakeRandomFloatInput(s.input_shape, s.input_data);
     input_qparams = ComputeTestQparams(s.input_data.min, s.input_data.max, quant_type);
@@ -76,7 +75,7 @@ TEST_P(QnnSnapshot_Flatten_OpBuilderTest, Case) {
   const auto qnn_dtype = qdq ? (u16 ? QNN_DATATYPE_UFIXED_POINT_16 : QNN_DATATYPE_UFIXED_POINT_8)
                              : (s.profile == FlattenProfile::Int32 ? QNN_DATATYPE_INT_32 : QNN_DATATYPE_FLOAT_32);
   ASSERT_NO_FATAL_FAILURE(AssertFlattenReshapeGraph(wrapper->GetQnnJSONGraph(), "input", "output",
-                                                    s.input_shape, s.output_shape, qnn_dtype, !qdq || graph_io));
+                                                    s.input_shape, s.output_shape, qnn_dtype, !qdq));
   if (qdq) {
     for (const auto& entry : std::vector<std::pair<std::string, QnnTestQparams>>{{"input", input_qparams}, {"output", output_qparams}}) {
       const auto& quant = wrapper->GetQnnTensorWrapper(entry.first).GetQnnQuantParams().Get();
@@ -92,7 +91,7 @@ TEST_P(QnnSnapshot_Flatten_OpBuilderTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_Flatten_OpBuilderTest, ::testing::ValuesIn(kFlattenSpecs),
+    , QnnSnapshot_Flatten_OpBuilderTest, ::testing::ValuesIn(GetFlattenOpBuilderSpecs()),
     [](const ::testing::TestParamInfo<FlattenSpec>& info) { return std::string(info.param.name); });
 
 }  // namespace test

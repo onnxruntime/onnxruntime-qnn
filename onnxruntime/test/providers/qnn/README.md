@@ -12,9 +12,9 @@ directory, with shared infrastructure factored out alongside them.
 test/providers/qnn/
 ├── *.cc                # Op-level accuracy tests (QnnHTPBackendTests, QnnCPUBackendTests, …)
 │                       #   — legacy integration tier; being migrated into the tiers below
-├── infra/              # Cross-tier mocks, stub backends, golden utilities and operator specs;
+├── infra/              # Cross-tier mocks, stub backends and golden utilities;
 │                       #   independent of any tier directory
-├── test_support/       # Shared test data/helpers and builder-grouped operator assertions;
+├── test_support/       # Shared test data/helpers and builder-grouped operator specs/assertions;
 │                       #   reused by the applicable tiers
 ├── component/          # Function/component-level white-box tests — require a QNN EP
 │                       #   internal-symbol test build; some use libQnnHtp.so for op validation (no session)
@@ -57,9 +57,10 @@ practical. Op-builder tests mirror `core/providers/qnn/builder/opbuilder/` under
   `<onnx-op>_graph_assertions.h`. A shared builder can have
   separate support files for each of its ONNX ops. Mirror nested source directories
   in the test and support paths when applicable.
-- **Operator specs retain the current shared location:**
-  `infra/specs/builder/opbuilder/<onnx-op>_specs.h`. Moving specs to a different
-  directory is a separate layout PR, not part of an operator migration.
+- **Operator specs follow the ONNX op:** shared specs use
+  `test_support/builder/opbuilder/<builder>/<onnx-op>_specs.h`, alongside the
+  operator assertions. Preserve maintained spec locations during migrations;
+  reorganizing them requires an explicitly scoped layout change.
 - **Shared infrastructure follows its responsibility:** keep framework owners and
   reusable data, quantization and graph helpers shared rather than duplicating them
   in every operator directory.
@@ -81,13 +82,16 @@ onnxruntime/test/providers/qnn/
 ├── component/builder/opbuilder/reshape_op_test.cc
 ├── snapshot/builder/opbuilder/reshape_op_test.cc
 ├── accuracy/builder/opbuilder/reshape_op_test.cc
-├── infra/specs/builder/opbuilder/flatten_specs.h
 └── test_support/builder/opbuilder/reshape/
+    ├── flatten_specs.h
     └── flatten_graph_assertions.h
 ```
 
 Create only the tiers needed by the tested contracts. Suite and scenario names
 retain their operator/contract identities independently of the file grouping.
+Use Component for isolated translation contracts when it provides sufficient
+assertions. Every Snapshot or Session Snapshot scenario requires a corresponding
+Accuracy scenario for safe fallback; Accuracy can also exist independently.
 Preserve existing golden identities when moving test files; use an explicit golden
 directory where the default depends on the caller filename.
 
