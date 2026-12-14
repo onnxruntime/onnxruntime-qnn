@@ -19,7 +19,7 @@ import onnx
 from onnx import TensorProto, numpy_helper
 from onnx.reference import ReferenceEvaluator
 
-_SCRIPT_PATH = Path(__file__).parents[1] / "gen_qnn_ctx_onnx_model.py"
+_SCRIPT_PATH = Path(__file__).parents[2] / "python" / "tools" / "qnn" / "gen_qnn_ctx_onnx_model.py"
 _SPEC = importlib.util.spec_from_file_location("gen_qnn_ctx_onnx_model", _SCRIPT_PATH)
 _MODULE = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MODULE)
