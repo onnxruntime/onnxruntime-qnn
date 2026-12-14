@@ -83,12 +83,27 @@ def test_accepts_linux_top_level_executables_no_extension(per_arch_rules, tmp_pa
         "ctest",
         "ctest.exe",
         "python_test_files.txt",
+        "custom_op_policy.txt",
         "onnxruntime_test_python.py",
         "onnxruntime_test_python_compile_api.py",
     ],
 )
 def test_accepts_top_level_test_drivers(per_arch_rules, name):
     assert per_arch_rules.accept_top_level(name)
+
+
+def test_linux_off_archive_excludes_stale_custom_op_tree(tmp_path):
+    build = tmp_path / "build/linux-x86_64/Release"
+    _touch(build / "custom_op_policy.txt", "OFF\n")
+    _touch(build / "custom_op/op_packages/htp/hexagon-v73/libQnnMyAddOpPackage.so", "stale package")
+    _touch(build / "custom_op/contexts/73/model.bin", "stale context")
+    _touch(build / "libQnnHtp.so", "ordinary runtime")
+    archive_linux("linux-x86_64", repo_root=tmp_path)
+    with tarfile.open(tmp_path / "build/onnxruntime-tests-linux-x86_64.tar.bz2") as archive:
+        names = archive.getnames()
+        assert not any("/custom_op/" in name for name in names)
+        assert "build/linux-x86_64/Release/custom_op_policy.txt" in names
+        assert "build/linux-x86_64/Release/libQnnHtp.so" in names
 
 
 @pytest.mark.parametrize(
@@ -412,3 +427,8 @@ def test_archive_windows_dedupes_multiple_crt_versions(tmp_path):
     # Each redist DLL must appear exactly once despite three CRT folders existing.
     for name in ("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
         assert names.count(f"build/{plat}/Release/{name}") == 1, names
+
+
+def test_generated_custom_op_contexts_are_not_build_assets(per_arch_rules):
+    assert not per_arch_rules.accept_repo_relative(Path("custom_op_contexts/73/myadd_ctx.onnx"))
+    assert not per_arch_rules.accept_repo_relative(Path("custom_op_contexts/73/myadd.bin"))

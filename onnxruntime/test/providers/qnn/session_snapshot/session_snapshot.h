@@ -53,6 +53,7 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -63,7 +64,6 @@
 
 #include "nlohmann/json.hpp"
 
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/qnn_test_utils.h"               // ModelTestBuilder, RegisterQnnEpLibrary, GetTestModelFn
 #include "test/providers/qnn/infra/snapshot_golden_utils.h"  // GetGoldenRootDir, NormalizeQnnJSONGraph, DeriveGoldenSubdirFromFile
 
@@ -76,8 +76,8 @@ inline void AssertSessionSnapshotJson(
     int opset_version,
     const std::string& golden_basename,
     std::string golden_subdir = "",
-    const char* caller_file = __builtin_FILE(),
-    const std::function<void(const nlohmann::json&)>& graph_checker = {}) {
+    const std::function<void(const nlohmann::json&)>& check_graph = {},
+    const char* caller_file = __builtin_FILE()) {
   if (golden_subdir.empty()) {
     golden_subdir = DeriveGoldenSubdirFromFile(caller_file);
     ASSERT_FALSE(golden_subdir.empty())
@@ -127,13 +127,31 @@ inline void AssertSessionSnapshotJson(
 
   Ort::Session session(*GetOrtEnv(), model_data.data(), model_data.size(), session_options);
 
-  nlohmann::json graph;
-  ASSERT_NO_FATAL_FAILURE(ReadSingleQnnGraphDump(tmp_dir, graph));
+  // Locate the dumped QNN graph JSON(s). Skip `_tensor_log.json` (a separate
+  // log EP writes alongside the main graph dump). PoC scope: exactly one
+  // graph partition expected.
+  std::vector<std::filesystem::path> jsons;
+  for (const auto& entry : std::filesystem::directory_iterator(tmp_dir)) {
+    const std::string name = entry.path().filename().string();
+    if (entry.path().extension() == ".json" &&
+        name.find("_tensor_log.") == std::string::npos) {
+      jsons.push_back(entry.path());
+    }
+  }
+  ASSERT_EQ(jsons.size(), 1u)
+      << "Expected exactly one QNN graph JSON dump in " << tmp_dir
+      << ", got " << jsons.size()
+      << ".\n(Multi-partition session-snapshot is out of scope for this PoC; tracked separately.)";
+
+  std::ifstream ifs(jsons[0]);
+  std::string raw_json((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  ifs.close();
   std::filesystem::remove_all(tmp_dir, ec);
 
-  // Contract assertions run even when the golden store is absent or updating.
-  if (graph_checker) {
-    ASSERT_NO_FATAL_FAILURE(graph_checker(graph));
+  nlohmann::json graph = nlohmann::json::parse(raw_json);
+  if (check_graph) {
+    ASSERT_NO_FATAL_FAILURE(check_graph(graph));
+    if (::testing::Test::HasFailure()) return;
   }
   NormalizeQnnJSONGraph(graph);
 

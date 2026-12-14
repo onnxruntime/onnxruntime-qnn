@@ -22,7 +22,7 @@ namespace qnn {
 namespace {
 
 // QNN tensor-type integers Netron uses to classify a tensor. Mirrors the
-// values emitted by the post-compile QnnJSONGraph path (qnn_utils.cc), which
+// values emitted by the post-compile QnnJSONGraph path (qnn_json_graph.cc), which
 // serializes the raw Qnn_TensorType_t enum.
 constexpr int kQnnTensorTypeAppWrite = QNN_TENSOR_TYPE_APP_WRITE;  // graph input  = 0
 constexpr int kQnnTensorTypeAppRead = QNN_TENSOR_TYPE_APP_READ;    // graph output = 1

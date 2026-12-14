@@ -7,7 +7,7 @@
 #include <type_traits>
 
 #include "gtest/gtest.h"
-#include "core/providers/qnn/builder/qnn_graph_emitter.h"
+#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 
 namespace onnxruntime::test {
 namespace {
@@ -214,13 +214,13 @@ TEST_F(QnnGraphEmitterTest, SetConfigReportsSdkFailureWithRetrievedGraphName) {
 TEST_F(QnnGraphEmitterTest, FinalizeReportsSdkFailure) {
   ASSERT_TRUE(emitter_.RetrieveGraph(&original_context_, "graph").IsOK());
   original_graph_.finalize_result = QNN_COMMON_ERROR_INVALID_ARGUMENT;
-  const auto status = emitter_.Finalize(nullptr);
+  const auto status = emitter_.Finalize(static_cast<Qnn_ProfileHandle_t>(nullptr));
   EXPECT_FALSE(status.IsOK());
   EXPECT_NE(status.GetErrorMessage().find("stub QNN error"), std::string::npos);
 }
 
 TEST_F(QnnGraphEmitterTest, UninitializedOperationsFailBeforeSdkDispatch) {
-  EXPECT_FALSE(emitter_.Finalize(nullptr).IsOK());
+  EXPECT_FALSE(emitter_.Finalize(static_cast<Qnn_ProfileHandle_t>(nullptr)).IsOK());
   EXPECT_EQ(emitter_.Execute(nullptr, 0, nullptr, 0, nullptr, nullptr), QNN_COMMON_ERROR_INVALID_ARGUMENT);
   EXPECT_FALSE(emitter_.SetConfig(nullptr).IsOK());
   EXPECT_EQ(original_graph_.finalize_calls, 0u);

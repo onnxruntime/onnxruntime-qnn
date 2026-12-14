@@ -88,8 +88,17 @@ Ort::Status GroupQueryAttentionOpBuilder::IsOpSupported(QnnModelWrapper& qnn_mod
             "attention_bias requires QNN EP built with QAIRT SDK >= 2.53 (QNN API >= 2.42)");
 #endif  // !QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 
+  // head_sink (input 11) is supported by QNN GroupQueryAttention on GPU only.
+  const bool has_head_sink = num_inputs > 11 && inputs[11].Exists();
+  RETURN_IF(has_head_sink && !IsGpuBackend(backend_type),
+            "head_sink is only supported by QNN GroupQueryAttention on GPU");
+#ifndef QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
+  RETURN_IF(has_head_sink,
+            "head_sink requires QNN EP built with QAIRT SDK >= 2.53 (QNN API >= 2.42)");
+#endif  // !QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
+
   // Reject unsupported inputs when present, allowing empty trailing optional slots as the schema evolves.
-  for (size_t i = 11; i < num_inputs; ++i) {
+  for (size_t i = 12; i < num_inputs; ++i) {
     RETURN_IF(inputs[i].Exists(),
               ("Unsupported optional GroupQueryAttention input: " + inputs[i].name).c_str());
   }
@@ -172,7 +181,7 @@ Ort::Status GroupQueryAttentionOpBuilder::ProcessInputs(QnnModelWrapper& qnn_mod
       // HTP consumes all 14 extended inputs. GPU consumes inputs through optional head_sink
       // (indices 0-11), with unsupported optional inputs represented by null tensors.
       10u,           // QNN attention_bias <- ONNX attention_bias
-      std::nullopt,  // QNN head_sink: unsupported
+      11u,           // QNN head_sink <- ONNX head_sink (GPU only)
       std::nullopt,  // QNN q_norm_weight: unsupported
       std::nullopt   // QNN k_norm_weight: unsupported
 #endif

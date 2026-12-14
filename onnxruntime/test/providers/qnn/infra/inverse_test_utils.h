@@ -6,7 +6,7 @@
 #if !defined(ORT_MINIMAL_BUILD)
 
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/inverse_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/inverse/inverse_specs.h"
 #include "nlohmann/json.hpp"
 
 namespace onnxruntime {
