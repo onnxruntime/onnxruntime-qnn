@@ -163,6 +163,14 @@ jobs:
             };
             const t = targets[process.env.NUGET_TARGET];
             const oidcToken = await core.getIDToken(t.host);
+            // TEMP DEBUG: print non-secret identity claims (remove once policy matches).
+            const claims = JSON.parse(
+              Buffer.from(oidcToken.split('.')[1], 'base64url').toString('utf8'));
+            for (const k of ['aud', 'repository', 'repository_owner', 'job_workflow_ref',
+                             'workflow_ref', 'workflow', 'ref', 'environment', 'event_name']) {
+              core.info(`claim ${k} = ${claims[k]}`);
+            }
+            core.info(`NUGET_USER length = ${(process.env.NUGET_USER || '').length}`);
             const resp = await fetch(`${t.host}/api/v2/token`, {
               method: 'POST',
               headers: {
