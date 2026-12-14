@@ -212,6 +212,13 @@ TEST_F(QnnHTPBackendTests, InstanceNormU8U8Rank5_BatchSizeNot1) {
                          ExpectedEPNodeAssignment::All);
 }
 
+#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
+
+#if (defined(_M_ARM64) || defined(_M_ARM64EC))
+//
+// GPU tests:
+//
+
 // Run a floating-point InstanceNormalization model on the QNN GPU backend and compare with CPU EP.
 static void RunInstanceNormGpuTest(const TestInputDef<float>& input_def,
                                    const TestInputDef<float>& scale_def,
@@ -261,7 +268,7 @@ TEST_F(QnnGPUBackendTests, InstanceNormRank5_BatchSizeNot1) {
                          TestInputDef<float>({2}, true, -3.0f, 3.0f));
 }
 
-#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
+#endif  // (defined(_M_ARM64) || defined(_M_ARM64EC)) GPU tests
 
 }  // namespace test
 }  // namespace onnxruntime
