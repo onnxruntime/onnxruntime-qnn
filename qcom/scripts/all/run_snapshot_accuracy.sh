@@ -346,6 +346,11 @@ if [ "${accuracy_setup_exit}" -ne 0 ]; then
 fi
 
 if [ ${accuracy_exit} -eq 0 ]; then
+    if [ "${snapshot_verdict}" -ne 0 ]; then
+        log_err "=== FAIL: Snapshot execution failed (exit ${snapshot_verdict}); Accuracy passed ==="
+        log_err "Results: ${snapshot_json}"
+        exit "${snapshot_verdict}"
+    fi
     if [ "${generate_goldens}" = true ]; then
         log_info "=== PASS: Goldens updated and accuracy verified ==="
     else

@@ -98,10 +98,11 @@ if has_snapshot and mode == 'root_error': report['errors'] = 1
 if has_snapshot and mode == 'suite_error': report['testsuites'][0]['errors'] = 1
 if has_snapshot and mode == 'case_error': report['testsuites'][0]['testsuite'][0]['errors'] = ['Backend error']
 out = next((a.split('json:',1)[1] for a in args if a.startswith('--gtest_output=json:')), None)
-if out and not (has_snapshot and mode in ('missing', 'timeout')):
+if out and not (has_snapshot and mode in ('missing', 'timeout', 'crash')):
  Path(out).write_text('{{' if mode == 'malformed' and has_snapshot else json.dumps(report))
 if has_snapshot and mode in ('missing', 'malformed'): rc=1
 if has_snapshot and mode == 'timeout': rc=124
+if has_snapshot and mode == 'crash': rc=139
 sys.exit(rc)
 """)
     binary.chmod(0o755)
@@ -163,6 +164,8 @@ Path(a[a.index('--output')+1]).write_text('<coverage/>')
         ("match", True, {"Match", "Drift", "Both", "Unpaired"}, 0),
         ("malformed", False, {"Match", "Drift", "Both", "Unpaired"}, 1),
         ("error", False, {"Match", "Drift", "Both", "Unpaired"}, 1),
+        ("timeout", False, {"Match", "Drift", "Both", "Unpaired"}, 124),
+        ("crash", False, {"Match", "Drift", "Both", "Unpaired"}, 139),
         ("root_error", False, {"Match", "Drift", "Both", "Unpaired"}, 0),
         ("suite_error", False, {"Match", "Drift", "Both", "Unpaired"}, 0),
         ("case_error", False, {"Match", "Drift", "Both", "Unpaired"}, 0),
@@ -197,6 +200,12 @@ def test_linux_and_coverage_share_inventory_selection_and_failure_paths(provider
         check=False,
     )
     assert regular.returncode == exit_code, regular.stderr
+    if exit_code:
+        assert "=== FAIL: Snapshot execution failed" in regular.stderr
+        assert "=== PASS" not in regular.stderr
+        assert "Action: Run with --generate-goldens" not in regular.stderr
+    else:
+        assert "=== PASS" in regular.stderr
     regular_events = [json.loads(line) for line in log.read_text().splitlines()]
     assert {name.split(".")[-1] for name in regular_events if name.startswith(ACCURACY)} == expected
     accuracy_report = ET.parse(build / "snapshot_accuracy_results/accuracy.results.xml").getroot()
@@ -213,7 +222,7 @@ def test_linux_and_coverage_share_inventory_selection_and_failure_paths(provider
         text=True,
         check=False,
     )
-    assert coverage.returncode == exit_code, coverage.stderr
+    assert coverage.returncode == (1 if exit_code else 0), coverage.stderr
     coverage_events = [json.loads(line) for line in log.read_text().splitlines()]
     assert coverage_events[-1] == "coverage-capture"
     assert coverage_events[:-1] == regular_events
