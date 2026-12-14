@@ -4,7 +4,7 @@
 #ifdef _WIN32
 
 #include "core/providers/qnn/qnn_external_resource_importer.h"
-#include "core/providers/qnn/builder/qnn_context_mem_handle_manager.h"
+#include "core/providers/qnn/runtime/qnn/qnn_context_mem_handle_manager.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/qnn_allocator.h"
 #include "core/providers/qnn/qnn_data_transfer.h"

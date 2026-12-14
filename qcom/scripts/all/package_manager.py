@@ -9,6 +9,7 @@ import os
 import platform
 import shutil
 import ssl
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -344,6 +345,7 @@ class PackageManager:
         """Ensure this package is installed."""
         pkg_rootdir = self.get_root_dir()
         if pkg_rootdir.exists():
+            self.__repair_hexagon_zip_links(pkg_rootdir)
             logging.debug(f"{pkg_rootdir} already exists.")
             return
         package_path = self.__fetch()
@@ -386,6 +388,24 @@ class PackageManager:
                 shutil.move(tmp_rootdir, self.get_root_dir())
         if AUTOPRUNE:
             self.__cache.prune()
+
+    def __repair_hexagon_zip_links(self, destination: Path) -> None:
+        # Older ZIP installs materialized compiler aliases as executable text
+        # files. Restore the archive's links before reusing that shared cache.
+        if self.__package != "hexagon_linux_x86_64" or is_host_windows():
+            return
+        aliases = destination.glob("Hexagon_SDK/*/tools/HEXAGON_Tools/*/Tools/bin/hexagon-clang*")
+        if not any(
+            not path.is_symlink()
+            and path.is_file()
+            and path.stat().st_size < 128
+            and path.read_bytes() in (b"hexagon-clang", b"clang-19")
+            for path in aliases
+        ):
+            return
+        logging.info("Restoring symbolic links in the cached Hexagon SDK")
+        with zipfile.ZipFile(self.__fetch()) as archive:
+            self.__restore_zip_symlinks(archive, destination)
 
     def repair(self) -> None:
         package_path = self.__fetch()
@@ -455,13 +475,42 @@ class PackageManager:
     def __install_zip(archive_path: Path, destination: Path) -> None:
         logging.info(f"Extracting zip file to {destination}")
         with zipfile.ZipFile(archive_path, "r") as z:
-            z.extractall(destination)
+            members = z.infolist()
+            if not is_host_windows():
+                members = [entry for entry in members if not stat.S_ISLNK(entry.external_attr >> 16)]
+            z.extractall(destination, members)
+            if not is_host_windows():
+                PackageManager.__restore_zip_symlinks(z, destination)
         # zipfile.extractall does not preserve executable bits
         # https://github.com/python/cpython/issues/59999
         for root, _, files in os.walk(destination):
             for file in files:
                 file_path = Path(root) / file
-                file_path.chmod(0o755)
+                if not file_path.is_symlink():
+                    file_path.chmod(0o755)
+
+    @staticmethod
+    def __restore_zip_symlinks(archive: zipfile.ZipFile, destination: Path) -> None:
+        root = destination.resolve()
+        for entry in archive.infolist():
+            if not stat.S_ISLNK(entry.external_attr >> 16):
+                continue
+            relative = PurePosixPath(entry.filename)
+            target = os.fsdecode(archive.read(entry))
+            link = root / relative
+            if (
+                relative.is_absolute()
+                or ".." in relative.parts
+                or not link.parent.resolve().is_relative_to(root)
+                or not (link.parent / target).resolve().is_relative_to(root)
+            ):
+                raise ValueError(f"ZIP symbolic link escapes the package directory: {entry.filename}")
+            link.parent.mkdir(parents=True, exist_ok=True)
+            # os.replace permits repeated repairs without a missing-link window.
+            with tempfile.TemporaryDirectory(dir=link.parent) as temporary:
+                replacement = Path(temporary) / "link"
+                replacement.symlink_to(target)
+                os.replace(replacement, link)
 
     @staticmethod
     def __parse_config(config_path: Path) -> dict[str, dict[str, Any]]:

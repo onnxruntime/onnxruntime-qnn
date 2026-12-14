@@ -13,7 +13,7 @@
 #include "HTP/QnnHtpDevice.h"
 #include "QnnTypes.h"
 
-#include "core/providers/qnn/builder/qnn_backend_manager.h"
+#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/cache_compatibility/qnn_cache_compatibility_info.h"
@@ -185,7 +185,7 @@ OrtCompiledModelCompatibility ValidateCompatibilityWithCallback(const INFO_VER& 
 Ort::Status QnnCacheCompatibilityManager::DeserializeCompatibilityInfo(const std::string& info_string,
                                                                        QnnCompatibilityInfo& info) {
   size_t pos = info_string.find(":");
-  RETURN_IF(pos == std::string::npos, "Unrecognized compatibility info format.");
+  RETURN_IF(pos == std::string::npos || pos == 0, "Unrecognized compatibility info format.");
   const std::string first_slice = info_string.substr(0, pos);
 
   if (first_slice[0] != 'v') {

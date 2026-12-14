@@ -11,7 +11,8 @@ usage() {
 [[ $# -lt 3 ]] && usage
 
 ARCHIVES_DIR="$1"
-OUTPUT_DIR="$2"
+mkdir -p "$2"
+OUTPUT_DIR="$(cd -- "$2" && pwd)"
 VERSION="$3"
 
 # Verify the archives directory exists
@@ -149,6 +150,7 @@ for ARCHIVE in "${ARCHIVES[@]}"; do
     ARCH_DIR="$TEST_PACKAGE_DIR/$ARCH"
     EXTRACT_TMP="$TEST_PACKAGE_DIR/${ARCH}_extract_tmp"
 
+    rm -rf "$ARCH_DIR"
     mkdir -p "$ARCH_DIR"
     rm -rf "$EXTRACT_TMP"
     mkdir -p "$EXTRACT_TMP"
@@ -181,6 +183,7 @@ for ARCHIVE in "${ARCHIVES[@]}"; do
     ALL_FOUND=true
     MISSING=()
 
+    BINARY_DIR=""
     for PATTERN in "${EXPECTED[@]}"; do
         mapfile -t MATCHES < <(find "$EXTRACT_TMP" \( -type f -o -type l \) -name "$PATTERN" 2>/dev/null | head -1)
 
@@ -191,10 +194,48 @@ for ARCHIVE in "${ARCHIVES[@]}"; do
         else
             SRC="${MATCHES[0]}"
             DEST="$ARCH_DIR/$(basename "$SRC")"
-            cp -P "$SRC" "$DEST"
+            cp -L "$SRC" "$DEST"
+            if [[ "$PATTERN" == onnxruntime_provider_test* ]]; then
+                BINARY_DIR="$(dirname "$SRC")"
+            fi
             echo "  OK: $(basename "$SRC")"
         fi
     done
+
+    # Keep the fixture beside the provider executable through QA's flattened layout.
+    # Loader dependencies must come from that same binary directory, not another arch.
+    if [[ -n "$BINARY_DIR" ]]; then
+        CUSTOM_OP_POLICY=""
+        if [[ -f "$BINARY_DIR/custom_op_policy.txt" ]]; then
+            CUSTOM_OP_POLICY="$(cat "$BINARY_DIR/custom_op_policy.txt")"
+            cp "$BINARY_DIR/custom_op_policy.txt" "$ARCH_DIR/"
+            if [[ "$CUSTOM_OP_POLICY" != ON && "$CUSTOM_OP_POLICY" != OFF ]]; then
+                ALL_FOUND=false
+                MISSING+=("valid custom_op_policy.txt")
+            fi
+        fi
+        while IFS= read -r -d '' DEPENDENCY; do
+            cp -L "$DEPENDENCY" "$ARCH_DIR/$(basename "$DEPENDENCY")"
+        done < <(find "$BINARY_DIR" -maxdepth 1 \( -type f -o -type l \) \
+            \( -name '*.so' -o -name '*.so.*' -o -name '*.dll' -o -name '*.cat' \) -print0)
+        if [[ "$CUSTOM_OP_POLICY" != OFF && -d "$BINARY_DIR/custom_op" ]]; then
+            rm -rf "$ARCH_DIR/custom_op"
+            cp -a "$BINARY_DIR/custom_op" "$ARCH_DIR/custom_op"
+            if [[ "$ARCH" == linux-* &&
+                  ( ! -s "$ARCH_DIR/custom_op/run_custom_op_tests.sh" ||
+                    ! -s "$ARCH_DIR/custom_op/sdk-identity.json" ||
+                    ! -s "$ARCH_DIR/custom_op/targets.json" ||
+                    ! -s "$ARCH_DIR/custom_op/README.md" ||
+                    ! -d "$ARCH_DIR/custom_op/op_packages/htp" ||
+                    -z "$(find "$ARCH_DIR/custom_op/op_packages/htp" -type f -name '*.so' -size +0c -print -quit)" ) ]]; then
+                ALL_FOUND=false
+                MISSING+=("complete custom_op fixture")
+            fi
+        elif [[ "$CUSTOM_OP_POLICY" == ON ]]; then
+            ALL_FOUND=false
+            MISSING+=("custom_op")
+        fi
+    fi
 
     rm -rf "$EXTRACT_TMP"
 
