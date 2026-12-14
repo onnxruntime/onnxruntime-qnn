@@ -3212,7 +3212,7 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
     std::vector<SharedContext::SharedQnnModel> shared_qnn_models;
     for (auto& [key, value] : qnn_models) {
       auto name_it = std::find_if(names.begin(), names.end(),
-                                  [&key](const auto& name_pair) { return name_pair.second == key; });
+                                  [&model_name = key](const auto& name_pair) { return name_pair.second == model_name; });
       if (name_it == names.end()) {
         return ort_api.CreateStatus(ORT_EP_FAIL,
                                     ("Unable to bind shared graph to its EPContext source: " + key).c_str());
