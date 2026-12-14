@@ -140,29 +140,59 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: NuGet login — nuget.org
-        if: ${{ inputs.index_server_to == 'nuget' }}
-        uses: NuGet/login@v1
-        id: nuget_login
+      # Trusted Publishing: exchange the GitHub OIDC token for a short-lived
+      # (~1h) NuGet API key. Implemented inline with actions/github-script
+      # because NuGet/login is not on the enterprise Actions allowlist.
+      - name: NuGet Trusted Publishing login
+        if: ${{ inputs.index_server_to == 'nuget' || inputs.index_server_to == 'testnuget' }}
+        uses: actions/github-script@v8
+        env:
+          NUGET_USER: ${{ secrets.NUGET_USERNAME }}
+          NUGET_TARGET: ${{ inputs.index_server_to }}
         with:
-          user: ${{ secrets.NUGET_USERNAME }}
-
-      - name: NuGet login — int.nugettest.org
-        if: ${{ inputs.index_server_to == 'testnuget' }}
-        uses: NuGet/login@v1
-        id: testnuget_login
-        with:
-          user: ${{ secrets.NUGET_USERNAME }}
-          token-service-url: https://int.nugettest.org/api/v2/token
-          audience: https://int.nugettest.org
+          script: |
+            const targets = {
+              nuget: {
+                host: 'https://www.nuget.org',
+                envVar: 'NUGET_API_KEY',
+              },
+              testnuget: {
+                host: 'https://int.nugettest.org',
+                envVar: 'TEST_NUGET_API_KEY',
+              },
+            };
+            const t = targets[process.env.NUGET_TARGET];
+            const oidcToken = await core.getIDToken(t.host);
+            const resp = await fetch(`${t.host}/api/v2/token`, {
+              method: 'POST',
+              headers: {
+                'Authorization': `Bearer ${oidcToken}`,
+                'Content-Type': 'application/json',
+                'User-Agent': 'onnxruntime-qnn-nuget-trusted-publishing',
+              },
+              body: JSON.stringify({
+                username: process.env.NUGET_USER,
+                tokenType: 'ApiKey',
+              }),
+            });
+            const text = await resp.text();
+            if (!resp.ok) {
+              core.setFailed(`Token exchange failed: ${resp.status} ${text}`);
+              return;
+            }
+            const apiKey = JSON.parse(text).apiKey;
+            if (!apiKey) {
+              core.setFailed('Token exchange response did not contain an apiKey');
+              return;
+            }
+            core.setSecret(apiKey);
+            core.exportVariable(t.envVar, apiKey);
 
       - name: Publish
         shell: powershell
         env:
           ARTIFACTORY_USERNAME: ${{ secrets.ARTIFACTORY_USERNAME }}
           ARTIFACTORY_PASSWORD: ${{ secrets.ARTIFACTORY_UPLOADER_PASSWORD }}
-          NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY || '' }}
-          TEST_NUGET_API_KEY: ${{ steps.testnuget_login.outputs.NUGET_API_KEY || '' }}
         run: |
           py -m venv uplevel_venv
           .\uplevel_venv\Scripts\activate
