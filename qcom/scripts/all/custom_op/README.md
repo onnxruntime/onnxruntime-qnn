@@ -173,7 +173,11 @@ python qcom/scripts/all/custom_op/prepare_custom_op_windows.py \
 The resulting Windows `custom_op/` directory includes DSP Custom Op packages,
 contexts for V73/V81, same-SDK Windows runtime dependencies, a snapshot of the
 Windows executables and DLLs, and an input hash manifest. The runner validates
-and copies this snapshot; it does not read binaries from the live build directory. Archive the staged Windows build with
+and copies only manifest-listed binaries, selected runtime/DSP packages and context
+files; additional files in the staged directories are ignored. The selected SDK
+runtime takes precedence over matching Windows build DLLs. External signing
+catalogs and descriptors are supplied separately. The runner does not read binaries
+from the live build directory. Archive the staged Windows build with
 `python qcom/build_and_test.py archive_ort_windows_arm64`, or transfer the binary
 directory and its `custom_op/` together to the device. Include the MSVC runtime
 DLLs required by the normal Windows test archive.

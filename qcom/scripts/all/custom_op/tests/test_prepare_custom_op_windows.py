@@ -268,12 +268,33 @@ def test_rejects_unverified_windows_build_without_replacing_package(artifacts, t
     assert previous.read_text() == "preserve"
 
 
-@pytest.mark.parametrize("change", [None, "live-build", "executable", "ort", "provider", "missing-binary"])
-def test_powershell_executes_only_verified_binary_snapshot(artifacts, tmp_path, change):
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "live-build",
+        "executable",
+        "ort",
+        "provider",
+        "missing-binary",
+        "unlisted-runtime",
+        "unlisted-context",
+        "runtime",
+        "dsp",
+        "context",
+        "missing-runtime",
+    ],
+)
+def test_powershell_executes_only_verified_snapshot(artifacts, tmp_path, change):
     pwsh = os.environ.get("CUSTOM_OP_TEST_PWSH") or shutil.which("pwsh")
     if not pwsh:
         pytest.skip("PowerShell is required to execute the Windows staging gate")
     linux, windows, sdk = artifacts
+    # The selected SDK runtime must override the Windows build copy.
+    (windows / "QnnHtp.dll").write_text("Windows build runtime copy")
+    nested = linux / "custom_op_windows_contexts/73/nested/metadata.txt"
+    nested.parent.mkdir()
+    nested.write_text("validated nested context metadata")
     package = prepare(linux, windows, sdk)
     binary_names = {
         "executable": "onnxruntime_provider_test.exe",
@@ -286,6 +307,22 @@ def test_powershell_executes_only_verified_binary_snapshot(artifacts, tmp_path, 
             (windows / name).write_text("replaced live binary")
         (windows / "extra.dll").write_text("untracked DLL")
         (package / "binaries/extra.dll").write_text("untracked staged DLL")
+    elif change == "unlisted-runtime":
+        (package / "runtime/73/onnxruntime_providers_qnn.dll").write_text("unlisted DLL replacement")
+        (package / "runtime/73/extra.dll").write_text("unlisted runtime file")
+    elif change == "unlisted-context":
+        (package / "contexts/73/nested/extra.bin").write_text("unlisted context file")
+    elif change in ("runtime", "dsp", "context", "missing-runtime"):
+        relative = {
+            "runtime": "runtime/73/QnnHtp.dll",
+            "dsp": "op_packages/htp/hexagon-v73/libQnnMyAddOpPackage.so",
+            "context": "contexts/73/myadd_ctx.onnx",
+            "missing-runtime": "runtime/73/QnnHtp.dll",
+        }[change]
+        if change == "missing-runtime":
+            (package / relative).unlink()
+        else:
+            (package / relative).write_text("changed staged artifact")
     elif change in binary_names:
         binary = package / "binaries" / binary_names[change]
         if change == "missing-binary":
@@ -312,7 +349,7 @@ def test_powershell_executes_only_verified_binary_snapshot(artifacts, tmp_path, 
         text=True,
         check=False,
     )
-    passes = change in (None, "live-build")
+    passes = change in (None, "live-build", "unlisted-runtime", "unlisted-context")
     assert (result.returncode == 0) == passes, result.stdout + result.stderr
     if passes:
         manifest = json.loads((package / "aot-inputs.json").read_text())
@@ -324,6 +361,22 @@ def test_powershell_executes_only_verified_binary_snapshot(artifacts, tmp_path, 
         ):
             assert hashlib.sha256((run / name).read_bytes()).hexdigest() == manifest["sha256"][f"binaries/{name}"]
         assert not (run / "extra.dll").exists()
+        assert not (run / "context/nested/extra.bin").exists()
+        assert (run / "context/nested/metadata.txt").read_text() == "validated nested context metadata"
+        assert (
+            hashlib.sha256((run / "QnnHtp.dll").read_bytes()).hexdigest() == manifest["sha256"]["runtime/73/QnnHtp.dll"]
+        )
+        assert (
+            hashlib.sha256((run / "libQnnMyAddOpPackage.so").read_bytes()).hexdigest()
+            == manifest["sha256"]["op_packages/htp/hexagon-v73/libQnnMyAddOpPackage.so"]
+        )
+        assert not (run / "QnnHtpV81Stub.dll").exists()
+        for relative, expected in manifest["sha256"].items():
+            if relative.startswith("contexts/73/"):
+                assert (
+                    hashlib.sha256((run / "context" / relative.removeprefix("contexts/73/")).read_bytes()).hexdigest()
+                    == expected
+                )
     else:
         assert "AOT input changed after staging" in result.stderr
         assert not run.exists()

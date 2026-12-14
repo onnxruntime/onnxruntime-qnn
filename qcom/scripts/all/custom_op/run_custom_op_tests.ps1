@@ -54,15 +54,22 @@ function Initialize-CustomOpRun($Inputs, [string]$Run, [int]$HtpArch) {
         }
     }
     New-Item -ItemType Directory -Path $Run -Force | Out-Null
-    # Copy only the binaries named in the validated snapshot, never live build files.
-    foreach ($Property in $Inputs.sha256.PSObject.Properties) {
-        if ($Property.Name.StartsWith("binaries/")) {
-            Copy-Item (Join-Path $Package $Property.Name) -Destination $Run
+    # Preserve binaries-then-runtime precedence using only validated snapshot entries.
+    foreach ($Prefix in @("binaries/", "runtime/$HtpArch/", "op_packages/htp/hexagon-v$HtpArch/")) {
+        foreach ($Property in $Inputs.sha256.PSObject.Properties) {
+            if ($Property.Name.StartsWith($Prefix)) {
+                Copy-Item -LiteralPath (Join-Path $Package $Property.Name) -Destination $Run
+            }
         }
     }
-    Copy-Item (Join-Path $Package "runtime/$HtpArch/*") -Destination $Run
-    Copy-Item (Join-Path $Package "op_packages/htp/hexagon-v$HtpArch/libQnnMyAddOpPackage.so") -Destination $Run
-    Copy-Item (Join-Path $Package "contexts/$HtpArch") -Destination (Join-Path $Run "context") -Recurse
+    $ContextPrefix = "contexts/$HtpArch/"
+    foreach ($Property in $Inputs.sha256.PSObject.Properties) {
+        if ($Property.Name.StartsWith($ContextPrefix)) {
+            $Destination = Join-Path (Join-Path $Run "context") $Property.Name.Substring($ContextPrefix.Length)
+            New-Item -ItemType Directory -Path (Split-Path $Destination -Parent) -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $Package $Property.Name) -Destination $Destination
+        }
+    }
 }
 
 function Copy-SigningArtifacts([string]$Directory, [string]$Run) {
