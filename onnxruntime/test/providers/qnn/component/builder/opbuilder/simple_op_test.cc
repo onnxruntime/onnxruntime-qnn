@@ -6,23 +6,47 @@
 #include <set>
 #include <string>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 #include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/simple_op_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/max_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/min_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_specs.h"
 
 namespace onnxruntime {
 namespace test {
 
 namespace {
 
+// Preserve the original cross-op scenario order and suite/case identities.
+const std::vector<SimpleFoldSpec> kSimpleFoldSpecs = [] {
+  auto specs = kSimpleSumFoldSpecs;
+  specs.insert(specs.end(), kSimpleMaxFoldSpecs.begin(), kSimpleMaxFoldSpecs.end());
+  specs.insert(specs.end(), kSimpleMinFoldSpecs.begin(), kSimpleMinFoldSpecs.end());
+  return specs;
+}();
+
 void InstallGraphStubs(OpBuilderTestContext& ctx) {
+  ctx.qnn_interface.graphCreate = [](Qnn_ContextHandle_t context, const char*,
+                                     const QnnGraph_Config_t**, Qnn_GraphHandle_t* graph) {
+    *graph = reinterpret_cast<Qnn_GraphHandle_t>(context);
+    return static_cast<Qnn_ErrorHandle_t>(QNN_GRAPH_NO_ERROR);
+  };
   ctx.qnn_interface.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) {
     return static_cast<Qnn_ErrorHandle_t>(QNN_TENSOR_NO_ERROR);
   };
   ctx.qnn_interface.graphAddNode = [](Qnn_GraphHandle_t, Qnn_OpConfig_t) {
     return static_cast<Qnn_ErrorHandle_t>(QNN_GRAPH_NO_ERROR);
   };
+}
+
+void InitializeGraph(OpBuilderTestContext& ctx, qnn::QnnModelWrapper& wrapper) {
+  ctx.graph_emitter = ctx.backend_manager.GetMutable()->CreateGraphEmitter();
+  ASSERT_NE(ctx.graph_emitter, nullptr);
+  const auto context = reinterpret_cast<Qnn_ContextHandle_t>(&ctx.fake_graph_sentinel_);
+  ASSERT_TRUE(wrapper.CreateQnnGraph(*ctx.graph_emitter, context, "simple_component"));
 }
 
 void CheckHtpInputOutputConverts(qnn::QnnModelWrapper& wrapper) {
@@ -97,6 +121,7 @@ void RunPrecisionConversionCase(qnn::QnnBackendType backend, bool graph_output) 
   }
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings, backend);
+  ASSERT_NO_FATAL_FAILURE(InitializeGraph(ctx, *wrapper));
   auto in0 = MakeMockQDQIODef("in0", htp ? ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 : ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16,
                               std::vector<int64_t>{1, 4}, scale_in0, zp_in0);
   auto in1 = MakeMockQDQIODef("in1", htp ? ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16 : ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
@@ -177,15 +202,11 @@ class QnnUnit_SimpleOp_FoldTest : public ::testing::Test,
 TEST_P(QnnUnit_SimpleOp_FoldTest, Case) {
   const auto& spec = GetParam();
   OpBuilderTestContext ctx;
-  ctx.qnn_interface.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) {
-    return static_cast<Qnn_ErrorHandle_t>(QNN_TENSOR_NO_ERROR);
-  };
-  ctx.qnn_interface.graphAddNode = [](Qnn_GraphHandle_t, Qnn_OpConfig_t) {
-    return static_cast<Qnn_ErrorHandle_t>(QNN_GRAPH_NO_ERROR);
-  };
+  InstallGraphStubs(ctx);
   ctx.output_info.indices["output"] = 0;
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
+  ASSERT_NO_FATAL_FAILURE(InitializeGraph(ctx, *wrapper));
   std::vector<OrtNodeUnitIODef> inputs;
   const auto dtype = spec.int64 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
   for (size_t i = 0; i < spec.input_count; ++i) {

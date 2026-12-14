@@ -25,8 +25,8 @@ TEST_P(QnnSnapshot_Mean_SessionTest, Case) {
   // Preserve existing golden identity when aligning the source filename.
   AssertSessionSnapshotJson(
       BuildMeanSessionModel(spec), options, spec.opset, spec.name,
-      "session_snapshot/builder/opbuilder/mean", __FILE__,
-      [&spec](const nlohmann::json& graph) { CheckMeanGraph(graph, spec); });
+      "session_snapshot/builder/opbuilder/mean",
+      [&spec](const nlohmann::json& graph) { CheckMeanGraph(graph, spec); }, __FILE__);
 }
 
 INSTANTIATE_TEST_SUITE_P(

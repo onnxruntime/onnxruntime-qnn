@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 #include "gtest/gtest.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/simple_op_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_specs.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 
 namespace onnxruntime {
@@ -67,8 +67,7 @@ TEST_P(QnnSnapshot_SimpleOp_SumSessionTest, Case) {
 #endif
   const auto model = spec.uint16 ? BuildSimpleSumSessionModel<uint16_t>(spec)
                                  : BuildSimpleSumSessionModel<uint8_t>(spec);
-  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", __FILE__,
-                            [&spec](const nlohmann::json& graph) { CheckSumGraph(graph, spec); });
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { CheckSumGraph(graph, spec); }, __FILE__);
 }
 
 INSTANTIATE_TEST_SUITE_P(

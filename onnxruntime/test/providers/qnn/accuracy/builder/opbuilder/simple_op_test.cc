@@ -5,7 +5,7 @@
 
 #include <string>
 #include "gtest/gtest.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/simple_op_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_specs.h"
 
 namespace onnxruntime {
 namespace test {
