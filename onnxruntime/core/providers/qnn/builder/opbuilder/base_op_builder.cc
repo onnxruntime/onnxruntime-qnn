@@ -61,7 +61,11 @@ Ort::Status BaseOpBuilder::ProcessDataTypes(QnnModelWrapper& qnn_model_wrapper,
   const auto& inputs = node_unit.Inputs();
   const auto& outputs = node_unit.Outputs();
 
-  const bool check_v68 = utils::IsV68FloatCheckRequired(qnn_model_wrapper, node_unit.OpType());
+  const std::string_view op_type = node_unit.OpType();
+  const bool check_v68 = utils::IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
+                         qnn_model_wrapper.GetHtpArch() == QNN_HTP_DEVICE_ARCH_V68 &&
+                         op_type != "QuantizeLinear" &&
+                         op_type != "DequantizeLinear";
 
   // Belt-and-suspenders v68 check: the primary gate is in QnnNodeUnitWrapper::IsSupported (via
   // RejectV68IncompatibleFloatTensors), which runs for every op builder — including those that

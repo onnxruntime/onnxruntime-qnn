@@ -1076,17 +1076,6 @@ Ort::Status ProcessBiasForQuantizedOp(QnnModelWrapper& qnn_model_wrapper,
                                       std::vector<std::string>& input_names,
                                       bool& was_handled);
 
-// Returns true when the HTP v68 float-rejection check applies to this node.
-// QuantizeLinear and DequantizeLinear are always exempt as type-bridging ops.
-// Callers should pass the result to RejectV68IncompatibleFloatTensors and consult
-// IOpBuilder::IsValidV68FloatInput per input to allow builder-internal float initializers.
-inline bool IsV68FloatCheckRequired(const QnnModelWrapper& qmw, std::string_view op_type) {
-  return IsNpuBackend(qmw.GetQnnBackendType()) &&
-         qmw.GetHtpArch() == QNN_HTP_DEVICE_ARCH_V68 &&
-         op_type != "QuantizeLinear" &&
-         op_type != "DequantizeLinear";
-}
-
 }  // namespace utils
 }  // namespace qnn
 }  // namespace onnxruntime
