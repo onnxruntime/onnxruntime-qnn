@@ -36,6 +36,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -140,6 +141,21 @@ TEST(QnnUnit_BackendManagerTest, IsBackendHostMode_ConfigureHostModeTrue_Returns
                              /*skip_version_check=*/true, /*configure_host_mode=*/true);
   ASSERT_NE(manager, nullptr);
   EXPECT_TRUE(manager->IsBackendHostMode());
+}
+
+TEST(QnnUnit_BackendManagerTest, SetPerThreadHtpPowerConfigs_MissingMappingReturnsOkWithoutCreatingMapping) {
+  StubApiEnv env;
+  auto manager = MakeManager("libQnnHtp.so", env.api_ptrs, env.logger);
+  ASSERT_NE(manager, nullptr);
+  const auto thread_id = std::this_thread::get_id();
+
+  ASSERT_TRUE(manager->SetPerThreadHtpPowerConfigs(thread_id, /*pre_run=*/true).IsOK());
+  ASSERT_TRUE(manager->SetPerThreadHtpPowerConfigs(thread_id, /*pre_run=*/false).IsOK());
+
+  // Insertion must still succeed: neither call may create an implicit mapping.
+  qnn::PerThreadHtpPowerConfigs_t configs{};
+  configs.power_config_id = 7;
+  EXPECT_TRUE(manager->AddPerThreadHtpPowerConfigMapping(thread_id, configs).IsOK());
 }
 
 // ---------------------------------------------------------------------------

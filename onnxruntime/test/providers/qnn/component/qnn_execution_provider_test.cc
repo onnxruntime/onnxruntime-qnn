@@ -310,6 +310,13 @@ void GetPerThreadHtpPowerConfigsForTest(
   (ep.*GetQnnEpPrivateMember(GetPerThreadHtpPowerConfigsTag{}))(configs, run_options);
 }
 
+struct GetHtpPowerConfigIdTag {
+  using type = bool (QnnEp::*)(uint32_t&);
+  friend type GetQnnEpPrivateMember(GetHtpPowerConfigIdTag);
+};
+
+template struct QnnEpPrivateMember<GetHtpPowerConfigIdTag, &QnnEp::GetHtpPowerConfigId>;
+
 #if defined(_WIN32) && QNN_ARCH_ARM64
 struct GraphPrepareThreadsTag {
   using type = uint8_t QnnEp::*;
@@ -361,6 +368,19 @@ TEST_F(QnnUnit_ExecutionProviderTest, DefaultCtor_Succeeds) {
   EpStubContext ctx;
   auto factory = MakeFactory(ctx);
   ASSERT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, GetHtpPowerConfigId_AbsentReturnsFalseAndPreservesOutput) {
+  EpStubContext ctx;
+  ctx.session_config[EPKey("backend_type")] = "htp";
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  ASSERT_NE(ep, nullptr);
+  constexpr uint32_t kSentinel = 0xA5A5A5A5u;
+  uint32_t power_config_id = kSentinel;
+
+  EXPECT_FALSE((ep.get()->*GetQnnEpPrivateMember(GetHtpPowerConfigIdTag{}))(power_config_id));
+  EXPECT_EQ(power_config_id, kSentinel);
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, CreateAllocator_NullMemoryInfo_ReturnsNullAllocator) {
