@@ -10,7 +10,7 @@
 
 #include "gtest/gtest.h"
 
-#include "test/providers/qnn/infra/specs/builder/opbuilder/split_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/split/split_specs.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
