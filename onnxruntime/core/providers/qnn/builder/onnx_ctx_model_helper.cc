@@ -17,9 +17,13 @@
 namespace onnxruntime {
 namespace qnn {
 
+bool IsQnnEpContextSource(const std::string& source) {
+  const std::string lowercase_source = qnn::utils::GetLowercaseString(source);
+  return lowercase_source == "qnnexecutionprovider" ||
+         lowercase_source == "qnnexecutionprovider.virtual" || lowercase_source == "qnn";
+}
+
 bool GraphHasEpContextNode(const OrtGraph* graph, const OrtApi& ort_api, const std::string& ep_context_type) {
-  // It's an Onnx model with Qnn context cache binary if it has a node with EPContext type
-  // and the source is QNN or QNNExecutionProvider.
   size_t num_nodes = 0;
   RETURN_DEFAULT_IF_API_FAIL(ort_api.Graph_GetNumNodes(graph, &num_nodes), ort_api, false);
 
@@ -34,7 +38,7 @@ bool GraphHasEpContextNode(const OrtGraph* graph, const OrtApi& ort_api, const s
       OrtNodeAttrHelper node_helper(*node);
       std::string cache_source = qnn::utils::GetLowercaseString(node_helper.Get(SOURCE, ""));
       std::string ep_context_type_of_node = qnn::utils::GetLowercaseString(node_helper.Get(EP_CONTEXT_TYPE, EP_CONTEXT_TYPE_BIN));
-      if ((cache_source == "qnnexecutionprovider" || cache_source == "qnn" || cache_source == "qairtexport") && ep_context_type == ep_context_type_of_node) {
+      if ((IsQnnEpContextSource(cache_source) || cache_source == "qairtexport") && ep_context_type == ep_context_type_of_node) {
         return true;
       }
     }
