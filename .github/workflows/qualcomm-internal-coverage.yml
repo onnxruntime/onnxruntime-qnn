@@ -158,7 +158,13 @@ jobs:
 
       - name: Upload Coverage Test Results
         uses: actions/upload-artifact@v7
-        if: ${{ always() && (steps.coverage_pr_validation.outputs.accuracy_junit_path != '' || steps.coverage_full_validation.outputs.accuracy_junit_path != '' || steps.coverage_pr_validation.outputs.snapshot_junit_path != '' || steps.coverage_full_validation.outputs.snapshot_junit_path != '') }}
+        # Retain current-run JSON even when JUnit conversion produces no XML paths.
+        # Skipped validation has no current-run evidence to upload.
+        if: >-
+          ${{ always() && (
+            contains(fromJSON('["success", "failure", "cancelled"]'), steps.coverage_pr_validation.outcome) ||
+            contains(fromJSON('["success", "failure", "cancelled"]'), steps.coverage_full_validation.outcome)
+          ) }}
         with:
           name: "coverage-linux-x86_64-test-results-${{ github.run_attempt }}"
           retention-days: 7

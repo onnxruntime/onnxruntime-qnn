@@ -98,9 +98,10 @@ if has_snapshot and mode == 'root_error': report['errors'] = 1
 if has_snapshot and mode == 'suite_error': report['testsuites'][0]['errors'] = 1
 if has_snapshot and mode == 'case_error': report['testsuites'][0]['testsuite'][0]['errors'] = ['Backend error']
 out = next((a.split('json:',1)[1] for a in args if a.startswith('--gtest_output=json:')), None)
-if out:
+if out and not (has_snapshot and mode in ('missing', 'timeout')):
  Path(out).write_text('{{' if mode == 'malformed' and has_snapshot else json.dumps(report))
-if mode == 'malformed' and has_snapshot: rc=1
+if has_snapshot and mode in ('missing', 'malformed'): rc=1
+if has_snapshot and mode == 'timeout': rc=124
 sys.exit(rc)
 """)
     binary.chmod(0o755)
@@ -455,3 +456,34 @@ def test_independent_accuracy_suite_runs_without_disabling_paired_skips(provider
     events = [json.loads(line) for line in log.read_text().splitlines()]
     assert independent in events
     assert f"{ACCURACY}.Match" not in events
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX Linux provider fixture")
+@pytest.mark.parametrize("mode,snapshot_exit", [("missing", 1), ("malformed", 1), ("timeout", 124)])
+def test_coverage_preserves_routing_evidence_after_full_accuracy_fallback(provider, mode, snapshot_exit):
+    build, env, log = provider
+    verdict = build / "accuracy_routing.json"
+    verdict.write_text('{"stale": true}')
+    result = subprocess.run(
+        ["bash", str(COVERAGE), f"--build-dir={build.parent}", "--config=Release"],
+        cwd=REPO,
+        env=env | {"FAKE_MODE": mode},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "shared verdict selection failed" in result.stderr
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert {name for name in events if name.startswith(ACCURACY)} == {
+        f"{ACCURACY}.{name}" for name in ("Match", "Drift", "Both", "Unpaired")
+    }
+    assert events[-1] == "coverage-capture"
+    data = json.loads(verdict.read_text())
+    assert data["selection_complete"] is False
+    assert data["snapshot_exit_code"] == snapshot_exit
+    assert data["runner_exit_code"] == result.returncode
+    assert all(case["status"] == "untrusted" for case in data["snapshots"])
+    assert all(case["runner_action"] == "unknown" for case in data["accuracy_decisions"])
+    assert (build / "accuracy_results.json").is_file()
+    assert (build / "coverage/coverage.xml").is_file()

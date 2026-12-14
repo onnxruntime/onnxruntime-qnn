@@ -324,6 +324,7 @@ comp_exit=0
 snapshot_exit=0
 accuracy_exit=0
 accuracy_setup_exit=0
+selection_complete=false
 
 if [ -n "${test_filter}" ]; then
     # Legacy single-phase override.
@@ -347,7 +348,9 @@ else
             accuracy_filter="$(compute_accuracy_filter)"
             log_info "--- Accuracy gate selected filter: ${accuracy_filter} ---"
             qnn_check_accuracy_completeness "${snapshot_list_file}" "${accuracy_list_file}" || accuracy_setup_exit=1
-
+            if [ "${accuracy_setup_exit}" -eq 0 ] && [ -f "${verdict_file}" ] && [ -s "${accuracy_filter_file}" ]; then
+                selection_complete=true
+            fi
         fi
         if [ "${accuracy_filter}" = "QnnAcc_ZZZ_NoCasesSelected.None" ]; then
             log_info "All Accuracy cases have trusted matching evidence; skipping Accuracy execution."
@@ -359,13 +362,15 @@ fi
 
 snapshot_fatal_exit=0
 qnn_snapshot_failure_is_routing_only "${snapshot_json}" "${snapshot_exit}" || snapshot_fatal_exit=${snapshot_exit}
-if [ -f "${verdict_file}" ]; then
+# Finalize fallback evidence too: selection can fail before creating a verdict.
+# Inventories describe the attempted scope; incomplete selection stays untrusted.
+if [ -s "${snapshot_list_file}" ] && [ -s "${accuracy_list_file}" ]; then
     mode="compare"
     [ "${force_accuracy}" != true ] || mode="force_accuracy"
     validation_exit=0
     [ "${comp_exit}" -eq 0 ] && [ "${accuracy_exit}" -eq 0 ] && [ "${snapshot_fatal_exit}" -eq 0 ] && [ "${accuracy_setup_exit}" -eq 0 ] || validation_exit=1
     qnn_export_verdict "${build_dir}/${config}" "${snapshot_json}" "${snapshot_list_file}" \
-        "${accuracy_list_file}" "${verdict_file}" "${snapshot_exit}" "${mode}" "${validation_exit}" true ||
+        "${accuracy_list_file}" "${verdict_file}" "${snapshot_exit}" "${mode}" "${validation_exit}" "${selection_complete}" ||
         log_warn "Could not finalize coverage routing verdict; coverage collection continues."
 fi
 
