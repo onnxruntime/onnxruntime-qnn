@@ -38,6 +38,8 @@ static const std::string IS_MULTI_SOC_EP_CONTEXT = "is_multi_soc_ep_context";
 static const std::string EP_CONTEXT_TYPE_BIN = "bin";
 static const std::string EP_CONTEXT_TYPE_DLC = "dlc";
 
+bool IsQnnEpContextSource(const std::string& source);
+
 bool GraphHasEpContextNode(const OrtGraph* graph, const OrtApi& ort_api,
                            const std::string& ep_context_type = EP_CONTEXT_TYPE_BIN);
 
