@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <numeric>
@@ -169,6 +170,123 @@ inline void AssertInverseGraph(const nlohmann::json& graph,
   if (!expected_output.empty()) {
     EXPECT_EQ(source(expected_output), output(*output_reshape));
   }
+}
+
+// Both direct Snapshot and numerical fallback retain the same FLOAT boundary.
+inline void AssertInverseFloatGraph(const nlohmann::json& graph,
+                                    const std::vector<int64_t>& shape,
+                                    const std::string& input = "",
+                                    const std::string& output = "") {
+  ASSERT_NO_FATAL_FAILURE(AssertInverseGraph(graph, shape, input, output));
+  size_t inputs = 0;
+  size_t outputs = 0;
+  const auto& tensors = graph.at("graph").at("tensors");
+  for (const auto& tensor : tensors) {
+    const auto type = tensor.at("type").get<uint32_t>();
+    if (type != QNN_TENSOR_TYPE_APP_WRITE && type != QNN_TENSOR_TYPE_APP_READ) continue;
+    inputs += type == QNN_TENSOR_TYPE_APP_WRITE;
+    outputs += type == QNN_TENSOR_TYPE_APP_READ;
+    EXPECT_EQ(tensor.at("data_type"), QNN_DATATYPE_FLOAT_32);
+    EXPECT_EQ(tensor.at("dims"), nlohmann::json(shape));
+    EXPECT_EQ(tensor.at("quant_params").at("definition"), QNN_DEFINITION_UNDEFINED);
+  }
+  EXPECT_EQ(inputs, 1u);
+  EXPECT_EQ(outputs, 1u);
+}
+
+template <typename QuantParamsType>
+inline void AssertInverseQdqGraph(const nlohmann::json& graph,
+                                  const std::vector<int64_t>& shape,
+                                  const QuantParamsType& input_params,
+                                  const QuantParamsType& output_params) {
+  ASSERT_NO_FATAL_FAILURE(AssertInverseGraph(graph, shape));
+  // Inverse receives FLOAT tensors, not a quantized Inverse NodeUnit.
+  // Each quantized boundary must retain its CPU-derived scale and offset.
+  const auto& nodes = graph.at("graph").at("nodes");
+  const auto& tensors = graph.at("graph").at("tensors");
+  EXPECT_EQ(tensors.at("X").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
+  EXPECT_EQ(tensors.at("X").at("data_type"), QNN_DATATYPE_FLOAT_32);
+  EXPECT_EQ(tensors.at("X").at("dims"), nlohmann::json(shape));
+  EXPECT_EQ(tensors.at("X").at("quant_params").at("definition"), QNN_DEFINITION_UNDEFINED);
+  std::map<std::string, const nlohmann::json*> producers;
+  size_t dequantizers = 0;
+  for (const auto& node : nodes) {
+    if (node.at("type") == QNN_OP_DEQUANTIZE) ++dequantizers;
+    for (const auto& name : node.at("output_names")) producers[name.get<std::string>()] = &node;
+  }
+  auto source = [&](std::string name) {
+    for (size_t i = 0; i < nodes.size(); ++i) {
+      const auto p = producers.find(name);
+      if (p == producers.end() || p->second->at("type") != QNN_OP_CONVERT) break;
+      name = p->second->at("input_names").at(0).get<std::string>();
+    }
+    return name;
+  };
+  size_t input_boundaries = 0;
+  size_t output_boundaries = 0;
+  for (const auto& node : nodes) {
+    if (node.at("type") != QNN_OP_QUANTIZE) continue;
+    ASSERT_EQ(node.at("input_names").size(), 1u);
+    ASSERT_EQ(node.at("output_names").size(), 1u);
+    const auto input_name = source(node.at("input_names").at(0).get<std::string>());
+    const bool at_input = input_name == "X";
+    if (at_input) {
+      ++input_boundaries;
+    } else {
+      ++output_boundaries;
+      ASSERT_NE(producers.find(input_name), producers.end());
+      EXPECT_EQ(producers.at(input_name)->at("type"), QNN_OP_RESHAPE);
+      const nlohmann::json& reshape = *producers.at(input_name);
+      ASSERT_EQ(reshape.at("input_names").size(), 1u);
+      const auto division = source(reshape.at("input_names").at(0).get<std::string>());
+      ASSERT_NE(producers.find(division), producers.end());
+      EXPECT_EQ(producers.at(division)->at("type"), QNN_OP_ELEMENT_WISE_DIVIDE);
+    }
+    const auto& expected = at_input ? input_params : output_params;
+    const auto quantized_name = node.at("output_names").at(0).get<std::string>();
+    const auto& tensor = tensors.at(quantized_name);
+    EXPECT_EQ(tensor.at("data_type"), QNN_DATATYPE_UFIXED_POINT_8);
+    EXPECT_EQ(tensor.at("dims"), nlohmann::json(shape));
+    const auto& params = tensor.at("quant_params");
+    EXPECT_EQ(params.at("definition"), QNN_DEFINITION_DEFINED);
+    ASSERT_EQ(params.at("encoding"), QNN_QUANTIZATION_ENCODING_SCALE_OFFSET);
+    EXPECT_EQ(params.at("scale_offset").at("scale"), nlohmann::json(expected.scale));
+    EXPECT_EQ(params.at("scale_offset").at("offset"), -static_cast<int32_t>(expected.zero_point));
+    size_t paired = 0;
+    for (const auto& dq : nodes) {
+      if (dq.at("type") == QNN_OP_DEQUANTIZE &&
+          dq.at("input_names") == nlohmann::json::array({quantized_name})) {
+        ++paired;
+        ASSERT_EQ(dq.at("output_names").size(), 1u);
+        const auto float_name = dq.at("output_names").at(0).get<std::string>();
+        EXPECT_EQ(tensors.at(float_name).at("dims"), nlohmann::json(shape));
+        const auto dtype = tensors.at(float_name).at("data_type").get<uint32_t>();
+        EXPECT_TRUE(dtype == QNN_DATATYPE_FLOAT_32 || dtype == QNN_DATATYPE_BFLOAT_16);
+        EXPECT_EQ(tensors.at(float_name).at("quant_params").at("definition"), QNN_DEFINITION_UNDEFINED);
+        size_t connected = 0;
+        if (at_input) {
+          for (const auto& reshape : nodes) {
+            if (reshape.at("type") == QNN_OP_RESHAPE &&
+                source(reshape.at("input_names").at(0).get<std::string>()) == float_name) ++connected;
+          }
+        } else {
+          for (auto it = tensors.begin(); it != tensors.end(); ++it) {
+            if (it.value().at("type") == QNN_TENSOR_TYPE_APP_READ && source(it.key()) == float_name) {
+              ++connected;
+              EXPECT_EQ(it.value().at("data_type"), QNN_DATATYPE_FLOAT_32);
+              EXPECT_EQ(it.value().at("dims"), nlohmann::json(shape));
+              EXPECT_EQ(it.value().at("quant_params").at("definition"), QNN_DEFINITION_UNDEFINED);
+            }
+          }
+        }
+        EXPECT_EQ(connected, 1u);
+      }
+    }
+    EXPECT_EQ(paired, 1u);
+  }
+  EXPECT_EQ(input_boundaries, 1u);
+  EXPECT_EQ(output_boundaries, 1u);
+  EXPECT_EQ(dequantizers, 2u);
 }
 
 }  // namespace test

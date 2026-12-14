@@ -1,0 +1,104 @@
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: MIT
+
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS && \
+    (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
+
+#include <cmath>
+#include <filesystem>
+#include <functional>
+
+#include "gtest/gtest.h"
+#include "test/providers/qnn/infra/inverse_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/inverse/inverse_graph_assertions.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
+
+namespace onnxruntime {
+namespace test {
+namespace {
+
+void AssertInverseIndependentBatches(const Ort::Session& session, const InverseSpec& spec) {
+  auto data = spec.data;
+  const auto& shape = spec.shape;
+  const auto& expected = spec.expected;
+  auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+  auto input = Ort::Value::CreateTensor<float>(memory, data.data(), data.size(), shape.data(), shape.size());
+  const char* input_names[] = {"input_defs_1_0"};
+  const char* output_names[] = {"Y"};
+  const OrtValue* input_values[] = {input};
+  OrtValue* raw_output = nullptr;
+  Ort::ThrowOnError(Ort::GetApi().Run(session, nullptr, input_names, input_values, 1, output_names, 1, &raw_output));
+  Ort::Value output{raw_output};
+  ASSERT_NE(raw_output, nullptr);
+  const auto info = output.GetTensorTypeAndShapeInfo();
+  ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  ASSERT_EQ(info.GetShape(), shape);
+  ASSERT_EQ(info.GetElementCount(), expected.size());
+  const float* actual = output.GetTensorData<float>();
+  for (size_t i = 0; i < expected.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(actual[i])) << i;
+    EXPECT_NEAR(actual[i], expected[i], 1e-3f) << i;
+  }
+}
+
+}  // namespace
+
+// Inherit legacy availability, platform-query and helper-default skip behavior.
+class QnnAcc_Inverse_AccuracyTest : public QnnHTPBackendTests,
+                                    public ::testing::WithParamInterface<InverseSpec> {};
+
+TEST_P(QnnAcc_Inverse_AccuracyTest, Case) {
+  const auto& spec = GetParam();
+  const auto input = MakeInverseInput(spec);
+  // The existing helpers use this same per-test directory when QNN_DUMP_JSON
+  // is enabled, so their diagnostic override cannot redirect our assertions.
+  const auto graph_dir = QNNTestEnvironment::GetInstance().CreateTestcaseDirs();
+  // Remove only earlier QNN dumps in this test's diagnostic directory. A
+  // changed model hash must not leave a stale partition for the next run.
+  for (const auto& entry : std::filesystem::directory_iterator(graph_dir)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".json" &&
+        entry.path().filename().string().rfind("QNNExecutionProvider_", 0) == 0) {
+      ASSERT_TRUE(std::filesystem::remove(entry.path())) << entry.path();
+    }
+  }
+  std::vector<QuantParams<uint8_t>> output_params;
+  std::function<void(const Ort::Session&)> check = [&](const Ort::Session& session) {
+    nlohmann::json graph;
+    ASSERT_NO_FATAL_FAILURE(ReadSingleQnnGraphDump(graph_dir, graph));
+    if (spec.qdq) {
+      ASSERT_EQ(output_params.size(), 1u);
+      ASSERT_NO_FATAL_FAILURE(AssertInverseQdqGraph(graph, spec.shape,
+                                                    GetTestInputQuantParams<uint8_t>(input), output_params[0]));
+    } else {
+      ASSERT_NO_FATAL_FAILURE(AssertInverseFloatGraph(graph, spec.shape, "input_defs_1_0", "Y"));
+      if (!spec.expected.empty()) {
+        ASSERT_NO_FATAL_FAILURE(AssertInverseIndependentBatches(session, spec));
+      }
+    }
+  };
+  if (spec.qdq) {
+    // Observe the exact output params produced inside the unchanged three-run
+    // legacy verifier; no extra reference inference or fixed qparams are used.
+    RunQDQInverseOpTest<uint8_t>(input, {}, ExpectedEPNodeAssignment::All,
+                                 InverseQdqTolerance(spec), 18, graph_dir.string(), &check, &output_params);
+  } else {
+    RunInverseTest<float>({input}, {}, ExpectedEPNodeAssignment::All,
+                          1e-3f, "htp", 13, graph_dir.string(), &check);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnAcc_Inverse_AccuracyTest,
+    ::testing::ValuesIn([] {
+      auto specs = kInverseCpuShapeSpecs;
+      specs.insert(specs.end(), kInverseFp32Specs.begin(), kInverseFp32Specs.end());
+      specs.insert(specs.end(), kInverseQdqSpecs.begin(), kInverseQdqSpecs.end());
+      specs.insert(specs.end(), kInverseEnhancementSpecs.begin(), kInverseEnhancementSpecs.end());
+      return specs;
+    }()),
+    [](const ::testing::TestParamInfo<InverseSpec>& info) { return std::string(info.param.name); });
+
+}  // namespace test
+}  // namespace onnxruntime
+
+#endif  // Accuracy and legacy HTP compile gates

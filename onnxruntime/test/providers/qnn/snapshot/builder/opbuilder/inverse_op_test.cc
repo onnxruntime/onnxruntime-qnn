@@ -5,7 +5,7 @@
 
 #include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
-#include "test/providers/qnn/infra/inverse_graph_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/inverse/inverse_graph_assertions.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/infra/specs/builder/opbuilder/inverse_specs.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
@@ -31,12 +31,10 @@ TEST_P(QnnSnapshot_Inverse_OpBuilderTest, Case) {
   const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
-  ASSERT_NO_FATAL_FAILURE(AssertInverseGraph(wrapper->GetQnnJSONGraph(), spec.shape, "X", "Y"));
-  const auto& tensors = wrapper->GetQnnJSONGraph().at("graph").at("tensors");
-  EXPECT_EQ(tensors.at("X").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
-  EXPECT_EQ(tensors.at("Y").at("type"), QNN_TENSOR_TYPE_APP_READ);
-  EXPECT_EQ(tensors.at("X").at("data_type"), QNN_DATATYPE_FLOAT_32);
-  EXPECT_EQ(tensors.at("Y").at("data_type"), QNN_DATATYPE_FLOAT_32);
+  // Direct translation has no numerical feeds. The mixed-determinant ID
+  // asserts two independent rows and determinant broadcasting here; its
+  // paired Accuracy owns the literal input and inverse-value oracle.
+  ASSERT_NO_FATAL_FAILURE(AssertInverseFloatGraph(wrapper->GetQnnJSONGraph(), spec.shape, "X", "Y"));
   AssertSnapshotJson(*wrapper, spec.name);
 }
 
@@ -45,6 +43,7 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::ValuesIn([] {
       auto specs = kInverseCpuShapeSpecs;
       specs.insert(specs.end(), kInverseFp32Specs.begin(), kInverseFp32Specs.end());
+      specs.insert(specs.end(), kInverseEnhancementSpecs.begin(), kInverseEnhancementSpecs.end());
       return specs;
     }()),
     [](const ::testing::TestParamInfo<InverseSpec>& info) { return std::string(info.param.name); });

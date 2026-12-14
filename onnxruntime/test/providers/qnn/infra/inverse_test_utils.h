@@ -22,19 +22,26 @@ static void RunInverseTest(const std::vector<TestInputDef<DataType>>& input_defs
                            ExpectedEPNodeAssignment expected_ep_assignment,
                            float fp32_abs_err = 1e-5,
                            const std::string& backend_name = "cpu",
-                           int opset = 13) {
+                           int opset = 13,
+                           const std::string& graph_dump_dir = "",
+                           const std::function<void(const Ort::Session&)>* graph_checker = nullptr) {
   ProviderOptions provider_options;
 
   provider_options["backend_type"] = backend_name;
   provider_options["offload_graph_io_quantization"] = "0";
   provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8350);
 
+  if (!graph_dump_dir.empty()) {
+    provider_options["dump_json_qnn_graph"] = "1";
+    provider_options["json_qnn_graph_dir"] = graph_dump_dir;
+  }
+
   ::testing::Test::RecordProperty("input_data", nlohmann::json(input_defs[0].GetRawData()).dump());
 
   RunQnnModelTest(BuildOpTestCase<DataType>("Inverse_node", "Inverse", input_defs, {}, attrs, kMSDomain),  // Inverse Op exist in kMSDomain
                   provider_options,
                   opset,
-                  EPVerificationParams{expected_ep_assignment, ElementwiseAbsoluteVerifier(fp32_abs_err)});
+                  EPVerificationParams{expected_ep_assignment, ElementwiseAbsoluteVerifier(fp32_abs_err), graph_checker});
 }
 
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
@@ -42,10 +49,14 @@ static void RunInverseTest(const std::vector<TestInputDef<DataType>>& input_defs
 template <typename QuantType>
 GetTestQDQModelFn<QuantType> BuildQDQInverseTestCase(const std::vector<TestInputDef<float>>& input_defs,
                                                      const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
-                                                     bool use_contrib_qdq = false) {
-  return [input_defs, attrs, use_contrib_qdq](ModelTestBuilder& builder,
-                                              std::vector<QuantParams<QuantType>>& output_qparams) {
+                                                     bool use_contrib_qdq = false,
+                                                     std::vector<QuantParams<QuantType>>* observed_output_params = nullptr) {
+  return [input_defs, attrs, use_contrib_qdq, observed_output_params](ModelTestBuilder& builder,
+                                                                      std::vector<QuantParams<QuantType>>& output_qparams) {
     builder.graph_->set_name("qdq_inverse_graph");
+    if (observed_output_params != nullptr) {
+      *observed_output_params = output_qparams;
+    }
 
     // Process input 0
     MakeTestInput(builder, "X", input_defs[0]);
@@ -82,22 +93,35 @@ static void RunQDQInverseOpTest(const TestInputDef<float>& input_defs,
                                 const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
                                 ExpectedEPNodeAssignment expected_ep_assignment,
                                 QDQTolerance tolerance = QDQTolerance(),  // Default 0.4%
-                                int opset = 18) {
+                                int opset = 18,
+                                const std::string& graph_dump_dir = "",
+                                std::function<void(const Ort::Session&)>* graph_checker = nullptr,
+                                std::vector<QuantParams<QuantType>>* observed_output_params = nullptr) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
 
+  if (!graph_dump_dir.empty()) {
+    provider_options["dump_json_qnn_graph"] = "1";
+    provider_options["json_qnn_graph_dir"] = graph_dump_dir;
+  }
+
   TestQDQModelAccuracy(BuildOpTestCase<float>("Inverse_node", "Inverse", {input_defs}, {}, attrs, kMSDomain),  // Inverse Op exist in kMSDomain
-                       BuildQDQInverseTestCase<QuantType>({input_defs}, attrs, true),
+                       BuildQDQInverseTestCase<QuantType>({input_defs}, attrs, true, observed_output_params),
                        provider_options,
                        opset,
                        expected_ep_assignment,
-                       tolerance);
+                       tolerance,
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       "", {}, std::nullopt, graph_checker);
 }
 
 #endif
 
 inline TestInputDef<float> MakeInverseInput(const InverseSpec& spec) {
+  if (!spec.data.empty()) {
+    return TestInputDef<float>(spec.shape, false, spec.data);
+  }
   RandomValueGenerator generator{std::optional<RandomValueGenerator::RandomSeedType>{2345}};
   return TestInputDef<float>(spec.shape, false, generator.Uniform<float>(spec.shape, spec.min, spec.max));
 }
