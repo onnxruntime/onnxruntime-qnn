@@ -12,8 +12,11 @@
 namespace onnxruntime {
 namespace test {
 
-// HTP Tile coverage is maintained in the focused tests. Add new scenarios to
-// test/providers/qnn/test_support/builder/opbuilder/tile/tile_specs.h and extend:
+// Legacy Tile HTP tests have migrated to the focused test infrastructure.
+// Do not add new HTP tests to this file; only CPU tests remain here.
+// Add HTP scenarios to:
+//   test_support/builder/opbuilder/tile/tile_specs.h
+// and extend the focused Tile tests under test/providers/qnn/:
 //   component/builder/opbuilder/tile_test.cc
 //   snapshot/builder/opbuilder/tile_test.cc
 //   accuracy/builder/opbuilder/tile_test.cc
