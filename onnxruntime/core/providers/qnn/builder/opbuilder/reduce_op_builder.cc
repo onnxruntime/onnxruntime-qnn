@@ -118,7 +118,12 @@ Ort::Status ReduceOpBuilder::GetAxesSet(QnnModelWrapper& qnn_model_wrapper, cons
   // Extract the axes values from either the attribute or initializer input (depending on opset).
   if (opset < opset_axes_as_input) {  // Axes is in ONNX node attribute.
     reduce_axes = node_helper.Get(QNN_OP_REDUCE_MAX_PARAM_AXES, reduce_axes);
-  } else if (inputs.size() > 1) {  // Axes is in ONNX input[1] initializer.
+  } else if (inputs.size() == 1) {
+    if (reduce_op_type == REDUCE_OP_TYPE_SUM_SQUARE && node_helper.Get("noop_with_empty_axes", int64_t{0}) != 0) {
+      // ONNX ReduceSumSquare-18 still squares its input when the reduction axes are omitted.
+      return Ort::Status();
+    }
+  } else {  // Axes is in ONNX input[1] initializer.
     const auto& axes_input = inputs[1];
 
     std::vector<uint32_t> axes_shape;
