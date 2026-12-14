@@ -25,4 +25,6 @@ jobs:
 
       - name: Run QNN script tests
         run: |
-          venv/bin/python -m pytest qcom/scripts/all/tests qcom/scripts/linux/tests -q
+          venv/bin/python qcom/scripts/all/package_manager.py --package=cmake_linux_x86_64 --install
+          cmake_bin_dir=$(venv/bin/python qcom/scripts/all/package_manager.py --package=cmake_linux_x86_64 --print-bin-dir)
+          CMAKE_EXECUTABLE="$cmake_bin_dir/cmake" venv/bin/python -m pytest qcom/scripts/all/tests qcom/scripts/all/custom_op/tests qcom/scripts/linux/tests -q

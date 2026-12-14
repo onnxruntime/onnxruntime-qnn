@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_q_fusion.h"
 
 #include <algorithm>
@@ -67,7 +68,7 @@ bool CanFoldConstantQdq(const QnnModelWrapper& qnn_model_wrapper, const OrtNodeU
     return false;
   }
   const std::string& op_type = node_unit.OpType();
-  if (op_type != "DequantizeLinear" && op_type != "QuantizeLinear") {
+  if (op_type != kOpDequantizeLinear && op_type != kOpQuantizeLinear) {
     return false;
   }
   if (node_unit.Inputs().empty()) {
@@ -182,14 +183,14 @@ std::unique_ptr<IQnnNodeGroup> DQQFusion::TryFusion(
     const Ort::Logger& logger) {
   ORT_UNUSED_PARAMETER(logger);
   // Expect that this function is called with a standalone DQ.
-  if (dq_node_unit.OpType() != DEQUANTIZE_LINEAR || dq_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
+  if (dq_node_unit.OpType() != kOpDequantizeLinear || dq_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
     return nullptr;
   }
 
   const OrtNode& dq_node = dq_node_unit.GetNode();
 
   // DQ must have a single Q child (1 output edge) and must not produce a graph output.
-  const std::array<std::string_view, 1> child_types = {QUANTIZE_LINEAR};
+  const std::array<std::string_view, 1> child_types = {kOpQuantizeLinear};
   const OrtNodeUnit* q_node_unit = GetOnlyChildOfType(qnn_model_wrapper, dq_node_unit, child_types,
                                                       node_to_node_unit, node_unit_to_qnn_node_group);
 
@@ -245,7 +246,7 @@ static Ort::Status CreateOrValidateOnQnn(QnnModelWrapper& qnn_model_wrapper,
                                          const OrtNodeUnit& dq_node_unit,
                                          const OrtNodeUnit& q_node_unit,
                                          bool validate) {
-  assert(dq_node_unit.OpType() == DEQUANTIZE_LINEAR && q_node_unit.OpType() == QUANTIZE_LINEAR);
+  assert(dq_node_unit.OpType() == kOpDequantizeLinear && q_node_unit.OpType() == kOpQuantizeLinear);
   const auto& node_name = utils::UniqueNameGenerator().New(dq_node_unit);
   const OrtNodeUnitIODef& input_def = dq_node_unit.Inputs()[0];
   const OrtNodeUnitIODef& output_def = q_node_unit.Outputs()[0];

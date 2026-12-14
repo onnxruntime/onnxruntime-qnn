@@ -7,10 +7,12 @@
 #include "onnxruntime_session_options_config_keys.h"
 #if !defined(ORT_MINIMAL_BUILD)
 #include <cmath>
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -39,6 +41,7 @@ using Microsoft::WRL::ComPtr;
 
 namespace onnxruntime {
 namespace test {
+
 constexpr const char* kOnnxDomain = "";
 // ONNX domain used by the QNN block-op test models.
 constexpr const char* kQtiAiswDomain = "qti_aisw";
@@ -46,6 +49,66 @@ constexpr const char* kQnnExecutionProvider = "QNNExecutionProvider";
 constexpr const char* kCpuExecutionProvider = "CPUExecutionProvider";
 
 #define QNN_TEST_UNUSED_PARAMETER(x) (void)(x)
+
+// Thread-safe capture of session diagnostics for assertions on EP-owned messages.
+struct QnnTestLogCapture {
+  mutable std::mutex mutex;
+  std::vector<std::string> messages;
+  void Push(const char* message) {
+    std::lock_guard<std::mutex> lock(mutex);
+    messages.emplace_back(message);
+  }
+  size_t CountContaining(std::string_view needle) const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return std::count_if(messages.begin(), messages.end(), [needle](const auto& message) {
+      return message.find(needle) != std::string::npos;
+    });
+  }
+  static void ORT_API_CALL Log(void* param, OrtLoggingLevel, const char*, const char*, const char*, const char* message) {
+    static_cast<QnnTestLogCapture*>(param)->Push(message);
+  }
+};
+
+inline void AttachQnnTestLogCapture(Ort::SessionOptions& options, QnnTestLogCapture& capture) {
+  Ort::ThrowOnError(Ort::GetApi().SetUserLoggingFunction(options, QnnTestLogCapture::Log, &capture));
+  options.SetLogSeverityLevel(ORT_LOGGING_LEVEL_VERBOSE);
+}
+
+class QnnScopedTempDir {
+ public:
+  QnnScopedTempDir() {
+    auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+    auto sanitize = [](std::string s) {
+      for (char& c : s) {
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|') {
+          c = '_';
+        }
+      }
+      return s;
+    };
+    path_ = std::filesystem::temp_directory_path() /
+            (sanitize(info->test_suite_name()) + "_" + sanitize(info->name()));
+    // Remove any stale state left by a previous crashed test run before
+    // creating a fresh directory.
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+    std::filesystem::create_directories(path_);
+  }
+
+  QnnScopedTempDir(const QnnScopedTempDir&) = delete;
+  QnnScopedTempDir& operator=(const QnnScopedTempDir&) = delete;
+
+  ~QnnScopedTempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
 
 inline gsl::span<const std::byte> AsByteSpan(const void* data, size_t size) {
   return gsl::span<const std::byte>(reinterpret_cast<const std::byte*>(data), size);
@@ -911,6 +974,13 @@ void VerifyQnnEpModelAssignment(const std::string& model_data,
                                 const ProviderOptions& provider_options,
                                 ExpectedEPNodeAssignment expected_ep_assignment,
                                 OrtLoggingLevel log_severity = OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR);
+
+// Creates a session without running the malformed model and checks that QNN EP
+// declines the node during graph partitioning. RunQnnModelTest with
+// ExpectedEPNodeAssignment::None still runs inference on the CPU fallback, even
+// with verify_outputs=false. CPU kernels may reject malformed models at execution
+// time, so use this helper to check rejection without running inference.
+void VerifyMalformedNdIndexShapeIsRejected(const GetTestModelFn& build_model);
 
 // Runs a stateful QNN model in one session. With a reset input it runs true, false, true and
 // verifies that reset restores the initial state. Without one it runs twice and verifies that the
@@ -2179,6 +2249,20 @@ bool ReduceOpHasAxesInput(const std::string& op_type, int opset_version);
   } while (0)
 #endif
 
+// Skips the test on any Windows platform (_WIN32), regardless of architecture.
+// Uses AlwaysTrue() guard to prevent MSVC C4702 (unreachable code) after the skip.
+#if defined(_WIN32)
+#define QNN_SKIP_TEST_ON_WINDOWS(reason)   \
+  if (::testing::internal::AlwaysTrue()) { \
+    GTEST_SKIP() << (reason);              \
+  } else                                   \
+    static_assert(true, "")
+#else
+#define QNN_SKIP_TEST_ON_WINDOWS(reason) \
+  do {                                   \
+  } while (0)
+#endif
+
 // Skips the test on every platform EXCEPT ARM64/ARM64EC Windows.
 // The Genie execution pathway in the QNN EP is only available on ARM64 Windows
 // (_WIN32 + _M_ARM64, _M_ARM64EC, or __aarch64__). All other platforms must skip.
@@ -2244,6 +2328,12 @@ inline HRESULT CreateD3D12Buffer(
 }
 
 #endif  // _WIN32 && ...
+
+// QAIRT 2.47 uses QNN API 2.36.
+#if QNN_API_VERSION_MAJOR > 2 || \
+    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 36)
+#define QNN_TEST_HTP_CONTEXT_INIT_ACCELERATION_AVAILABLE
+#endif
 
 // HTP native BQ support starts from QAIRT 2.51 (QNN API 2.40).
 #if QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 40)

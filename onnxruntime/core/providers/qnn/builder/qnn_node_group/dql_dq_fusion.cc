@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/dql_dq_fusion.h"
 
 #include <gsl/gsl>
@@ -60,9 +61,9 @@ std::unique_ptr<IQnnNodeGroup> DqlDqFusion::TryFusion(
   if (dql_outs.size() != 3) {
     return reject("DQL node does not have 3 output value_infos");
   }
-  if (!ConsumersAreAllOfType(dql_outs[0], DEQUANTIZE_LINEAR, node_to_node_unit) ||
-      !ConsumersAreAllOfType(dql_outs[1], DEQUANTIZE_LINEAR, node_to_node_unit) ||
-      !ConsumersAreAllOfType(dql_outs[2], DEQUANTIZE_LINEAR, node_to_node_unit)) {
+  if (!ConsumersAreAllOfType(dql_outs[0], kOpDequantizeLinear, node_to_node_unit) ||
+      !ConsumersAreAllOfType(dql_outs[1], kOpDequantizeLinear, node_to_node_unit) ||
+      !ConsumersAreAllOfType(dql_outs[2], kOpDequantizeLinear, node_to_node_unit)) {
     return reject("not all DQL outputs are consumed exclusively by DequantizeLinear");
   }
 
@@ -70,7 +71,7 @@ std::unique_ptr<IQnnNodeGroup> DqlDqFusion::TryFusion(
   const OrtNodeUnit* dq = GetOnlyChildOfOutput(
       qnn_model_wrapper, dql_node_unit, dql_outputs[0],
       node_to_node_unit, node_unit_to_qnn_node_group);
-  if (dq == nullptr || dq->OpType() != DEQUANTIZE_LINEAR ||
+  if (dq == nullptr || dq->OpType() != kOpDequantizeLinear ||
       dq->UnitType() != OrtNodeUnit::Type::SingleNode) {
     return reject("DQL.output[0] is not exclusively consumed by a standalone DequantizeLinear");
   }
