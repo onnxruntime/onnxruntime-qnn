@@ -83,6 +83,29 @@ def test_persistent_lock_still_fails(cleanup_task):
     child.run.assert_called_once()
 
 
+@pytest.mark.parametrize("host_windows", [True, False])
+def test_permission_error_wrapped_as_not_a_directory(cleanup_task, monkeypatch, host_windows):
+    runner, factory, child, cleanup, sleep = cleanup_task
+    monkeypatch.setattr(task, "is_host_windows", lambda: host_windows)
+    wrapped_error = NotADirectoryError("locked file treated as directory")
+    wrapped_error.__context__ = PermissionError("locked")
+    cleanup.side_effect = [wrapped_error, None]
+
+    if host_windows:
+        assert runner.run_task() == "completed"
+        assert cleanup.call_count == 2
+        sleep.assert_called_once_with(0.5)
+    else:
+        with pytest.raises(NotADirectoryError) as raised:
+            runner.run_task()
+        assert raised.value is wrapped_error
+        cleanup.assert_called_once()
+        sleep.assert_not_called()
+
+    factory.assert_called_once()
+    child.run.assert_called_once()
+
+
 def test_non_windows_permission_error_is_immediate(cleanup_task, monkeypatch):
     runner, _, _, cleanup, sleep = cleanup_task
     monkeypatch.setattr(task, "is_host_windows", lambda: False)
@@ -95,9 +118,10 @@ def test_non_windows_permission_error_is_immediate(cleanup_task, monkeypatch):
     sleep.assert_not_called()
 
 
-def test_other_cleanup_errors_are_immediate(cleanup_task):
+@pytest.mark.parametrize("error_type", [OSError, NotADirectoryError])
+def test_other_cleanup_errors_are_immediate(cleanup_task, error_type):
     runner, _, _, cleanup, sleep = cleanup_task
-    cleanup.side_effect = OSError("disk error")
+    cleanup.side_effect = error_type("disk error")
 
     with pytest.raises(OSError, match="disk error"):
         runner.run_task()
