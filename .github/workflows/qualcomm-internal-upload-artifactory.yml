@@ -141,7 +141,7 @@ jobs:
       - uses: actions/checkout@v6
 
       # Trusted Publishing: exchange the GitHub OIDC token for a short-lived
-      # (~1h) NuGet API key. Implemented inline with actions/github-script
+      # NuGet API key. Implemented inline with actions/github-script
       # because NuGet/login is not on the enterprise Actions allowlist.
       - name: NuGet Trusted Publishing login
         if: ${{ inputs.index_server_to == 'nuget' || inputs.index_server_to == 'testnuget' }}
