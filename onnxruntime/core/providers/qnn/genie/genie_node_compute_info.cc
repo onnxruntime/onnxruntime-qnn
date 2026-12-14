@@ -3,15 +3,80 @@
 
 #include "core/providers/qnn/genie/genie_node_compute_info.h"
 
+#include <charconv>
+#include <cctype>
 #include <filesystem>
 #include <memory>
 #include <sstream>
+#include <string_view>
+#include <utility>
 
 #include "core/providers/qnn/qnn_execution_provider.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
-#include "core/providers/qnn/genie/genie_output_shape.h"
 
 namespace onnxruntime {
+
+#if (GENIE_API_VERSION_MAJOR > 1) || (GENIE_API_VERSION_MAJOR == 1 && GENIE_API_VERSION_MINOR >= 17)
+namespace {
+
+bool ParseGenieOutputShape(const char* output_config,
+                           std::vector<int64_t>& output_shape) noexcept {
+  if (output_config == nullptr) {
+    return false;
+  }
+
+  try {
+    const std::string_view output_info{output_config};
+    const size_t first_bracket = output_info.find('[');
+    const size_t second_bracket = output_info.find(']', first_bracket);
+    if (first_bracket == std::string_view::npos || second_bracket == std::string_view::npos ||
+        second_bracket <= first_bracket + 1) {
+      return false;
+    }
+
+    std::vector<int64_t> parsed_shape;
+    std::string_view dimensions = output_info.substr(first_bracket + 1, second_bracket - first_bracket - 1);
+    while (!dimensions.empty()) {
+      const size_t comma = dimensions.find(',');
+      std::string_view dimension = dimensions.substr(0, comma);
+      while (!dimension.empty() && std::isspace(static_cast<unsigned char>(dimension.front()))) {
+        dimension.remove_prefix(1);
+      }
+      while (!dimension.empty() && std::isspace(static_cast<unsigned char>(dimension.back()))) {
+        dimension.remove_suffix(1);
+      }
+
+      int64_t value = 0;
+      const auto [end, error] = std::from_chars(dimension.data(), dimension.data() + dimension.size(), value);
+      if (dimension.empty() || error != std::errc{} || end != dimension.data() + dimension.size() || value <= 0) {
+        return false;
+      }
+      parsed_shape.push_back(value);
+
+      if (comma == std::string_view::npos) {
+        break;
+      }
+      dimensions.remove_prefix(comma + 1);
+      if (dimensions.empty()) {
+        return false;
+      }
+    }
+
+    if (parsed_shape.empty()) {
+      return false;
+    }
+
+    // Genie omits the singleton sequence dimension from the logit output configuration.
+    parsed_shape.insert(parsed_shape.begin() + 1, 1);
+    output_shape = std::move(parsed_shape);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+}  // namespace
+#endif  // GENIE_API_VERSION_MAJOR > 1 || GENIE_API_VERSION_MINOR >= 17
 
 GenieNodeComputeInfo::GenieNodeComputeInfo(QnnEp& ep,
                                            std::shared_ptr<GenieNodeBuilder> builder)
@@ -254,8 +319,6 @@ OrtStatus* GenieNodeComputeInfo::ComputeImpl(OrtNodeComputeInfo* this_ptr,
     struct OutputDataInfo {
       std::vector<std::byte> output_data;
       std::vector<int64_t> output_shape;
-      bool callback_invoked = false;
-      bool parse_succeeded = false;
     } output_data_info;
 
     GenieNode_IOCallback_t OutputCallback = [](const void* data,
@@ -266,9 +329,10 @@ OrtStatus* GenieNodeComputeInfo::ComputeImpl(OrtNodeComputeInfo* this_ptr,
       if (out_data_info == nullptr) {
         return;
       }
-      out_data_info->callback_invoked = true;
-      out_data_info->parse_succeeded = ParseGenieOutputShape(outputConfig, out_data_info->output_shape);
-      if (!out_data_info->parse_succeeded || (data == nullptr && dataSize != 0)) {
+      out_data_info->output_shape.clear();
+      out_data_info->output_data.clear();
+      if ((data == nullptr && dataSize != 0) ||
+          !ParseGenieOutputShape(outputConfig, out_data_info->output_shape)) {
         return;
       }
 
@@ -280,7 +344,6 @@ OrtStatus* GenieNodeComputeInfo::ComputeImpl(OrtNodeComputeInfo* this_ptr,
       } catch (...) {
         out_data_info->output_shape.clear();
         out_data_info->output_data.clear();
-        out_data_info->parse_succeeded = false;
       }
     };
 
@@ -292,9 +355,8 @@ OrtStatus* GenieNodeComputeInfo::ComputeImpl(OrtNodeComputeInfo* this_ptr,
         &output_data_info);
 
     RETURN_IF(rc != 0, "GenieNode_getData failed");
-    RETURN_IF(!output_data_info.callback_invoked, "Genie output callback was not invoked");
-    RETURN_IF(!output_data_info.parse_succeeded || output_data_info.output_shape.empty(),
-              "Genie output configuration has an invalid shape");
+    RETURN_IF(output_data_info.output_shape.empty() || output_data_info.output_data.empty(),
+              "Genie output data or shape is invalid");
 
     OrtValue* out_val = nullptr;
     ORT_CXX_RETURN_ON_API_FAIL(ort_api->KernelContext_GetOutput(
