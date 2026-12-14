@@ -25,12 +25,8 @@ bool IsFixedPoint8(Qnn_DataType_t dtype) {
   return dtype == QNN_DATATYPE_SFIXED_POINT_8 || dtype == QNN_DATATYPE_UFIXED_POINT_8;
 }
 
-// LayerNormalizationOpBuilder decomposes LN into LN+Mul+Add (BuildDecomposedLayerNorm) whenever
-// scale/bias has non-1 dims before the normalization axis (broadcast from an outer dim rather
-// than just the normalized trailing dims). This fusion only emits a single native LN node and has
-// no equivalent decomposition, so TryFusion uses this to defer such shapes to the default
-// op-builder path. Caller has already confirmed the LayerNorm axis is the last one, so any
-// position before `shape`'s own last element lies before that axis.
+// Check if scale/bias has non-1 dims before the normalization axis.
+// If so, defer to default op-builder which handles LN+Mul+Add decomposition.
 bool HasNonOneDimBeforeLastAxis(const std::vector<uint32_t>& shape) {
   for (size_t i = 0; i + 1 < shape.size(); ++i) {
     if (shape[i] != 1) {

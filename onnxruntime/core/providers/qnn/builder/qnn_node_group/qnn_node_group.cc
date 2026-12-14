@@ -115,7 +115,7 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
     {kOpTanh, {TanhGeluFusion::TryFusion}},
     {kOpReduceMean, {LayerNormFusion::TryFusionFull, LayerNormFusion::TryFusionGammaOnly, LayerNormFusion::TryFusionCoreOnly}},
     {kOpReduceL2, {L2NormFusion::TryFusion}},
-    {"LayerNormalization", {DQLayerNormFusion::TryFusion}},
+    {kOpLayerNormalization, {DQLayerNormFusion::TryFusion}},
     {kOpEinsum, {ReshapeEinsumReshapeNodeGroup::TryFusion}},
     {kOpReshape, {SpaceToDepthFusion::TryFusion, ChannelShuffleFusion::TryFusionFromReshape, Rank6ToRank5Fusion::TryFusion, ReshapeTransposeFusion::TryFusion, Rank5ToRank4Fusion::TryFusion}},
     {kOpConcat, {SliceConcatSpaceToDepthFusion::TryFusion}},
