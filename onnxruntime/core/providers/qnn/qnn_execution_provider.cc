@@ -2385,38 +2385,11 @@ OrtStatus* ORT_API_CALL QnnEp::ShouldConvertDataLayoutForOpImpl(_In_ OrtEp* this
 }
 
 void QnnEp::GetPerThreadHtpPowerConfigs(qnn::PerThreadHtpPowerConfigs_t& per_thread_htp_power_configs,
-                                        const ::OrtRunOptions* run_options) {
-  qnn::HtpPerformanceMode pre_run_htp_performance_mode = qnn::HtpPerformanceMode::kHtpDefault;
-  qnn::HtpPerformanceMode post_run_htp_performance_mode = qnn::HtpPerformanceMode::kHtpDefault;
+                                        const QnnEpRunOptions& run_options) {
+  const qnn::HtpPerformanceMode pre_run_htp_performance_mode = run_options.pre_run_perf_mode;
+  const qnn::HtpPerformanceMode post_run_htp_performance_mode = run_options.post_run_perf_mode;
 
-  const char* htp_perf_mode = nullptr;
-  htp_perf_mode = ort_api.GetRunConfigEntry(run_options, kOrtRunOptionsConfigQnnPerfMode);
-  if (htp_perf_mode != nullptr) {
-    ParseHtpPerformanceMode(htp_perf_mode, pre_run_htp_performance_mode, logger_);
-  }
-
-  htp_perf_mode = nullptr;
-  htp_perf_mode = ort_api.GetRunConfigEntry(run_options, kOrtRunOptionsConfigQnnPerfModePostRun);
-  if (htp_perf_mode != nullptr) {
-    ParseHtpPerformanceMode(htp_perf_mode, post_run_htp_performance_mode, logger_);
-  }
-
-  const char* rpc_latency = nullptr;
-  rpc_latency = ort_api.GetRunConfigEntry(run_options, kOrtRunOptionsConfigQnnRpcControlLatency);
-  uint32_t rpc_control_latency = 0;
-  if (rpc_latency != nullptr) {
-    if (TryParseInteger(rpc_latency, rpc_control_latency)) {
-      per_thread_htp_power_configs.rpc_control_latency = rpc_control_latency;
-
-      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, (std::string("rpc_control_latency: ") + rpc_latency).c_str());
-    } else {
-      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_WARNING,
-                  (std::string("Invalid rpc_control_latency: '") + rpc_latency + "'. Ignoring.").c_str());
-      per_thread_htp_power_configs.rpc_control_latency = options_.rpc_control_latency;
-    }
-  } else {
-    per_thread_htp_power_configs.rpc_control_latency = options_.rpc_control_latency;
-  }
+  per_thread_htp_power_configs.rpc_control_latency = run_options.rpc_control_latency;
 
   // This ensures that rpc polling time is always set to a value
   per_thread_htp_power_configs.rpc_polling_time = qnn::kDisableRpcPolling;
@@ -2462,21 +2435,21 @@ OrtStatus* ORT_API_CALL QnnEp::OnRunStartImpl(_In_ OrtEp* this_ptr, _In_ const :
     return nullptr;
   }
 
+  const QnnEpRunOptions parsed_run_options =
+      ParseQnnEpRunOptions(ep->ort_api, run_options, ep->options_.rpc_control_latency, ep->logger_);
+
   uint32_t htp_power_config_id = 0;
   if (ep->GetHtpPowerConfigId(htp_power_config_id)) {
     auto thread_id = std::this_thread::get_id();
     qnn::PerThreadHtpPowerConfigs_t per_thread_htp_power_configs;
-    ep->GetPerThreadHtpPowerConfigs(per_thread_htp_power_configs, run_options);
+    ep->GetPerThreadHtpPowerConfigs(per_thread_htp_power_configs, parsed_run_options);
     per_thread_htp_power_configs.power_config_id = htp_power_config_id;
     RETURN_IF_ERROR(ep->qnn_backend_manager_->AddPerThreadHtpPowerConfigMapping(thread_id,
                                                                                 per_thread_htp_power_configs));
   }
 
-  const char* lora_config = nullptr;
-  lora_config = ep->ort_api.GetRunConfigEntry(run_options, kOrtRunOptionsConfigQnnLoraConfig);
-  if (lora_config != nullptr) {
-    ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_VERBOSE, (std::string("lora_config: ") + lora_config).c_str());
-    RETURN_IF_NOT_OK(ep->qnn_backend_manager_->ParseLoraConfig(lora_config));
+  if (parsed_run_options.lora_config != nullptr) {
+    RETURN_IF_NOT_OK(ep->qnn_backend_manager_->ParseLoraConfig(parsed_run_options.lora_config));
   }
 
   return nullptr;
