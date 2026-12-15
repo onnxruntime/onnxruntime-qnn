@@ -34,14 +34,10 @@ onnxprofile_profile_test_*.json
 /csharp/src/Microsoft.ML.OnnxRuntime/targets/**/*.targets
 /csharp/src/Microsoft.ML.OnnxRuntime/targets/**/*.props
 /csharp/**/*.vcxproj.user
-cmake/external/FeaturizersLibrary/
 # Java specific ignores
 java/.gradle
 java/hs_*.log
 /java/bin
-onnxruntime/python/version_info.py
-/orttraining/orttraining/eager/ort_aten.g.cpp
-/orttraining/orttraining/eager/ort_customops.g.cpp
 /csharp/**/packages
 # direnv, posh-direnv
 .envrc
