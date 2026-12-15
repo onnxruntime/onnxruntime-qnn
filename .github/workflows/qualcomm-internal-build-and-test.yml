@@ -237,8 +237,6 @@ jobs:
       - name: Run Linting Tool
         run: |
           python3 qcom/build_and_test.py lint
-      - name: Run QNN script tests
-        run: python3 qcom/build_and_test.py run_script_tests
 
   build-android-aarch64:
     if: ${{ inputs.do_all }}

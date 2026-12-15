@@ -20,4 +20,4 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Run pytest
-        run: python3 qcom/build_and_test.py run_script_tests
+        run: python3 qcom/build_and_test.py test_source_pytests

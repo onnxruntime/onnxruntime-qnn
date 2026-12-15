@@ -224,13 +224,12 @@ Environment variables
     return args
 
 
-class _ScriptTestsTask(Task):
-    """Runs qcom script tests, provisioning CMake when the Linux-only tests are included."""
+class _SourcePytestsTask(Task):
+    """Runs pytest on the repository source (not the wheel); provisions CMake for Linux-only tests."""
 
-    def __init__(self, venv: Path, test_dirs: list[str], include_linux_tests: bool) -> None:
-        super().__init__("Running qcom script tests")
+    def __init__(self, venv: Path, include_linux_tests: bool) -> None:
+        super().__init__("Running source pytests")
         self._venv = venv
-        self._test_dirs = test_dirs
         self._include_linux_tests = include_linux_tests
 
     def does_work(self) -> bool:
@@ -243,7 +242,7 @@ class _ScriptTestsTask(Task):
             env["CMAKE_EXECUTABLE"] = str(cmake_bin)
         run_with_venv(
             self._venv,
-            ["python", "-m", "pytest", "-q", *self._test_dirs],
+            ["python", "-m", "pytest", "-q"],
             env=env,
             cwd=REPO_ROOT,
         )
@@ -1547,17 +1546,6 @@ class TaskLibrary:
     def list_public(self, plan: Plan) -> str:
         return plan.add_step(ListTasksTask(PUBLIC_TASKS, HIDDEN_TASKS))
 
-    @public_task("Run Python unit tests for all qcom scripts")
-    @depends(["create_venv"])
-    def run_script_tests(self, plan: Plan) -> str:
-        include_linux_tests = is_host_linux() and is_host_x86_64()
-        test_dirs = ["qcom/scripts/all/tests"]
-        if include_linux_tests:
-            test_dirs.extend(
-                ["qcom/scripts/all/custom_op/tests", "qcom/scripts/linux/tests"]
-            )
-        return plan.add_step(_ScriptTestsTask(self.__venv_path, test_dirs, include_linux_tests))
-
     if is_host_linux() or is_host_windows():
 
         @public_task("Test ONNX Runtime")
@@ -2050,6 +2038,12 @@ class TaskLibrary:
                     qnn_internal_test_symbols=True,
                 )
             )
+
+    @public_task("Run Python unit tests against the repository source (no wheel required)")
+    @depends(["create_venv"])
+    def test_source_pytests(self, plan: Plan) -> str:
+        include_linux_tests = is_host_linux() and is_host_x86_64()
+        return plan.add_step(_SourcePytestsTask(self.__venv_path, include_linux_tests))
 
 
 def get_docker_ccache_root(root_from_args: Path | None) -> Path | None:

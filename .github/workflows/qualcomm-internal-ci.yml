@@ -102,6 +102,7 @@ jobs:
     uses: ./.github/workflows/qualcomm-internal-asan.yml
     secrets: inherit
 
+  # Cheap, so unlike coverage/asan this also runs on push and merge_group.
   pytest:
     needs: select-ci-tier
     if: ${{ needs.select-ci-tier.outputs.tier == 'full' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
@@ -116,7 +117,7 @@ jobs:
       inputs.approved_pr_number != '' &&
       inputs.approved_sha != '' &&
       inputs.approval_branch != ''
-    needs: [build-and-test-all, coverage, asan]
+    needs: [build-and-test-all, coverage, asan, pytest]
     runs-on: ubuntu-latest
     permissions:
       actions: read
