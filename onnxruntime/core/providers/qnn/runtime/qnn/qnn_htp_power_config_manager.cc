@@ -301,28 +301,11 @@ Ort::Status HtpPowerConfigManager::SetHtpPerformancePowerConfig(QnnHtpPerfInfras
   return Ort::Status();
 }
 
-void HtpPowerConfigManager::SetRelaxedPerfPowerConfig(QnnHtpPerfInfrastructure_PowerConfig_t& power_config, uint32_t htp_power_config_client_id) {
-  power_config.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-  QnnHtpPerfInfrastructure_DcvsV3_t& dcvs_v3 = power_config.dcvsV3Config;
-  dcvs_v3.contextId = htp_power_config_client_id;
-  dcvs_v3.dcvsEnable = 1;
-  dcvs_v3.setDcvsEnable = 1;
-  dcvs_v3.sleepLatency = kSleepHighLatency;
-  dcvs_v3.setSleepLatency = 1;
-  dcvs_v3.sleepDisable = 0;
-  dcvs_v3.setSleepDisable = 0;
-  dcvs_v3.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE;
-  dcvs_v3.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_SVS2;
-  dcvs_v3.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_SVS;
-  dcvs_v3.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_SVS;
-  dcvs_v3.setBusParams = 1;
-  dcvs_v3.coreVoltageCornerMin = DCVS_VOLTAGE_VCORNER_SVS2;
-  dcvs_v3.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_SVS;
-  dcvs_v3.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_SVS;
-  dcvs_v3.setCoreParams = 1;
-}
-
-void HtpPowerConfigManager::SetExtremeLowPerfPowerConfig(QnnHtpPerfInfrastructure_PowerConfig_t& power_config, uint32_t htp_power_config_client_id) {
+void HtpPowerConfigManager::SetIdlePowerConfig(QnnHtpPerfInfrastructure_PowerConfig_t& power_config, uint32_t htp_power_config_client_id) {
+  // Corners are DCVS_VOLTAGE_CORNER_DISABLE: this id places no corner
+  // requirement on the HTP. Do NOT use DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER
+  // here; it maps to HAP_DCVS_VCORNER_SVS2 (QnnHtpPerfInfrastructure.h) and is
+  // still an active vote that holds the CDSP at SVS2 for every client.
   power_config.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
   QnnHtpPerfInfrastructure_DcvsV3_t& dcvs_v3 = power_config.dcvsV3Config;
   dcvs_v3.contextId = htp_power_config_client_id;
@@ -343,25 +326,31 @@ void HtpPowerConfigManager::SetExtremeLowPerfPowerConfig(QnnHtpPerfInfrastructur
   dcvs_v3.setCoreParams = 1;
 }
 
-void HtpPowerConfigManager::SetReleasedPerfPowerConfig(QnnHtpPerfInfrastructure_PowerConfig_t& power_config, uint32_t htp_power_config_client_id) {
-  power_config.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
-  QnnHtpPerfInfrastructure_DcvsV3_t& dcvs_v3 = power_config.dcvsV3Config;
-  dcvs_v3.contextId = htp_power_config_client_id;
-  dcvs_v3.dcvsEnable = 1;
-  dcvs_v3.setDcvsEnable = 1;
-  dcvs_v3.sleepLatency = kSleepHigherLatency;
-  dcvs_v3.setSleepLatency = 1;
-  dcvs_v3.sleepDisable = 0;
-  dcvs_v3.setSleepDisable = 0;
-  dcvs_v3.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE;
-  dcvs_v3.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-  dcvs_v3.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-  dcvs_v3.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-  dcvs_v3.setBusParams = 1;
-  dcvs_v3.coreVoltageCornerMin = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-  dcvs_v3.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-  dcvs_v3.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER;
-  dcvs_v3.setCoreParams = 1;
+Ort::Status HtpPowerConfigManager::ApplyIdleVote(uint32_t htp_power_config_client_id,
+                                                 HtpPerformanceMode perf_mode,
+                                                 uint32_t rpc_polling_time,
+                                                 uint32_t rpc_control_latency,
+                                                 const Ort::Logger& logger) {
+  // kHtpDefault never votes, so there is nothing to withdraw.
+  if (perf_mode == HtpPerformanceMode::kHtpDefault) {
+    return Ort::Status();
+  }
+  // Every other mode leaves the HTP with no corner requirement while idle.
+  QnnHtpPerfInfrastructure_PowerConfig_t idle_cfg{};
+  SetIdlePowerConfig(idle_cfg, htp_power_config_client_id);
+  return SetHtpPowerCustomConfigs(htp_power_config_client_id, idle_cfg, rpc_polling_time,
+                                  rpc_control_latency, logger);
+}
+
+void HtpPowerConfigManager::RearmReleaseTimerIfBoosted(const Ort::Logger& logger) {
+  if (boosted_config_ids_.empty() || timer_ == nullptr || timer_->TimerInUse()) {
+    return;
+  }
+  std::chrono::microseconds sustained_duration_us(timer_resource_.sustained_timer_duration_);
+  if (!timer_->Launch(sustained_duration_us)) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                "Release timer busy; boosted votes of other sessions will be released after their next run.");
+  }
 }
 
 void HtpPowerConfigManager::CreateTimerThread(uint32_t htp_power_config_client_id) {
@@ -430,13 +419,13 @@ Ort::Status HtpPowerConfigManager::SetSustainedPerformance(GraphState state, con
   // waits for the timer to reach IDLE while holding perf_mutex_, and the timer's
   // callback would block acquiring perf_mutex_ here -> deadlock. To break the
   // cycle the TIMEOUT path uses try_lock and bails on contention: contention means
-  // a run is either starting (we must not relax) or finishing (it will re-arm the
-  // timer), so skipping this relax is always safe.
+  // a transition is either starting (we must not release) or finishing (every
+  // DONE re-arms the timer), so skipping this release is always safe.
   std::unique_lock<std::mutex> lk(perf_mutex_, std::defer_lock);
   if (state == GraphState::TIMEOUT) {
     if (!lk.try_lock()) {
       ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
-                  "Release timer contended with a run transition; skipping relax (will re-arm).");
+                  "Release timer contended with a state transition; skipping release (will re-arm).");
       return Ort::Status();
     }
   } else {
@@ -449,16 +438,17 @@ Ort::Status HtpPowerConfigManager::SetSustainedPerformance(GraphState state, con
 
   switch (state) {
     case GraphState::RUN_DONE:
-      // This id holds a burst/sustained vote; the release timer owns relaxing it.
+      // This id holds a burst/sustained vote; the release timer owns releasing it.
       RegisterBoostedId(config.htp_power_config_client_id);
       if (IsTimerThreadRunning()) {
         timer_->AbortTimer();
       }
       // (Re)arm the release timer. Because RUN_DONE aborts any pending timer and
       // relaunches, the release is always measured from the most recent done.
-      // Whether the timer is actually allowed to relax performance when it fires
+      // Whether the timer is actually allowed to release the votes when it fires
       // is gated on the in-flight run count in the TIMEOUT case below, so a
-      // still-running concurrent graph is never dropped to SVS mid-computation.
+      // still-running concurrent graph is never dropped to the idle vote
+      // mid-computation.
       //
       // Launch() can fail if the timer is momentarily in the CALLING state (a
       // just-fired timeout whose callback has not yet returned to IDLE): in that
@@ -473,7 +463,7 @@ Ort::Status HtpPowerConfigManager::SetSustainedPerformance(GraphState state, con
       }
       break;
     case GraphState::RUN_START:
-      // This id holds a burst/sustained vote; the release timer owns relaxing it.
+      // This id holds a burst/sustained vote; the release timer owns releasing it.
       RegisterBoostedId(config.htp_power_config_client_id);
       if (IsTimerThreadRunning()) {
         timer_->AbortTimer();
@@ -481,12 +471,16 @@ Ort::Status HtpPowerConfigManager::SetSustainedPerformance(GraphState state, con
         status = SetHtpPowerConfigs(config, logger);
       }
       break;
-    case GraphState::INIT_DONE: {
-      QnnHtpPerfInfrastructure_PowerConfig_t init_done_htp_performance_cfg{};
-      SetRelaxedPerfPowerConfig(init_done_htp_performance_cfg, config.htp_power_config_client_id);
-      status = SetHtpPowerCustomConfigs(config.htp_power_config_client_id, init_done_htp_performance_cfg, config.rpc_polling_time, config.rpc_control_latency, logger);
+    case GraphState::INIT_DONE:
+      // Compile is done and no run is pending on this id: release it now rather
+      // than leaving a floor standing for the session's idle lifetime. INIT_START
+      // may have aborted the shared timer, so re-arm it for any other id still
+      // waiting on its deferred release.
+      RemoveBoostedId(config.htp_power_config_client_id);
+      status = ApplyIdleVote(config.htp_power_config_client_id, config.perf_mode,
+                             config.rpc_polling_time, config.rpc_control_latency, logger);
+      RearmReleaseTimerIfBoosted(logger);
       break;
-    }
     case GraphState::INIT_START:
       if (IsTimerThreadRunning()) {
         timer_->AbortTimer();
@@ -495,37 +489,33 @@ Ort::Status HtpPowerConfigManager::SetSustainedPerformance(GraphState state, con
       }
       break;
     case GraphState::TIMEOUT: {
-      // Only relax to sustained/released performance once the last concurrent
-      // run across all graphs sharing this manager has finished. If any run is
-      // still in flight the drop is skipped, leaving performance boosted.
+      // Only apply the idle vote once the last concurrent run across all graphs
+      // sharing this manager has finished. If any run is still in flight the
+      // release is skipped, leaving performance boosted; that run's DONE re-arms.
       if (timer_resource_.inflight_run_count_.load() == 0) {
-        // Relax every id that currently holds a burst/sustained vote — not just
+        // Release every id that currently holds a burst/sustained vote — not just
         // the timer's construction-time id. Under a shared manager each session
         // owns a distinct non-zero power-config id, and each is an independent
         // DCVS voter (QnnHtpPerfInfrastructure.h: setPowerConfig is per client
-        // id). Relaxing only one would leave the other sessions' boost votes
+        // id). Releasing only one would leave the other sessions' boost votes
         // standing and keep the HTP elevated while idle. Ids that moved to a
         // low-power/default vote were removed from the set, so their intentional
         // low state is preserved. Best-effort: log and continue so one id's
         // failure does not skip the rest.
         //
-        // Invariant: the set is non-empty whenever the timer fires. The timer is
-        // only armed by a burst/sustained RUN_DONE, which calls RegisterBoostedId
-        // first; every path that calls RemoveBoostedId also aborts the timer
-        // (AbortTimer blocks until the callback is idle). So there is no need to
-        // fall back to config.htp_power_config_client_id here.
+        // The set may be empty here (e.g. INIT_DONE or ReleaseVote removed the
+        // last id without aborting an armed timer); the loop is then a no-op.
+        // The timer always delivers TIMEOUT with the SHP mode, so every id gets
+        // the idle (no corner requirement) vote.
         for (uint32_t id : boosted_config_ids_) {
-          QnnHtpPerfInfrastructure_PowerConfig_t timeout_htp_performance_cfg{};
-          SetRelaxedPerfPowerConfig(timeout_htp_performance_cfg, id);
-          Ort::Status relax_status = SetHtpPowerCustomConfigs(id, timeout_htp_performance_cfg,
-                                                              config.rpc_polling_time,
-                                                              config.rpc_control_latency, logger);
-          if (!relax_status.IsOK()) {
+          Ort::Status release_status = ApplyIdleVote(id, config.perf_mode, config.rpc_polling_time,
+                                                     config.rpc_control_latency, logger);
+          if (!release_status.IsOK()) {
             ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
-                        "Failed to relax HTP perf for a power-config id on timeout.");
+                        "Failed to release HTP perf vote for a power-config id on timeout.");
           }
         }
-        // All boosted ids have been relaxed; the next RUN_START re-registers.
+        // All boosted ids have been released; the next RUN_START re-registers.
         boosted_config_ids_.clear();
       }
       break;
@@ -543,33 +533,11 @@ Ort::Status HtpPowerConfigManager::SetPerformance(GraphState state, const HtpPer
   switch (state) {
     case GraphState::RUN_DONE:
     case GraphState::INIT_DONE:
-      switch (config.perf_mode) {
-        case qnn::HtpPerformanceMode::kHtpLowBalanced:
-        case qnn::HtpPerformanceMode::kHtpBalanced:
-        case qnn::HtpPerformanceMode::kHtpHighPerformance: {
-          QnnHtpPerfInfrastructure_PowerConfig_t relaxed_htp_performance_cfg{};
-          SetRelaxedPerfPowerConfig(relaxed_htp_performance_cfg, config.htp_power_config_client_id);
-          status = SetHtpPowerCustomConfigs(config.htp_power_config_client_id, relaxed_htp_performance_cfg, config.rpc_polling_time, config.rpc_control_latency, logger);
-          break;
-        }
-        case qnn::HtpPerformanceMode::kHtpExtremePowerSaver: {
-          QnnHtpPerfInfrastructure_PowerConfig_t extreme_power_saver_htp_performance_cfg{};
-          SetExtremeLowPerfPowerConfig(extreme_power_saver_htp_performance_cfg, config.htp_power_config_client_id);
-          status = SetHtpPowerCustomConfigs(config.htp_power_config_client_id, extreme_power_saver_htp_performance_cfg, config.rpc_polling_time, config.rpc_control_latency, logger);
-          break;
-        }
-        case qnn::HtpPerformanceMode::kHtpLowPowerSaver:
-        case qnn::HtpPerformanceMode::kHtpHighPowerSaver:
-        case qnn::HtpPerformanceMode::kHtpPowerSaver: {
-          QnnHtpPerfInfrastructure_PowerConfig_t released_htp_performance_cfg{};
-          SetReleasedPerfPowerConfig(released_htp_performance_cfg, config.htp_power_config_client_id);
-          status = SetHtpPowerCustomConfigs(config.htp_power_config_client_id, released_htp_performance_cfg, config.rpc_polling_time, config.rpc_control_latency, logger);
-          break;
-        }
-        default:
-          ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, "Invalid performance mode");
-          break;
-      }
+      status = ApplyIdleVote(config.htp_power_config_client_id, config.perf_mode,
+                             config.rpc_polling_time, config.rpc_control_latency, logger);
+      // SetState aborted the shared timer before dispatching here; re-arm it if
+      // another id is still waiting on its deferred release.
+      RearmReleaseTimerIfBoosted(logger);
       break;
     case GraphState::RUN_START:
     case GraphState::INIT_START:
@@ -637,15 +605,21 @@ Ort::Status HtpPowerConfigManager::SetState(GraphState state, const HtpPerfConfi
     status = SetSustainedPerformance(state, config, logger);
   } else if (config.perf_mode == qnn::HtpPerformanceMode::kHtpDefault) {
     // No longer a boosted vote: abort any pending timer and drop this id so the
-    // release timer will not relax it. Snapshot timer_ and remove the id under
+    // release timer will not touch it. Snapshot timer_ and remove the id under
     // perf_mutex_, then abort on the snapshot outside the lock (AbortTimer blocks
     // on the timer thread, which itself needs perf_mutex_ via the callback).
     AbortActiveTimerAndDropBoostedId(config.htp_power_config_client_id);
+    // The abort may have stranded another id's pending release; re-arm on DONE
+    // (on START the in-flight count gates the release and that run's DONE re-arms).
+    if (state == GraphState::RUN_DONE || state == GraphState::INIT_DONE) {
+      std::lock_guard<std::mutex> lk(perf_mutex_);
+      RearmReleaseTimerIfBoosted(logger);
+    }
     status = Ort::Status();
   } else {
     // This id is being set to an intentional low-power/non-boosted vote. Same
     // snapshot-then-abort discipline; SetPerformance re-acquires perf_mutex_ after
-    // our critical section has closed.
+    // our critical section has closed and re-arms the shared timer on DONE.
     AbortActiveTimerAndDropBoostedId(config.htp_power_config_client_id);
     status = SetPerformance(state, config, logger);
   }
@@ -716,9 +690,19 @@ void HtpPowerConfigManager::RemoveBoostedId(uint32_t htp_power_config_client_id)
       boosted_config_ids_.end());
 }
 
-void HtpPowerConfigManager::DropBoostedPowerConfigId(uint32_t htp_power_config_client_id) {
+void HtpPowerConfigManager::ReleaseVote(uint32_t htp_power_config_client_id, const Ort::Logger& logger) {
   std::lock_guard<std::mutex> lk(perf_mutex_);
   RemoveBoostedId(htp_power_config_client_id);
+  // Pass the cached RPC values so this stages no RPC change: RPC settings are
+  // process-wide and another session may be mid-run.
+  Ort::Status status = ApplyIdleVote(htp_power_config_client_id, HtpPerformanceMode::kHtpPowerSaver,
+                                     last_set_rpc_polling_time_, last_set_rpc_control_latency_, logger);
+  if (!status.IsOK()) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                ("Failed to release HTP power vote before destroying power-config id: " +
+                 status.GetErrorMessage())
+                    .c_str());
+  }
 }
 
 Ort::Status HtpPowerConfigManager::SetHtpPowerConfigs(const HtpPerfConfig_t& config, const Ort::Logger& logger) {

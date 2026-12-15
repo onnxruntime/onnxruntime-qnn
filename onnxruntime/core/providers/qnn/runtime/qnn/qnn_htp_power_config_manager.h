@@ -77,10 +77,11 @@ class HtpPowerConfigManager {
 
   void ReleaseTimerThread();
 
-  // Drops a power-config id from the boosted set (public entry; acquires
-  // perf_mutex_). Call when a session/id is being destroyed while the shared
-  // timer may still be alive, so the timer does not later relax a destroyed id.
-  void DropBoostedPowerConfigId(uint32_t htp_power_config_client_id);
+  // Best-effort release of an id's vote before the id is destroyed (acquires
+  // perf_mutex_). Drops the id from the boosted set so the shared timer never
+  // touches a destroyed id, then applies the idle vote (no corner requirement)
+  // so the release does not depend on the driver clearing a destroyed voter. Errors are logged, not returned.
+  void ReleaseVote(uint32_t htp_power_config_client_id, const Ort::Logger& logger);
 
   Ort::Status SetState(GraphState state, const HtpPerfConfig_t& config, const Ort::Logger& logger);
 
@@ -102,8 +103,9 @@ class HtpPowerConfigManager {
   bool IsTimerThreadRunning();
 
   // Registers/removes a power-config id in the set of ids currently holding a
-  // burst/sustained (boosted) vote. The release timer relaxes exactly this set
-  // on timeout. Both helpers assume the caller already holds perf_mutex_.
+  // burst/sustained (boosted) vote. The release timer applies the idle vote to
+  // exactly this set on timeout. Both helpers assume the caller already holds
+  // perf_mutex_.
   void RegisterBoostedId(uint32_t htp_power_config_client_id);
   void RemoveBoostedId(uint32_t htp_power_config_client_id);
 
@@ -117,15 +119,25 @@ class HtpPowerConfigManager {
 
   Ort::Status SetHtpPowerCustomConfigs(uint32_t htp_power_config_client_id, const QnnHtpPerfInfrastructure_PowerConfig_t& power_config, uint32_t rpc_polling_time, uint32_t rpc_control_latency, const Ort::Logger& logger);
 
-  // Sets power config for relaxed performance mode
-  void SetRelaxedPerfPowerConfig(QnnHtpPerfInfrastructure_PowerConfig_t& power_config,
-                                 uint32_t htp_power_config_client_id);
+  // Applies the idle vote for an id leaving a run/compile (or timing out of a
+  // boost): default casts no vote, and every other mode applies
+  // SetIdlePowerConfig (corners DISABLE, i.e. no corner requirement). Each id is
+  // an independent DCVS voter and the HTP takes the max across voters, so any
+  // corner vote here (including MIN_VOLTAGE_CORNER, which is SVS2) would hold
+  // the clock up for every other session. Caller holds perf_mutex_.
+  Ort::Status ApplyIdleVote(uint32_t htp_power_config_client_id, HtpPerformanceMode perf_mode,
+                            uint32_t rpc_polling_time, uint32_t rpc_control_latency,
+                            const Ort::Logger& logger);
 
-  // Sets power config for released performance mode
-  void SetReleasedPerfPowerConfig(QnnHtpPerfInfrastructure_PowerConfig_t& power_config, uint32_t htp_power_config_client_id);
+  // The release timer is shared by every id on this manager, and several paths
+  // abort it on behalf of one id. Re-arms it if other ids still hold a boosted
+  // vote so their release is not stranded. Non-blocking (Launch only, never
+  // AbortTimer), best-effort. Caller holds perf_mutex_.
+  void RearmReleaseTimerIfBoosted(const Ort::Logger& logger);
 
-  // Sets power config for extreme low performance mode
-  void SetExtremeLowPerfPowerConfig(QnnHtpPerfInfrastructure_PowerConfig_t& power_config, uint32_t htp_power_config_client_id);
+  // Builds the idle vote: DCVS on, power-saver mode, max sleep latency, and all
+  // bus/core corners DCVS_VOLTAGE_CORNER_DISABLE (no corner requirement).
+  void SetIdlePowerConfig(QnnHtpPerfInfrastructure_PowerConfig_t& power_config, uint32_t htp_power_config_client_id);
 
   uint32_t last_set_rpc_polling_time_ = kDisableRpcPolling;
   uint32_t last_set_rpc_control_latency_ = kDisableRpcControlLatency;
@@ -165,12 +177,18 @@ class HtpPowerConfigManager {
   //      does not block on perf_mutex_.
   //   2. The re-entrant TIMEOUT path (SetSustainedPerformance under TimerCallback)
   //      acquires perf_mutex_ with try_lock and BAILS on contention. Contention
-  //      means a run transition holds the lock (starting -> must not relax;
-  //      finishing -> will re-arm), so skipping the relax is always safe, and the
+  //      means a transition holds the lock (starting -> must not release;
+  //      finishing -> will re-arm), so skipping the release is always safe, and the
   //      callback returns promptly so AbortTimer() can complete.
   //   3. Paths that abort outside any lock (AbortActiveTimerAndDropBoostedId)
   //      snapshot timer_ under perf_mutex_, release it, then AbortTimer() on the
   //      snapshot.
+  //
+  // Because the timer is shared, any abort done on behalf of one id (INIT_*,
+  // non-boost transitions) can strand another id's pending release. Every DONE
+  // transition therefore re-arms via RearmReleaseTimerIfBoosted(), which only
+  // calls the non-blocking Timer::Launch() and is safe under perf_mutex_. This
+  // is also what makes the TIMEOUT try_lock bail-out safe for those paths.
   //
   // timer_ is a shared_ptr so a snapshot taken under perf_mutex_ keeps the Timer
   // alive even if ReleaseTimerThread concurrently resets timer_; Timer::AbortTimer()
@@ -202,9 +220,9 @@ class HtpPowerConfigManager {
     // manager. A single session can drive several QnnModels (each with its own
     // graph_exec_mutex_) through this one manager concurrently, so a single
     // busy flag is insufficient: the HTP release timer may only be allowed to
-    // relax performance once this reaches 0 (i.e. the last concurrent run has
-    // finished). Otherwise a still-running graph would be dropped to SVS
-    // mid-computation. Atomic because it is written under state_mutex_ but read
+    // release the boosted votes once this reaches 0 (i.e. the last concurrent run
+    // has finished). Otherwise a still-running graph would be dropped to the idle
+    // vote mid-computation. Atomic because it is written under state_mutex_ but read
     // under perf_mutex_.
     std::atomic<int> inflight_run_count_ = 0;
     std::atomic<bool> timer_active_ = false;
@@ -220,11 +238,11 @@ class HtpPowerConfigManager {
   std::unique_ptr<TimerCallbackArg> timer_callback_arg_;
 
   // Distinct power-config client ids that currently hold a burst/sustained
-  // (boosted) vote and are therefore this timer's responsibility to relax when
+  // (boosted) vote and are therefore this timer's responsibility to release when
   // it fires. Under a shared manager each concurrent session contributes its
   // own non-zero id; each is an independent DCVS voter
   // (QnnHtpPerfInfrastructure.h: setPowerConfig associates settings per client
-  // id), so the single release timer must relax every boosted id — not only the
+  // id), so the single release timer must release every boosted id — not only the
   // construction-time id. Ids that move to a low-power/default vote (via the
   // dynamic, pre-run, or post-run perf paths) are removed so their intentional
   // low state is never stomped. Only ever accessed under perf_mutex_.

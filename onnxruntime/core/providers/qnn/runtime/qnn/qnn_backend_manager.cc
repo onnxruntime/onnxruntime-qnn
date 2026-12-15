@@ -2636,8 +2636,8 @@ void QnnBackendManager::DeInitializePerfTimer() {
   htp_power_config_manager_.ReleaseTimerThread();
 }
 
-void QnnBackendManager::DropBoostedPowerConfigId(uint32_t htp_power_config_id) {
-  htp_power_config_manager_.DropBoostedPowerConfigId(htp_power_config_id);
+void QnnBackendManager::ReleaseHtpPowerVote(uint32_t htp_power_config_id, const Ort::Logger& logger) {
+  htp_power_config_manager_.ReleaseVote(htp_power_config_id, logger);
 }
 
 Ort::Status QnnBackendManager::CreateHtpPowerCfgId(uint32_t device_id, uint32_t core_id, uint32_t& htp_power_config_id) {

@@ -30,6 +30,16 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <algorithm>
+#include <chrono>
+#include <iterator>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <vector>
+
 #include <QnnInterface.h>
 #include <HTP/QnnHtpDevice.h>
 #include <HTP/QnnHtpPerfInfrastructure.h>
@@ -66,15 +76,42 @@ struct StubHtpPerfInterface {
   static int set_power_config_calls;
   static int get_infrastructure_calls;
   static int fail_get_infrastructure_on_call;
-  static QnnHtpPerfInfrastructure_PowerConfig_t last_power_config;
   static QnnHtpDevice_Infrastructure_t infra;
 
-  static Qnn_ErrorHandle_t SetPowerConfig(uint32_t /*power_config_id*/,
-                                          const QnnHtpPerfInfrastructure_PowerConfig_t** config) {
-    ++set_power_config_calls;
-    if (config != nullptr && config[0] != nullptr) {
-      last_power_config = *config[0];
+  // One recorded setPowerConfig call: the power-config id and every config in the
+  // null-terminated array. The release timer calls the stub from its own thread,
+  // so calls_mutex guards set_power_config_calls and calls.
+  struct Call {
+    uint32_t id;
+    std::vector<QnnHtpPerfInfrastructure_PowerConfig_t> cfgs;
+  };
+  static std::mutex calls_mutex;
+  static std::vector<Call> calls;
+
+  static std::vector<Call> CallsSnapshot() {
+    std::lock_guard<std::mutex> lk(calls_mutex);
+    return calls;
+  }
+
+  // Returns the first DCVS_V3 config of a call, or nullptr if it has none.
+  static const QnnHtpPerfInfrastructure_DcvsV3_t* FindDcvs(const Call& call) {
+    for (const auto& cfg : call.cfgs) {
+      if (cfg.option == QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3) {
+        return &cfg.dcvsV3Config;
+      }
     }
+    return nullptr;
+  }
+
+  static Qnn_ErrorHandle_t SetPowerConfig(uint32_t power_config_id,
+                                          const QnnHtpPerfInfrastructure_PowerConfig_t** config) {
+    Call call{power_config_id, {}};
+    for (size_t i = 0; config != nullptr && config[i] != nullptr; ++i) {
+      call.cfgs.push_back(*config[i]);
+    }
+    std::lock_guard<std::mutex> lk(calls_mutex);
+    ++set_power_config_calls;
+    calls.push_back(std::move(call));
     return QNN_SUCCESS;
   }
 
@@ -117,20 +154,22 @@ QnnHtpDevice_Infrastructure_t StubHtpPerfInterface::infra{};
 
 int StubHtpPerfInterface::get_infrastructure_calls = 0;
 int StubHtpPerfInterface::fail_get_infrastructure_on_call = -1;
-QnnHtpPerfInfrastructure_PowerConfig_t StubHtpPerfInterface::last_power_config{};
+std::mutex StubHtpPerfInterface::calls_mutex;
+std::vector<StubHtpPerfInterface::Call> StubHtpPerfInterface::calls;
+
 // Zeroes the observable call counter for a test's duration.
 struct ResetStubCounters {
   ResetStubCounters() {
     StubHtpPerfInterface::set_power_config_calls = 0;
     StubHtpPerfInterface::get_infrastructure_calls = 0;
     StubHtpPerfInterface::fail_get_infrastructure_on_call = -1;
-    StubHtpPerfInterface::last_power_config = {};
+    StubHtpPerfInterface::calls.clear();
   }
   ~ResetStubCounters() {
     StubHtpPerfInterface::set_power_config_calls = 0;
     StubHtpPerfInterface::get_infrastructure_calls = 0;
     StubHtpPerfInterface::fail_get_infrastructure_on_call = -1;
-    StubHtpPerfInterface::last_power_config = {};
+    StubHtpPerfInterface::calls.clear();
   }
 };
 
@@ -165,6 +204,62 @@ int FireTimeoutRelaxCalls(HtpPowerConfigManager& manager, const Ort::Logger& log
   timeout_config.perf_mode = HtpPerformanceMode::kHtpSustainedHighPerformance;
   manager.SetState(GraphState::TIMEOUT, timeout_config, logger);
   return StubHtpPerfInterface::set_power_config_calls - before;
+}
+
+// Regression guard for the elevated idle CDSP clock: the idle vote must carry NO
+// corner requirement. Every bus/core min/target/max corner must be
+// DCVS_VOLTAGE_CORNER_DISABLE. DCVS_VOLTAGE_VCORNER_MIN_VOLTAGE_CORNER is not
+// acceptable here: it maps to SVS2 and keeps the CDSP at ~576 MHz for every
+// client. Also checks the idle sleep latency (65535).
+void ExpectIdleVote(const QnnHtpPerfInfrastructure_DcvsV3_t& dcvs) {
+  EXPECT_EQ(dcvs.busVoltageCornerMin, DCVS_VOLTAGE_CORNER_DISABLE);
+  EXPECT_EQ(dcvs.busVoltageCornerTarget, DCVS_VOLTAGE_CORNER_DISABLE);
+  EXPECT_EQ(dcvs.busVoltageCornerMax, DCVS_VOLTAGE_CORNER_DISABLE);
+  EXPECT_EQ(dcvs.coreVoltageCornerMin, DCVS_VOLTAGE_CORNER_DISABLE);
+  EXPECT_EQ(dcvs.coreVoltageCornerTarget, DCVS_VOLTAGE_CORNER_DISABLE);
+  EXPECT_EQ(dcvs.coreVoltageCornerMax, DCVS_VOLTAGE_CORNER_DISABLE);
+  EXPECT_EQ(dcvs.sleepLatency, 65535u);  // qnn::kSleepHigherLatency
+}
+
+// True if `call` carries a DCVS config with every corner disabled (the idle vote).
+bool IsIdleVote(const StubHtpPerfInterface::Call& call) {
+  const auto* dcvs = StubHtpPerfInterface::FindDcvs(call);
+  return dcvs != nullptr &&
+         dcvs->busVoltageCornerMin == DCVS_VOLTAGE_CORNER_DISABLE &&
+         dcvs->busVoltageCornerTarget == DCVS_VOLTAGE_CORNER_DISABLE &&
+         dcvs->busVoltageCornerMax == DCVS_VOLTAGE_CORNER_DISABLE &&
+         dcvs->coreVoltageCornerMin == DCVS_VOLTAGE_CORNER_DISABLE &&
+         dcvs->coreVoltageCornerTarget == DCVS_VOLTAGE_CORNER_DISABLE &&
+         dcvs->coreVoltageCornerMax == DCVS_VOLTAGE_CORNER_DISABLE;
+}
+
+void ClearRecordedCalls() {
+  std::lock_guard<std::mutex> lk(StubHtpPerfInterface::calls_mutex);
+  StubHtpPerfInterface::calls.clear();
+}
+
+// Polls (bounded) until an idle-vote call for `id` has been recorded. The fixture's
+// release timer is real (300 ms), so a re-armed timer delivers this vote
+// asynchronously; if the timer was stranded, no call ever arrives and this times out.
+bool WaitForIdleVoteForId(uint32_t id, std::chrono::milliseconds timeout = std::chrono::milliseconds(3000)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    for (const auto& call : StubHtpPerfInterface::CallsSnapshot()) {
+      if (call.id == id && IsIdleVote(call)) {
+        return true;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return false;
+}
+
+// Drives a burst RUN_START / RUN_DONE for `id`, leaving it registered as boosted
+// with the release timer armed.
+void BoostId(HtpPowerConfigManager& manager, const Ort::Logger& logger, uint32_t id) {
+  HtpPerfConfig_t config = MakeBurstConfig(id);
+  manager.SetState(GraphState::RUN_START, config, logger);
+  manager.SetState(GraphState::RUN_DONE, config, logger);
 }
 
 // Common fixture wiring: stub interface + active timer.
@@ -294,7 +389,7 @@ TEST(QnnUnit_HtpPowerConfigManagerTest, SetState_UnpairedRunDone_ClampsAndStillR
 // Concurrent runs across graphs sharing one manager accumulate the count, and
 // the TIMEOUT relax stays gated until the LAST run finishes. This is the core
 // invariant the counter exists for: a still-running graph must not be dropped
-// to SVS mid-computation.
+// to the idle vote mid-computation.
 TEST(QnnUnit_HtpPowerConfigManagerTest, SetState_ConcurrentRuns_RelaxGatedUntilLastDone) {
   ResetStubCounters reset;
   ManagerFixture fx;
@@ -369,12 +464,14 @@ TEST(QnnUnit_HtpPowerStateGuardTest, EarlyReturnWithoutPostRunRelaxesHtpOnce) {
   // One start and one destructor-driven done; no explicit post-run call.
   EXPECT_EQ(StubHtpPerfInterface::get_infrastructure_calls, 2);
   EXPECT_EQ(StubHtpPerfInterface::set_power_config_calls, 2);
-  const auto& relaxed = StubHtpPerfInterface::last_power_config;
-  ASSERT_EQ(relaxed.option, QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3);
-  EXPECT_EQ(relaxed.dcvsV3Config.contextId, config.htp_power_config_client_id);
-  EXPECT_EQ(relaxed.dcvsV3Config.powerMode, QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE);
-  EXPECT_EQ(relaxed.dcvsV3Config.busVoltageCornerTarget, DCVS_VOLTAGE_VCORNER_SVS);
-  EXPECT_EQ(relaxed.dcvsV3Config.coreVoltageCornerTarget, DCVS_VOLTAGE_VCORNER_SVS);
+  const auto calls = StubHtpPerfInterface::CallsSnapshot();
+  ASSERT_EQ(calls.size(), 2u);
+  const auto* idle = StubHtpPerfInterface::FindDcvs(calls.back());
+  ASSERT_NE(idle, nullptr);
+  EXPECT_EQ(calls.back().id, config.htp_power_config_client_id);
+  EXPECT_EQ(idle->contextId, config.htp_power_config_client_id);
+  EXPECT_EQ(idle->powerMode, QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE);
+  ExpectIdleVote(*idle);
 }
 
 TEST(QnnUnit_HtpPowerStateGuardTest, ScopeExitKeepsTimeoutGatedUntilLastRunCompletes) {
@@ -422,6 +519,252 @@ TEST(QnnUnit_HtpPowerStateGuardTest, FailedPostRunIsRetriedByDestructor) {
 
   EXPECT_EQ(StubHtpPerfInterface::get_infrastructure_calls, 3);
   EXPECT_EQ(StubHtpPerfInterface::set_power_config_calls, 2);
+}
+
+// ---------------------------------------------------------------------------
+// Idle vote per performance mode.
+//
+// Every mode x {INIT_DONE, RUN_DONE, TIMEOUT} is checked against an expected table
+// written out here rather than derived from the production helper, so a change to
+// the mapping has to be made in both places on purpose.
+//
+//   burst / sustained_high_performance: INIT_DONE applies the idle vote immediately;
+//     RUN_DONE casts no vote (the release timer owns it) and the following TIMEOUT
+//     applies the idle vote.
+//   default: never votes.
+//   every other mode: idle vote at the end of the run / compile.
+//
+// The idle vote is the same for every mode that votes: all corners
+// DCVS_VOLTAGE_CORNER_DISABLE (no corner requirement), see ExpectIdleVote.
+//
+// TIMEOUT is always delivered with the sustained mode (as TimerCallback does), so it
+// only releases ids that hold a burst/sustained vote. For every other mode the TIMEOUT
+// case therefore checks the RUN_DONE vote and that the timeout adds nothing.
+// ---------------------------------------------------------------------------
+namespace {
+
+enum class IdleVote { kNone,
+                      kIdle };
+
+struct ModeExpectation {
+  HtpPerformanceMode mode;
+  const char* name;
+  bool deferred_to_timer;  // RUN_DONE casts no vote; TIMEOUT applies the idle vote.
+  IdleVote idle_vote;      // Vote applied on INIT_DONE / RUN_DONE (or on TIMEOUT if deferred).
+};
+
+constexpr ModeExpectation kModeExpectations[] = {
+    {HtpPerformanceMode::kHtpDefault, "Default", false, IdleVote::kNone},
+    {HtpPerformanceMode::kHtpSustainedHighPerformance, "SustainedHighPerformance", true, IdleVote::kIdle},
+    {HtpPerformanceMode::kHtpBurst, "Burst", true, IdleVote::kIdle},
+    {HtpPerformanceMode::kHtpHighPerformance, "HighPerformance", false, IdleVote::kIdle},
+    {HtpPerformanceMode::kHtpPowerSaver, "PowerSaver", false, IdleVote::kIdle},
+    {HtpPerformanceMode::kHtpLowPowerSaver, "LowPowerSaver", false, IdleVote::kIdle},
+    {HtpPerformanceMode::kHtpHighPowerSaver, "HighPowerSaver", false, IdleVote::kIdle},
+    {HtpPerformanceMode::kHtpLowBalanced, "LowBalanced", false, IdleVote::kIdle},
+    {HtpPerformanceMode::kHtpBalanced, "Balanced", false, IdleVote::kIdle},
+    {HtpPerformanceMode::kHtpExtremePowerSaver, "ExtremePowerSaver", false, IdleVote::kIdle},
+};
+
+const ModeExpectation& ExpectationFor(HtpPerformanceMode mode) {
+  return *std::find_if(std::begin(kModeExpectations), std::end(kModeExpectations),
+                       [mode](const ModeExpectation& e) { return e.mode == mode; });
+}
+
+// Expects exactly one recorded idle vote for `id` matching `vote`, or no calls at all
+// for IdleVote::kNone.
+void ExpectSingleIdleVote(const std::vector<StubHtpPerfInterface::Call>& calls, uint32_t id, IdleVote vote) {
+  if (vote == IdleVote::kNone) {
+    EXPECT_TRUE(calls.empty());
+    return;
+  }
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_EQ(calls[0].id, id);
+  // RPC settings are unchanged from the cached values, so the DCVS config is the only one.
+  EXPECT_EQ(calls[0].cfgs.size(), 1u);
+  const auto* dcvs = StubHtpPerfInterface::FindDcvs(calls[0]);
+  ASSERT_NE(dcvs, nullptr);
+  EXPECT_EQ(dcvs->contextId, id);
+  EXPECT_EQ(dcvs->powerMode, QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE);
+  ExpectIdleVote(*dcvs);
+}
+
+class HtpIdleVoteModeTest
+    : public ::testing::TestWithParam<std::tuple<HtpPerformanceMode, GraphState>> {};
+
+}  // namespace
+
+TEST_P(HtpIdleVoteModeTest, AppliesExpectedIdleVote) {
+  constexpr uint32_t kId = 7;
+  const HtpPerformanceMode mode = std::get<0>(GetParam());
+  const GraphState phase = std::get<1>(GetParam());
+  const ModeExpectation& expected = ExpectationFor(mode);
+
+  ResetStubCounters reset;
+  ManagerFixture fx;
+  HtpPerfConfig_t config{};
+  config.htp_power_config_client_id = kId;
+  config.perf_mode = mode;
+
+  switch (phase) {
+    case GraphState::INIT_DONE:
+      fx.manager.SetState(GraphState::INIT_DONE, config, fx.logger);
+      ExpectSingleIdleVote(StubHtpPerfInterface::CallsSnapshot(), kId, expected.idle_vote);
+      break;
+    case GraphState::RUN_DONE:
+      fx.manager.SetState(GraphState::RUN_DONE, config, fx.logger);
+      ExpectSingleIdleVote(StubHtpPerfInterface::CallsSnapshot(), kId,
+                           expected.deferred_to_timer ? IdleVote::kNone : expected.idle_vote);
+      break;
+    case GraphState::TIMEOUT:
+      fx.manager.SetState(GraphState::RUN_DONE, config, fx.logger);
+      ExpectSingleIdleVote(StubHtpPerfInterface::CallsSnapshot(), kId,
+                           expected.deferred_to_timer ? IdleVote::kNone : expected.idle_vote);
+      ClearRecordedCalls();
+      EXPECT_EQ(FireTimeoutRelaxCalls(fx.manager, fx.logger), expected.deferred_to_timer ? 1 : 0);
+      ExpectSingleIdleVote(StubHtpPerfInterface::CallsSnapshot(), kId,
+                           expected.deferred_to_timer ? IdleVote::kIdle : IdleVote::kNone);
+      break;
+    default:
+      FAIL() << "Unexpected phase";
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllModes, HtpIdleVoteModeTest,
+    ::testing::Combine(
+        ::testing::Values(HtpPerformanceMode::kHtpDefault,
+                          HtpPerformanceMode::kHtpSustainedHighPerformance,
+                          HtpPerformanceMode::kHtpBurst,
+                          HtpPerformanceMode::kHtpHighPerformance,
+                          HtpPerformanceMode::kHtpPowerSaver,
+                          HtpPerformanceMode::kHtpLowPowerSaver,
+                          HtpPerformanceMode::kHtpHighPowerSaver,
+                          HtpPerformanceMode::kHtpLowBalanced,
+                          HtpPerformanceMode::kHtpBalanced,
+                          HtpPerformanceMode::kHtpExtremePowerSaver),
+        ::testing::Values(GraphState::INIT_DONE, GraphState::RUN_DONE, GraphState::TIMEOUT)),
+    [](const ::testing::TestParamInfo<HtpIdleVoteModeTest::ParamType>& info) {
+      const GraphState state = std::get<1>(info.param);
+      const char* phase = state == GraphState::INIT_DONE  ? "InitDone"
+                          : state == GraphState::RUN_DONE ? "RunDone"
+                                                          : "Timeout";
+      return std::string(ExpectationFor(std::get<0>(info.param)).name) + "_" + phase;
+    });
+
+// One timeout releases every id that holds a burst vote, not only the timer's own id,
+// and a second timeout finds nothing left to release.
+TEST(QnnUnit_HtpPowerConfigManagerTest, Timeout_ReleasesAllBoostedIds) {
+  ResetStubCounters reset;
+  ManagerFixture fx;
+
+  for (uint32_t id : {1u, 2u, 3u}) {
+    BoostId(fx.manager, fx.logger, id);
+  }
+  ClearRecordedCalls();
+
+  EXPECT_EQ(FireTimeoutRelaxCalls(fx.manager, fx.logger), 3);
+  std::set<uint32_t> released;
+  for (const auto& call : StubHtpPerfInterface::CallsSnapshot()) {
+    EXPECT_TRUE(IsIdleVote(call));
+    released.insert(call.id);
+  }
+  EXPECT_EQ(released, (std::set<uint32_t>{1, 2, 3}));
+
+  EXPECT_EQ(FireTimeoutRelaxCalls(fx.manager, fx.logger), 0);
+}
+
+// An id that moved to an intentional power-saver vote is no longer boosted, so the
+// timeout must leave its low vote alone and release only the id still boosted.
+TEST(QnnUnit_HtpPowerConfigManagerTest, Timeout_SkipsIdMovedToPowerSaver) {
+  ResetStubCounters reset;
+  ManagerFixture fx;
+
+  BoostId(fx.manager, fx.logger, 1);
+  BoostId(fx.manager, fx.logger, 2);
+
+  HtpPerfConfig_t saver{};
+  saver.htp_power_config_client_id = 2;
+  saver.perf_mode = HtpPerformanceMode::kHtpPowerSaver;
+  fx.manager.SetState(GraphState::RUN_START, saver, fx.logger);
+  fx.manager.SetState(GraphState::RUN_DONE, saver, fx.logger);
+  ClearRecordedCalls();
+
+  EXPECT_EQ(FireTimeoutRelaxCalls(fx.manager, fx.logger), 1);
+  const auto calls = StubHtpPerfInterface::CallsSnapshot();
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_EQ(calls[0].id, 1u);
+  EXPECT_TRUE(IsIdleVote(calls[0]));
+}
+
+// INIT_DONE releases its own id immediately and must re-arm the shared timer, which
+// INIT_START may have aborted, so another session's boost is still released.
+TEST(QnnUnit_HtpPowerConfigManagerTest, InitDone_ReleasesOwnIdAndRearmsForOthers) {
+  ResetStubCounters reset;
+  ManagerFixture fx;
+
+  BoostId(fx.manager, fx.logger, 2);
+
+  HtpPerfConfig_t init_config = MakeBurstConfig(/*client_id=*/1);
+  fx.manager.SetState(GraphState::INIT_START, init_config, fx.logger);
+  fx.manager.SetState(GraphState::INIT_DONE, init_config, fx.logger);
+
+  // The own id is released right away.
+  bool own_released = false;
+  for (const auto& call : StubHtpPerfInterface::CallsSnapshot()) {
+    own_released = own_released || (call.id == 1 && IsIdleVote(call));
+  }
+  EXPECT_TRUE(own_released);
+
+  // Without a re-arm the abort strands id 2 and no call for it ever arrives.
+  EXPECT_TRUE(WaitForIdleVoteForId(2)) << "Release timer was not re-armed for the other session's boost.";
+}
+
+// Stuck-boost regression: a session using a non-boost mode aborts the shared timer on
+// its START; its DONE must re-arm the timer so another session's boost is released.
+TEST(QnnUnit_HtpPowerConfigManagerTest, NonBoostDone_RearmsTimerForOtherSessionsBoost) {
+  ResetStubCounters reset;
+  ManagerFixture fx;
+
+  HtpPerfConfig_t sustained = MakeBurstConfig(/*client_id=*/2);
+  sustained.perf_mode = HtpPerformanceMode::kHtpSustainedHighPerformance;
+  fx.manager.SetState(GraphState::RUN_START, sustained, fx.logger);
+  fx.manager.SetState(GraphState::RUN_DONE, sustained, fx.logger);
+
+  HtpPerfConfig_t balanced{};
+  balanced.htp_power_config_client_id = 1;
+  balanced.perf_mode = HtpPerformanceMode::kHtpBalanced;
+  fx.manager.SetState(GraphState::RUN_START, balanced, fx.logger);
+  fx.manager.SetState(GraphState::RUN_DONE, balanced, fx.logger);
+  ClearRecordedCalls();
+
+  EXPECT_TRUE(WaitForIdleVoteForId(2)) << "Release timer was not re-armed for the other session's boost.";
+}
+
+// ReleaseVote casts the idle vote for the id, drops it from the boosted set so a
+// later timeout leaves it alone, and stages no RPC change.
+TEST(QnnUnit_HtpPowerConfigManagerTest, ReleaseVote_AppliesIdleVoteAndDropsBoostedId) {
+  ResetStubCounters reset;
+  ManagerFixture fx;
+
+  BoostId(fx.manager, fx.logger, 1);
+  BoostId(fx.manager, fx.logger, 2);
+  ClearRecordedCalls();
+
+  fx.manager.ReleaseVote(1, fx.logger);
+  auto calls = StubHtpPerfInterface::CallsSnapshot();
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_EQ(calls[0].id, 1u);
+  EXPECT_EQ(calls[0].cfgs.size(), 1u);
+  const auto* dcvs = StubHtpPerfInterface::FindDcvs(calls[0]);
+  ASSERT_NE(dcvs, nullptr);
+  ExpectIdleVote(*dcvs);
+
+  ClearRecordedCalls();
+  EXPECT_EQ(FireTimeoutRelaxCalls(fx.manager, fx.logger), 1);
+  calls = StubHtpPerfInterface::CallsSnapshot();
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_EQ(calls[0].id, 2u);
 }
 
 }  // namespace test

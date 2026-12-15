@@ -1865,9 +1865,10 @@ QnnEp::~QnnEp() {
     // The timer is released with the manager itself (QnnBackendManager::ReleaseResources).
     std::lock_guard<std::mutex> lock(config_id_mutex_);
     if (htp_power_config_id_.has_value()) {
-      // Drop this id from the (possibly still-live shared) timer's boosted set
-      // before destroying it, so the timer never relaxes a destroyed id.
-      qnn_backend_manager_->DropBoostedPowerConfigId(*htp_power_config_id_);
+      // Release this id's vote and drop it from the (possibly still-live shared)
+      // timer's boosted set before destroying it, so no elevated vote outlives the
+      // session and the timer never touches a destroyed id.
+      qnn_backend_manager_->ReleaseHtpPowerVote(*htp_power_config_id_, logger_);
       qnn_backend_manager_->DestroyHtpPowerConfigId(*htp_power_config_id_);
     }
   }
@@ -2501,9 +2502,9 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
     // Create the HTP power config id (and its release timer) for the main thread.
     // The perf mode itself is not voted here: it is applied around graph compile
     // via the INIT_START/INIT_DONE power guard in CompileImpl, and per run via
-    // SetPerThreadHtpPowerConfigs. The id is torn down with the session, so a
-    // session created but never run ends compile in the relaxed state and frees
-    // its vote on destruction.
+    // SetPerThreadHtpPowerConfigs. A session created but never run ends compile
+    // on the idle vote (no corner requirement for every mode except default,
+    // which never votes), and its vote is released before the id is destroyed.
     ep->CreateHtpPowerConfigId();
 
     ep->WarnIfHnrdPathActive();
@@ -2851,7 +2852,7 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
       {
         // Boost the HTP only around graphFinalize() -- the accelerator-side graph
         // compilation. ComposeGraph above is host-side (graphAddNode), so the HTP is
-        // deliberately left relaxed during it. The perf config id is valid here in both
+        // deliberately left on its idle vote during it. The perf config id is valid here in both
         // the single-SoC path (created at GetCapability) and the multi-SoC path (created
         // per-SoC by ScopedPerSocQnnBackendSetup::Init before CompileOnnxModel runs).
         uint32_t htp_power_config_id = 0;
@@ -2897,7 +2898,7 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
 
     // Boost the HTP once around the whole finalize batch. graphFinalize() is the
     // accelerator-side work; the preceding ComposeGraph loop is host-side and runs
-    // relaxed. The boost is a single global vote on the perf config id, so one guard
+    // on the idle vote. The boost is a single global vote on the perf config id, so one guard
     // for the batch is correct -- do not vote from inside the per-thread jobs.
     uint32_t htp_power_config_id = 0;
     bool valid_power_config_id = GetHtpPowerConfigId(htp_power_config_id);
@@ -3490,7 +3491,7 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
 
   // NOTE: the HTP perf boost is applied inside CompileOnnxModel, scoped tightly around
   // graphFinalize() (the accelerator-side work) rather than the whole compile. This keeps
-  // the HTP relaxed during host-side graph composition, and -- unlike a guard here -- works
+  // the HTP on its idle vote during host-side graph composition, and -- unlike a guard here -- works
   // for the multi-SoC path, where the valid perf config id only exists per-SoC (created by
   // ScopedPerSocQnnBackendSetup::Init), not at this point.
   OrtStatus* compile_status = nullptr;
@@ -4377,7 +4378,7 @@ QnnEp::ScopedPerSocQnnBackendSetup::~ScopedPerSocQnnBackendSetup() {
     }
   } else {
     if (qnn::IsNpuBackend(ep_.qnn_backend_manager_->GetQnnBackendType()) && ep_.htp_power_config_id_.has_value()) {
-      ep_.qnn_backend_manager_->DropBoostedPowerConfigId(*ep_.htp_power_config_id_);
+      ep_.qnn_backend_manager_->ReleaseHtpPowerVote(*ep_.htp_power_config_id_, ep_.logger_);
       ep_.qnn_backend_manager_->DestroyHtpPowerConfigId(*ep_.htp_power_config_id_);
       ep_.htp_power_config_id_.reset();
     }
