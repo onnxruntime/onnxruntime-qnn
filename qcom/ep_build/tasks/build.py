@@ -1,6 +1,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: MIT
 
+import json
 import os
 from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
@@ -109,6 +110,16 @@ class BuildEpDockerTask(CompositeTask):
         super().__init__(group_name, steps)
 
 
+class BuildCustomOpPackagesTask(BashScriptsWithVenvTask):
+    """Build and package CustomOp fixtures on Linux x86_64 without compiling ORT."""
+
+    def __init__(self, venv: Path, config: BuildConfigT, qairt_sdk_root: Path | None) -> None:
+        cmd = [str(REPO_ROOT / "qcom/scripts/linux/build_custom_op_packages.sh"), config]
+        if qairt_sdk_root is not None:
+            cmd.append(str(qairt_sdk_root))
+        super().__init__("Building HTP CustomOp packages", venv, [cmd], env=ort_build_env_vars())
+
+
 class BuildEpLinuxTask(BashScriptsWithVenvTask):
     """Build ONNX Runtime on a Linux host."""
 
@@ -175,6 +186,7 @@ class BuildEpWindowsTask(RunPowershellScriptsTask):
         build_as_x: bool = False,
         build_nuget: bool = False,
         build_archive: bool = False,
+        use_qairt_api: bool = False,
         qnn_internal_test_symbols: bool = False,
     ) -> None:
         cmd = [
@@ -206,18 +218,20 @@ class BuildEpWindowsTask(RunPowershellScriptsTask):
         if build_archive:
             cmd.extend(["-BuildArchive", "1"])
 
+        if use_qairt_api:
+            cmd.append("-UseQairtApi")
+
         if qnn_internal_test_symbols:
             cmd.extend(["-QnnInternalTestSymbols", "1"])
 
         super().__init__(group_name, [cmd], env=ort_build_env_vars())
 
 
-class GenerateCoverageTask(BashScriptsWithVenvTask):
+class GenerateCoverageTask(RunExecutablesWithVenvTask):
     """Run generate_coverage.sh to collect gcov data and produce an HTML coverage report.
 
-    Uses BashScriptsWithVenvTask (rather than BashScriptsTask) intentionally:
-    Phase 2 will invoke Python tools (e.g. lcov_cobertura, diff-cover) that require
-    the venv to be active.
+    Reconciles prebuilt inputs before testing. Both Python preparation and the
+    coverage script run with the venv enabled for lcov_cobertura and diff-cover.
     """
 
     def __init__(
@@ -226,16 +240,18 @@ class GenerateCoverageTask(BashScriptsWithVenvTask):
         venv: Path | None,
         build_dir: Path,
         config: str = "RelWithDebInfo",
+        ort_prebuilt_root: Path | None = None,
     ) -> None:
         cmd = [
             str(REPO_ROOT / "qcom" / "scripts" / "linux" / "generate_coverage.sh"),
             f"--build-dir={build_dir}",
             f"--config={config}",
         ]
-        super().__init__(group_name, venv, [cmd])
+        commands = prebuilt_test_reconciliation(build_dir, config, ort_prebuilt_root)
+        super().__init__(group_name, venv, [*commands, [BASH_EXECUTABLE, *cmd]])
 
 
-class RunAsanTask(BashScriptsWithVenvTask):
+class RunAsanTask(RunExecutablesWithVenvTask):
     """Run onnxruntime_provider_test under AddressSanitizer via run_asan.sh.
 
     The script wraps the binary with asan_filter_leaks.sh so that only Direct
@@ -249,13 +265,29 @@ class RunAsanTask(BashScriptsWithVenvTask):
         venv: Path | None,
         build_dir: Path,
         config: str = "Debug",
+        ort_prebuilt_root: Path | None = None,
     ) -> None:
         cmd = [
             str(REPO_ROOT / "qcom" / "scripts" / "linux" / "run_asan.sh"),
             f"--build-dir={build_dir}",
             f"--config={config}",
         ]
-        super().__init__(group_name, venv, [cmd])
+        commands = prebuilt_test_reconciliation(build_dir, config, ort_prebuilt_root)
+        super().__init__(group_name, venv, [*commands, [BASH_EXECUTABLE, *cmd]])
+
+
+def prebuilt_test_reconciliation(build_dir: Path, config: str, sdk: Path | None) -> list[list[str]]:
+    if sdk is None:
+        return []
+    return [
+        [
+            "python3",
+            str(REPO_ROOT / "qcom/scripts/all/reconcile_prebuilt_tests.py"),
+            f"--build-dir={build_dir}",
+            f"--config={config}",
+            f"--sdk={sdk}",
+        ]
+    ]
 
 
 class GenerateDiffCoverageTask(CompositeTask):
@@ -458,6 +490,16 @@ class QdcTestsTask(RunExecutablesWithVenvTask):
 
         if len(platforms) > 0:
             cmd.extend(["--enable-platforms", *platforms])
+
+        if set(platforms) == {"qualcomm_linux"}:
+            custom_op_device = os.environ.get("QDC_QLI_CUSTOM_OP_DEVICE_ID")
+            custom_op_arch = os.environ.get("QDC_QLI_CUSTOM_OP_HTP_ARCH")
+            if custom_op_device or custom_op_arch:
+                if not custom_op_device or custom_op_arch not in json.loads(
+                    (REPO_ROOT / "qcom/scripts/all/custom_op/custom_op_targets.json").read_text()
+                ):
+                    raise ValueError("Select a QDC_QLI_CUSTOM_OP_DEVICE_ID and supported QDC_QLI_CUSTOM_OP_HTP_ARCH")
+                cmd.extend(["--qdc-qli-id", custom_op_device, "--qdc-qli-custom-op-htp-arch", custom_op_arch])
 
         if extra_args is not None:
             cmd.extend(extra_args)

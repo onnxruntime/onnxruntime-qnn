@@ -21,11 +21,11 @@ void RunReduceSessionSnapshot(const ReduceL2Spec& s) {
 #endif
   const auto output = GetReduceL2OutputQuantParams<QType>(s);
   const auto input = GetTestInputQuantParams<QType>(MakeReduceL2InputDef(s));
-  AssertSessionSnapshotJson(BuildReduceL2QDQ<QType>(s, output), options, s.opset, s.name, "", __FILE__,
-                            [&](const nlohmann::json& graph) {
-                              AssertReduceL2Graph(graph, s, input.scale, input.zero_point,
-                                                  output[0].scale, output[0].zero_point, true);
-                            });
+  const auto check_graph = [&](const nlohmann::json& graph) {
+    AssertReduceL2Graph(graph, s, input.scale, input.zero_point,
+                        output[0].scale, output[0].zero_point, true);
+  };
+  AssertSessionSnapshotJson(BuildReduceL2QDQ<QType>(s, output), options, s.opset, s.name, "", check_graph, __FILE__);
 }
 
 }  // namespace
@@ -63,7 +63,7 @@ TEST_F(QnnSnapshot_ReduceL2_Session_SharedAxesTest, SharedAxesInitializer_TwoRed
   options["num_graph_prepare_threads"] = "1";
 #endif
   AssertSessionSnapshotJson(BuildReduceL2SharedAxes(), options, 18, "SharedAxesInitializer_TwoReductions",
-                            "", __FILE__, AssertReduceL2SharedAxesGraph);
+                            "", AssertReduceL2SharedAxesGraph, __FILE__);
 }
 
 }  // namespace test

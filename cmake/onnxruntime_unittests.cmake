@@ -200,7 +200,6 @@ if(onnxruntime_USE_QNN AND NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_RED
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/component/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/component/builder/opbuilder/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/infra/*)
-  list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/infra/specs/builder/opbuilder/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/integration/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/optimizer/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/qnn_node_group/*)
@@ -208,6 +207,8 @@ if(onnxruntime_USE_QNN AND NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_RED
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/session_snapshot/builder/opbuilder/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/snapshot/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/snapshot/builder/opbuilder/*)
+  list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/test_support/*)
+  list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/test_support/builder/opbuilder/*/*.h)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/ssr/qnn_ssr_test.cc)
   include(onnxruntime_unittests_udo.cmake)
   list(APPEND onnxruntime_test_providers_dependencies onnxruntime_providers_qnn)
@@ -362,6 +363,10 @@ block()
     ${onnxruntime_QNN_HOME}/include
     ${onnxruntime_QNN_HOME}/include/QNN)
   target_link_libraries(onnxruntime_provider_test PRIVATE qnn_sdk_headers_include)
+  if(onnxruntime_USE_QAIRT_API)
+    target_compile_definitions(onnxruntime_provider_test PRIVATE USE_QAIRT_API=1)
+    target_include_directories(onnxruntime_provider_test SYSTEM PRIVATE ${onnxruntime_QNN_HOME}/include/QAIRT)
+  endif()
 
   if(onnxruntime_USE_QNN)
     # genie_backend_manager.cc is recompiled here rather than linked from the EP DLL.
@@ -380,12 +385,26 @@ block()
   # Dependency on ORT Core public header files
   target_include_directories(onnxruntime_provider_test PRIVATE ${ONNXRUNTIME_APPLICATION_INCLUDES})
 
-  add_custom_command(
-    TARGET onnxruntime_provider_test POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-    ${ort_core_SOURCE_DIR}/onnxruntime/test/testdata
-    $<TARGET_FILE_DIR:onnxruntime_provider_test>/testdata
-  )
+  # Copy version-matched upstream ORT test data next to the test binary. Source builds use the
+  # fetched ort_core tree. Prebuilt builds use the explicit test-assets contract.
+  if(onnxruntime_ORT_HOME AND onnxruntime_ORT_TEST_ASSETS_HOME)
+    add_dependencies(onnxruntime_provider_test ort_test_assets_target)
+  elseif(NOT onnxruntime_ORT_HOME)
+    set(_ort_provider_testdata_dir "${ort_core_SOURCE_DIR}/onnxruntime/test/testdata")
+  endif()
+
+  if(_ort_provider_testdata_dir)
+    add_custom_command(
+      TARGET onnxruntime_provider_test POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_directory
+      ${_ort_provider_testdata_dir}
+      $<TARGET_FILE_DIR:onnxruntime_provider_test>/testdata
+    )
+  elseif(NOT onnxruntime_ORT_TEST_ASSETS_HOME)
+    message(WARNING
+      "Prebuilt ORT testdata was not provided. Build-only tasks remain supported, but test tasks "
+      "must provide --ort-test-assets or ORT_TEST_ASSETS_ROOT.")
+  endif()
 
   # Exclude test_dynamic_plugin_ep when using prebuilt ONNX Runtime
   # TODO: Evaluate whether we can enable test_dynamic_plugin_ep with public API

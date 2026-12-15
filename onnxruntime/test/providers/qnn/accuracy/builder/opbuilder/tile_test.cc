@@ -11,7 +11,7 @@
 
 #include "gtest/gtest.h"
 
-#include "test/providers/qnn/infra/specs/builder/opbuilder/tile_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/tile/tile_specs.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 
 namespace onnxruntime {

@@ -5,12 +5,16 @@
 """Produce the per-arch test archive: binaries + scripts only (testdata moved to a separate archive)."""
 
 import argparse
+import io
+import json
 import logging
 import platform
 import re
 import tarfile
 import zipfile
 from pathlib import Path
+
+from ort_build_identity import RUNTIME_VERSION_FILE
 
 QCOM_ROOT = Path(__file__).parent.parent.parent
 REPO_ROOT = QCOM_ROOT.parent
@@ -40,6 +44,7 @@ _TOP_LEVEL_EXACT_NAMES = {
     "ctest",
     "ctest.exe",
     "python_test_files.txt",
+    "custom_op_policy.txt",
 }
 _TOP_LEVEL_PYTHON_TEST_RE = re.compile(r"^onnxruntime_test_python.*\.py$")
 _QCOM_SCRIPTS_RE = re.compile(r"^qcom/scripts/")
@@ -212,8 +217,12 @@ def _add_msvc_redist(zf: zipfile.ZipFile, vc_redist_dir: Path | None, target_pla
 
 def _select_release_entries(release_dir: Path, rules: PerArchAcceptRules, repo_root: Path = REPO_ROOT):
     """Yield (filesystem_path, arcname_relative_to_REPO_ROOT) for accepted Release/ files."""
+    policy = release_dir / "custom_op_policy.txt"
+    include_custom_op = not policy.is_file() or policy.read_text().strip() != "OFF"
     for p in _iter_release_files(release_dir):
         rel_to_release = p.relative_to(release_dir)
+        if not include_custom_op and rel_to_release.parts[0] == "custom_op":
+            continue
         if rel_to_release.parent == Path("."):
             # Top-level under Release/
             if rules.accept_top_level_with_path(p):
@@ -221,6 +230,26 @@ def _select_release_entries(release_dir: Path, rules: PerArchAcceptRules, repo_r
         else:
             if rules.accept_repo_relative(rel_to_release):
                 yield p, p.relative_to(repo_root)
+
+
+def _add_runtime_version(archive, release_dir: Path, config: str, repo_root: Path) -> None:
+    """Carry the successfully built SDK version to consumers without local SDK roots."""
+    marker = release_dir.parent / f"ort-build-identity-{config}.txt"
+    if not marker.is_file():
+        return  # Existing source builds do not have a prebuilt SDK snapshot.
+    sdk = json.loads(marker.read_text(encoding="utf-8"))["sdk"]
+    if sdk is None:
+        return
+    if not sdk["version"]:
+        raise ValueError("Prebuilt test archive requires a successful build with an ORT SDK version.")
+    name = (release_dir.relative_to(repo_root) / RUNTIME_VERSION_FILE).as_posix()
+    content = sdk["version"].encode("utf-8")
+    if isinstance(archive, zipfile.ZipFile):
+        archive.writestr(name, content)
+    else:
+        info = tarfile.TarInfo(name)
+        info.size = len(content)
+        archive.addfile(info, io.BytesIO(content))
 
 
 def archive_linux(target_platform: str, config: str = "Release", repo_root: Path = REPO_ROOT) -> None:
@@ -234,6 +263,7 @@ def archive_linux(target_platform: str, config: str = "Release", repo_root: Path
     archive_path.unlink(missing_ok=True)
     logging.info(f"Creating per-arch archive at {archive_path}")
     with tarfile.open(archive_path, "w:bz2") as tf:
+        _add_runtime_version(tf, release_dir, config, repo_root)
         for fs, arc in _select_release_entries(release_dir, rules, repo_root):
             tf.add(fs, str(arc))
         for p in _iter_qcom_scripts(repo_root):
@@ -260,6 +290,7 @@ def archive_windows(
         archive_path.unlink(missing_ok=True)
         logging.info(f"Creating per-arch archive at {archive_path}")
         with zipfile.ZipFile(archive_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
+            _add_runtime_version(zf, release_dir, config, repo_root)
             for name in outer_keep:
                 src = release_dir / name
                 if src.exists():
@@ -280,6 +311,7 @@ def archive_windows(
     archive_path.unlink(missing_ok=True)
     logging.info(f"Creating per-arch archive at {archive_path}")
     with zipfile.ZipFile(archive_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
+        _add_runtime_version(zf, release_dir, config, repo_root)
         for fs, arc in _select_release_entries(release_dir, rules, repo_root):
             zf.write(fs, str(arc))
         for p in _iter_qcom_scripts(repo_root):
@@ -298,6 +330,7 @@ def archive_android(target_platform: str, config: str, qairt_sdk_root: Path, rep
     archive_path.unlink(missing_ok=True)
     logging.info(f"Creating per-arch archive at {archive_path}")
     with zipfile.ZipFile(archive_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
+        _add_runtime_version(zf, release_dir, config, repo_root)
         for fs, arc in _select_release_entries(release_dir, rules, repo_root):
             zf.write(fs, str(arc))
         for p in _iter_qcom_scripts(repo_root):

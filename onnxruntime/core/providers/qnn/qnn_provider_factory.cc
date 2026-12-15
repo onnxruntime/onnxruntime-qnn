@@ -15,6 +15,7 @@
 #include <iostream>
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include "QnnCommon.h"
@@ -149,14 +150,7 @@ QnnEpFactory::QnnEpFactory(const char* ep_name,
 
   // HOST_ACCESSIBLE memory for HTP and GPU backends.
   OrtMemoryInfo* mem_info = nullptr;
-  auto* status = ort_api.CreateMemoryInfo_V2("QnnHtpShared",
-                                             OrtMemoryInfoDeviceType_CPU,
-                                             qnn::kQualcommPciVendorId,
-                                             /*device_id*/ 0,
-                                             OrtDeviceMemoryType_HOST_ACCESSIBLE,
-                                             /*alignment*/ 0,
-                                             OrtAllocatorType::OrtDeviceAllocator,
-                                             &mem_info);
+  auto* status = qnn::CreateHtpSharedMemoryInfo(ort_api, &mem_info);
   if (status != nullptr) {
     ort_api.ReleaseMemoryInfo(mem_info);
     ort_api.ReleaseStatus(status);
@@ -663,6 +657,8 @@ OrtStatus* ORT_API_CALL QnnEpFactory::CreateEpImpl(OrtEpFactory* this_ptr,
   std::unique_ptr<QnnEp> qnn_ep;
   try {
     qnn_ep = std::make_unique<QnnEp>(*factory, factory->ep_name_, *session_options, logger);
+  } catch (const Ort::Exception& e) {
+    return factory->ort_api.CreateStatus(e.GetOrtErrorCode(), e.what());
   } catch (const std::runtime_error& e) {
     return factory->ort_api.CreateStatus(ORT_FAIL, e.what());
   } catch (...) {
@@ -900,7 +896,7 @@ OrtStatus* ORT_API_CALL QnnEpFactory::GetHardwareDeviceIncompatibilityDetailsImp
 // External resource importer from D3D12
 OrtStatus* ORT_API_CALL QnnEpFactory::CreateExternalResourceImporterForDeviceImpl(
     OrtEpFactory* this_ptr,
-    const OrtEpDevice* /*ep_device*/,
+    const OrtEpDevice* ep_device,
     OrtExternalResourceImporterImpl** out_importer) noexcept {
   auto* factory = static_cast<QnnEpFactory*>(this_ptr);
 
@@ -918,15 +914,29 @@ OrtStatus* ORT_API_CALL QnnEpFactory::CreateExternalResourceImporterForDeviceImp
   // and then query the resulting OrtMemoryInfo for device ID.
   int device_id = 0;
 
+  // The device type selects the importable memory: D3D12 resources for the GPU backend, host allocations
+  // (mapped through FastRPC) for the HTP backend.
+  if (ep_device == nullptr) {
+    return factory->ort_api.CreateStatus(ORT_INVALID_ARGUMENT, "ep_device cannot be nullptr");
+  }
+  const OrtHardwareDevice* device = factory->ort_api.EpDevice_Device(ep_device);
+  if (device == nullptr) {
+    return factory->ort_api.CreateStatus(ORT_INVALID_ARGUMENT, "ep_device has no hardware device");
+  }
+  const OrtHardwareDeviceType device_type = factory->ort_api.HardwareDevice_Type(device);
+
   // Create the external resource importer
   try {
-    *out_importer = std::make_unique<QnnExternalResourceImporterImpl>(device_id, factory->ort_api).release();
+    *out_importer = std::make_unique<QnnExternalResourceImporterImpl>(device_id, factory->ort_api,
+                                                                      device_type)
+                        .release();
   } catch (...) {
     return factory->ort_api.CreateStatus(ORT_FAIL, "Failed to create external resource importer");
   }
 
   return nullptr;
 #else
+  ORT_UNUSED_PARAMETER(ep_device);
   return factory->ort_api.CreateStatus(
       ORT_NOT_IMPLEMENTED, "External resource import is not supported on non-Windows platforms");
 #endif
@@ -1069,6 +1079,15 @@ OrtStatus* ReleaseEpFactory(OrtEpFactory* factory) {
   }
 
   delete static_cast<onnxruntime::QnnEpFactory*>(factory);
+#ifdef _WIN32
+  // Undo host imports the app did not release before the EP library is unloaded. QNN EP is registered once per
+  // process and each registration creates one factory, so releasing it means the library is being unregistered.
+  try {
+    onnxruntime::QnnExternalResourceImporterImpl::ReleaseOutstandingHostImports();
+  } catch (...) {
+    // Best effort; exceptions must not cross the C API boundary.
+  }
+#endif
   return nullptr;
 }
 }

@@ -76,8 +76,8 @@ inline void AssertSessionSnapshotJson(
     int opset_version,
     const std::string& golden_basename,
     std::string golden_subdir = "",
-    const char* caller_file = __builtin_FILE(),
-    const std::function<void(const nlohmann::json&)>& assert_graph = {}) {
+    const std::function<void(const nlohmann::json&)>& check_graph = {},
+    const char* caller_file = __builtin_FILE()) {
   if (golden_subdir.empty()) {
     golden_subdir = DeriveGoldenSubdirFromFile(caller_file);
     ASSERT_FALSE(golden_subdir.empty())
@@ -149,9 +149,9 @@ inline void AssertSessionSnapshotJson(
   std::filesystem::remove_all(tmp_dir, ec);
 
   nlohmann::json graph = nlohmann::json::parse(raw_json);
-  if (assert_graph) {
-    assert_graph(graph);
-    if (::testing::Test::HasFatalFailure()) return;
+  if (check_graph) {
+    ASSERT_NO_FATAL_FAILURE(check_graph(graph));
+    if (::testing::Test::HasFailure()) return;
   }
   NormalizeQnnJSONGraph(graph);
 
