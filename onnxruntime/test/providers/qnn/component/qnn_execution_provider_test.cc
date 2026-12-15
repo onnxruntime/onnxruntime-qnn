@@ -26,16 +26,20 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <array>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "core/providers/qnn/ort_api.h"
+#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 #include "core/providers/qnn/qnn_execution_provider.h"
 #include "core/providers/qnn/qnn_provider_factory.h"
 #include "core/providers/qnn/shared_context.h"
@@ -65,7 +69,8 @@ struct LogRecord {
 // installs the initializer-query stubs) with the extra function pointers that
 // QnnEpFactory and QnnEp need. session_config maps session-option keys to
 // values; HasSessionConfigEntry returns 1 for keys present in the map, 0
-// otherwise; GetSessionConfigEntry returns the stored value + NUL.
+// otherwise; GetSessionConfigEntry returns the stored value + NUL. run_config
+// provides values returned by GetRunConfigEntry.
 //
 // Logger_GetLoggingSeverityLevel reports current_->log_severity, which the
 // Ort::Logger(OrtLogger*) constructor (used in QnnEp's member-initialiser list)
@@ -79,6 +84,7 @@ struct LogRecord {
 class EpStubContext : public OrtApiStubContext {
  public:
   std::unordered_map<std::string, std::string> session_config;
+  std::unordered_map<std::string, std::string> run_config;
 
   // Captures the most recent call to DeviceEpIncompatibilityDetails_SetDetails.
   OrtDeviceEpIncompatibilityReason last_incompatibility_reason = OrtDeviceEpIncompatibility_UNKNOWN;
@@ -147,6 +153,17 @@ class EpStubContext : public OrtApiStubContext {
       }
       *sz = 1;
       if (buf) buf[0] = '\0';
+      return nullptr;
+    };
+    stub_ort_api.GetRunConfigEntry =
+        [](const OrtRunOptions*, const char* key) noexcept -> const char* {
+      auto* self = EpStubContext::current_;
+      if (self) {
+        auto it = self->run_config.find(key);
+        if (it != self->run_config.end()) {
+          return it->second.c_str();
+        }
+      }
       return nullptr;
     };
 
@@ -269,6 +286,78 @@ static void ExpectLogged(const EpStubContext& ctx, OrtLoggingLevel severity,
                 << "\". Captured records:" << dump;
 }
 
+namespace {
+
+// Exposes private members for focused component coverage without changing
+// QnnEp's production interface. Access checking does not apply to the member
+// named by an explicit-instantiation template argument (C++17 [temp.spec]/6).
+template <typename Tag, typename Tag::type Member>
+struct QnnEpPrivateMember {
+  friend typename Tag::type GetQnnEpPrivateMember(Tag) { return Member; }
+};
+
+struct GetPerThreadHtpPowerConfigsTag {
+  using type = void (QnnEp::*)(qnn::PerThreadHtpPowerConfigs_t&, const OrtRunOptions*);
+  friend type GetQnnEpPrivateMember(GetPerThreadHtpPowerConfigsTag);
+};
+
+template struct QnnEpPrivateMember<GetPerThreadHtpPowerConfigsTag,
+                                   &QnnEp::GetPerThreadHtpPowerConfigs>;
+
+struct GetModelSettingsTag {
+  using type = qnn::ModelSettings QnnEp::*;
+  friend type GetQnnEpPrivateMember(GetModelSettingsTag);
+};
+
+template struct QnnEpPrivateMember<GetModelSettingsTag, &QnnEp::model_settings_>;
+
+const qnn::ModelSettings& GetModelSettingsForTest(const QnnEp& ep) {
+  return ep.*GetQnnEpPrivateMember(GetModelSettingsTag{});
+}
+
+struct GetHtpPowerConfigIdTag {
+  using type = bool (QnnEp::*)(uint32_t&);
+  friend type GetQnnEpPrivateMember(GetHtpPowerConfigIdTag);
+};
+template struct QnnEpPrivateMember<GetHtpPowerConfigIdTag, &QnnEp::GetHtpPowerConfigId>;
+
+bool GetHtpPowerConfigIdForTest(QnnEp& ep, uint32_t& id) {
+  return (ep.*GetQnnEpPrivateMember(GetHtpPowerConfigIdTag{}))(id);
+}
+
+void GetPerThreadHtpPowerConfigsForTest(
+    QnnEp& ep, qnn::PerThreadHtpPowerConfigs_t& configs,
+    const OrtRunOptions* run_options) {
+  (ep.*GetQnnEpPrivateMember(GetPerThreadHtpPowerConfigsTag{}))(configs, run_options);
+}
+
+#if defined(_WIN32) && QNN_ARCH_ARM64
+struct GraphPrepareThreadsTag {
+  using type = uint8_t QnnEp::*;
+  friend type GetQnnEpPrivateMember(GraphPrepareThreadsTag);
+};
+
+template struct QnnEpPrivateMember<GraphPrepareThreadsTag, &QnnEp::num_graph_prepare_threads_>;
+
+uint8_t GetGraphPrepareThreadsForTest(const QnnEp& ep) {
+  return ep.*GetQnnEpPrivateMember(GraphPrepareThreadsTag{});
+}
+#endif
+
+struct PerSocHtpGraphConfigsTag {
+  using type = std::vector<qnn::HtpGraphConfigs_t> QnnEp::*;
+  friend type GetQnnEpPrivateMember(PerSocHtpGraphConfigsTag);
+};
+
+template struct QnnEpPrivateMember<PerSocHtpGraphConfigsTag,
+                                   &QnnEp::htp_graph_configs_per_soc_>;
+
+const std::vector<qnn::HtpGraphConfigs_t>& GetPerSocHtpGraphConfigsForTest(const QnnEp& ep) {
+  return ep.*GetQnnEpPrivateMember(PerSocHtpGraphConfigsTag{});
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // Test fixture
 // ---------------------------------------------------------------------------
@@ -278,10 +367,10 @@ class QnnUnit_ExecutionProviderTest : public ::testing::Test {
   void SetUp() override {
     // Reset the SharedContext singleton's shared QnnBackendManager so that
     // tests that modify it don't interfere with each other.
-    SharedContext::GetInstance().ResetSharedQnnBackendManager();
+    ResetSharedBackendManagerForTest();
   }
   void TearDown() override {
-    SharedContext::GetInstance().ResetSharedQnnBackendManager();
+    ResetSharedBackendManagerForTest();
   }
 };
 
@@ -293,6 +382,37 @@ TEST_F(QnnUnit_ExecutionProviderTest, DefaultCtor_Succeeds) {
   EpStubContext ctx;
   auto factory = MakeFactory(ctx);
   ASSERT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, BeforeBackendSetup_NoPowerIdAndOutputUntouched) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  uint32_t id = 123;
+  EXPECT_FALSE(GetHtpPowerConfigIdForTest(*ep, id));
+  EXPECT_EQ(id, 123u);
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, BeforeBackendSetup_RunCallbacksAreNoOps) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  ASSERT_NE(ep->OnRunStart, nullptr);
+  ASSERT_NE(ep->OnRunEnd, nullptr);
+  UseGlobalEpStubs use(ctx);
+  EXPECT_EQ(ep->OnRunStart(ep.get(), reinterpret_cast<const OrtRunOptions*>(kFakeToken)), nullptr);
+  EXPECT_EQ(ep->OnRunEnd(ep.get(), reinterpret_cast<const OrtRunOptions*>(kFakeToken), false), nullptr);
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, CreateAllocator_NullMemoryInfo_ReturnsNullAllocator) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  auto* ep_ptr = static_cast<OrtEp*>(ep.get());
+
+  OrtAllocator* allocator = reinterpret_cast<OrtAllocator*>(kFakeToken);
+  EXPECT_EQ(ep_ptr->CreateAllocator(ep_ptr, nullptr, &allocator), nullptr);
+  EXPECT_EQ(allocator, nullptr);
 }
 
 // ===========================================================================
@@ -612,30 +732,236 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_RpcControlLatencyNonZero_Succeeds) {
   EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
 }
 
-TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpShareResourceOptInvalid_LogsError) {
+#if defined(_WIN32) && QNN_ARCH_ARM64
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_GraphPrepareThreadsRejectsNonNumericValues) {
+  EpStubContext default_ctx;
+  auto default_factory = MakeFactory(default_ctx);
+  auto default_ep = MakeEp(*default_factory, default_ctx);
+  const auto default_threads = GetGraphPrepareThreadsForTest(*default_ep);
+  constexpr std::array<const char*, 5> invalid_values = {"abc", "12abc", " 4", "+4", "-4"};
+
+  for (const char* invalid_value : invalid_values) {
+    SCOPED_TRACE(invalid_value);
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("num_graph_prepare_threads")] = invalid_value;
+    auto factory = MakeFactory(ctx);
+    std::unique_ptr<QnnEp> ep;
+
+    ASSERT_NO_THROW(ep = MakeEp(*factory, ctx));
+    ASSERT_NE(ep, nullptr);
+    EXPECT_EQ(GetGraphPrepareThreadsForTest(*ep), default_threads);
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_ERROR,
+                 "num_graph_prepare_threads must be a positive number");
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                 "Using default number threads for graph prepare: " + std::to_string(default_threads));
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_GraphPrepareThreadsRejectsZeroAndLeadingZeroValues) {
+  EpStubContext default_ctx;
+  auto default_factory = MakeFactory(default_ctx);
+  auto default_ep = MakeEp(*default_factory, default_ctx);
+  const auto default_threads = GetGraphPrepareThreadsForTest(*default_ep);
+
+  for (const char* invalid_value : {"0", "04"}) {
+    SCOPED_TRACE(invalid_value);
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("num_graph_prepare_threads")] = invalid_value;
+    auto factory = MakeFactory(ctx);
+    std::unique_ptr<QnnEp> ep;
+
+    ASSERT_NO_THROW(ep = MakeEp(*factory, ctx));
+    ASSERT_NE(ep, nullptr);
+    EXPECT_EQ(GetGraphPrepareThreadsForTest(*ep), default_threads);
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_ERROR,
+                 "num_graph_prepare_threads cannot be 0 or start with 0");
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_GraphPrepareThreadsRejectsOverflowAndOutOfRangeValues) {
+  EpStubContext default_ctx;
+  auto default_factory = MakeFactory(default_ctx);
+  auto default_ep = MakeEp(*default_factory, default_ctx);
+  const auto default_threads = GetGraphPrepareThreadsForTest(*default_ep);
+  constexpr std::array<const char*, 3> invalid_values = {"256", "2147483648", "9223372036854775808"};
+
+  for (const char* invalid_value : invalid_values) {
+    SCOPED_TRACE(invalid_value);
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("num_graph_prepare_threads")] = invalid_value;
+    auto factory = MakeFactory(ctx);
+    std::unique_ptr<QnnEp> ep;
+
+    ASSERT_NO_THROW(ep = MakeEp(*factory, ctx));
+    ASSERT_NE(ep, nullptr);
+    EXPECT_EQ(GetGraphPrepareThreadsForTest(*ep), default_threads);
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "is outside of the allowable range");
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_GraphPrepareThreadsAcceptsValidValues) {
+  for (const char* valid_value : {"1", "4"}) {
+    SCOPED_TRACE(valid_value);
+    if (std::string_view(valid_value) == "4" &&
+        std::thread::hardware_concurrency() != 0 && std::thread::hardware_concurrency() < 4) {
+      continue;  // Four threads exceed the supported range on this device.
+    }
+
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("num_graph_prepare_threads")] = valid_value;
+    auto factory = MakeFactory(ctx);
+    auto ep = MakeEp(*factory, ctx);
+
+    EXPECT_EQ(GetGraphPrepareThreadsForTest(*ep), valid_value[0] - '0');
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                 std::string("User specified num_graph_prepare_threads: ") + valid_value);
+  }
+}
+#endif  // defined(_WIN32) && QNN_ARCH_ARM64
+
+#if defined(__linux__) && !defined(__aarch64__)
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_InferenceWithoutRpcmem_ThrowsWhenHtpSharedMemoryEnabled) {
+  EpStubContext ctx;
+  ctx.session_config[EPKey("enable_htp_shared_memory_allocator")] = "1";
+  auto factory = MakeFactory(ctx);
+
+  try {
+    auto ep = MakeEp(*factory, ctx);
+    FAIL() << "Expected missing RPCMEM to reject an inference session that explicitly enables HTP shared memory.";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string{e.what()}.find("Unable to load RPCMEM for HTP shared memory allocator"),
+              std::string::npos);
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_ContextGenerationWithoutRpcmem_PreservesSharedMemoryGraphContract) {
   EpStubContext ctx;
   ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
-  ctx.session_config[EPKey("htp_share_resource_optimization")] = "2";
+  ctx.session_config["ep.context_enable"] = "1";
+  ctx.session_config[EPKey("enable_htp_shared_memory_allocator")] = "1";
   auto factory = MakeFactory(ctx);
-  EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
-  ExpectLogged(ctx, ORT_LOGGING_LEVEL_ERROR,
-               "Invalid value entered for htp_share_resource_optimization: 2, only 1 is allowed.");
+
+  auto ep = MakeEp(*factory, ctx);
+
+  ExpectLogged(ctx, ORT_LOGGING_LEVEL_INFO,
+               "the HTP shared memory allocator will be disabled as no allocations are expected to be made");
+
+  auto* ep_ptr = static_cast<OrtEp*>(ep.get());
+  EXPECT_EQ(ep_ptr->GetDefaultMemoryDevice, nullptr);
+}
+#endif
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_SharedBackendManagerWithDifferentAllocatorMode_Throws) {
+  EpStubContext owner_ctx;
+  owner_ctx.session_config[EPKey("htp_share_resource_optimization")] = "1";
+  auto owner_factory = MakeFactory(owner_ctx);
+  auto owner_ep = MakeEp(*owner_factory, owner_ctx);
+
+  // The host-only test cannot load RPCMEM to create a real HTP_SHARED owner.
+  // Set the shared manager's mode directly to emulate an existing opted-in
+  // session before constructing a second session that requests NONE.
+  ASSERT_TRUE(SetSharedBackendManagerAllocatorForTest(qnn::QnnAllocatorType::HTP_SHARED));
+
+  EpStubContext consumer_ctx;
+  consumer_ctx.session_config[EPKey("htp_share_resource_optimization")] = "1";
+  auto consumer_factory = MakeFactory(consumer_ctx);
+
+  try {
+    auto consumer_ep = MakeEp(*consumer_factory, consumer_ctx);
+    FAIL() << "Expected an incompatible shared allocator mode to be rejected.";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(std::string{e.what()}.find("Cannot share QNN backend manager"), std::string::npos);
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpSharedResourceOptimizationInvalid_Throws) {
+  for (const char* invalid_value : {"-1", "3", "abc", "1abc", "+1", " 1", "99999999999999999999999999999999999999"}) {
+    SCOPED_TRACE(invalid_value);
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("htp_share_resource_optimization")] = invalid_value;
+    auto factory = MakeFactory(ctx);
+    EXPECT_THROW({ auto ep = MakeEp(*factory, ctx); }, std::runtime_error);
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_ERROR,
+                 "Invalid htp_share_resource_optimization: only 0, 1 or 2 are allowed.");
+    EXPECT_FALSE(SetSharedBackendManagerAllocatorForTest(qnn::QnnAllocatorType::NONE));
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpSharedResourceOptimizationDefault_DisablesSharing) {
+  EpStubContext ctx;
+  ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE, "htp_share_resource_optimization: 0");
+  EXPECT_FALSE(SetSharedBackendManagerAllocatorForTest(qnn::QnnAllocatorType::NONE));
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpSharedResourceOptimizationLevels_Succeed) {
+  for (const char* level : {"", "0", "1", "2"}) {
+    SCOPED_TRACE(level);
+    ResetSharedBackendManagerForTest();
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("htp_share_resource_optimization")] = level;
+    ctx.session_config[EPKey("enable_vtcm_backup_buffer_sharing")] = "";
+    auto factory = MakeFactory(ctx);
+    auto ep = MakeEp(*factory, ctx);
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                 std::string("htp_share_resource_optimization: ") + (std::string(level).empty() ? "0" : level));
+    EXPECT_EQ(SetSharedBackendManagerAllocatorForTest(qnn::QnnAllocatorType::NONE),
+              !std::string(level).empty() && std::string(level) != "0");
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpSharedResourceOptimizationWithLegacyOption_Throws) {
+  for (const char* level : {"0", "1", "2", "abc"}) {
+    for (const char* legacy_value : {"0", "1"}) {
+      SCOPED_TRACE(level);
+      SCOPED_TRACE(legacy_value);
+      EpStubContext ctx;
+      ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+      ctx.session_config[EPKey("htp_share_resource_optimization")] = level;
+      ctx.session_config[EPKey("enable_vtcm_backup_buffer_sharing")] = legacy_value;
+      auto factory = MakeFactory(ctx);
+      EXPECT_THROW({ auto ep = MakeEp(*factory, ctx); }, std::runtime_error);
+      ExpectLogged(ctx, ORT_LOGGING_LEVEL_ERROR,
+                   "Only one of 'enable_vtcm_backup_buffer_sharing' and 'htp_share_resource_optimization' should be set. "
+                   "Please choose one option.");
+      EXPECT_FALSE(SetSharedBackendManagerAllocatorForTest(qnn::QnnAllocatorType::NONE));
+    }
+  }
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EnableVtcmBackupBufferSharing_Succeeds) {
-  EpStubContext ctx;
-  ctx.session_config[EPKey("enable_vtcm_backup_buffer_sharing")] = "1";
-  auto factory = MakeFactory(ctx);
-  EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+  for (const char* legacy_value : {"0", "1", "abc"}) {
+    SCOPED_TRACE(legacy_value);
+    ResetSharedBackendManagerForTest();
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("enable_vtcm_backup_buffer_sharing")] = legacy_value;
+    ctx.session_config[EPKey("htp_share_resource_optimization")] = "";
+    auto factory = MakeFactory(ctx);
+    auto ep = MakeEp(*factory, ctx);
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                 std::string("htp_share_resource_optimization: ") + (std::string(legacy_value) == "1" ? "1" : "0"));
+    EXPECT_EQ(SetSharedBackendManagerAllocatorForTest(qnn::QnnAllocatorType::NONE),
+              std::string(legacy_value) == "1");
+  }
 }
 
-TEST_F(QnnUnit_ExecutionProviderTest, Ctor_DeviceIdNegative_LogsWarning) {
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_DeviceIdNegative_LogsError) {
   EpStubContext ctx;
   ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
   ctx.session_config[EPKey("device_id")] = "-1";
   auto factory = MakeFactory(ctx);
   EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
-  ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "Invalid device ID '-1', only >= 0 allowed.");
+  ExpectLogged(ctx, ORT_LOGGING_LEVEL_ERROR,
+               "Ignoring malformed ep.qnnexecutionprovider.device_id: -1");
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_SocModelNegative_LogsWarning) {
@@ -644,7 +970,124 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_SocModelNegative_LogsWarning) {
   ctx.session_config[EPKey("soc_model")] = "-1";
   auto factory = MakeFactory(ctx);
   EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
-  ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "Invalid soc_model: -1");
+  ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "Unrecognized soc_model '-1'.");
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_Uint32OptionsRejectMalformedValues) {
+  constexpr std::array<const char*, 6> invalid_values = {
+      "abc", "12abc", " 10", "+10", "-1", "4294967296"};
+  constexpr std::array<const char*, 2> option_names = {"device_id", "rpc_control_latency"};
+
+  for (const char* option_name : option_names) {
+    for (const char* invalid_value : invalid_values) {
+      SCOPED_TRACE(std::string(option_name) + "=" + invalid_value);
+      EpStubContext ctx;
+      ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+      ctx.session_config[EPKey(option_name)] = invalid_value;
+      auto factory = MakeFactory(ctx);
+
+      EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+      ExpectLogged(ctx, ORT_LOGGING_LEVEL_ERROR,
+                   "Ignoring malformed " + EPKey(option_name) + ": " + invalid_value);
+    }
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_VtcmRejectsMalformedAndInt32OverflowValues) {
+  constexpr std::array<const char*, 6> invalid_values = {
+      "abc", "12abc", " 10", "+10", "-1", "2147483648"};
+
+  for (const char* invalid_value : invalid_values) {
+    SCOPED_TRACE(invalid_value);
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("vtcm_mb")] = invalid_value;
+    auto factory = MakeFactory(ctx);
+
+    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING,
+                 std::string("Invalid vtcm_mb: ") + invalid_value + " will be skipped");
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_SocModelRejectsMalformedAndUint32OverflowValues) {
+  constexpr std::array<const char*, 6> invalid_values = {
+      "abc", "12abc", " 10", "+10", "-1", "4294967296"};
+
+  for (const char* invalid_value : invalid_values) {
+    SCOPED_TRACE(invalid_value);
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("soc_model")] = invalid_value;
+    auto factory = MakeFactory(ctx);
+
+    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING,
+                 std::string("Unrecognized soc_model '") + invalid_value + "'.");
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_IntegerOptionsAcceptTargetTypeMaximum) {
+  EpStubContext ctx;
+  ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+  ctx.session_config[EPKey("device_id")] = "4294967295";
+  ctx.session_config[EPKey("rpc_control_latency")] = "4294967295";
+  ctx.session_config[EPKey("soc_model")] = "4294967295";
+  ctx.session_config[EPKey("vtcm_mb")] = "2147483647";
+  auto factory = MakeFactory(ctx);
+
+  EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+  for (const auto& rec : ctx.log_records) {
+    EXPECT_EQ(rec.message.find("Ignoring malformed"), std::string::npos) << rec.message;
+    EXPECT_EQ(rec.message.find("Invalid vtcm_mb"), std::string::npos) << rec.message;
+    EXPECT_EQ(rec.message.find("Unrecognized soc_model"), std::string::npos) << rec.message;
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, RunOptions_RpcLatencyRejectsMalformedValuesAndUsesSessionDefault) {
+  constexpr std::array<const char*, 6> invalid_values = {
+      "abc", "12abc", " 10", "+10", "-1", "4294967296"};
+
+  for (const char* invalid_value : invalid_values) {
+    SCOPED_TRACE(invalid_value);
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("rpc_control_latency")] = "123";
+    ctx.run_config["qnn.rpc_control_latency"] = invalid_value;
+    auto factory = MakeFactory(ctx);
+    auto ep = MakeEp(*factory, ctx);
+    qnn::PerThreadHtpPowerConfigs_t configs;
+    auto* fake_run_options = reinterpret_cast<OrtRunOptions*>(kFakeToken);
+
+    {
+      UseGlobalEpStubs use(ctx);
+      GetPerThreadHtpPowerConfigsForTest(*ep, configs, fake_run_options);
+    }
+
+    ASSERT_TRUE(configs.rpc_control_latency.has_value());
+    EXPECT_EQ(configs.rpc_control_latency.value(), 123u);
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING,
+                 std::string("Invalid rpc_control_latency: '") + invalid_value + "'. Ignoring.");
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, RunOptions_RpcLatencyAcceptsUint32Maximum) {
+  EpStubContext ctx;
+  ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+  ctx.session_config[EPKey("rpc_control_latency")] = "123";
+  ctx.run_config["qnn.rpc_control_latency"] = "4294967295";
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  qnn::PerThreadHtpPowerConfigs_t configs;
+  auto* fake_run_options = reinterpret_cast<OrtRunOptions*>(kFakeToken);
+
+  {
+    UseGlobalEpStubs use(ctx);
+    GetPerThreadHtpPowerConfigsForTest(*ep, configs, fake_run_options);
+  }
+
+  ASSERT_TRUE(configs.rpc_control_latency.has_value());
+  EXPECT_EQ(configs.rpc_control_latency.value(), 4294967295u);
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpFP16PrecisionInvalid_LogsVerbose) {
@@ -723,6 +1166,31 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EnableHtpMonolithicLstmInvalid_LogsVe
   EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
   ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
                "Invalid value for ep.qnnexecutionprovider.enable_htp_monolithic_lstm");
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpPredication_ParsesBoolOption) {
+  for (const std::string value : {"", "0", "1", "maybe"}) {
+    SCOPED_TRACE(value);
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    if (!value.empty()) {
+      ctx.session_config[EPKey("enable_htp_predication")] = value;
+    }
+    auto factory = MakeFactory(ctx);
+    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+#ifndef QNN_HTP_PREDICATION_AVAILABLE
+    if (value == "1") {
+      ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING,
+                   "enable_htp_predication was requested but the QNN HTP SDK in use does not support it");
+    }
+#endif
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                 "User specified " + EPKey("enable_htp_predication") + ": " + (value == "1" ? "1" : "0"));
+    if (value == "maybe") {
+      ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                   "Invalid value for ep.qnnexecutionprovider.enable_htp_predication");
+    }
+  }
 }
 
 #if ORT_QNN_HTP_MATMUL_LUT_SUPPORTED
@@ -961,6 +1429,34 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpNumCoresMalformed_Succeeds) {
   ExpectLogged(ctx, ORT_LOGGING_LEVEL_ERROR, "Ignoring malformed");
 }
 
+TEST_F(QnnUnit_ExecutionProviderTest, HtpContextInitAcceleration_ValidatesOption) {
+  {
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("htp_context_init_acceleration")] = "1";
+    auto factory = MakeFactory(ctx);
+    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+#if QNN_API_VERSION_MAJOR > 2 || \
+    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 36)
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                 "User specified " + EPKey("htp_context_init_acceleration") + ": 1");
+#else
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING,
+                 "htp_context_init_acceleration is not supported with QAIRT SDK < 2.47. "
+                 "Ignoring the option.");
+#endif
+  }
+  {
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("htp_context_init_acceleration")] = "invalid";
+    auto factory = MakeFactory(ctx);
+    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                 "Invalid value for " + EPKey("htp_context_init_acceleration"));
+  }
+}
+
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EnableHtpGraphSplitting_Default_Succeeds) {
   // Default (not set) must not log any graph-splitting warnings or errors.
   // VERBOSE is intentionally captured so the severity filter below can verify
@@ -1097,6 +1593,50 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_GraphSplittingNumPrepareThreads_OldSd
                "QAIRT SDK < 2.51");
 }
 
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_UseNativeMatMulEnabled_Succeeds) {
+  EpStubContext ctx;
+  ctx.session_config[EPKey("use_native_matmul")] = "1";
+  auto factory = MakeFactory(ctx);
+  EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_UseNativeMatMulInvalidValue_LogsVerbose) {
+  EpStubContext ctx;
+  ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+  ctx.session_config[EPKey("use_native_matmul")] = "x";
+  auto factory = MakeFactory(ctx);
+  EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+  ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+               "Invalid value for ep.qnnexecutionprovider.use_native_matmul");
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_ForceSymmetricUint16OnMatMul_ParsesValues) {
+  for (const char* value : {static_cast<const char*>(nullptr), "0", "1", "2"}) {
+    SCOPED_TRACE(value ? value : "default");
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_WARNING;
+    if (value) {
+      ctx.session_config[EPKey("force_symmetric_uint16_on_matmul")] = value;
+    }
+    auto factory = MakeFactory(ctx);
+    auto ep = MakeEp(*factory, ctx);
+    EXPECT_EQ(GetModelSettingsForTest(*ep).force_symmetric_uint16_on_matmul,
+              value && std::string(value) == "1");
+    size_t invalid_value_logs = 0;
+    for (const auto& record : ctx.log_records) {
+      if (record.message.find("Invalid value for ep.qnnexecutionprovider.force_symmetric_uint16_on_matmul") !=
+          std::string::npos) {
+        ++invalid_value_logs;
+        EXPECT_EQ(record.severity, ORT_LOGGING_LEVEL_WARNING);
+        EXPECT_NE(record.message.find("(" + std::string(value ? value : "") + ")"), std::string::npos);
+        EXPECT_NE(record.message.find("Only 0 or 1 allowed. Using default value 0."), std::string::npos);
+      }
+    }
+    const bool invalid_value = value && std::string(value) != "0" && std::string(value) != "1";
+    EXPECT_EQ(invalid_value_logs, invalid_value ? 1u : 0u);
+  }
+}
+
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpNumCoresNegative_Succeeds) {
   EpStubContext ctx;
   ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
@@ -1180,14 +1720,69 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocWithoutContextCache_Throws) {
   EXPECT_THROW({ auto ep = MakeEp(*factory, ctx); }, std::runtime_error);
 }
 
-TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocWithShareEpContexts_Throws) {
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocWithShareEpContexts_Succeeds) {
+#if QNN_ARCH_ARM64 && !defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
+  GTEST_SKIP() << "Multi-SoC context generation requires cross-device prepare on ARM64.";
+#endif
+  // Both intermediate and final weight-sharing sessions accept multi-SoC options.
+  for (const char* stop_share_ep_contexts : {"0", "1"}) {
+    SCOPED_TRACE(stop_share_ep_contexts);
+    EpStubContext ctx;
+    ctx.session_config[EPKey("soc_model")] = "60,73";
+    ctx.session_config[EPKey("htp_arch")] = "73,75";
+    ctx.session_config["ep.context_enable"] = "1";
+    ctx.session_config["ep.context_embed_mode"] = "0";
+    ctx.session_config["ep.share_ep_contexts"] = "1";
+    ctx.session_config["ep.stop_share_ep_contexts"] = stop_share_ep_contexts;
+#ifdef QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
+    ctx.session_config[EPKey("enable_htp_cross_device_prepare")] = "1";
+#endif
+    auto factory = MakeFactory(ctx);
+    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFieldsAndPerSocVtcm) {
+#if QNN_ARCH_ARM64 && !defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
+  GTEST_SKIP() << "Multi-SoC context generation requires cross-device prepare on ARM64.";
+#endif
   EpStubContext ctx;
   ctx.session_config[EPKey("soc_model")] = "60,73";
   ctx.session_config[EPKey("htp_arch")] = "73,75";
   ctx.session_config["ep.context_enable"] = "1";
-  ctx.session_config["ep.share_ep_contexts"] = "1";
+  ctx.session_config[EPKey("vtcm_mb")] = "4,8";
+  ctx.session_config[EPKey("htp_graph_finalization_optimization_mode")] = "1";
+  ctx.session_config[EPKey("enable_htp_fp16_precision")] = "1";
+  ctx.session_config[EPKey("enable_htp_monolithic_lstm")] = "1";
+  ctx.session_config[EPKey("enable_htp_fp16_clamp_overflow")] = "1";
+  ctx.session_config[EPKey("enable_htp_matmul_lut")] = "0";
+  ctx.session_config[EPKey("htp_num_cores")] = "3";
+  ctx.session_config[EPKey("enable_htp_predication")] = "1";
+#ifdef QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
+  ctx.session_config[EPKey("enable_htp_cross_device_prepare")] = "1";
+#endif
   auto factory = MakeFactory(ctx);
-  EXPECT_THROW({ auto ep = MakeEp(*factory, ctx); }, std::runtime_error);
+  auto ep = MakeEp(*factory, ctx);
+
+  // Inspect ParsePerSocHtpConfigs output rather than reproducing its initialization.
+  const auto& configs = GetPerSocHtpGraphConfigsForTest(*ep);
+  constexpr std::array<int32_t, 2> expected_vtcm = {4, 8};
+  ASSERT_EQ(configs.size(), expected_vtcm.size());
+  for (size_t i = 0; i < configs.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(configs[i].vtcm_size_in_mb, expected_vtcm[i]);
+    EXPECT_EQ(configs[i].htp_graph_finalization_opt_mode, qnn::HtpGraphFinalizationOptimizationMode::kMode1);
+    EXPECT_TRUE(configs[i].enable_htp_fp16_precision);
+    EXPECT_TRUE(configs[i].enable_htp_monolithic_lstm);
+    EXPECT_TRUE(configs[i].enable_htp_fp16_clamp_overflow);
+    EXPECT_FALSE(configs[i].enable_htp_matmul_lut);
+    EXPECT_EQ(configs[i].htp_num_cores, 3u);
+#ifdef QNN_HTP_PREDICATION_AVAILABLE
+    EXPECT_TRUE(configs[i].enable_htp_predication);
+#else
+    EXPECT_FALSE(configs[i].enable_htp_predication);
+#endif
+  }
 }
 
 // ===========================================================================
@@ -1233,6 +1828,9 @@ TEST_F(QnnUnit_ExecutionProviderTest, ValidateCompatibilityInfo_EmptyString_Logs
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, ValidateCompatibilityInfo_NonEmptyOnX86Host_LogsSkipAndReturnsNotApplicable) {
+#if QNN_ARCH_ARM64
+  GTEST_SKIP() << "Compatibility validation is only skipped on x86 hosts.";
+#endif
   EpStubContext ctx;
   ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
   auto factory = MakeFactory(ctx);
@@ -1251,6 +1849,27 @@ TEST_F(QnnUnit_ExecutionProviderTest, ValidateCompatibilityInfo_NonEmptyOnX86Hos
   EXPECT_EQ(s, nullptr);
   EXPECT_EQ(compat, OrtCompiledModelCompatibility_EP_NOT_APPLICABLE);
   ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "Skip compatibility validation on x86 platforms.");
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest,
+       ValidateCompatibilityInfo_MalformedOnArm64_LogsDeserializationFailureAndReturnsNotApplicable) {
+#if !QNN_ARCH_ARM64
+  GTEST_SKIP() << "Compatibility-info parsing is only reached on ARM64 hosts.";
+#endif
+  EpStubContext ctx;
+  ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+
+  OrtCompiledModelCompatibility compat = OrtCompiledModelCompatibility_EP_SUPPORTED_OPTIMAL;
+  OrtStatus* s;
+  {
+    UseGlobalEpStubs use(ctx);
+    s = ep->ValidateCompiledModelCompatibilityInfo(nullptr, 0, "not:valid:compatibility:info", &compat);
+  }
+  EXPECT_EQ(s, nullptr);
+  EXPECT_EQ(compat, OrtCompiledModelCompatibility_EP_NOT_APPLICABLE);
+  ExpectLogged(ctx, ORT_LOGGING_LEVEL_WARNING, "Skip compatibility validation due to deserialization failure:");
 }
 
 // ===========================================================================
@@ -1301,6 +1920,29 @@ TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_KvcacheNoGenieManager_Re
   const auto* rec = reinterpret_cast<const StatusRecord*>(s);
   EXPECT_EQ(rec->code, ORT_INVALID_ARGUMENT);
   ctx.stub_ort_api.ReleaseStatus(s);
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_KvcacheRejectsMalformedValues) {
+  constexpr std::array<const char*, 6> invalid_values = {
+      "abc", "12abc", " 10", "+10", "-1", "18446744073709551616"};
+
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  auto* ep_ptr = static_cast<OrtEp*>(ep.get());
+  const char* keys[] = {"kvcache_rewind"};
+
+  for (const char* invalid_value : invalid_values) {
+    SCOPED_TRACE(invalid_value);
+    const char* values[] = {invalid_value};
+    OrtStatus* status = ep_ptr->SetDynamicOptions(ep_ptr, keys, values, 1);
+
+    ASSERT_NE(status, nullptr);
+    const auto* record = reinterpret_cast<const StatusRecord*>(status);
+    EXPECT_EQ(record->code, ORT_INVALID_ARGUMENT);
+    EXPECT_EQ(record->msg, "Invalid kvcache_rewind value.");
+    ctx.stub_ort_api.ReleaseStatus(status);
+  }
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_HtpPerfModeOnCpuBackend_NoOp) {
@@ -1355,9 +1997,9 @@ TEST_F(QnnUnit_ExecutionProviderTest, GetHardwareDeviceIncompatibilityDetails_No
 // Group 13: Real-HTP-backend paths (QnnUnit_ExecutionProviderHtpTest)
 //
 // These tests construct QnnEp directly and invoke methods that internally call
-// qnn_backend_manager_->SetupBackend(), which dlopens a real libQnnHtp.so. They
+// qnn_backend_manager_->SetupBackend(), which loads a real platform HTP backend. They
 // never create an ORT session, so they are unit-tier component tests (mirroring
-// QnnUnit_BackendManagerHtpTest) and GTEST_SKIP() when libQnnHtp.so is absent.
+// QnnUnit_BackendManagerHtpTest) and GTEST_SKIP() when the backend is absent.
 // ===========================================================================
 
 class QnnUnit_ExecutionProviderHtpTest : public ::testing::Test {
@@ -1365,13 +2007,13 @@ class QnnUnit_ExecutionProviderHtpTest : public ::testing::Test {
   void SetUp() override {
     SharedContext::GetInstance().ResetSharedQnnBackendManager();
 
-    // Skip when libQnnHtp.so is unavailable (non-SDK environment).
+    // Skip when the platform HTP backend is unavailable (non-SDK environment).
     QnnRealHtpBackendContext htp_check;
     if (!htp_check.IsValid()) {
-      GTEST_SKIP() << "libQnnHtp.so not available";
+      GTEST_SKIP() << QnnHtpBackendLibraryName() << " not available";
     }
 
-    ctx_.session_config[EPKey("backend_path")] = "libQnnHtp.so";
+    ctx_.session_config[EPKey("backend_path")] = QnnHtpBackendLibraryName();
     factory_ = MakeFactory(ctx_);
     ep_ = MakeEp(*factory_, ctx_);
   }
@@ -1406,7 +2048,7 @@ TEST_F(QnnUnit_ExecutionProviderHtpTest, ValidateCompatibilityInfo_BackendNotSet
 }
 
 // Covers the GetHardwareDeviceIncompatibilityDetails success path:
-// SetupBackend succeeds with libQnnHtp.so → SetDetails(NONE, QNN_SUCCESS, nullptr).
+// SetupBackend succeeds with the platform HTP backend → SetDetails(NONE, QNN_SUCCESS, nullptr).
 TEST_F(QnnUnit_ExecutionProviderHtpTest, GetHardwareDeviceIncompatibilityDetails_HtpBackend_ReturnsNone) {
   // Activate current_ so the SetDetails stub captures the classification.
   // No OrtGlobalApiOverride: SetupBackend must run under the real ORT API.
@@ -1471,11 +2113,49 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, NumCoresZero_NotPushed) {
   EXPECT_EQ(found, nullptr);
 }
 
+#ifdef QNN_HTP_PREDICATION_AVAILABLE
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, PredicationEnabled_Pushed) {
+  qnn::HtpGraphConfigs_t configs{};
+  configs.enable_htp_predication = true;
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, builder);
+
+  auto* found = FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_ENABLE_PREDICATION);
+  ASSERT_NE(found, nullptr);
+  EXPECT_TRUE(found->enablePredication);
+}
+
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, PredicationDefault_NotPushed) {
+  qnn::HtpGraphConfigs_t configs{};
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, builder);
+
+  EXPECT_EQ(FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_ENABLE_PREDICATION), nullptr);
+}
+
+#else
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, PredicationUnavailable_NotPushed) {
+  qnn::HtpGraphConfigs_t configs{};
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> baseline(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, baseline);
+
+  configs.enable_htp_predication = true;
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> enabled(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, enabled);
+  EXPECT_EQ(enabled.GetSize(), baseline.GetSize());
+}
+#endif
+
 TEST(QnnUnit_PopulateHtpGraphConfigsTest, NonHtpBackend_SkipsAll) {
   qnn::HtpGraphConfigs_t configs{};
   configs.htp_num_cores = 4;
   configs.vtcm_size_in_mb = 8;
   configs.enable_htp_fp16_precision = true;
+  configs.enable_htp_predication = true;
   qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
       QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
   qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::CPU, configs, builder);
@@ -1524,50 +2204,15 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, MultipleConfigs_AllPushed) {
   EXPECT_GE(builder.GetSize(), 4u);
 }
 
-// Mirrors aggregate init in ParsePerSocHtpConfigs - catches field reordering or omission.
-TEST(QnnUnit_PopulateHtpGraphConfigsTest, AggregateInit_PreservesAllFields) {
-  // Mirror aggregate init order from ParsePerSocHtpConfigs.
-  qnn::HtpGraphConfigs_t source{};
-  source.vtcm_size_in_mb = 4;
-  source.htp_graph_finalization_opt_mode = qnn::HtpGraphFinalizationOptimizationMode::kMode1;
-  source.enable_htp_fp16_precision = true;
-  source.enable_htp_monolithic_lstm = false;
-  source.enable_htp_fp16_clamp_overflow = false;
-  source.enable_htp_matmul_lut = false;
-  source.htp_num_cores = 3;
-
-  // Aggregate init - same order as struct definition.
-  qnn::HtpGraphConfigs_t copy{source.vtcm_size_in_mb,
-                              source.htp_graph_finalization_opt_mode,
-                              source.enable_htp_fp16_precision,
-                              source.enable_htp_monolithic_lstm,
-                              source.enable_htp_fp16_clamp_overflow,
-                              source.enable_htp_matmul_lut,
-                              source.htp_num_cores};
-
-  EXPECT_EQ(copy.htp_num_cores, 3u);
-  EXPECT_EQ(copy.vtcm_size_in_mb, 4);
-  EXPECT_EQ(copy.enable_htp_fp16_precision, true);
-
-  // Verify copy + round-trip through PopulateHtpGraphConfigs.
-  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
-      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
-  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, copy, builder);
-  auto* found = FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_NUM_CORES);
-  ASSERT_NE(found, nullptr);
-  EXPECT_EQ(found->numCores, 3u);
-}
-
-// New field added to HtpGraphConfigs_t without updating aggregate init sites will break this.
-TEST(QnnUnit_PopulateHtpGraphConfigsTest, StructLayout_FieldCountGuard) {
-  // All 7 fields via aggregate init - compile error if field count changes.
+// Check aggregate initialization and a size bound, not the exact field count.
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, StructLayout_SizeGuard) {
   qnn::HtpGraphConfigs_t full_init{0,
                                    qnn::HtpGraphFinalizationOptimizationMode::kDefault,
                                    false, false, false, false,
-                                   0u};
+                                   0u, false};
   (void)full_init;
-  static_assert(sizeof(qnn::HtpGraphConfigs_t) <= 16,
-                "HtpGraphConfigs_t size changed - update all aggregate init sites and this test");
+  static_assert(sizeof(qnn::HtpGraphConfigs_t) <= 20,
+                "HtpGraphConfigs_t exceeded size bound - review aggregate init sites and this test");
 }
 
 // All fields set, verify correct values in QNN config array.

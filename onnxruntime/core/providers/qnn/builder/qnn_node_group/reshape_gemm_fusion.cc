@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/reshape_gemm_fusion.h"
 
 #include <algorithm>
@@ -141,7 +142,7 @@ const OrtNodeUnit* GetInputReshapeNodeUnit(
     const OrtNodeUnit& gemm_node_unit,
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group) {
-  const std::array<std::string_view, 2> head_types = {"Reshape", "Flatten"};
+  const std::array<std::string_view, 2> head_types = {kOpReshape, kOpFlatten};
   return GetParentOfType(qnn_model_wrapper, gemm_node_unit, head_types,
                          node_to_node_unit, node_unit_to_qnn_node_group);
 }
@@ -152,7 +153,7 @@ const OrtNodeUnit* GetOutputReshapeNodeUnit(
     const OrtNodeUnit& gemm_node_unit,
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group) {
-  return GetChildNodeUnitAllowQdq(qnn_model_wrapper, gemm_node_unit, "Reshape",
+  return GetChildNodeUnitAllowQdq(qnn_model_wrapper, gemm_node_unit, kOpReshape,
                                   node_to_node_unit, node_unit_to_qnn_node_group);
 }
 
@@ -162,7 +163,7 @@ const OrtNodeUnit* GetOutputReshape2NodeUnit(
     const OrtNodeUnit& reshape1_node_unit,
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group) {
-  return GetChildNodeUnitAllowQdq(qnn_model_wrapper, reshape1_node_unit, "Reshape",
+  return GetChildNodeUnitAllowQdq(qnn_model_wrapper, reshape1_node_unit, kOpReshape,
                                   node_to_node_unit, node_unit_to_qnn_node_group);
 }
 
@@ -178,7 +179,7 @@ bool IsValidGemmForFusion(const QnnModelWrapper& qnn_model_wrapper,
   }
 
   // Only handle standalone Gemm nodes (not QDQ-wrapped)
-  if (gemm_node_unit.OpType() != "Gemm" || gemm_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
+  if (gemm_node_unit.OpType() != kOpGemm || gemm_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
     return false;
   }
 
@@ -415,6 +416,10 @@ std::unique_ptr<IQnnNodeGroup> ReshapeGemmFusionGroup::TryFusion2(
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
+  if (qnn_model_wrapper.GetModelSettings().use_native_matmul) {
+    return nullptr;
+  }
+
   if (!IsValidGemmForFusion(qnn_model_wrapper, gemm_node_unit)) {
     return nullptr;
   }
@@ -458,6 +463,10 @@ std::unique_ptr<IQnnNodeGroup> ReshapeGemmFusionGroup::TryFusion3(
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
+  if (qnn_model_wrapper.GetModelSettings().use_native_matmul) {
+    return nullptr;
+  }
+
   if (!IsValidGemmForFusion(qnn_model_wrapper, gemm_node_unit)) {
     return nullptr;
   }
@@ -506,6 +515,10 @@ std::unique_ptr<IQnnNodeGroup> ReshapeGemmFusionGroup::TryFusion4(
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
+  if (qnn_model_wrapper.GetModelSettings().use_native_matmul) {
+    return nullptr;
+  }
+
   if (!IsValidGemmForFusion(qnn_model_wrapper, gemm_node_unit)) {
     return nullptr;
   }

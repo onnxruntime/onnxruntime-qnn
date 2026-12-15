@@ -200,7 +200,6 @@ if(onnxruntime_USE_QNN AND NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_RED
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/component/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/component/builder/opbuilder/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/infra/*)
-  list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/infra/specs/builder/opbuilder/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/integration/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/optimizer/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/qnn_node_group/*)
@@ -208,6 +207,8 @@ if(onnxruntime_USE_QNN AND NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_RED
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/session_snapshot/builder/opbuilder/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/snapshot/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/snapshot/builder/opbuilder/*)
+  list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/test_support/*)
+  list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/test_support/builder/opbuilder/*/*.h)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/ssr/qnn_ssr_test.cc)
   include(onnxruntime_unittests_udo.cmake)
   list(APPEND onnxruntime_test_providers_dependencies onnxruntime_providers_qnn)
@@ -223,6 +224,8 @@ file(GLOB onnxruntime_test_framework_src CONFIGURE_DEPENDS
 # TODO: Re-enable the recent op testcases
 list(REMOVE_ITEM onnxruntime_test_framework_src
      "${TEST_SRC_DIR}/providers/qnn/optimizer/transpose_optimizer_test.cc")
+list(REMOVE_ITEM onnxruntime_test_framework_src
+     "${TEST_SRC_DIR}/providers/qnn/component/qnn_ort_api_test_bridge.cc")
 
 # qnn_op_tracing_serialization.cc is compiled directly into the test binary so
 # that QnnFrameworkOpTraceUnit tests can call ComputeTraceSummary and
@@ -350,6 +353,8 @@ block()
     SOURCES ${onnxruntime_provider_test_srcs}
     LIBS ${onnxruntime_provider_test_libs}
     DEPENDS ${onnxruntime_provider_test_deps}
+    # Accuracy tests are run by the dedicated accuracy validation flow.
+    TEST_ARGS "--gtest_filter=-QnnAcc_*"
   )
 
   # Expose QNN SDK headers to unit tests via an interface target
@@ -358,6 +363,10 @@ block()
     ${onnxruntime_QNN_HOME}/include
     ${onnxruntime_QNN_HOME}/include/QNN)
   target_link_libraries(onnxruntime_provider_test PRIVATE qnn_sdk_headers_include)
+  if(onnxruntime_USE_QAIRT_API)
+    target_compile_definitions(onnxruntime_provider_test PRIVATE USE_QAIRT_API=1)
+    target_include_directories(onnxruntime_provider_test SYSTEM PRIVATE ${onnxruntime_QNN_HOME}/include/QAIRT)
+  endif()
 
   if(onnxruntime_USE_QNN)
     # genie_backend_manager.cc is recompiled here rather than linked from the EP DLL.
@@ -365,6 +374,9 @@ block()
     # uniform across all TUs in a binary. Suppress the define so the genie TUs match
     # the rest of the test binary.
     target_compile_definitions(onnxruntime_provider_test PRIVATE ORT_UNIT_TEST_BUILD)
+    # Accuracy tests exercise QNN through the public plugin EP API and do not
+    # require direct access to QNN EP-internal symbols.
+    target_compile_definitions(onnxruntime_provider_test PRIVATE QNN_EP_ENABLE_ACCURACY_TESTS=1)
     if(onnxruntime_BUILD_QNN_UDO_TEST)
       target_compile_definitions(onnxruntime_provider_test PRIVATE BUILD_QNN_UDO_TEST)
     endif()
@@ -373,12 +385,26 @@ block()
   # Dependency on ORT Core public header files
   target_include_directories(onnxruntime_provider_test PRIVATE ${ONNXRUNTIME_APPLICATION_INCLUDES})
 
-  add_custom_command(
-    TARGET onnxruntime_provider_test POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-    ${ort_core_SOURCE_DIR}/onnxruntime/test/testdata
-    $<TARGET_FILE_DIR:onnxruntime_provider_test>/testdata
-  )
+  # Copy version-matched upstream ORT test data next to the test binary. Source builds use the
+  # fetched ort_core tree. Prebuilt builds use the explicit test-assets contract.
+  if(onnxruntime_ORT_HOME AND onnxruntime_ORT_TEST_ASSETS_HOME)
+    add_dependencies(onnxruntime_provider_test ort_test_assets_target)
+  elseif(NOT onnxruntime_ORT_HOME)
+    set(_ort_provider_testdata_dir "${ort_core_SOURCE_DIR}/onnxruntime/test/testdata")
+  endif()
+
+  if(_ort_provider_testdata_dir)
+    add_custom_command(
+      TARGET onnxruntime_provider_test POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_directory
+      ${_ort_provider_testdata_dir}
+      $<TARGET_FILE_DIR:onnxruntime_provider_test>/testdata
+    )
+  elseif(NOT onnxruntime_ORT_TEST_ASSETS_HOME)
+    message(WARNING
+      "Prebuilt ORT testdata was not provided. Build-only tasks remain supported, but test tasks "
+      "must provide --ort-test-assets or ORT_TEST_ASSETS_ROOT.")
+  endif()
 
   # Exclude test_dynamic_plugin_ep when using prebuilt ONNX Runtime
   # TODO: Evaluate whether we can enable test_dynamic_plugin_ep with public API
@@ -391,26 +417,18 @@ block()
     target_compile_options(onnxruntime_provider_test PRIVATE -Wno-error=shorten-64-to-32)
   endif()
 
-  # Coverage build: link against the SHARED QNN EP library so tests can call
-  # EP-internal functions directly. Coverage is recorded in the .so's .gcda files and
-  # collected by lcov --directory <build_dir> (recursive search finds them automatically).
-  if(ENABLE_COVERAGE AND UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+  # Internal-symbol test build: link against the SHARED QNN EP library so tests
+  # can call EP-internal functions directly.
+  if(onnxruntime_qnn_internal_test_symbols_enabled)
     target_link_libraries(onnxruntime_provider_test PRIVATE onnxruntime_providers_qnn)
     # QNN_EP_INTERNAL_SYMBOL_ACCESS gates test code that depends on EP-internal symbols.
     # It tracks whether the test binary is link-time bound to the SHARED EP library
     # (i.e., the cmake conditions above hold), not whether any production source is
-    # under #if. When the macro is off, tier test bodies (component/, snapshot/,
-    # session_snapshot/, accuracy/) compile to empty translation units, so
-    # non-coverage builds do not see undefined references.
-    # Today this is only enabled under ENABLE_COVERAGE; once the UT migration plan
-    # stabilises, the gate can be widened to other CI build configurations without
-    # touching the test code.
+    # under #if. When the macro is off, direct-access tier test bodies
+    # (component/, snapshot/, session_snapshot/) compile to empty translation units, so
+    # builds without internal-symbol access do not see undefined references.
+    # Coverage builds and explicit internal-symbol builds enable this gate.
     target_compile_definitions(onnxruntime_provider_test PRIVATE QNN_EP_INTERNAL_SYMBOL_ACCESS=1)
-    # Accuracy tier: gates the per-op accuracy test files (e.g.
-    # accuracy/builder/opbuilder/clip_test.cc). Shares the
-    # INTERNAL_SYMBOL_ACCESS prereqs (Linux x86_64 + shared QNN EP), so it
-    # is enabled together with coverage rather than as a separate opt-in.
-    target_compile_definitions(onnxruntime_provider_test PRIVATE QNN_EP_ACCURACY_UT=1)
   endif()
 
   if(WIN32)

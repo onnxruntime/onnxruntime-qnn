@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/l2_norm_fusion.h"
 
 #include <array>
@@ -23,10 +24,6 @@ namespace onnxruntime {
 namespace qnn {
 
 namespace {
-
-constexpr char kOpReduceL2[] = "ReduceL2";
-constexpr char kOpAdd[] = "Add";
-constexpr char kOpDiv[] = "Div";
 
 // Reads a constant float scalar initializer by name, if present. Returns nullopt otherwise.
 std::optional<float> GetConstantFloatScalar(const QnnModelWrapper& qmw, const std::string& input_name) {

@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_matmul_integer_fusion.h"
 
 #include <gsl/gsl>
@@ -19,8 +20,6 @@
 namespace onnxruntime {
 namespace qnn {
 namespace {
-
-constexpr char kOpMatMulInteger[] = "MatMulInteger";
 
 constexpr std::string_view kFusionType = "DQMatMulIntegerFusion";
 

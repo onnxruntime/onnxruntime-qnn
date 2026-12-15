@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/cast_lone_q_fusion.h"
 
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
@@ -9,9 +10,6 @@
 
 namespace onnxruntime {
 namespace qnn {
-
-constexpr char kOpCast[] = "Cast";
-constexpr char kOpConvert[] = "Convert";
 
 static bool IsQnnConvertInputSupported(Qnn_DataType_t data_type) {
   switch (data_type) {
@@ -77,13 +75,13 @@ std::unique_ptr<IQnnNodeGroup> CastLoneQFusion::TryFusion(
   }
 
   // Transform the pattern Non-DQ Node -> Cast -> Q into Non-DQ Node -> Convert
-  const std::array<std::string_view, 1> child_op_types{QUANTIZE_LINEAR};
+  const std::array<std::string_view, 1> child_op_types{kOpQuantizeLinear};
   const OrtNodeUnit* quantize_linear = GetOnlyChildOfType(qnn_model_wrapper,
                                                           cast_node_unit,
                                                           child_op_types,
                                                           node_to_node_unit,
                                                           node_unit_to_qnn_node_group);
-  const std::array<std::string_view, 1> parent_op_types{DEQUANTIZE_LINEAR};
+  const std::array<std::string_view, 1> parent_op_types{kOpDequantizeLinear};
   const OrtNodeUnit* dequantize_linear = GetParentOfType(qnn_model_wrapper,
                                                          cast_node_unit,
                                                          parent_op_types,

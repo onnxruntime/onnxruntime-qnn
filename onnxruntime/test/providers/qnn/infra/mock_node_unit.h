@@ -99,10 +99,11 @@ struct MockNodeUnitImpl {
   // deque: push_back never invalidates existing element addresses.
   std::deque<FakeValueInfo> vis;
   std::deque<FakeNode> nodes;
+  std::deque<FakeOpAttr> attrs;
   OrtApi ctor_api{};
   std::unique_ptr<OrtNodeUnit> unit;
-  // Constructed last, destroyed first: routes global Ort::GetApi() to ctor_api
-  // so OrtNodeUnit accessors decode the fake node.
+  // Declared last, destroyed first: routes global Ort::GetApi() to ctor_api
+  // during construction and while OrtNodeUnit accessors decode the fake node.
   std::unique_ptr<OrtGlobalApiOverride> global_guard;
 };
 
@@ -154,6 +155,7 @@ class MockNodeUnit {
 // Domain defaults to "" (default ONNX domain); since_version to 1; index to 0.
 // index feeds Node_GetId → UniqueNameGenerator / QnnParamWrapper → QNN tensor
 // names / snapshot goldens, so keep it deterministic across runs.
+// Attributes are installed on the mock node and remain valid for the holder's lifetime.
 inline MockNodeUnit MakeMockNodeUnit(
     std::string op_type,
     std::vector<OrtNodeUnitIODef> inputs,
@@ -161,7 +163,8 @@ inline MockNodeUnit MakeMockNodeUnit(
     std::string name = "",
     std::string domain = "",
     int since_version = 1,
-    size_t index = 0) {
+    size_t index = 0,
+    std::vector<FakeOpAttr> attrs = {}) {
   auto impl = std::make_unique<detail::MockNodeUnitImpl>();
   InstallFakeGraphApiStubs(impl->ctor_api);
 
@@ -184,11 +187,15 @@ inline MockNodeUnit MakeMockNodeUnit(
   node.id = index;
   node.inputs = make_slots(inputs);
   node.outputs = make_slots(outputs);
+  for (auto& attr : attrs) {
+    impl->attrs.push_back(std::move(attr));
+    node.attrs[impl->attrs.back().name] = &impl->attrs.back();
+  }
   impl->nodes.push_back(std::move(node));
 
   const OrtNode* node_ptr = impl->nodes.back().AsNode();
-  impl->unit = std::make_unique<OrtNodeUnit>(node_ptr, impl->ctor_api);
   impl->global_guard = std::make_unique<OrtGlobalApiOverride>(&impl->ctor_api);
+  impl->unit = std::make_unique<OrtNodeUnit>(node_ptr, impl->ctor_api);
 
   return MockNodeUnit(std::move(impl));
 }
@@ -213,7 +220,8 @@ inline MockNodeUnit MakeMockQDQNodeUnit(
     std::string name = "",
     std::string domain = "",
     int since_version = 1,
-    size_t index = 0) {
+    size_t index = 0,
+    std::vector<FakeOpAttr> attrs = {}) {
   auto impl = std::make_unique<detail::MockNodeUnitImpl>();
   InstallFakeGraphApiStubs(impl->ctor_api);
 
@@ -294,6 +302,10 @@ inline MockNodeUnit MakeMockQDQNodeUnit(
   target.id = index;
   target.inputs = std::move(target_inputs);
   target.outputs = std::move(target_outputs);
+  for (auto& attr : attrs) {
+    impl->attrs.push_back(std::move(attr));
+    target.attrs[impl->attrs.back().name] = &impl->attrs.back();
+  }
   impl->nodes.push_back(std::move(target));
   const OrtNode* target_ptr = impl->nodes.back().AsNode();
 
@@ -304,9 +316,11 @@ inline MockNodeUnit MakeMockQDQNodeUnit(
   node_group.redundant_clip_node = nullptr;
 
   // graph arg is unused by the ctor; pass nullptr.
+  // The QDQ constructor reads axis/block_size through OrtNodeAttrHelper, which
+  // uses the global API. Install the fake API before constructing the unit.
+  impl->global_guard = std::make_unique<OrtGlobalApiOverride>(&impl->ctor_api);
   impl->unit = std::make_unique<OrtNodeUnit>(static_cast<const OrtGraph*>(nullptr),
                                              node_group, impl->ctor_api);
-  impl->global_guard = std::make_unique<OrtGlobalApiOverride>(&impl->ctor_api);
 
   return MockNodeUnit(std::move(impl));
 }

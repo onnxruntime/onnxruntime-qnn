@@ -5,9 +5,15 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include "qnn_module_state_test_utils.h"
+
 namespace onnxruntime {
 namespace test {
 namespace {
+
+#ifdef _WIN32
+ScopedProviderModuleOrtApiOverride g_provider_dll_ort_api_initializer{&Ort::GetApi()};
+#endif
 
 // Friend-injection helper: instantiating PrivateMember<Tag, Member> injects a
 // GetPrivateMemberPtr(Tag) overload into the surrounding namespace that returns
@@ -59,6 +65,10 @@ QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnValidatorBackendHandleTag, Qnn_Backe
                                          validator_backend_handle_);
 QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnBackendTypeTag, qnn::QnnBackendType, qnn_backend_type_);
 QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnHtpArchTag, QnnHtpDevice_Arch_t, htp_arch_internal_);
+QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnBackendSetupTag, bool, backend_setup_completed_);
+QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnBackendPartialSetupTag, bool, backend_partial_setup_completed_);
+QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnSystemDlcCreatedTag, bool, system_dlc_created_);
+QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(EpContextHandleMapMutexTag, std::mutex, ep_context_handle_map_mutex_);
 
 }  // namespace
 
@@ -104,6 +114,22 @@ qnn::QnnBackendType& StubBackendManager::BackendType() {
 
 QnnHtpDevice_Arch_t& StubBackendManager::HtpArch() {
   return (*manager_).*GetPrivateMemberPtr(QnnHtpArchTag{});
+}
+
+bool& StubBackendManager::BackendSetupCompleted() {
+  return (*manager_).*GetPrivateMemberPtr(QnnBackendSetupTag{});
+}
+
+bool& StubBackendManager::BackendPartialSetupCompleted() {
+  return (*manager_).*GetPrivateMemberPtr(QnnBackendPartialSetupTag{});
+}
+
+bool& StubBackendManager::SystemDlcCreated() {
+  return (*manager_).*GetPrivateMemberPtr(QnnSystemDlcCreatedTag{});
+}
+
+std::mutex& StubBackendManager::EpContextHandleMapMutex() {
+  return (*manager_).*GetPrivateMemberPtr(EpContextHandleMapMutexTag{});
 }
 
 }  // namespace test

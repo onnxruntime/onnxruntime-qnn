@@ -9,7 +9,13 @@
 #include "core/providers/qnn/builder/ep_context_io_dispatch.h"
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
-#include "core/providers/qnn/builder/qnn_backend_manager.h"
+#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
+#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
+#ifdef USE_QAIRT_API
+#include "core/providers/qnn/runtime/qairt/qairt_graph_emitter.h"
+#include "core/providers/qnn/runtime/qairt/qairt_backend_manager.h"
+#include "core/providers/qnn/runtime/qairt/qairt_profiling_manager.h"
+#endif
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing_types.h"
 #include "core/providers/qnn/ort_api.h"
 #include "core/providers/qnn/rpcmem_library.h"
@@ -44,6 +50,8 @@ struct QnnModelContext {
 
   // Non-null when tracing is enabled; ComposeGraph writes one OpTraceInfo here.
   OpTraceInfo* op_trace_output = nullptr;
+
+  const std::vector<UnconsumedGraphInput>* unconsumed_inputs = nullptr;
 };
 
 class QnnModel {
@@ -51,9 +59,23 @@ class QnnModel {
   QnnModel(QnnBackendManager* qnn_backend_manager,
            const ApiPtrs& api_ptrs)
       : qnn_backend_manager_(qnn_backend_manager),
-        api_ptrs_(ApiPtrs{api_ptrs.ort_api, api_ptrs.ep_api, api_ptrs.model_editor_api}) {
-    qnn_backend_type_ = qnn_backend_manager_->GetQnnBackendType();
+        backend_manager_(qnn_backend_manager),
+        graph_emitter_(qnn_backend_manager->CreateGraphEmitter()),
+        api_ptrs_(api_ptrs) {
+    qnn_backend_type_ = backend_manager_->GetBackendType();
   }
+
+#ifdef USE_QAIRT_API
+  Ort::Status LoadQairtGraph(QairtBackendManager::CachedGraph&& graph);
+  QnnModel(std::shared_ptr<QairtBackendManager> backend, std::shared_ptr<QairtProfilingManager> profiler,
+           const ApiPtrs& api_ptrs)
+      : qnn_backend_type_(backend->GetBackendType()),
+        qairt_backend_manager_(std::move(backend)),
+        qairt_profiler_(std::move(profiler)),
+        backend_manager_(qairt_backend_manager_.get()),
+        graph_emitter_(qairt_backend_manager_->CreateGraphEmitter()),
+        api_ptrs_(api_ptrs) {}
+#endif
 
   ~QnnModel() = default;
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnModel);
@@ -176,13 +198,26 @@ class QnnModel {
                                  const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map) const;
   bool GetGraphInfoFromModel(QnnModelWrapper& model_wrapper, const Ort::Logger& logger);
 
+  // Replace the emitter and metadata handle pairs together after successful retrieval.
+  // Used by both cached-context loading and SSR recovery.
+  Ort::Status RetrieveGraph(GraphInfo& graph_info, Qnn_ContextHandle_t context);
+
   // Bind ORT tensors to QNN tensors and execute the graph once.
   // Returns QNN_COMMON_ERROR_SYSTEM_COMMUNICATION if an NPU crash is detected,
   // QNN_GRAPH_NO_ERROR on success, or another error code on other failures.
+  Ort::Status BindGraphInputOutput(OrtKernelContext* context, const Ort::Logger& logger,
+                                   std::vector<Qnn_Tensor_t>& inputs, std::vector<Qnn_Tensor_t>& outputs);
   Ort::Status BindAndExecuteGraph(OrtKernelContext* context,
                                   const Ort::Logger& logger,
                                   Qnn_ErrorHandle_t& execute_status,
                                   QnnEpProfiler* ort_profiler);
+
+  Ort::Status BindQnnTensorMemoryToOrtValueMemory(const Ort::Logger& logger,
+                                                  const OrtMemoryInfo* ort_value_memory_info,
+                                                  void* ort_value_data,
+                                                  uint32_t ort_value_data_size,
+                                                  Qnn_ContextHandle_t qnn_context,
+                                                  Qnn_Tensor_t& qnn_tensor);
 
   Ort::Status SetupTensors(std::vector<QnnTensorInfo>& tensors, const std::vector<QnnTensorWrapper>& tensor_wrappers,
                            bool is_input = true);
@@ -203,14 +238,29 @@ class QnnModel {
   }
 
  private:
+  QnnGraphEmitter& QnnGraph() { return static_cast<QnnGraphEmitter&>(*graph_emitter_); }
+#ifdef USE_QAIRT_API
+  QairtGraphEmitter& QairtGraph() { return static_cast<QairtGraphEmitter&>(*graph_emitter_); }
+#endif
+
   std::unique_ptr<GraphInfo> graph_info_;
   QnnBackendManager* qnn_backend_manager_ = nullptr;
   GraphInputOutputInfo graph_inputs_;
+  std::vector<UnconsumedGraphInput> unbound_graph_inputs_;
   GraphInputOutputInfo graph_outputs_;
   std::vector<QnnTensorInfo> qnn_input_infos_;
   std::vector<QnnTensorInfo> qnn_output_infos_;
   QnnBackendType qnn_backend_type_ = QnnBackendType::CPU;
 
+#ifdef USE_QAIRT_API
+  Ort::Status FinalizeQairtGraph(const Ort::Logger& logger);
+  Ort::Status ExecuteQairtGraph(OrtKernelContext* context, const Ort::Logger& logger, QnnEpProfiler* profiler);
+  std::shared_ptr<QairtBackendManager> qairt_backend_manager_;
+  std::shared_ptr<QairtProfilingManager> qairt_profiler_;
+
+#endif
+  IBackendManager* backend_manager_ = nullptr;
+  std::unique_ptr<IGraphEmitter> graph_emitter_;
   // Mutex acquired during graph execution to support multi-threaded inference of a single session.
   std::mutex graph_exec_mutex_;
   const ApiPtrs api_ptrs_;
@@ -223,6 +273,10 @@ class QnnModel {
   // Runtime graph configs recorded by ApplyRuntimeGraphConfigs for re-application after an SSR
   // re-retrieves the graph handle. See the single-call contract in the .cc.
   HtpGraphConfigs_t runtime_graph_configs_;
+
+  // BindAndExecuteGraph is serialized by graph_exec_mutex_, so one boolean is
+  // sufficient to emit a single fallback warning for this model/session.
+  bool zero_copy_fallback_warned_ = false;
 };
 
 }  // namespace qnn

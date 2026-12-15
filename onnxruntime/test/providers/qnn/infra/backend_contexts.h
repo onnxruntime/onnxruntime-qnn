@@ -21,11 +21,14 @@
 #include <unordered_map>
 #include <vector>
 
+#include "test/providers/qnn/infra/qnn_test_windows_compat.h"
+
 #include "QnnInterface.h"
 #include "HTP/QnnHtpDevice.h"
 
-#include "core/providers/qnn/builder/qnn_backend_manager.h"
+#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 #include "core/providers/qnn/builder/qnn_def.h"
+#include "core/providers/qnn/runtime/interfaces/graph_emitter_interface.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/ort_api.h"
 #include "test/util/include/test/test_environment.h"
@@ -74,7 +77,7 @@ struct OpBuilderTestContext {
 
   ApiPtrs api_ptrs{stub_ort_api, stub_ep_api, stub_editor_api};
 
-  // QnnModelWrapper takes a `const QnnBackendManager&`. No real backend library
+  // QnnModelWrapper uses the manager's emitter factory. No real backend library
   // is loaded here — the references below just
   // let existing call sites keep assigning function pointers directly, e.g.
   // ctx.qnn_interface.graphAddNode = ...
@@ -84,6 +87,9 @@ struct OpBuilderTestContext {
   Qnn_BackendHandle_t& backend_handle = backend_manager.BackendHandle();
   QNN_INTERFACE_VER_TYPE& qnn_validator_interface = backend_manager.ValidatorInterface();
   Qnn_BackendHandle_t& validator_backend_handle = backend_manager.ValidatorBackendHandle();
+
+  // The context outlives wrappers returned by snapshot helpers.
+  std::unique_ptr<qnn::IGraphEmitter> graph_emitter;
 
   // Stable lvalue used as OrtGraph* argument to QnnModelWrapper. The wrapper only
   // flows this pointer through OrtApi function pointers (never dereferences it as a
@@ -107,7 +113,7 @@ struct OpBuilderTestContext {
         fake_graph,
         api_ptrs,
         ort_logger,
-        *backend_manager.Get(),
+        *backend_manager.GetMutable(),
         input_info,
         output_info,
         settings);
@@ -120,7 +126,7 @@ struct OpBuilderTestContext {
 //
 // Usage:
 //   QnnRealHtpBackendManagerContext htp;
-//   if (!htp.IsValid()) GTEST_SKIP() << "libQnnHtp.so not available";
+//   if (!htp.IsValid()) GTEST_SKIP() << "QNN HTP backend not available";
 //   auto wrapper = MakeSnapshotWrapperHtpJson(ctx, htp, {"in"}, {"out"});
 struct QnnRealHtpBackendManagerContext {
   QNN_INTERFACE_VER_TYPE qnn_interface = QNN_INTERFACE_VER_TYPE_INIT;
@@ -130,9 +136,12 @@ struct QnnRealHtpBackendManagerContext {
   // need_load_system_lib additionally loads libQnnSystem.so so that the manager's
   // QNN system interface (SystemContext / SystemLog / SystemDlc) is populated.
   explicit QnnRealHtpBackendManagerContext(bool need_load_system_lib = false) {
-#ifndef _WIN32
     qnn::QnnBackendManagerConfig cfg;
+#ifdef _WIN32
+    cfg.backend_path = "QnnHtp.dll";
+#else
     cfg.backend_path = "libQnnHtp.so";
+#endif
     cfg.profiling_level_etw = qnn::ProfilingLevel::OFF;
     cfg.profiling_level = qnn::ProfilingLevel::OFF;
     cfg.context_priority = qnn::ContextPriority::NORMAL;
@@ -149,7 +158,7 @@ struct QnnRealHtpBackendManagerContext {
     auto status = manager_->SetupBackend(/*load_from_cached_context=*/false,
                                          need_load_system_lib,
                                          /*share_ep_contexts=*/false,
-                                         /*htp_share_resource_optimization=*/-1,
+                                         /*htp_share_resource_optimization=*/0,
                                          /*enable_file_mapped_weights=*/false,
                                          /*rpcmem_library=*/nullptr,
                                          dummy_map);
@@ -162,7 +171,6 @@ struct QnnRealHtpBackendManagerContext {
     backend_handle = manager_->GetQnnBackendHandle();
     context_handle = manager_->GetQnnContext(0);
     initialized_ = true;
-#endif
   }
 
   ~QnnRealHtpBackendManagerContext() = default;

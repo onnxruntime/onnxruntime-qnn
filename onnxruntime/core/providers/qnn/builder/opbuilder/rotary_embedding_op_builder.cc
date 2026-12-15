@@ -48,8 +48,9 @@ Ort::Status RotaryEmbeddingOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_w
                 "not com.microsoft.RotaryEmbedding. "
                 "The native QNN op does not support the contrib op's input layout or attributes.");
 
-  RETURN_IF_NOT(IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()),
-                "QNN RotaryEmbedding is only supported on HTP backend");
+  const auto backend_type = qnn_model_wrapper.GetQnnBackendType();
+  RETURN_IF_NOT(IsNpuBackend(backend_type) || IsGpuBackend(backend_type),
+                "QNN RotaryEmbedding is only supported on HTP and GPU backends");
 
   const auto& inputs = node_unit.Inputs();
   const auto& outputs = node_unit.Outputs();

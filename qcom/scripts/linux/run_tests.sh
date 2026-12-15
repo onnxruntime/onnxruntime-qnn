@@ -124,9 +124,39 @@ onnx_models_root="$(get_onnx_models_dir)"
 orig_build_dir=$(sed -n "s@# Build directory: @@p" CTestTestfile.cmake)
 sed --in-place=".bak" "s@${orig_build_dir}@${build_dir}@g" CTestTestfile.cmake
 
-log_info "-=-=-=- Running ctests -=-=-=-"
-exclude_args=()
-count_errors ./ctest --verbose --timeout 10800 --stop-on-failure "${exclude_args[@]}"
+if [ "$(uname -m)" == "aarch64" ]; then
+    # Linux ARM64 has no snapshot golden producer or accuracy routing yet.
+    sed --in-place=".bak" \
+        '/onnxruntime_provider_test/s@--gtest_filter=-QnnAcc_\*@--gtest_filter=-QnnSnapshot_*@g' \
+        CTestTestfile.cmake
+
+    grep -q -- '--gtest_filter=-QnnSnapshot_\*' CTestTestfile.cmake ||
+        { echo "ERROR: failed to apply Linux ARM64 provider-test filter"; exit 1; }
+fi
+
+if [[ "$(uname -m)" == "aarch64" ]]; then
+    if [[ -n "${ORT_QNN_UDO_REQUIRED_HTP_ARCH:-}" ]]; then
+        count_errors sh "${build_dir}/custom_op/run_custom_op_tests.sh"
+    fi
+elif [[ -f "${build_dir}/custom_op/run_custom_op_tests.sh" &&
+        ( ! -f "${build_dir}/custom_op_policy.txt" ||
+          "$(cat "${build_dir}/custom_op_policy.txt")" != OFF ) ]]; then
+    count_errors sh "${build_dir}/custom_op/run_custom_op_tests.sh"
+fi
+if [ -n "${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}" ]; then
+    source "${REPO_ROOT}/qcom/scripts/linux/qnn_test_stages.sh"
+    log_info "-=-=-=- Running provider baseline -=-=-=-"
+    # This build registers only the provider test with CTest. Run its baseline
+    # directly, leaving Snapshot and Accuracy to the dedicated two-pass runner.
+    provider_report="${build_dir}/onnxruntime_provider_test.${BUILD_CONFIG_DIR:-$(basename "${build_dir}")}.results.xml"
+    rm -f -- "${build_dir}/onnxruntime_provider_test.results.xml" "${provider_report}"
+    count_errors qnn_run_provider "${build_dir}/onnxruntime_provider_test" "${build_dir}" \
+        --gtest_filter="-${QNN_NON_ROUTED_EXCLUSIONS}" \
+        --gtest_output="xml:${provider_report}"
+else
+    log_info "-=-=-=- Running ctests -=-=-=-"
+    count_errors ./ctest --verbose --timeout "${QNN_PROVIDER_TIMEOUT_SECONDS:-10800}" --stop-on-failure
+fi
 
 # TODO: We will support python wheel in linux
 # log_info "-=-=-=- Running Python tests -=-=-=-"

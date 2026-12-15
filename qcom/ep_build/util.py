@@ -151,7 +151,10 @@ def run_with_venv(
     else:
         # `source` requires paths with forward slashes
         activate_path = str((venv / Path(VENV_ACTIVATE_RELPATH)).absolute()).replace("\\", "/")
-        shell_command = f"source {activate_path} && " + (command if isinstance(command, str) else shlex.join(command))
+        # Replace the activation shell so cancellation reaches the executable (including the QDC runner).
+        shell_command = f"source {activate_path} && " + (
+            command if isinstance(command, str) else "exec " + shlex.join(command)
+        )
         full_command = [BASH_EXECUTABLE, "-c", shell_command]
     if not quiet:
         echo(f"$ {full_command if isinstance(full_command, str) else shlex.join(full_command)}")
@@ -172,7 +175,10 @@ def run_with_venv(
         env=env,
         cwd=cwd,
     )
-    with TemporarySignalHandler(lambda sig, frame: proc.send_signal(sig)):
+    with (
+        TemporarySignalHandler(lambda sig, frame: proc.send_signal(sig)),
+        TemporarySignalHandler(lambda sig, frame: proc.send_signal(sig), signal.SIGTERM),
+    ):
         outs, errs = proc.communicate()
         stdout_out = outs if stdout is not None else None
         stderr_out = errs if stderr is not None else None
@@ -244,7 +250,9 @@ else:
     BASH_EXECUTABLE = run_and_get_output(["which", "bash"], quiet=True)
 
 
-DEFAULT_PYTHON_LINUX = Path("python3.10")
+# ORT_BUILD_PYTHON lets cross-compile containers override the default
+# (e.g. Ubuntu 22.04 sets "python3.10"; the cross-compile image sets "python3").
+DEFAULT_PYTHON_LINUX = Path(os.environ.get("ORT_BUILD_PYTHON", "python3.10"))
 
 DEFAULT_PYTHON_WINDOWS = Path("python.exe")
 

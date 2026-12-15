@@ -46,9 +46,17 @@ param (
     [ValidateSet("", "3.11", "3.12", "3.13", "3.14")]
     [string]$TargetPyVersion = "",
 
+    [Parameter(Mandatory = $false,
+               HelpMessage = "Build QNN EP with internal symbols exported for tests. Not for production.")]
+    [bool]$QnnInternalTestSymbols = ($Env:ORT_QNN_INTERNAL_TEST_SYMBOLS -eq "1"),
+
     [Parameter(Mandatory = $true,
                HelpMessage = "Python virtual environment to activate.")]
-    [string]$PyVEnv
+    [string]$PyVEnv,
+
+    [Parameter(Mandatory = $false,
+               HelpMessage = "Enable QAIRT C++ API path (experimental).")]
+    [switch]$UseQairtApi
 )
 
 $RepoRoot = (Resolve-Path -Path "$(Split-Path -Parent $MyInvocation.MyCommand.Definition)\..\..\..").Path
@@ -57,6 +65,9 @@ $RepoRoot = (Resolve-Path -Path "$(Split-Path -Parent $MyInvocation.MyCommand.De
 . "$RepoRoot\qcom\scripts\windows\utils.ps1"
 
 $BuildRoot = (Join-Path $RepoRoot "build")
+if ($Env:ORT_BUILD_ROOT) {
+    $BuildRoot = [System.IO.Path]::GetFullPath($Env:ORT_BUILD_ROOT)
+}
 $BuildDirArch = $Arch
 
 if ($Mode -eq "generate_sln") {
@@ -73,6 +84,10 @@ else {
     $BuildDir = (Join-Path $BuildRoot "windows-$BuildDirArch")
 }
 
+if ($QnnInternalTestSymbols) {
+    $BuildDir = "$BuildDir-internal-symbols"
+}
+
 if (-not (Test-Path $BuildDir)) {
     New-Item -ItemType Directory -Path $BuildDir | Out-Null
 }
@@ -87,6 +102,11 @@ else {
 }
 
 $QairtSdkVersion = Get-QairtSdkVersion -QairtSdkRoot $QairtSdkRoot
+$OrtTestAssetsRoot = if ($env:ORT_TEST_ASSETS_ROOT) { $env:ORT_TEST_ASSETS_ROOT } else { "" }
+$OrtBuildIdentity = & python.exe "$RepoRoot/qcom/scripts/all/ort_build_identity.py" `
+    "--sdk=$OrtPrebuiltRoot" "--assets=$OrtTestAssetsRoot"
+if ($LASTEXITCODE -ne 0) { throw "Failed to resolve ORT build inputs." }
+$OrtIdentityFile = Join-Path $BuildDir "ort-build-identity-$Config.txt"
 
 if ($Mode -eq "generate_sln") {
     $CMakeGenerator = (Get-InstalledVsGenerator).Generator
@@ -97,13 +117,28 @@ else {
 
     if (Test-UpdateNeeded -BuildDir $BuildDir -Config $Config `
             -TargetPyVersion $TargetPyVersion -QairtSdkRoot $QairtSdkRoot `
-            -CMakeGenerator $CMakeGenerator -Update $Update) {
+            -CMakeGenerator $CMakeGenerator -Update $Update -OrtBuildIdentity $OrtBuildIdentity) {
         $BuildIsDirty = $true
         Save-QairtSdkFilePath -BuildDir $BuildDir -Config $Config
         Save-TargetPyVersion -BuildDir $BuildDir -Config $Config -TargetPyVersion $TargetPyVersion
     } else {
         $BuildIsDirty = $false
     }
+}
+
+# Regenerate when switching API modes in an existing build directory.
+$QairtApiCachePath = Join-Path (Join-Path $BuildDir $Config) "CMakeCache.txt"
+$CachedUseQairtApi = $false
+if (Test-Path -LiteralPath $QairtApiCachePath) {
+    $QairtApiCacheEntry = Select-String -LiteralPath $QairtApiCachePath `
+        -Pattern '^onnxruntime_USE_QAIRT_API:[^=]+=(.*)$' | Select-Object -First 1
+    if ($QairtApiCacheEntry) {
+        $CachedUseQairtApi = $QairtApiCacheEntry.Matches[0].Groups[1].Value -notmatch `
+            '^(|0|OFF|NO|FALSE|N|IGNORE|NOTFOUND|.*-NOTFOUND)$'
+    }
+}
+if ($CachedUseQairtApi -ne [bool]$UseQairtApi) {
+    $BuildIsDirty = $true
 }
 
 $BinDir = Join-Path $BuildDir $Config
@@ -135,6 +170,13 @@ $CommonArgs = `
     "--cmake_generator", $CMakeGenerator, `
     "--config", $Config, `
     "--parallel"
+$CommonArgs += "--cmake_extra_defines", `
+    "onnxruntime_ORT_HOME:PATH=$($OrtPrebuiltRoot.Replace('\', '/'))", `
+    "onnxruntime_ORT_TEST_ASSETS_HOME:PATH=$($OrtTestAssetsRoot.Replace('\', '/'))"
+if ($Env:ORT_BUILD_ROOT) {
+    $CmakeDepsMirrorDir = Join-Path $BuildRoot "mirror"
+    $CommonArgs += "--cmake_deps_mirror_dir", $CmakeDepsMirrorDir
+}
 
 # Use static MSVC runtime for builds to eliminate MSVCP140.dll and
 # VCRUNTIME140.dll dependencies from the shipping QNN EP DLL.
@@ -143,6 +185,11 @@ if ($Arch -in @("aarch64", "arm64", "arm64ec", "x86_64")) {
 }
 
 $QnnArgs = "--use_qnn", "--qnn_home", "$QairtSdkRoot"
+if ($UseQairtApi) {
+    $QnnArgs += "--cmake_extra_defines", "onnxruntime_USE_QAIRT_API=ON"
+} else {
+    $QnnArgs += "--cmake_extra_defines", "onnxruntime_USE_QAIRT_API=OFF"
+}
 if ($OrtPrebuiltRoot -ne "") {
     $OrtPrebuiltRoot = Resolve-Path -Path $OrtPrebuiltRoot
     $QnnArgs += "--ort_home"
@@ -208,6 +255,10 @@ if ($CMakeGenerator -eq "Ninja") {
     $PlatformArgs += "--cmake_extra_defines", "CMAKE_OBJECT_PATH_MAX=240"
 }
 
+if ($QnnInternalTestSymbols) {
+    $PlatformArgs += "--cmake_extra_defines", "onnxruntime_QNN_ENABLE_INTERNAL_TEST_SYMBOLS=ON"
+}
+
 $VersionSuffixArg = @()
 if ($env:ORT_VERSION_SUFFIX) {
     $VersionSuffixArg += "--version_suffix", "$env:ORT_VERSION_SUFFIX"
@@ -240,6 +291,14 @@ switch ($Mode) {
     }
     "test" {
         $RunTests = $true
+        if ($OrtPrebuiltRoot) {
+            if ($BuildIsDirty) {
+                $GenerateBuild = $true
+                $DoBuild = $true
+            } elseif ($OrtTestAssetsRoot) {
+                $DoBuild = $true
+            }
+        }
     }
     "archive" {
         $MakeTestArchive = $true
@@ -261,10 +320,14 @@ Push-Location $RepoRoot
 $failed = $false
 if ($MakeTestArchive) {
     $VcRedistDir = (Get-VcRedistDir)
+    $TestArchivePlatform = "windows-$BuildDirArch"
+    if ($QnnInternalTestSymbols) {
+        $TestArchivePlatform += "-internal-symbols"
+    }
     python.exe "$RepoRoot\qcom\scripts\all\archive_tests.py" `
         "--config=$Config" `
         "--qairt-sdk-root=$QairtSdkRoot" `
-        "--target-platform=windows-$BuildDirArch" `
+        "--target-platform=$TestArchivePlatform" `
         "--vc-redist-dir=$VcRedistDir"
     if (-not $?) {
         $failed = $true
@@ -282,14 +345,25 @@ else {
             New-Item -ItemType Directory (Join-Path $BuildDir $Config) | Out-Null
         }
         Copy-Item -Path $TestRunner -Destination (Join-Path $BuildDir $Config)
+        Copy-Item -Path $RepoRoot\qcom\scripts\windows\utils.ps1 -Destination (Join-Path $BuildDir $Config)
         Copy-Item (Join-Path $CMakeBinDir "ctest.exe") -Destination (Join-Path $BuildDir $Config)
         Copy-Item -Path $RepoRoot\qcom\scripts\all\python_test_files.txt -Destination (Join-Path $BuildDir $Config)
     }
 
     if ($GenerateBuild -or $DoBuild) {
+        if (Test-Path -LiteralPath $OrtIdentityFile) {
+            Remove-Item -LiteralPath $OrtIdentityFile
+        }
         try {
+            $FetchDepsArgs = @()
+            if ($OrtPrebuiltRoot) {
+                $FetchDepsArgs += "--ort-home=$OrtPrebuiltRoot"
+            }
+            if ($Env:ORT_BUILD_ROOT) {
+                $FetchDepsArgs += "--mirror-dir", $CmakeDepsMirrorDir
+            }
             Assert-Success -ErrorMessage "Failed to fetch CMake dependencies" {
-                python.exe "$RepoRoot\qcom\scripts\all\fetch_cmake_deps.py"
+                python.exe "$RepoRoot\qcom\scripts\all\fetch_cmake_deps.py" @FetchDepsArgs
             }
             $BuildBatPath = (Join-Path $RepoRoot "build.bat")
 
@@ -331,6 +405,7 @@ else {
                     }
                 }
             }
+            Set-Content -LiteralPath $OrtIdentityFile -Value $OrtBuildIdentity
         }
         finally {
             # Whatever happens, blow away mirror to avoid it showing up in git; it's okay, it's
@@ -346,7 +421,13 @@ else {
 
         Push-Location (Join-Path $BuildDir $Config)
         $OnnxModelsRoot = (Get-OnnxModelsRoot)
-        & .\run_tests.ps1 -Config $Config -OnnxModelsRoot $OnnxModelsRoot
+        $ProviderTestProcesses = 1
+        $Arm64InternalTests = $QnnInternalTestSymbols -and $Arch -eq "ARM64" -and -not $BuildAsX
+        if ($Arm64InternalTests) {
+            $ProviderTestProcesses = 2
+        }
+        & .\run_tests.ps1 -Config $Config -OnnxModelsRoot $OnnxModelsRoot `
+            -ProviderTestProcesses $ProviderTestProcesses -SkipQnnSnapshots:$Arm64InternalTests
 
         if (-not $?) {
             $failed = $true
