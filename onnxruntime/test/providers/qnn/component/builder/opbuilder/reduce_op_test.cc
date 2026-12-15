@@ -125,6 +125,7 @@ TEST_P(QnnUnit_ReduceL2_Component_FloatTest, StandaloneFloatDecomposition) {
     return nullptr;
   };
   OrtGlobalApiOverride node_api_guard(&node_api);
+  int context_token{};
   OpBuilderTestContext ctx;
   InstallFakeGraphApiStubs(ctx.stub_ort_api);
   SetupMockInitRegistryStubs(ctx);
@@ -139,6 +140,11 @@ TEST_P(QnnUnit_ReduceL2_Component_FloatTest, StandaloneFloatDecomposition) {
     reinterpret_cast<std::vector<std::string>*>(handle)->emplace_back(config.v1.typeName);
     return static_cast<Qnn_ErrorHandle_t>(QNN_SUCCESS);
   };
+  ctx.qnn_interface.graphCreate = [](Qnn_ContextHandle_t context, const char*, const QnnGraph_Config_t**,
+                                     Qnn_GraphHandle_t* graph_handle) {
+    *graph_handle = reinterpret_cast<Qnn_GraphHandle_t>(context);
+    return static_cast<Qnn_ErrorHandle_t>(QNN_SUCCESS);
+  };
   ctx.qnn_interface.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) {
     return static_cast<Qnn_ErrorHandle_t>(QNN_SUCCESS);
   };
@@ -148,6 +154,11 @@ TEST_P(QnnUnit_ReduceL2_Component_FloatTest, StandaloneFloatDecomposition) {
   qnn::ModelSettings settings{};
   qnn::QnnModelWrapper wrapper(*graph.AsGraph(), ctx.api_ptrs, ctx.ort_logger,
                                *ctx.backend_manager.Get(), ctx.input_info, ctx.output_info, settings);
+  // The runtime emitter requires an initialized graph before composing tensors.
+  ctx.graph_emitter = ctx.backend_manager.GetMutable()->CreateGraphEmitter();
+  ASSERT_NE(ctx.graph_emitter, nullptr);
+  ASSERT_TRUE(wrapper.CreateQnnGraph(*ctx.graph_emitter, reinterpret_cast<Qnn_ContextHandle_t>(&context_token),
+                                     "reduce"));
   std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> groups;
   const std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_units{{graph.nodes[0].AsNode(), &unit}};
   ASSERT_TRUE(qnn::GetQnnNodeGroups(groups, wrapper, node_units, 1, ctx.ort_logger).IsOK());
