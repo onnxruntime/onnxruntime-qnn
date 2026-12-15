@@ -5,7 +5,7 @@
 
 #include <string>
 
-#include "test/providers/qnn/infra/reduce_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_specs.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
 #include "gtest/gtest.h"

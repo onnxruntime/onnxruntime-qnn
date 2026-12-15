@@ -3,7 +3,7 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
-#include "test/providers/qnn/infra/specs/builder/opbuilder/reducel2_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_graph_assertions.h"
 
 namespace onnxruntime {

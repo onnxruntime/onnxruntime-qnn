@@ -14,7 +14,7 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/reducel2_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_graph_assertions.h"
 
 namespace onnxruntime {

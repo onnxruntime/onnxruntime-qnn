@@ -3,7 +3,7 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
-#include "test/providers/qnn/infra/specs/builder/opbuilder/reducel2_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_graph_assertions.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 

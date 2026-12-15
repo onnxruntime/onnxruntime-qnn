@@ -5,7 +5,7 @@
 
 #include <cstring>
 #include "core/providers/qnn/builder/op_builder_factory.h"
-#include "test/providers/qnn/infra/specs/builder/opbuilder/reducel2_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_specs.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_graph_assertions.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
