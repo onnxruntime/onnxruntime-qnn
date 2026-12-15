@@ -1,6 +1,16 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+// Legacy Tile HTP tests have migrated to the focused test infrastructure.
+// Do not add new tests to this legacy file; only existing CPU tests remain.
+// These CPU tests stay enabled until their separate retirement.
+// Add HTP scenarios to:
+//   test_support/builder/opbuilder/tile/tile_specs.h
+// and extend the focused Tile tests under test/providers/qnn/:
+//   component/builder/opbuilder/tile_test.cc
+//   snapshot/builder/opbuilder/tile_test.cc
+//   accuracy/builder/opbuilder/tile_test.cc
+
 #if !defined(ORT_MINIMAL_BUILD)
 
 #include <string>
@@ -11,15 +21,6 @@
 
 namespace onnxruntime {
 namespace test {
-
-// Legacy Tile HTP tests have migrated to the focused test infrastructure.
-// Do not add new HTP tests to this file; only CPU tests remain here.
-// Add HTP scenarios to:
-//   test_support/builder/opbuilder/tile/tile_specs.h
-// and extend the focused Tile tests under test/providers/qnn/:
-//   component/builder/opbuilder/tile_test.cc
-//   snapshot/builder/opbuilder/tile_test.cc
-//   accuracy/builder/opbuilder/tile_test.cc
 
 // Runs a model with a Tile operator on the QNN CPU backend. Checks the graph node assignment
 // and that inference outputs for QNN EP and CPU EP match.
