@@ -47,13 +47,12 @@ bool RequiresNpuImplicitBiasWorkaround(const TensorInfo& x_info, const TensorInf
 }
 #endif
 
-// Requantizes a per-tensor-quantized 8-bit static initializer from SFIXED_POINT_8 to
-// UFIXED_POINT_8 (or vice versa) via an exact +/-128 zero-point shift. For an 8-bit per-tensor
-// quantized tensor, real = scale * (q - offset); shifting both q and offset by the same constant
-// leaves `real` unchanged, so relabeling SFIXED_POINT_8 <-> UFIXED_POINT_8 this way is lossless
-// (no rounding, no clipping), unlike a generic dequantize-then-requantize round trip.
+// Thin QnnModelWrapper/TensorInfo-aware wrapper around utils::FlipFixedPoint8Sign (qnn_utils.h),
+// which does the actual byte-level, exact zero-point-shift conversion and is unit-tested directly
+// in qnn_utils_test.cc. This wrapper only adds the static-initializer/per-tensor preconditions that
+// are specific to resigning a LayerNorm scale/bias operand.
 Ort::Status FlipFixedPoint8Sign(const QnnModelWrapper& qmw, const TensorInfo& info,
-                                std::vector<uint8_t>& out_bytes, int32_t& out_zero_point, float& out_scale) {
+                                std::vector<uint8_t>& out_bytes, int32_t& out_offset, float& out_scale) {
   RETURN_IF_NOT(info.is_initializer && info.initializer_tensor != nullptr,
                 "DQLayerNormFusion: tensor must be a static initializer to resign.");
   RETURN_IF_NOT(info.quant_param.IsPerTensor(/*include_bw*/ true),
@@ -62,25 +61,15 @@ Ort::Status FlipFixedPoint8Sign(const QnnModelWrapper& qmw, const TensorInfo& in
                 "DQLayerNormFusion: only 8-bit fixed-point tensors can be resigned.");
 
   float scale = 0.0f;
-  int32_t zero_point = 0;
-  RETURN_IF_ERROR(info.quant_param.GetPerTensorScaleOffset(scale, zero_point));
+  int32_t offset = 0;
+  RETURN_IF_ERROR(info.quant_param.GetPerTensorScaleOffset(scale, offset));
 
   std::vector<uint8_t> raw_bytes;
   RETURN_IF_ERROR(qmw.UnpackInitializerData(info.initializer_tensor, raw_bytes));
 
-  const bool src_is_signed = (info.qnn_data_type == QNN_DATATYPE_SFIXED_POINT_8);
-  const int32_t shift = src_is_signed ? 128 : -128;
-
-  out_bytes.assign(raw_bytes.size(), 0);
-  for (size_t i = 0; i < raw_bytes.size(); ++i) {
-    const int32_t src_val = src_is_signed
-                                ? static_cast<int32_t>(reinterpret_cast<const int8_t*>(raw_bytes.data())[i])
-                                : static_cast<int32_t>(raw_bytes[i]);
-    out_bytes[i] = static_cast<uint8_t>(src_val + shift);
-  }
-  out_zero_point = zero_point + shift;
-  out_scale = scale;
-  return Ort::Status();
+  Qnn_DataType_t unused_dst_dtype = QNN_DATATYPE_UNDEFINED;
+  return utils::FlipFixedPoint8Sign(gsl::make_span(raw_bytes), info.qnn_data_type, scale, offset,
+                                    out_bytes, unused_dst_dtype, out_scale, out_offset);
 }
 
 }  // namespace
@@ -159,18 +148,17 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
     return reject("failed to get TensorInfo for scale");
   }
 
-  // Only activate on an unsigned/signed 8-bit mismatch between X and scale -- QNN's HTP LayerNorm
-  // has no supported config that mixes UFIXED_POINT_8 with SFIXED_POINT_8. Anything else (scale
-  // already matches X's family, or is float/wider fixed-point) is already handled correctly by
-  // the default op-builder path.
-  if (!IsFixedPoint8(scale_info.qnn_data_type) || scale_info.qnn_data_type == x_info.qnn_data_type) {
-    return reject("scale dtype does not need resigning");
-  }
-  if (!scale_info.is_initializer || scale_info.initializer_tensor == nullptr) {
-    return reject("scale is not a static initializer");
-  }
-  if (!scale_info.quant_param.IsPerTensor(/*include_bw*/ true)) {
-    return reject("scale quant params are not per-tensor");
+  // Check if scale needs resigning (unsigned/signed 8-bit mismatch with X). Non-8-bit scale
+  // (e.g. float/int32) or scale already matching X's family needs no fixup here, same as bias.
+  const bool scale_needs_resign = IsFixedPoint8(scale_info.qnn_data_type) &&
+                                  scale_info.qnn_data_type != x_info.qnn_data_type;
+  if (scale_needs_resign) {
+    if (!scale_info.is_initializer || scale_info.initializer_tensor == nullptr) {
+      return reject("scale is not a static initializer");
+    }
+    if (!scale_info.quant_param.IsPerTensor(/*include_bw*/ true)) {
+      return reject("scale quant params are not per-tensor");
+    }
   }
 
   // Defer rank/shape combinations that require LayerNormalizationOpBuilder's own handling (see
@@ -180,6 +168,7 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
   }
 
   const bool has_bias = inputs.size() > 2 && inputs[2].Exists();
+  bool bias_needs_resign = false;
   if (has_bias) {
     TensorInfo bias_info{};
     if (!qnn_model_wrapper.GetTensorInfo(inputs[2], bias_info).IsOK()) {
@@ -191,6 +180,7 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
     // Bias is usually SFIXED_POINT_32, which QNN's LayerNorm already accepts regardless of X's
     // sign and this fusion leaves untouched. Only a mismatched 8-bit bias needs resigning too.
     if (IsFixedPoint8(bias_info.qnn_data_type) && bias_info.qnn_data_type != x_info.qnn_data_type) {
+      bias_needs_resign = true;
       if (!bias_info.is_initializer || bias_info.initializer_tensor == nullptr) {
         return reject("mismatched 8-bit bias is not a static initializer");
       }
@@ -199,8 +189,14 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
       }
     }
   }
+
+  // Activate fusion if either scale or bias needs resigning, not just scale.
+  if (!scale_needs_resign && !bias_needs_resign) {
+    return reject("neither scale nor bias needs resigning");
+  }
+
 #if QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 17 && QNN_API_VERSION_MINOR <= 20
-  else if (RequiresNpuImplicitBiasWorkaround(x_info, scale_info)) {
+  if (!has_bias && RequiresNpuImplicitBiasWorkaround(x_info, scale_info)) {
     return reject("no-bias LayerNorm on affected QAIRT 2.24-2.27 range; defer to default op-builder");
   }
 #endif
@@ -264,17 +260,27 @@ Ort::Status DQLayerNormFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, bool 
   QnnTensorWrapper x_tensor;
   RETURN_IF_ERROR(qmw.MakeTensorWrapper(x_input, x_tensor));
 
-  // Scale always gets resigned to match X's family -- TryFusion already checked the precondition.
+  // Scale gets resigned if it's 8-bit and mismatched with X; otherwise use the original scale.
   TensorInfo scale_info{};
   RETURN_IF_ERROR(qmw.GetTensorInfo(scale_input, scale_info));
-  std::vector<uint8_t> scale_bytes;
-  float scale_scale = 0.0f;
-  int32_t scale_zero_point = 0;
-  RETURN_IF_ERROR(FlipFixedPoint8Sign(qmw, scale_info, scale_bytes, scale_zero_point, scale_scale));
-  const std::string scale_name = node_name + "_scale_resigned";
-  QnnTensorWrapper scale_tensor(scale_name, QNN_TENSOR_TYPE_STATIC, x_info.qnn_data_type,
-                                QnnQuantParamsWrapper::PerTensor(scale_scale, scale_zero_point),
-                                std::vector<uint32_t>(scale_info.shape), std::move(scale_bytes));
+
+  std::string scale_name;
+  QnnTensorWrapper scale_tensor;
+  const bool scale_needs_resign = IsFixedPoint8(scale_info.qnn_data_type) &&
+                                  scale_info.qnn_data_type != x_info.qnn_data_type;
+  if (scale_needs_resign) {
+    std::vector<uint8_t> scale_bytes;
+    float scale_scale = 0.0f;
+    int32_t scale_offset = 0;
+    RETURN_IF_ERROR(FlipFixedPoint8Sign(qmw, scale_info, scale_bytes, scale_offset, scale_scale));
+    scale_name = node_name + "_scale_resigned";
+    scale_tensor = QnnTensorWrapper(scale_name, QNN_TENSOR_TYPE_STATIC, x_info.qnn_data_type,
+                                    QnnQuantParamsWrapper::PerTensor(scale_scale, scale_offset),
+                                    std::vector<uint32_t>(scale_info.shape), std::move(scale_bytes));
+  } else {
+    scale_name = scale_input.name;
+    RETURN_IF_ERROR(qmw.MakeTensorWrapper(scale_input, scale_tensor));
+  }
 
   // Bias: pass through unchanged unless it's also 8-bit and mismatched with X, in which case
   // resign it the same way.
@@ -288,11 +294,11 @@ Ort::Status DQLayerNormFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, bool 
     if (IsFixedPoint8(bias_info.qnn_data_type) && bias_info.qnn_data_type != x_info.qnn_data_type) {
       std::vector<uint8_t> bias_bytes;
       float bias_scale = 0.0f;
-      int32_t bias_zero_point = 0;
-      RETURN_IF_ERROR(FlipFixedPoint8Sign(qmw, bias_info, bias_bytes, bias_zero_point, bias_scale));
+      int32_t bias_offset = 0;
+      RETURN_IF_ERROR(FlipFixedPoint8Sign(qmw, bias_info, bias_bytes, bias_offset, bias_scale));
       bias_name = node_name + "_bias_resigned";
       bias_tensor = QnnTensorWrapper(bias_name, QNN_TENSOR_TYPE_STATIC, x_info.qnn_data_type,
-                                     QnnQuantParamsWrapper::PerTensor(bias_scale, bias_zero_point),
+                                     QnnQuantParamsWrapper::PerTensor(bias_scale, bias_offset),
                                      std::vector<uint32_t>(bias_info.shape), std::move(bias_bytes));
       bias_is_new_tensor = true;
     } else {
@@ -337,7 +343,11 @@ Ort::Status DQLayerNormFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, bool 
   if (!qmw.IsQnnTensorWrapperExist(x_input.name)) {
     RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(x_tensor)), "Failed to add LN input tensor.");
   }
-  RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(scale_tensor)), "Failed to add resigned LN scale tensor.");
+  if (scale_needs_resign) {
+    RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(scale_tensor)), "Failed to add resigned LN scale tensor.");
+  } else if (!qmw.IsQnnTensorWrapperExist(scale_input.name)) {
+    RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(scale_tensor)), "Failed to add LN scale tensor.");
+  }
   if (has_bias && bias_is_new_tensor) {
     RETURN_IF_NOT(qmw.AddTensorWrapper(std::move(bias_tensor)), "Failed to add LN bias tensor.");
   }

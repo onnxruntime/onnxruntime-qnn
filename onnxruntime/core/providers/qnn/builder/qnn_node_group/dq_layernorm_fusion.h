@@ -30,13 +30,25 @@ class QnnModelWrapper;
 ///
 /// This fusion requantizes the mismatched static operand(s) to match X's family via an exact,
 /// lossless zero-point shift (+/-128): for a per-tensor 8-bit quantized tensor, flipping between
-/// SFIXED_POINT_8 and UFIXED_POINT_8 while shifting the zero-point by the same amount preserves
+/// SFIXED_POINT_8 and UFIXED_POINT_8 while shifting the zero-point by the opposite amount preserves
 /// the dequantized value exactly (no rounding, no clipping) -- it is a pure bit-pattern relabeling.
+/// The actual byte-level conversion lives in utils::FlipFixedPoint8Sign (qnn_utils.h), which is a
+/// plain, unit-tested function independent of QnnModelWrapper; this class only adds the
+/// LayerNorm-specific matching/validation around it.
 ///
 ///   x_q --> [DQ] --> LayerNormalization(x, scale_signed_int8, [bias]) --> [Q] --> y_q
 ///                                        |          |
 ///                                        v          v
 ///                              scale_resigned   bias_resigned (if also 8-bit and mismatched)
+///
+/// Why a separate IQnnNodeGroup instead of extending LayerNormalizationOpBuilder directly: this
+/// fusion must claim the whole QDQ NodeUnit -- including deciding whether to resign the static
+/// scale/bias initializers -- before LayerNormalizationOpBuilder::IsOpSupported ever runs. The
+/// op-builder operates one NodeUnit at a time and has no hook to rewrite a sibling initializer's
+/// bytes ahead of its own IsOpSupported/AddToModelBuilder calls, so the resign decision has to
+/// happen earlier, at IQnnNodeGroup fusion-matching time, where the whole QDQ group is visible.
+/// If this constraint is ever lifted (e.g. op-builders gain a pre-pass over static inputs), this
+/// fusion should fold into LayerNormalizationOpBuilder's input-processing path instead.
 /// </summary>
 class DQLayerNormFusion : public IQnnNodeGroup {
  public:
