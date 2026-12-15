@@ -197,7 +197,7 @@ jobs:
   windows-arm64-v73-routing-shadow:
     name: Windows ARM64 v73 routing shadow
     if: ${{ !cancelled() && inputs.do_all && github.event_name == 'pull_request' && needs['path-filter'].outputs.code == 'true' && github.event.pull_request.head.repo.fork != true }}
-    needs: [path-filter, build-and-test-linux-x86_64-ubuntu-22-04, build-and-test-windows-arm64-internal-symbols]
+    needs: [path-filter, build-and-test-linux-x86_64-ubuntu-22-04, build-and-test-windows-arm64]
     runs-on: ["self-hosted", "Windows", "ARM64", "Test"]
     timeout-minutes: 10
     continue-on-error: true
@@ -219,7 +219,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: ORT windows arm64-internal-symbols pynone Test Results
+          name: ORT windows arm64-internal-symbols py${{ inputs.windows_arm64_runner_arch == 'ARM64' && inputs.target_py_vsn || 'none' }} Test Results
           path: routing-shadow/target
 
       - name: Observe v73 Accuracy selection

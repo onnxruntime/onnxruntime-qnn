@@ -110,33 +110,31 @@ def test_provider_observation_never_authorizes_skip(inputs):
     assert "invalid_artifact_contract" not in result["fallback_reasons"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX Linux producer fixture")
-def test_actual_provider_observation_contract_is_consumed(inputs, tmp_path):
+def test_actual_testcase_routing_contract_is_consumed(inputs, tmp_path):
     repo = SCRIPT.parents[3]
-    build = tmp_path / "build"
-    build.mkdir()
-    sdk = tmp_path / "sdk"
-    sdk.mkdir()
-    (sdk / "sdk.yaml").write_text("version: 2.52.0\n")
-    ort = tmp_path / "ort"
-    ort.mkdir()
-    (ort / "VERSION_NUMBER").write_text("1.30.0\n")
-    (build / "CMakeCache.txt").write_text(f"onnxruntime_QNN_HOME:PATH={sdk}\nonnxruntime_ORT_HOME:PATH={ort}\n")
-    (build / "onnxruntime_provider_test.Release.results.xml").write_text(
-        '<testsuites><testsuite name="QnnSnapshot_Clip_OpBuilderTest">'
-        '<testcase name="Case" status="run" result="completed" /></testsuite></testsuites>'
-    )
-    binary = build / "onnxruntime_provider_test"
-    binary.write_text(
-        f"#!{sys.executable}\nimport sys\n"
-        "assert '--gtest_list_tests' in sys.argv\n"
-        "if any('QnnSnapshot_' in arg for arg in sys.argv):\n"
-        " print('QnnSnapshot_Clip_OpBuilderTest.\\n  Case')\n"
-        "else:\n print('QnnAcc_Clip_AccuracyTest.\\n  Case')\n"
-    )
-    binary.chmod(0o755)
     source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     expected = IDENTITY | {"source_commit_sha": source, "workflow_sha": source}
+    snapshot_list = tmp_path / "snapshot-list.txt"
+    accuracy_list = tmp_path / "accuracy-list.txt"
+    snapshot_list.write_text("QnnSnapshot_Clip_OpBuilderTest.\n  Case\n")
+    accuracy_list.write_text("QnnAcc_Clip_AccuracyTest.\n  Case\n")
+    report = tmp_path / "snapshot.json"
+    report.write_text(
+        json.dumps(
+            {
+                "testsuites": [
+                    {
+                        "name": "QnnSnapshot_Clip_OpBuilderTest",
+                        "testsuite": [{"name": "Case", "status": "RUN", "result": "COMPLETED"}],
+                    }
+                ]
+            }
+        )
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps({"qairt_version": "2.52.0", "ort_version": "1.30.0", "golden_profile": "linux-simulator"})
+    )
     env = os.environ | {
         "GITHUB_SHA": source,
         "GITHUB_REPOSITORY": expected["repository"],
@@ -145,16 +143,23 @@ def test_actual_provider_observation_contract_is_consumed(inputs, tmp_path):
         "GITHUB_RUN_ATTEMPT": expected["run_attempt"],
         "GITHUB_JOB": "build",
     }
-    env.pop("QNN_UT_SNAPSHOT_GOLDEN_DIR", None)
-    output = tmp_path / "observation.json"
+    output = tmp_path / "routing.json"
     subprocess.run(
         [
             sys.executable,
-            str(SCRIPT.with_name("observe_provider_routing.py")),
-            f"--build-dir={build}",
-            "--config=Release",
+            str(SCRIPT.with_name("export_accuracy_routing.py")),
+            f"--snapshot-json={report}",
+            f"--snapshot-list={snapshot_list}",
+            f"--accuracy-list={accuracy_list}",
+            f"--manifest={manifest}",
+            f"--source-commit={source}",
+            "--qairt-version=2.52.0",
+            "--ort-version=1.30.0",
+            "--mode=compare",
+            "--selection-complete",
+            "--runner-exit=0",
+            "--snapshot-exit=0",
             f"--output={output}",
-            "--validation-exit=0",
         ],
         cwd=repo,
         env=env,
@@ -166,14 +171,13 @@ def test_actual_provider_observation_contract_is_consumed(inputs, tmp_path):
     _, target, policy = inputs
     target["identity"] = expected
     target["build"].update(identity=expected, qairt_version="2.52.0", ort_version="1.30.0")
-
     result = CONSUMER.select_shadow(artifact, target, policy, expected)
-
-    assert artifact["mode"] == "provider_observation"
-    assert "schema_version" not in artifact
+    assert artifact["decision_granularity"] == "testcase"
+    assert artifact["accuracy_decisions"][0]["runner_action"] == "skip"
     assert result["would_skip"] == 0
     assert result["would_run"] == 1
-    assert "provider_observation_does_not_authorize_skips" in result["fallback_reasons"]
+    # Linux routing does not establish the target HTP architecture.
+    assert "producer_profile_mismatch" in result["fallback_reasons"]
     assert "artifact_integrity_failure" not in result["fallback_reasons"]
     assert "invalid_artifact_contract" not in result["fallback_reasons"]
     assert not any("identity_mismatch" in reason for reason in result["fallback_reasons"])
@@ -197,7 +201,7 @@ def test_shadow_workflow_uses_existing_jobs_and_active_producer_artifact():
     name = name.replace("${{ inputs.target_arch }}", "x86_64_ubuntu_22_04")
     name = name.replace("${{ inputs.build_config }}", "Release")
     assert linux["with"]["name"] == name
-    windows = jobs["build-and-test-windows-arm64-internal-symbols"]["with"]
+    windows = jobs["build-and-test-windows-arm64"]["with"]
     assert windows["qnn_internal_test_symbols"] is True
     assert windows["run_tests"] is True
     assert windows["build_test_same_runner"] is False
