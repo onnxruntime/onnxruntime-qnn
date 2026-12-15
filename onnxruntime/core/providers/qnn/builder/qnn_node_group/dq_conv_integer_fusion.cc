@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_conv_integer_fusion.h"
 
 #include <array>
@@ -24,8 +25,6 @@ namespace {
 
 constexpr std::array<uint32_t, 4> kPermNchwToNhwc = {0, 2, 3, 1};
 constexpr std::array<uint32_t, 4> kPermNhwcToNchw = {0, 3, 1, 2};
-
-constexpr char kOpConvInteger[] = "ConvInteger";
 
 constexpr std::string_view kFusionType = DQConvIntegerFusion::kType;
 

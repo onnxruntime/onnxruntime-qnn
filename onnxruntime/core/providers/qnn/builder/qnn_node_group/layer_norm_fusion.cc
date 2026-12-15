@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/layer_norm_fusion.h"
 
 #include <algorithm>
@@ -93,7 +94,7 @@ std::unique_ptr<IQnnNodeGroup> LayerNormFusion::TryFusionImpl(
   // Must start with a ReduceMean SingleNode with keepdims=1.
   // keepdims=1 is required so that the mean output has the same rank as x,
   // allowing Sub(x, mean) to broadcast correctly.
-  if (reduce_mean_node_unit.OpType() != "ReduceMean" ||
+  if (reduce_mean_node_unit.OpType() != kOpReduceMean ||
       reduce_mean_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
     return nullptr;
   }
@@ -106,7 +107,7 @@ std::unique_ptr<IQnnNodeGroup> LayerNormFusion::TryFusionImpl(
 
   // ---- Step 1: ReduceMean₁ → Sub ----
   // ReduceMean₁ must have exactly one child: Sub.
-  const std::array<std::string_view, 1> sub_types{"Sub"};
+  const std::array<std::string_view, 1> sub_types{kOpSub};
   const OrtNodeUnit* sub_node_unit = GetOnlyChildOfType(qnn_model_wrapper, reduce_mean_node_unit,
                                                         sub_types, node_to_node_unit,
                                                         node_unit_to_qnn_node_group);
@@ -157,9 +158,9 @@ std::unique_ptr<IQnnNodeGroup> LayerNormFusion::TryFusionImpl(
         return nullptr;
       }
       const std::string op_type = consumer_node.GetOperatorType();
-      if (op_type == "Pow") {
+      if (op_type == kOpPow) {
         pow_node_unit = consumer_unit;
-      } else if (op_type == "Div") {
+      } else if (op_type == kOpDiv) {
         div_from_sub_unit = consumer_unit;
       }
     }
@@ -180,7 +181,7 @@ std::unique_ptr<IQnnNodeGroup> LayerNormFusion::TryFusionImpl(
   }
 
   // Pow → ReduceMean₂
-  const std::array<std::string_view, 1> rm_types{"ReduceMean"};
+  const std::array<std::string_view, 1> rm_types{kOpReduceMean};
   const OrtNodeUnit* reduce_mean2_node_unit = GetOnlyChildOfType(qnn_model_wrapper, *pow_node_unit,
                                                                  rm_types, node_to_node_unit,
                                                                  node_unit_to_qnn_node_group);
@@ -229,7 +230,7 @@ std::unique_ptr<IQnnNodeGroup> LayerNormFusion::TryFusionImpl(
   }
 
   // ReduceMean₂ → Add(ε)
-  const std::array<std::string_view, 1> add_types{"Add"};
+  const std::array<std::string_view, 1> add_types{kOpAdd};
   const OrtNodeUnit* add_eps_node_unit = GetOnlyChildOfType(qnn_model_wrapper, *reduce_mean2_node_unit,
                                                             add_types, node_to_node_unit,
                                                             node_unit_to_qnn_node_group);
@@ -257,7 +258,7 @@ std::unique_ptr<IQnnNodeGroup> LayerNormFusion::TryFusionImpl(
   const float epsilon = epsilon_opt.value();
 
   // Add(ε) → Sqrt
-  const std::array<std::string_view, 1> sqrt_types{"Sqrt"};
+  const std::array<std::string_view, 1> sqrt_types{kOpSqrt};
   const OrtNodeUnit* sqrt_node_unit = GetOnlyChildOfType(qnn_model_wrapper, *add_eps_node_unit,
                                                          sqrt_types, node_to_node_unit,
                                                          node_unit_to_qnn_node_group);
@@ -266,7 +267,7 @@ std::unique_ptr<IQnnNodeGroup> LayerNormFusion::TryFusionImpl(
   }
 
   // Sqrt → Div
-  const std::array<std::string_view, 1> div_types{"Div"};
+  const std::array<std::string_view, 1> div_types{kOpDiv};
   const OrtNodeUnit* div_node_unit = GetOnlyChildOfType(qnn_model_wrapper, *sqrt_node_unit,
                                                         div_types, node_to_node_unit,
                                                         node_unit_to_qnn_node_group);
@@ -288,7 +289,7 @@ std::unique_ptr<IQnnNodeGroup> LayerNormFusion::TryFusionImpl(
   //   2. Gamma only: LayerNorm(x, γ, zeros)   — Add(β) missing / not fusable.
   //   3. Core only:  LayerNorm(x, ones, zeros) — Div output shared by several consumers
   //                                             (e.g. multi-head norm) or Mul(γ) not fusable.
-  const std::array<std::string_view, 1> mul_types{"Mul"};
+  const std::array<std::string_view, 1> mul_types{kOpMul};
   const OrtNodeUnit* mul_gamma_node_unit = GetOnlyChildOfType(qnn_model_wrapper, *div_node_unit,
                                                               mul_types, node_to_node_unit,
                                                               node_unit_to_qnn_node_group);

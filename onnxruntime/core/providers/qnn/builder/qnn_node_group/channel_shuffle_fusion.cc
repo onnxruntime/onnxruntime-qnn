@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/channel_shuffle_fusion.h"
 
 #include <array>
@@ -25,9 +26,6 @@ namespace qnn {
 namespace {
 
 constexpr char kAttrTransposePerm[] = "perm";
-constexpr char kOpChannelShuffle[] = "ChannelShuffle";
-constexpr char kOpTranspose[] = "Transpose";
-constexpr char kOpReshape[] = "Reshape";
 
 using MapNodeToNodeUnit = std::unordered_map<const OrtNode*, const OrtNodeUnit*>;
 using MapNodeUnitToGroup = std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>;

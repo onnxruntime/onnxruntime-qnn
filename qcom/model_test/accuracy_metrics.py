@@ -6,13 +6,13 @@ import numpy.typing as npt
 
 
 def cosine_similarity(actual: npt.NDArray[float], expected: npt.NDArray[float]) -> float:
+    if actual.shape != expected.shape:
+        raise ValueError(f"CosineSimilarity: shape mismatch {actual.shape} vs {expected.shape}")
+
     # Flatten the values for actual and expected
     actual, expected = actual.flatten(), expected.flatten()
     actual = actual.astype(float)
     expected = expected.astype(float)
-
-    if actual.shape != expected.shape:
-        raise ValueError(f"CosineSimilarity: shape mismatch {actual.shape} vs {expected.shape}")
 
     # Replace NaN or Inf values with 0.
     actual = np.nan_to_num(actual, nan=0.0, posinf=0.0, neginf=0.0)

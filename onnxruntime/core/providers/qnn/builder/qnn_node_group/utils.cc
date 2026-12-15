@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/utils.h"
 
 #include <algorithm>
@@ -166,7 +167,7 @@ const OrtNodeUnit* GetChildNodeUnitAllowQdq(
     // Only Q/DQ nodes inside a QDQGroup are skipped; a standalone one (e.g., a requantization) is a real op.
     while (potential_child != nullptr) {
       const std::string child_op = Ort::ConstNode(potential_child).GetOperatorType();
-      if (child_op != QUANTIZE_LINEAR && child_op != DEQUANTIZE_LINEAR) {
+      if (child_op != kOpQuantizeLinear && child_op != kOpDequantizeLinear) {
         break;
       }
 

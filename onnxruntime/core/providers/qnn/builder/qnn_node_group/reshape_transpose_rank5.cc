@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/reshape_transpose_rank5.h"
 
 #include <gsl/gsl>
@@ -28,8 +29,6 @@ namespace {
 
 constexpr size_t kRank6 = 6;
 constexpr size_t kRank5 = 5;
-constexpr const char* kOpTypeReshape = "Reshape";
-constexpr const char* kOpTypeTranspose = "Transpose";
 constexpr const char* kAttrTransposePerm = "perm";
 
 using MapNodeToNodeUnit = std::unordered_map<const OrtNode*, const OrtNodeUnit*>;
@@ -49,20 +48,20 @@ std::optional<std::array<const OrtNodeUnit*, 3>> MatchRank6ToRank5Pattern(
     const MapNodeUnitToGroup& node_unit_to_qnn_node_group,
     [[maybe_unused]] const Ort::Logger& logger) {
   // Validate first Reshape in pattern - allow both SingleNode and QDQGroup
-  if (reshape1->OpType() != kOpTypeReshape) {
+  if (reshape1->OpType() != kOpReshape) {
     return std::nullopt;
   }
 
   // Get Transpose child (middle node in pattern) - allow both SingleNode and QDQGroup
   const OrtNodeUnit* transpose = GetChildNodeUnitAllowQdq(
-      qnn_model_wrapper, *reshape1, kOpTypeTranspose, node_to_node_unit, node_unit_to_qnn_node_group);
+      qnn_model_wrapper, *reshape1, kOpTranspose, node_to_node_unit, node_unit_to_qnn_node_group);
   if (transpose == nullptr) {
     return std::nullopt;
   }
 
   // Get second Reshape child (last node in pattern) - allow both SingleNode and QDQGroup
   const OrtNodeUnit* reshape2 = GetChildNodeUnitAllowQdq(
-      qnn_model_wrapper, *transpose, kOpTypeReshape, node_to_node_unit, node_unit_to_qnn_node_group);
+      qnn_model_wrapper, *transpose, kOpReshape, node_to_node_unit, node_unit_to_qnn_node_group);
   if (reshape2 == nullptr) {
     return std::nullopt;
   }

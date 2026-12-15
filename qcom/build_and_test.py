@@ -35,6 +35,7 @@ from ep_build.task import (
 )
 from ep_build.tasks.build import (
     AdbTestsTask,
+    BuildCustomOpPackagesTask,
     BuildEpDockerTask,
     BuildEpLinuxTask,
     BuildEpWindowsTask,
@@ -44,7 +45,12 @@ from ep_build.tasks.build import (
     QdcTestsTask,
     RunAsanTask,
 )
-from ep_build.tasks.docker import MANYLINUX_2_34_AARCH64_TAG, UBUNTU_22_04_X86_64_TAG, DockerBuildTask
+from ep_build.tasks.docker import (
+    MANYLINUX_2_34_AARCH64_TAG,
+    MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+    UBUNTU_22_04_X86_64_TAG,
+    DockerBuildTask,
+)
 from ep_build.tasks.python import (
     CreateOrtVenvTask,
     CreateQdcVenvTask,
@@ -64,9 +70,11 @@ from ep_build.util import (
     is_host_windows,
     is_host_x86_64,
 )
+from scripts.all.ort_build_identity import validate_test_inputs
 
 DOCKER_CCACHE_ROOT_ENV_VAR = "ORT_BUILD_DOCKER_CCACHE_ROOT"
 ORT_PREBUILT_ROOT_ENV_VAR = "ORT_PREBUILT_ROOT"
+ORT_TEST_ASSETS_ROOT_ENV_VAR = "ORT_TEST_ASSETS_ROOT"
 QAIRT_SDK_ROOT_ENV_VAR = "QAIRT_SDK_ROOT"
 QNN_SDK_ROOT_ENV_VAR = "QNN_SDK_ROOT"
 SNPE_ROOT_ENV_VAR = "SNPE_ROOT"
@@ -109,6 +117,9 @@ Environment variables
 
   ORT_PREBUILT_ROOT
     If specified, this will be used for the path of ORT prebuilt.
+
+  ORT_TEST_ASSETS_ROOT
+    Optional version-matched ORT source/test-assets root for prebuilt test tasks.
 
   QAIRT_SDK_ROOT
   QNN_SDK_ROOT
@@ -158,6 +169,15 @@ Environment variables
         help="Path to ORT Prebuilt.",
     )
     parser.add_argument(
+        "--ort-test-assets",
+        type=Path,
+        help=(
+            "Path to version-matched ORT test assets. The directory must contain "
+            "VERSION_NUMBER and the upstream onnxruntime/test/testdata tree. "
+            "Prebuilt tests also require the matching plugin model-test runner under the SDK's bin directory."
+        ),
+    )
+    parser.add_argument(
         "--qairt-sdk",
         type=Path,
         help=f"Path to QAIRT SDK. Overrides default version and {QAIRT_SDK_ROOT_ENV_VAR}, {QNN_SDK_ROOT_ENV_VAR}, and {SNPE_ROOT_ENV_VAR} environment variables.",
@@ -190,11 +210,25 @@ Environment variables
         action="store_true",
         help="Enable building Android AAR package.",
     )
+    parser.add_argument(
+        "--use_qairt_api",
+        action="store_true",
+        help="Enable QAIRT C++ API path (experimental).",
+    )
 
     args = parser.parse_args()
     if args.target_py_version.lower() == "none":
         args.target_py_version = None
     return args
+
+
+def _needs_custom_op_package_builder() -> bool:
+    return (
+        is_host_linux()
+        and is_host_x86_64()
+        and os.environ.get("ORT_QNN_BUILD_UDO_OP_PACKAGES") != "OFF"
+        and not os.environ.get("ORT_QNN_UDO_HOST_BUILD")
+    )
 
 
 class TaskLibrary:
@@ -215,6 +249,7 @@ class TaskLibrary:
         build_nuget: bool,
         build_archive: bool,
         build_aar: bool,
+        use_qairt_api: bool = False,
     ) -> None:
         self.__python_executable = python_executable
         self.__venv_path = venv_path
@@ -227,6 +262,7 @@ class TaskLibrary:
         self.__build_nuget = build_nuget
         self.__build_archive = build_archive
         self.__build_aar = build_aar
+        self.__use_qairt_api = use_qairt_api
 
     @staticmethod
     def to_dot(highlight: list[str] | None = None) -> str:
@@ -282,6 +318,53 @@ class TaskLibrary:
             )
         )
 
+    def __make_aarch64_manylinux_2_34_cross_task(
+        self,
+        plan: Plan,
+        step_id: str,
+        *,
+        qnn_internal_test_symbols: bool = False,
+        build_dir_suffix: str | None = None,
+    ) -> str:
+        """Shared body for the aarch64 manylinux cross-compile inner tasks."""
+        extra_args = [
+            "--qnn-arch-abi=aarch64-oe-linux-gcc11.2",
+            "--cross-compile",
+        ]
+
+        env = os.environ.copy()
+        if self.__docker_ccache_root is not None:
+            ccache_dir = self.__docker_ccache_root / "linux-aarch64-manylinux_2_34-cross"
+            env["CCACHE_DIR"] = str(ccache_dir)
+        else:
+            extra_args.append("--no-use-cache")
+
+        return plan.add_step(
+            BuildEpLinuxTask(
+                None,
+                self.__venv_path,
+                "linux",
+                "aarch64_manylinux_2_34",
+                self.__config,
+                self.__target_py_version,
+                self.__ort_prebuilt_root,
+                self.__qairt_sdk_root,
+                "build",
+                extra_args=extra_args,
+                env=env,
+                build_archive=self.__build_archive,
+                qnn_internal_test_symbols=qnn_internal_test_symbols,
+                build_dir_suffix=build_dir_suffix,
+            ),
+            step_id=step_id,
+        )
+
+    @implementation_detail
+    @depends(["create_venv"])
+    def _build_ort_linux_aarch64_manylinux_2_34_cross(self, plan: Plan) -> str:
+        """Cross-compile aarch64 from x86_64 container using LLVM toolchain."""
+        return self.__make_aarch64_manylinux_2_34_cross_task(plan, "_build_ort_linux_aarch64_manylinux_2_34_cross")
+
     @implementation_detail
     @depends(["create_venv"])
     def _build_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
@@ -314,6 +397,17 @@ class TaskLibrary:
                 qnn_internal_test_symbols=True,
                 build_dir_suffix="internal-symbols",
             )
+        )
+
+    @implementation_detail
+    @depends(["create_venv"])
+    def _build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross(self, plan: Plan) -> str:
+        """Cross-compile aarch64 internal-symbol build from x86_64 container using LLVM toolchain."""
+        return self.__make_aarch64_manylinux_2_34_cross_task(
+            plan,
+            "_build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross",
+            qnn_internal_test_symbols=True,
+            build_dir_suffix="internal-symbols",
         )
 
     @implementation_detail
@@ -404,7 +498,13 @@ class TaskLibrary:
     if is_host_linux() or is_host_mac():
 
         @task
-        @depends(["build_ort_linux_aarch64_manylinux_2_34", "create_venv"])
+        @depends(
+            [
+                "build_ort_linux_aarch64_manylinux_2_34",
+                "create_venv",
+                (_needs_custom_op_package_builder(), "build_custom_op_packages"),
+            ]
+        )
         def archive_ort_linux_aarch64_manylinux_2_34(self, plan: Plan) -> str:
             return plan.add_step(
                 BuildEpLinuxTask(
@@ -421,7 +521,13 @@ class TaskLibrary:
             )
 
         @task
-        @depends(["build_ort_linux_aarch64_manylinux_2_34_internal_symbols", "create_venv"])
+        @depends(
+            [
+                "build_ort_linux_aarch64_manylinux_2_34_internal_symbols",
+                "create_venv",
+                (_needs_custom_op_package_builder(), "build_custom_op_packages"),
+            ]
+        )
         def archive_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
             return plan.add_step(
                 BuildEpLinuxTask(
@@ -442,7 +548,9 @@ class TaskLibrary:
     if (is_host_linux() and is_host_x86_64()) or is_host_mac():
 
         @task
-        @depends(["build_ort_linux_aarch64_oe_gcc11_2"])
+        @depends(
+            ["build_ort_linux_aarch64_oe_gcc11_2", (_needs_custom_op_package_builder(), "build_custom_op_packages")]
+        )
         def archive_ort_linux_aarch64_oe_gcc11_2(self, plan: Plan) -> str:
             return plan.add_step(
                 BuildEpLinuxTask(
@@ -614,6 +722,7 @@ class TaskLibrary:
                     [
                         str(self.__python_executable),
                         str(REPO_ROOT / "qcom" / "scripts" / "all" / "archive_testdata.py"),
+                        *([f"--ort-prebuilt={self.__ort_prebuilt_root}"] if self.__ort_prebuilt_root else []),
                     ]
                 ],
             )
@@ -646,6 +755,7 @@ class TaskLibrary:
                             self.__venv_path,
                             build_dir,
                             config="Debug",
+                            ort_prebuilt_root=self.__ort_prebuilt_root,
                         ),
                     ],
                 )
@@ -660,6 +770,13 @@ class TaskLibrary:
     )
     def build(self, plan: Plan) -> str:
         return plan.add_step(NoOpTask())
+
+    if is_host_linux() and is_host_x86_64():
+
+        @public_task("Build HTP CustomOp packages without compiling ONNX Runtime")
+        @depends(["create_venv"])
+        def build_custom_op_packages(self, plan: Plan) -> str:
+            return plan.add_step(BuildCustomOpPackagesTask(self.__venv_path, self.__config, self.__qairt_sdk_root))
 
     if is_host_linux() or is_host_mac():
 
@@ -689,8 +806,31 @@ class TaskLibrary:
                 raise NotImplementedError("Building for Android on this host is not supported.")
 
     @task
-    @depends(["docker_build_manylinux_2_34_aarch64"])
+    @depends(
+        [
+            (is_host_x86_64(), "docker_build_manylinux_2_34_cross"),
+            (not is_host_x86_64(), "docker_build_manylinux_2_34_aarch64"),
+        ]
+    )
     def build_ort_linux_aarch64_manylinux_2_34(self, plan: Plan) -> str:
+        if is_host_x86_64():
+            return plan.add_step(
+                BuildEpDockerTask(
+                    "Cross-compiling ONNX Runtime for Linux on AArch64 manylinux_2_34",
+                    "aarch64_manylinux_2_34",
+                    self.__config,
+                    self.__target_py_version,
+                    self.__qairt_sdk_root,
+                    self.__docker_ccache_root,
+                    self.__build_archive,
+                    inner_task="_build_ort_linux_aarch64_manylinux_2_34_cross",
+                    docker_tag=MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+                    platform="linux/amd64",
+                    python="python3",
+                    venv_name="venv.build.cross",
+                    clean_build_dir=True,
+                ),
+            )
         return plan.add_step(
             BuildEpDockerTask(
                 "Building ONNX Runtime for Linux on AArch64 manylinux_2_34",
@@ -704,8 +844,32 @@ class TaskLibrary:
         )
 
     @public_task("Build ONNX Runtime for Linux ARM64 with QNN EP internal unit-test symbols")
-    @depends(["docker_build_manylinux_2_34_aarch64"])
+    @depends(
+        [
+            (is_host_x86_64(), "docker_build_manylinux_2_34_cross"),
+            (not is_host_x86_64(), "docker_build_manylinux_2_34_aarch64"),
+        ]
+    )
     def build_ort_linux_aarch64_manylinux_2_34_internal_symbols(self, plan: Plan) -> str:
+        if is_host_x86_64():
+            return plan.add_step(
+                BuildEpDockerTask(
+                    "Cross-compiling ONNX Runtime for Linux on AArch64 manylinux_2_34 with QNN EP internal unit-test symbols",
+                    "aarch64_manylinux_2_34",
+                    self.__config,
+                    self.__target_py_version,
+                    self.__qairt_sdk_root,
+                    self.__docker_ccache_root,
+                    self.__build_archive,
+                    inner_task="_build_ort_linux_aarch64_manylinux_2_34_internal_symbols_cross",
+                    docker_tag=MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+                    platform="linux/amd64",
+                    build_dir_suffix="internal-symbols",
+                    python="python3",
+                    venv_name="venv.build.cross",
+                    clean_build_dir=True,
+                ),
+            )
         return plan.add_step(
             BuildEpDockerTask(
                 "Building ONNX Runtime for Linux on AArch64 manylinux_2_34 with QNN EP internal unit-test symbols",
@@ -877,6 +1041,7 @@ class TaskLibrary:
                             "Generating HTML coverage report",
                             self.__venv_path,
                             build_dir,
+                            ort_prebuilt_root=self.__ort_prebuilt_root,
                         ),
                     ],
                 )
@@ -891,6 +1056,7 @@ class TaskLibrary:
                     "Generating HTML coverage report",
                     self.__venv_path,
                     build_dir,
+                    ort_prebuilt_root=self.__ort_prebuilt_root,
                 )
             )
 
@@ -912,6 +1078,7 @@ class TaskLibrary:
                     False,
                     self.__build_nuget,
                     self.__build_archive,
+                    use_qairt_api=self.__use_qairt_api,
                 )
             )
 
@@ -1068,6 +1235,7 @@ class TaskLibrary:
                             "Generating HTML coverage report",
                             self.__venv_path,
                             build_dir,
+                            ort_prebuilt_root=self.__ort_prebuilt_root,
                         ),
                         GenerateDiffCoverageTask(
                             "Generating diff coverage report (Linux x86_64)",
@@ -1092,6 +1260,23 @@ class TaskLibrary:
                     "ORT_NIGHTLY_BUILD": os.environ.get("ORT_NIGHTLY_BUILD", "0"),
                     "ORT_VERSION_SUFFIX": os.environ.get("ORT_VERSION_SUFFIX", ""),
                 },
+            )
+        )
+
+    @task
+    def docker_build_manylinux_2_34_cross(self, plan: Plan) -> str:
+        return plan.add_step(
+            DockerBuildTask(
+                "Building manylinux_2_34 cross-compile Docker image",
+                REPO_ROOT / "qcom" / "scripts" / "linux" / "manylinux_2_34_cross" / "Dockerfile",
+                MANYLINUX_2_34_AARCH64_XCOMPILE_TAG,
+                build_args={
+                    "BUILD_UID": str(os.getuid()),
+                    "BUILD_GID": str(os.getgid()),
+                    "ORT_NIGHTLY_BUILD": os.environ.get("ORT_NIGHTLY_BUILD", "0"),
+                    "ORT_VERSION_SUFFIX": os.environ.get("ORT_VERSION_SUFFIX", ""),
+                },
+                platform="linux/amd64",
             )
         )
 
@@ -1555,10 +1740,15 @@ class TaskLibrary:
                 )
             )
 
-    if (is_host_linux() and is_host_x86_64()) or is_host_mac():
+    if is_host_linux() or is_host_mac():
 
         @task
-        @depends(["create_qdc_venv", "archive_ort_linux_aarch64_oe_gcc11_2"])
+        @depends(
+            [
+                "create_qdc_venv",
+                ((is_host_linux() and is_host_x86_64()) or is_host_mac(), "archive_ort_linux_aarch64_oe_gcc11_2"),
+            ]
+        )
         def test_ort_qdc_linux_aarch64_oe_gcc11_2(self, plan: Plan) -> str:
             return plan.add_step(
                 CompositeTask(
@@ -1856,6 +2046,66 @@ def get_ort_prebuilt_root(root_from_args: Path | None) -> Path | None:
     return ort_prebuilt
 
 
+def _tasks_require_ort_test_assets(tasks: list[str], build_aar: bool) -> bool:
+    test_execution_tasks = {
+        "asan_linux_x86_64",
+        "coverage_linux_x86_64",
+        "coverage_report_linux_x86_64",
+        "diff_coverage_linux_x86_64",
+    }
+
+    def task_requires_assets(task: str, visited: set[str]) -> bool:
+        if task == "test" or task.startswith("test_ort_") or task in test_execution_tasks:
+            return True
+        if task in visited:
+            return False
+        visited.add(task)
+        return any(task_requires_assets(dependency, visited) for dependency in TASK_DEPENDENCIES.get(task, []))
+
+    return build_aar or any(task_requires_assets(task, set()) for task in tasks)
+
+
+def get_ort_test_assets_root(
+    root_from_args: Path | None,
+    ort_prebuilt_root: Path | None,
+    tasks: list[str],
+    build_aar: bool,
+) -> Path | None:
+    root = root_from_args
+    if root is None and ORT_TEST_ASSETS_ROOT_ENV_VAR in os.environ:
+        root = Path(os.environ[ORT_TEST_ASSETS_ROOT_ENV_VAR])
+
+    assets_required = ort_prebuilt_root is not None and _tasks_require_ort_test_assets(tasks, build_aar)
+    if root is None:
+        if assets_required:
+            raise ValueError(f"Prebuilt ORT test tasks require --ort-test-assets or {ORT_TEST_ASSETS_ROOT_ENV_VAR}.")
+        return None
+
+    if not root.is_dir():
+        raise FileNotFoundError(f"ORT test-assets root does not exist: {root}")
+
+    validate_test_inputs(str(ort_prebuilt_root) if ort_prebuilt_root is not None else "", str(root))
+
+    if build_aar:
+        sigmoid = root / "java" / "src" / "test" / "android" / "app" / "src" / "androidTest" / "assets" / "sigmoid.ort"
+        if not sigmoid.is_file():
+            raise FileNotFoundError(f"ORT Android test asset does not exist: {sigmoid}")
+
+    if ort_prebuilt_root is not None:
+        if assets_required:
+            windows_target = any("windows" in task for task in tasks) or (
+                is_host_windows() and not any("linux" in task or "android" in task for task in tasks)
+            )
+            runner_name = "onnxruntime_plugin_ep_onnx_test" + (".exe" if windows_target else "")
+            runner = ort_prebuilt_root / "bin" / runner_name
+            if not runner.is_file():
+                raise FileNotFoundError(f"Prebuilt ORT tests require the matching plugin model-test runner: {runner}")
+            if not windows_target and is_host_linux() and not os.access(runner, os.X_OK):
+                raise ValueError(f"Prebuilt ORT plugin model-test runner is not executable: {runner}")
+
+    return root.resolve()
+
+
 def get_qairt_sdk_root(root_from_args: Path | None) -> Path | None:
     qairt_sdk: Path | None = None
     if root_from_args is not None:
@@ -1888,6 +2138,7 @@ def plan_from_dependencies(
     build_nuget: bool,
     build_archive: bool,
     build_aar: bool,
+    use_qairt_api: bool = False,
 ) -> Plan:
     """
     Uses a work list algorithm to create a Plan to build the given tasks and their
@@ -1904,6 +2155,7 @@ def plan_from_dependencies(
         build_nuget,
         build_archive,
         build_aar,
+        use_qairt_api,
     )
     plan = Plan()
 
@@ -1958,6 +2210,7 @@ def plan_from_task_list(
     build_nuget: bool,
     build_archive: bool,
     build_aar: bool,
+    use_qairt_api: bool = False,
 ) -> Plan:
     """
     Planner that just instantiates the given tasks with no attempt made to satisfy dependencies.
@@ -1974,6 +2227,7 @@ def plan_from_task_list(
         build_nuget,
         build_archive,
         build_aar,
+        use_qairt_api,
     )
     plan = Plan()
     for task_name in tasks:
@@ -1992,7 +2246,22 @@ def build_and_test():
     initialize_logging()
 
     args = parse_arguments()
+    if args.use_qairt_api:
+        if any(name != "build_ort_windows_arm64" for name in args.task):
+            raise ValueError("--use_qairt_api is currently supported only by build_ort_windows_arm64")
+        if args.build_nuget or args.build_archive or args.build_aar:
+            raise ValueError("QAIRT API builds are experimental; release packaging is not supported yet")
     ort_prebuilt_root = get_ort_prebuilt_root(args.ort_prebuilt)
+    if ort_prebuilt_root is not None:
+        os.environ[ORT_PREBUILT_ROOT_ENV_VAR] = str(ort_prebuilt_root.resolve())
+    ort_test_assets_root = get_ort_test_assets_root(
+        args.ort_test_assets,
+        ort_prebuilt_root,
+        args.task,
+        args.build_aar,
+    )
+    if ort_test_assets_root is not None:
+        os.environ[ORT_TEST_ASSETS_ROOT_ENV_VAR] = str(ort_test_assets_root.resolve())
     qairt_sdk_root = get_qairt_sdk_root(args.qairt_sdk)
     docker_ccache_root = get_docker_ccache_root(args.docker_ccache_root)
 
@@ -2014,6 +2283,7 @@ def build_and_test():
             args.build_nuget,
             args.build_archive,
             args.build_aar,
+            args.use_qairt_api,
         )
 
     if args.skip is not None:
@@ -2039,7 +2309,7 @@ def build_and_test():
         plan.print_report()
         print()
         uv_bin = args.venv_path / ("Scripts/uv.exe" if is_host_windows() else "bin/uv")
-        if uv_bin.exists():
+        if uv_bin.exists() and os.environ.get("ORT_BUILD_PRUNE_PACKAGES", "1") == "1":
             subprocess.run([str(uv_bin), "cache", "prune", "--ci"], check=False)
         if caught:
             raise caught
