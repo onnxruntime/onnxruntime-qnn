@@ -4,8 +4,6 @@
 #include "core/providers/qnn/qnn_execution_provider.h"
 
 #include <algorithm>
-#include <cctype>
-#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -47,7 +45,6 @@
 #include "core/providers/qnn/builder/qnn_model.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #include "core/providers/qnn/builder/qnn_thread_pool.h"
-#include "core/providers/qnn/builder/op_package/op_package_parser.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/cache_compatibility/qnn_cache_compatibility_info.h"
 #include "core/providers/qnn/cache_compatibility/qnn_cache_compatibility_manager.h"
@@ -55,7 +52,9 @@
 #include "core/providers/qnn/op_affinity/qnn_op_affinity_map.h"
 #include "core/providers/qnn/builder/qdq_node_group_selector.h"
 #include "core/providers/qnn/qnn_ep_partition_utils.h"
-#include "core/providers/qnn/soc_utility/soc_utils.h"
+#include "core/providers/qnn/ep_options/qnn_ep_options_utils.h"
+#include "core/providers/qnn/ep_options/qnn_ep_run_options.h"
+#include "core/providers/qnn/ep_options/qnn_ep_session_options.h"
 
 // Forward declarations for NodeUnit-related classes
 namespace onnxruntime {
@@ -67,7 +66,7 @@ struct QairtBackendSelection {
 };
 
 static std::optional<QairtBackendSelection> ResolveQairtBackend(const std::string& backend_path) {
-  const auto backend_type = InferBackendTypeFromPath(backend_path);
+  const auto backend_type = qnn::InferBackendTypeFromPath(backend_path);
   if (!backend_type.has_value()) {
     return std::nullopt;
   }
@@ -75,13 +74,13 @@ static std::optional<QairtBackendSelection> ResolveQairtBackend(const std::strin
   std::filesystem::path qairt_path(backend_path);
   switch (*backend_type) {
     case qnn::QnnBackendType::CPU:
-      qairt_path.replace_filename(MakeSharedLibraryPath("QairtCpu"));
+      qairt_path.replace_filename(qnn::MakeSharedLibraryPath("QairtCpu"));
       break;
     case qnn::QnnBackendType::GPU:
-      qairt_path.replace_filename(MakeSharedLibraryPath("QairtGpu"));
+      qairt_path.replace_filename(qnn::MakeSharedLibraryPath("QairtGpu"));
       break;
     case qnn::QnnBackendType::HTP:
-      qairt_path.replace_filename(MakeSharedLibraryPath("QairtHtp"));
+      qairt_path.replace_filename(qnn::MakeSharedLibraryPath("QairtHtp"));
       break;
     default:
       return std::nullopt;
@@ -190,7 +189,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 #endif
 
   // Parse all session options. Throws on an invalid option or combination of options.
-  options_ = ParseQnnEpOptions(ort_api, session_options_, name_, logger_);
+  options_ = qnn::ParseQnnEpOptions(ort_api, session_options_, name_, logger_);
 
   std::unique_ptr<qnn::QnnSerializerConfig> qnn_serializer_config = InitQnnSerializerConfig();
 
@@ -272,9 +271,9 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 
 #ifdef USE_QAIRT_API
   const auto backend_filename = std::filesystem::path(options_.backend_path).filename().string();
-  const bool requires_qnn_backend = qnn_serializer_config || backend_filename == kDefaultIrBackendPath ||
-                                    backend_filename == kDefaultSaverBackendPath ||
-                                    backend_filename == MakeSharedLibraryPath("QnnMockSSR");
+  const bool requires_qnn_backend = qnn_serializer_config || backend_filename == qnn::kDefaultIrBackendPath ||
+                                    backend_filename == qnn::kDefaultSaverBackendPath ||
+                                    backend_filename == qnn::MakeSharedLibraryPath("QnnMockSSR");
   const auto qairt_selection = requires_qnn_backend ? std::nullopt : ResolveQairtBackend(options_.backend_path);
   if (qairt_selection.has_value()) {
     qairt_backend_manager_ = std::make_shared<qnn::QairtBackendManager>(
@@ -284,7 +283,8 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                          options_.soc_model});
     backend_manager_ = qairt_backend_manager_;
     qairt_profiling_manager_ = std::make_shared<qnn::QairtProfilingManager>(
-        qairt_backend_manager_, options_.profiling_level, options_.profiling_file_path, options_.enable_framework_op_trace);
+        qairt_backend_manager_, options_.profiling_level, options_.profiling_file_path,
+        options_.enable_framework_op_trace);
     // Unsupported session requests are checked before creating any SDK resources.
     qairt_requires_shared_memory_ =
         options_.model_settings.htp_shared_memory || options_.enable_dx12_shared_memory_allocator;
@@ -929,7 +929,7 @@ OrtStatus* ORT_API_CALL QnnEp::GetGenieCapability(OrtEp* this_ptr,
   QnnEp* ep = static_cast<QnnEp*>(this_ptr);
   if (!ep->genie_backend_manager_) {
     ep->genie_backend_manager_ = qnn::GenieBackendManager::Create(
-        qnn::GenieBackendManagerConfig{kDefaultGenieBackendPath}, ep->logger_);
+        qnn::GenieBackendManagerConfig{qnn::kDefaultGenieBackendPath}, ep->logger_);
     auto setup_st = ep->genie_backend_manager_->SetupBackend();
     if (!setup_st.IsOK()) {
       return ep->ort_api.CreateStatus(ORT_EP_FAIL, setup_st.GetErrorMessage().c_str());
@@ -1614,7 +1614,8 @@ OrtStatus* QnnEp::CompileMultiSocOnnxModel(const OrtGraph** graphs,
       }
     }
 
-    // In multi-SoC weight sharing scenario, only add to DLC at the last session (i.e., `options_.stop_share_ep_contexts=1`).
+    // In multi-SoC weight sharing scenario, only add to DLC at the last session
+    // (i.e., `options_.stop_share_ep_contexts=1`).
     if (!options_.share_ep_contexts || options_.stop_share_ep_contexts) {
       RETURN_IF_NOT_NULL(qnn_backend_manager_->AddContextToDlc());
     }
@@ -2087,7 +2088,8 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
     }
     uint32_t htp_power_config_id = 0;
     bool power_config_valid = ep->GetHtpPowerConfigId(htp_power_config_id);
-    qnn::power::HtpPerfConfig_t perf_config{htp_power_config_id, ep->options_.htp_performance_mode, ep->options_.rpc_polling_time, ep->options_.rpc_control_latency};
+    qnn::power::HtpPerfConfig_t perf_config{htp_power_config_id, ep->options_.htp_performance_mode,
+                                            ep->options_.rpc_polling_time, ep->options_.rpc_control_latency};
     qnn::HtpPowerStateGuard power_guard(
         &ep->qnn_backend_manager_->GetHtpPowerConfigManager(),
         power_config_valid,
@@ -2101,7 +2103,8 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
   } else if (qnn::IsOrtGraphHasDlcCtxNode(graphs, count, ep->ort_api)) {
     uint32_t htp_power_config_id = 0;
     bool power_config_valid = ep->GetHtpPowerConfigId(htp_power_config_id);
-    qnn::power::HtpPerfConfig_t perf_config{htp_power_config_id, ep->options_.htp_performance_mode, ep->options_.rpc_polling_time, ep->options_.rpc_control_latency};
+    qnn::power::HtpPerfConfig_t perf_config{htp_power_config_id, ep->options_.htp_performance_mode,
+                                            ep->options_.rpc_polling_time, ep->options_.rpc_control_latency};
     qnn::HtpPowerStateGuard power_guard(
         &ep->qnn_backend_manager_->GetHtpPowerConfigManager(),
         power_config_valid,
@@ -2385,10 +2388,7 @@ OrtStatus* ORT_API_CALL QnnEp::ShouldConvertDataLayoutForOpImpl(_In_ OrtEp* this
 }
 
 void QnnEp::GetPerThreadHtpPowerConfigs(qnn::PerThreadHtpPowerConfigs_t& per_thread_htp_power_configs,
-                                        const QnnEpRunOptions& run_options) {
-  const qnn::HtpPerformanceMode pre_run_htp_performance_mode = run_options.pre_run_perf_mode;
-  const qnn::HtpPerformanceMode post_run_htp_performance_mode = run_options.post_run_perf_mode;
-
+                                        const qnn::QnnEpRunOptions& run_options) {
   per_thread_htp_power_configs.rpc_control_latency = run_options.rpc_control_latency;
 
   // This ensures that rpc polling time is always set to a value
@@ -2403,16 +2403,16 @@ void QnnEp::GetPerThreadHtpPowerConfigs(qnn::PerThreadHtpPowerConfigs_t& per_thr
     per_thread_htp_power_configs.rpc_polling_time = options_.rpc_polling_time;
   }
 
-  if (qnn::HtpPerformanceMode::kHtpDefault != pre_run_htp_performance_mode) {
-    per_thread_htp_power_configs.pre_run_perf_mode = pre_run_htp_performance_mode;
+  if (qnn::HtpPerformanceMode::kHtpDefault != run_options.pre_run_perf_mode) {
+    per_thread_htp_power_configs.pre_run_perf_mode = run_options.pre_run_perf_mode;
     // rpc polling time will only be updated with perf mode changes
-    if (qnn::HtpPerformanceMode::kHtpBurst == pre_run_htp_performance_mode) {
+    if (qnn::HtpPerformanceMode::kHtpBurst == run_options.pre_run_perf_mode) {
       per_thread_htp_power_configs.rpc_polling_time = 9999;
     }
   }
 
-  if (qnn::HtpPerformanceMode::kHtpDefault != post_run_htp_performance_mode) {
-    per_thread_htp_power_configs.post_run_perf_mode = post_run_htp_performance_mode;
+  if (qnn::HtpPerformanceMode::kHtpDefault != run_options.post_run_perf_mode) {
+    per_thread_htp_power_configs.post_run_perf_mode = run_options.post_run_perf_mode;
   }
 }
 
@@ -2435,8 +2435,8 @@ OrtStatus* ORT_API_CALL QnnEp::OnRunStartImpl(_In_ OrtEp* this_ptr, _In_ const :
     return nullptr;
   }
 
-  const QnnEpRunOptions parsed_run_options =
-      ParseQnnEpRunOptions(ep->ort_api, run_options, ep->options_.rpc_control_latency, ep->logger_);
+  const qnn::QnnEpRunOptions parsed_run_options =
+      qnn::ParseQnnEpRunOptions(ep->ort_api, run_options, ep->options_, ep->logger_);
 
   uint32_t htp_power_config_id = 0;
   if (ep->GetHtpPowerConfigId(htp_power_config_id)) {
@@ -2570,7 +2570,7 @@ OrtStatus* ORT_API_CALL QnnEp::SetDynamicOptionsImpl(_In_ OrtEp* this_ptr,
 
     if (key == "kvcache_rewind") {
       uint64_t rewind_value = 0;
-      if (!TryParseInteger(value, rewind_value)) {
+      if (!qnn::TryParseInteger(value, rewind_value)) {
         ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_ERROR, ("Invalid kvcache_rewind value: " + value).c_str());
         return ep->ort_api.CreateStatus(ORT_INVALID_ARGUMENT, "Invalid kvcache_rewind value.");
       }
@@ -2594,7 +2594,7 @@ OrtStatus* ORT_API_CALL QnnEp::SetDynamicOptionsImpl(_In_ OrtEp* this_ptr,
         return nullptr;
       }
       qnn::HtpPerformanceMode htp_performance_mode = qnn::HtpPerformanceMode::kHtpDefault;
-      ParseHtpPerformanceMode(value, htp_performance_mode, ep->logger_);
+      qnn::ParseHtpPerformanceMode(value, htp_performance_mode, ep->logger_);
       // Dynamic HTP performance mode is used for performance setting for execute so it will be set in OnRunStart.
       if (htp_performance_mode != qnn::HtpPerformanceMode::kHtpDefault) {
         ep->dynamic_htp_performance_mode_ = htp_performance_mode;
@@ -2953,14 +2953,15 @@ Ort::Status QnnEp::ScopedPerSocQnnBackendSetup::Init(size_t per_soc_idx) {
   if (ep_.options_.share_ep_contexts) {
     RETURN_IF_ERROR(ep_.qnn_backend_manager_->SetActiveSoc(static_cast<int32_t>(per_soc_idx)));
   } else {
-    RETURN_IF_ERROR(ep_.qnn_backend_manager_->SetupDevicesAndContexts({ep_.options_.htp_arch_per_soc[per_soc_idx]},
-                                                                      {ep_.options_.soc_model_per_soc[per_soc_idx]},
-                                                                      /*enable_htp_weight_sharing=*/false,
-                                                                      ep_.options_.enable_htp_extended_udma_mode,
-                                                                      ep_.options_.prepare_only,
-                                                                      ep_.enable_htp_ref_weight_sharing_,
-                                                                      ep_.options_.enable_htp_graph_splitting,
-                                                                      ep_.options_.htp_graph_splitting_num_prepare_threads));
+    RETURN_IF_ERROR(ep_.qnn_backend_manager_->SetupDevicesAndContexts(
+        {ep_.options_.htp_arch_per_soc[per_soc_idx]},
+        {ep_.options_.soc_model_per_soc[per_soc_idx]},
+        /*enable_htp_weight_sharing=*/false,
+        ep_.options_.enable_htp_extended_udma_mode,
+        ep_.options_.prepare_only,
+        ep_.enable_htp_ref_weight_sharing_,
+        ep_.options_.enable_htp_graph_splitting,
+        ep_.options_.htp_graph_splitting_num_prepare_threads));
     RETURN_IF_ERROR(ep_.qnn_backend_manager_->SetActiveSoc(0));
 
     if (qnn::IsNpuBackend(ep_.qnn_backend_manager_->GetQnnBackendType())) {
