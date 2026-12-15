@@ -3107,6 +3107,7 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
   // Table<EPContext node name, QnnModel>, the node name is the graph_meta_id (old) created from user model which used
   // to generate the EP context model for this session (created from an EP context model), the graph_meta_id is new
   qnn::QnnModelLookupTable qnn_models;
+  std::unordered_map<std::string, std::string> loaded_model_provenances;
 
   std::vector<int> main_context_pos_list;
   RETURN_IF_NOT_OK(qnn::GetMainContextNode(graphs, count, ort_api, main_context_pos_list));
@@ -3153,14 +3154,23 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
 
   for (auto main_context_pos : main_context_pos_list) {
     // Create QNN context from the cached binary, deserialize the QNN graph from the binary
+    qnn::QnnModelLookupTable context_qnn_models;
     RETURN_IF_NOT_OK(qnn::LoadQnnCtxFromOnnxGraph(graphs[main_context_pos],
                                                   ort_api,
                                                   context_model_path,
                                                   qnn_backend_manager_.get(),
-                                                  qnn_models,
+                                                  context_qnn_models,
                                                   logger_,
                                                   max_spill_fill_size,
                                                   *io_dispatch_));
+    // A shared binary also contains graphs for other sessions. Bind every graph
+    // to the context that loaded it before merging models from different binaries.
+    for (auto& [name, model] : context_qnn_models) {
+      auto [model_it, inserted] = qnn_models.emplace(name, std::move(model));
+      if (inserted) {
+        loaded_model_provenances.emplace(model_it->first, provenances[main_context_pos]);
+      }
+    }
   }
 
   std::string graph_name;
@@ -3211,15 +3221,13 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
   if (share_ep_contexts_ && qnn_models.size() > 0) {
     std::vector<SharedContext::SharedQnnModel> shared_qnn_models;
     for (auto& [key, value] : qnn_models) {
-      auto name_it = std::find_if(names.begin(), names.end(),
-                                  [&model_name = key](const auto& name_pair) { return name_pair.second == model_name; });
-      if (name_it == names.end()) {
+      auto provenance_it = loaded_model_provenances.find(key);
+      if (provenance_it == loaded_model_provenances.end()) {
         return ort_api.CreateStatus(ORT_EP_FAIL,
                                     ("Unable to bind shared graph to its EPContext source: " + key).c_str());
       }
-      const size_t graph_idx = static_cast<size_t>(name_it - names.begin());
       shared_qnn_models.push_back(
-          SharedContext::SharedQnnModel{key, provenances[graph_idx], std::move(value)});
+          SharedContext::SharedQnnModel{key, provenance_it->second, std::move(value)});
     }
     std::string duplicate_graph_names;
     bool has_duplicate_graph = SharedContext::GetInstance().SetSharedQnnModel(std::move(shared_qnn_models),
