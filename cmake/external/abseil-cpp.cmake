@@ -27,10 +27,6 @@ else()
   set(ABSL_PATCH_COMMAND "")
 endif()
 
-# NB! Advancing Abseil version changes its internal namespace,
-# currently absl::lts_20250512 which affects abseil-cpp.natvis debugger
-# visualization file, that must be adjusted accordingly, unless we eliminate
-# that namespace at build time.
 onnxruntime_fetchcontent_declare(
     abseil_cpp
     URL ${DEP_URL_abseil_cpp}
