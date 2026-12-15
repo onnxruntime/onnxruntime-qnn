@@ -56,10 +56,10 @@ void CheckSumGraph(const nlohmann::json& graph, const SimpleSumSpec& spec) {
 
 }  // namespace
 
-class QnnSnapshot_SimpleOp_SumSessionTest : public QnnHTPBackendTests,
-                                            public ::testing::WithParamInterface<SimpleSumSpec> {};
+class QnnSnapshot_SimpleOp_Session_SumTest : public QnnHTPBackendTests,
+                                             public ::testing::WithParamInterface<SimpleSumSpec> {};
 
-TEST_P(QnnSnapshot_SimpleOp_SumSessionTest, Case) {
+TEST_P(QnnSnapshot_SimpleOp_Session_SumTest, Case) {
   const auto& spec = GetParam();
   auto options = SimpleSumProviderOptions();
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
@@ -71,7 +71,7 @@ TEST_P(QnnSnapshot_SimpleOp_SumSessionTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_SimpleOp_SumSessionTest, ::testing::ValuesIn(kSimpleSumSpecs),
+    , QnnSnapshot_SimpleOp_Session_SumTest, ::testing::ValuesIn(kSimpleSumSpecs),
     [](const ::testing::TestParamInfo<SimpleSumSpec>& i) { return std::string(i.param.name); });
 
 }  // namespace test

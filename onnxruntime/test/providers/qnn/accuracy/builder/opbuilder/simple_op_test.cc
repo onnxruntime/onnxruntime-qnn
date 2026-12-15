@@ -10,10 +10,10 @@
 namespace onnxruntime {
 namespace test {
 
-class QnnAcc_SimpleOp_SumTest : public QnnHTPBackendTests,
-                                public ::testing::WithParamInterface<SimpleSumSpec> {};
+class QnnAcc_SimpleOp_Accuracy_SumTest : public QnnHTPBackendTests,
+                                         public ::testing::WithParamInterface<SimpleSumSpec> {};
 
-TEST_P(QnnAcc_SimpleOp_SumTest, Case) {
+TEST_P(QnnAcc_SimpleOp_Accuracy_SumTest, Case) {
   const auto& spec = GetParam();
   const auto options = SimpleSumProviderOptions();
   if (spec.uint16) {
@@ -26,7 +26,7 @@ TEST_P(QnnAcc_SimpleOp_SumTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnAcc_SimpleOp_SumTest, ::testing::ValuesIn(kSimpleSumSpecs),
+    , QnnAcc_SimpleOp_Accuracy_SumTest, ::testing::ValuesIn(kSimpleSumSpecs),
     [](const ::testing::TestParamInfo<SimpleSumSpec>& i) { return std::string(i.param.name); });
 
 }  // namespace test
