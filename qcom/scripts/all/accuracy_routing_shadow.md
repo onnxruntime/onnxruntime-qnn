@@ -5,12 +5,12 @@ active Ubuntu internal-symbol producer and Windows ARM64 internal-symbol test la
 The existing build/test jobs run in parallel. The observer reads artifacts and
 publishes `observation.json`; it never writes test filters or invokes inference.
 
-The Linux dependency is `build-and-test-linux-x86_64-ubuntu-22-04`, and the
-producer retains the `qnn-routing-linux-x86_64` artifact namespace; the
-download name includes Release, the caller's Python
-version, and run attempt. Main still has the Windows internal-symbol shadow
-caller; its full Accuracy execution supplies the target evidence. If #932
-removes that caller, this observer must be retargeted to its replacement.
+The Linux dependency is `build-and-test-linux-x86_64-ubuntu-22-04`, which uses
+the testcase routing producer merged in #1156. Its
+`qnn-routing-linux-x86_64` artifact name includes Release, the caller's Python
+version, and run attempt. The Windows dependency is `build-and-test-windows-arm64`;
+its full Accuracy execution supplies the target evidence. The Windows artifact
+name follows the producer's Python-version naming, including `None` → `none`.
 
 ## Target Evidence
 
@@ -53,12 +53,17 @@ Accuracy testcase. A mismatch or missing input proposes run/fallback.
 
 Producer and consumer scripts must come from the same checkout/run; the Linux
 artifact has no `schema_version` field. Target evidence and policy retain their
-own local format markers. The merged #1141 producer exports
-`mode: provider_observation`, `decision_granularity: none`, incomplete selection,
-unknown runner actions and unknown target architecture. These are valid
-observations but never authorize skips. A routing-capable, architecture-aligned
-producer and reviewed equivalence evidence are required before real input can
-yield a skip proposal; adaptation to #1156's producer is separate.
+own local format markers. The #1156 producer exports testcase-level Snapshot
+statuses and Accuracy decisions in `mode: compare`. Trusted Snapshot matches can
+skip their exact paired Linux Accuracy cases; untrusted or missing evidence
+retains Accuracy execution, and conservative fallback records incomplete selection.
+
+This Linux decision does not authorize a Windows skip. The current producer leaves
+`target_htp_arch` unknown, and the Windows consumer requires an explicit compatible
+v73 profile. Together with the empty reviewed policy, this keeps current Windows
+proposals on run/fallback. Architecture-aligned producer evidence and reviewed
+simulator/device equivalence mappings are prerequisites for future skip proposals;
+actual Windows Accuracy execution remains unchanged by this shadow observer.
 
 ## Observation Report
 
