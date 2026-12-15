@@ -2097,11 +2097,59 @@ inline QDQTolerance GetV79OrLaterTieRoundingTolerance(unsigned int max_output_qu
 // Testing fixture class for tests that require the QNN GPU backend. Checks if QNN GPU is available before the test
 // begins. The test is skipped if the GPU backend is unavailable (may occur on Windows ARM64).
 class QnnGPUBackendTests : public ::testing::Test {
+ public:
+  // Platform capability attributes queried from QNN.
+  struct QnnPlatformAttributes {
+    uint32_t adreno_tier{0};  // e.g. 830, 880. 0 if unknown.
+    std::string sdk_version;
+  };
+
  protected:
   void SetUp() override;
 
-  static BackendSupport cached_gpu_support_;  // Set by the first test using this fixture.
+ public:
+  // Returns true if platform attributes are available.
+  static bool HasPlatformAttributes() {
+    return cached_platform_attrs_.has_value();
+  }
+
+  // Cached platform attributes for GPU backend to avoid repeated queries.
+  static const QnnPlatformAttributes& GetPlatformAttributes() {
+    if (!cached_platform_attrs_.has_value()) {
+      throw std::runtime_error("QNN platform attributes are not available.");
+    }
+    return *cached_platform_attrs_;
+  }
+
+  // Returns true if the test should be skipped because the GPU Adreno tier is less than the provided tier.
+  // An unknown tier (0) does not skip.
+  // Example: if (QnnGPUBackendTests::ShouldSkipIfAdrenoTierIsLessThan(800)) { GTEST_SKIP() << "..."; }
+  static bool ShouldSkipIfAdrenoTierIsLessThan([[maybe_unused]] uint32_t tier) {
+#if defined(_WIN32) || (defined(__linux__) && defined(__aarch64__))
+    return HasPlatformAttributes() && GetPlatformAttributes().adreno_tier != 0 &&
+           GetPlatformAttributes().adreno_tier < tier;
+#else
+    return false;
+#endif  // defined(_WIN32) || (defined(__linux__) && defined(__aarch64__))
+  }
+
+  // Initializes and caches QNN GPU platform attributes without requiring this test fixture's SetUp().
+  static Ort::Status EnsurePlatformAttributes(const Ort::Logger& logger);
+
+  // Query QNN platform attributes by directly calling QNN APIs
+  static Ort::Status QueryQnnPlatformAttributesDirectly(QnnPlatformAttributes& out, const Ort::Logger& logger);
+
+  static std::optional<QnnGPUBackendTests::QnnPlatformAttributes> cached_platform_attrs_;  // Set by the first test using this fixture.
+  static BackendSupport cached_gpu_support_;                                               // Set by the first test using this fixture.
 };
+
+#define SKIP_GPU_TEST_ON_ADRENO_TIER_LESS_THAN(tier)                                                 \
+  if (QnnGPUBackendTests::ShouldSkipIfAdrenoTierIsLessThan(tier)) {                                  \
+    if (::testing::internal::AlwaysTrue()) {                                                         \
+      GTEST_SKIP() << "GPU test skipped on Adreno tier < " + std::to_string(static_cast<int>(tier)); \
+    } else                                                                                           \
+      static_assert(true, "");                                                                       \
+  }
 
 // Testing fixture class for tests that require the QNN CPU backend. Checks if QNN CPU is available before the test
 // begins. The test is skipped if the CPU backend is unavailable (may occur on Windows ARM64 VM).
