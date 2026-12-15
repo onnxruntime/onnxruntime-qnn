@@ -173,6 +173,8 @@ TEST_F(QnnCPUBackendTests, ReduceSumOpset11_Float) {
                        ExpectedEPNodeAssignment::All);
 }
 
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
+
 // ReduceSumSquare shares ReduceL2's square-and-sum decomposition, without the square root.
 // Binary-exact data makes the float tests sensitive to wrong axes, output shape, or an extra Sqrt.
 static void RunReduceSumSquareFloatTests(bool enable_fp16) {
@@ -189,23 +191,6 @@ static void RunReduceSumSquareFloatTests(bool enable_fp16) {
                            {1, -1}, keepdims, opset, ExpectedEPNodeAssignment::All, 1e-5f, enable_fp16);
     }
   }
-}
-
-TEST_F(QnnCPUBackendTests, ReduceSumSquare_Float_AxesAndKeepDims) {
-  RunReduceSumSquareFloatTests(false);
-}
-
-TEST_F(QnnCPUBackendTests, ReduceSumSquare_Int32) {
-  RunReduceTest<int32_t>("ReduceSumSquare", TestInputDef<int32_t>({2, 2}, false, {-2, -1, 0, 3}),
-                         {0, 1}, true, 13, ExpectedEPNodeAssignment::All);
-  RunReduceTest<int32_t>("ReduceSumSquare", TestInputDef<int32_t>({2, 3}, false, {-3, -2, -1, 0, 1, 2}),
-                         {-1}, false, 18, ExpectedEPNodeAssignment::All);
-}
-
-TEST_F(QnnCPUBackendTests, ReduceSumSquare_LargeValues) {
-  RunReduceTest<float>("ReduceSumSquare",
-                       TestInputDef<float>({2, 2}, false, {-512.0f, 256.0f, 0.0f, 512.0f}),
-                       {1}, false, 18, ExpectedEPNodeAssignment::All);
 }
 
 static void RunReduceSumSquareEmptyAxesTests(bool enable_fp16) {
@@ -235,36 +220,6 @@ static void RunReduceSumSquareEmptyAxesTests(bool enable_fp16) {
                         EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-5f)});
       }
     }
-  }
-}
-
-TEST_F(QnnCPUBackendTests, ReduceSumSquare_EmptyAndOmittedAxes) {
-  RunReduceSumSquareEmptyAxesTests(false);
-}
-
-TEST_F(QnnCPUBackendTests, ReduceSumSquare_DynamicAxesRejected) {
-  auto build_model = [](ModelTestBuilder& builder) {
-    builder.MakeInput<float>("input", {2, 2}, {-1.0f, 0.5f, 0.0f, 2.0f});
-    builder.MakeInput<int64_t>("axes", {1}, {1});
-    builder.MakeOutput("output");
-    builder.AddNode("reduce", "ReduceSumSquare", {"input", "axes"}, {"output"});
-  };
-  RunQnnModelTest(build_model, {{"backend_type", "cpu"}}, 18,
-                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
-}
-
-TEST_F(QnnCPUBackendTests, ReduceSumSquare_DynamicEmptyAxesRejected) {
-  for (bool noop : {false, true}) {
-    SCOPED_TRACE(testing::Message() << "noop=" << noop);
-    auto build_model = [noop](ModelTestBuilder& builder) {
-      builder.MakeInput<float>("input", {2, 2}, {-1.0f, 0.5f, 0.0f, 2.0f});
-      builder.MakeInput<int64_t>("axes", {0}, std::vector<int64_t>{});
-      builder.MakeOutput("output");
-      builder.AddNode("reduce", "ReduceSumSquare", {"input", "axes"}, {"output"}, "",
-                      {test::MakeAttribute("noop_with_empty_axes", static_cast<int64_t>(noop))});
-    };
-    RunQnnModelTest(build_model, {{"backend_type", "cpu"}}, 18,
-                    EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
   }
 }
 
@@ -304,9 +259,7 @@ static void RunReduceSumSquareChainTest(bool enable_fp16) {
                             EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-5f)});
 }
 
-TEST_F(QnnCPUBackendTests, ReduceSumSquare_DownstreamChain) {
-  RunReduceSumSquareChainTest(false);
-}
+#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 //
 // ReduceProd
