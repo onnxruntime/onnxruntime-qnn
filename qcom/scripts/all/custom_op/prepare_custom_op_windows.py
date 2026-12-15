@@ -15,14 +15,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from custom_op.prepare_custom_op import require_file
 from qairt_sdk_identity import require_build_sdk
 
 TARGETS = json.loads(Path(__file__).with_name("custom_op_windows_targets.json").read_text())
-
-
-def require_file(path: Path) -> None:
-    if not path.is_file() or path.stat().st_size == 0:
-        raise ValueError(f"Missing or empty AOT artifact: {path}")
 
 
 def prepare(linux_build: Path, windows_build: Path, sdk: Path, contexts: Path | None = None) -> Path:
@@ -79,16 +75,7 @@ def prepare(linux_build: Path, windows_build: Path, sdk: Path, contexts: Path | 
             shutil.copytree(context, stage / "contexts" / arch)
             (stage / "contexts" / arch / "target.json").write_text(json.dumps(target, indent=2) + "\n")
             skel = package / "op_packages/htp" / f"hexagon-v{arch}" / "libQnnMyAddOpPackage.so"
-            require_file(skel)
-            # Hexagon ELF e_machine = 164; reject accidental host-library hand-offs.
-            header = skel.read_bytes()[:20]
-            if (
-                len(header) < 20
-                or header[:4] != b"\x7fELF"
-                or header[5] != 1
-                or struct.unpack_from("<H", header, 18)[0] != 164
-            ):
-                raise ValueError(f"Expected a Hexagon DSP package: {skel}")
+            require_file(skel, 164)
             dsp_dir = stage / "op_packages/htp" / f"hexagon-v{arch}"
             dsp_dir.mkdir(parents=True)
             shutil.copy2(skel, dsp_dir / skel.name)
