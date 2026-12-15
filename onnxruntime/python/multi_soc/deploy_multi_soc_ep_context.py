@@ -229,11 +229,21 @@ def _apply_metadata_removal(model, indices_to_remove):
     )
 
 
-def _update_ep_cache_context_path(model, bin_path):
+def _update_ep_cache_context_path(model, bin_path, model_path):
     """Repoint every non-embed EPContext node's ``ep_cache_context`` (which holds
-    the FCB filename) at ``bin_path``'s basename, so the model references the
+    the FCB path) relative to ``model_path``, so the model references the
     freshly written ``--output_bin`` instead of dangling at the old name."""
-    new_value = os.path.basename(bin_path)
+    try:
+        new_value = os.path.relpath(os.path.abspath(bin_path), os.path.dirname(os.path.abspath(model_path)))
+    except ValueError as error:
+        raise DeployError(
+            "The output binary must be in the output ONNX model's directory or a subdirectory."
+        ) from error
+    # The QNN context loader rejects absolute paths and references containing
+    # '..'. Refuse these layouts before saving either deployment artifact.
+    if ".." in new_value:
+        raise DeployError("The output binary must be in the output ONNX model's directory or a subdirectory.")
+    new_value = new_value.replace(os.sep, "/")
     for node in model.graph.node:
         if node.op_type != _EPCONTEXT_OP:
             continue
@@ -418,7 +428,7 @@ def run_non_embed_mode(args):
         # multi-record removal and the FCB/ONNX pair are all-or-nothing.
         model = onnx.load(args.input_onnx)
         _apply_metadata_removal(model, removed_indices)
-        _update_ep_cache_context_path(model, args.output_bin)
+        _update_ep_cache_context_path(model, args.output_bin, args.output_onnx)
 
         for name in names_to_remove:
             remove_records(updater, name)
@@ -516,7 +526,8 @@ def main():
             required=False,
             help="Non-embed mode only: destination path for the stripped binary.\n"
             "Required with --remove_record; the input --input_bin is left\n"
-            "untouched.",
+            "untouched. Must be in the --output_onnx directory or a subdirectory\n"
+            "so the model can reference it using a supported relative path.",
         )
         optional.add_argument(
             "--temp_bin",
