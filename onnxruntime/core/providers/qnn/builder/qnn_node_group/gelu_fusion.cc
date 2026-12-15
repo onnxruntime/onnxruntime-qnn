@@ -125,6 +125,67 @@ bool WarnAndFailOnStandaloneQdq(const OrtNodeUnit* node_unit,
   return true;
 }
 
+// Reads the (scale, zero_point) pair off a QuantParam as plain numeric values.
+// Requires exactly one scale/offset element (rejects per-channel/per-block quant,
+// which is out of scope for a redundant-QDQ check around a single elementwise op).
+bool UnpackScalarQuantParam(const QnnModelWrapper& qnn_model_wrapper,
+                            const OrtNodeUnitIODef::QuantParam& quant_param,
+                            float& scale,
+                            int32_t& zero_point) {
+  std::vector<float> scales;
+  if (!qnn_model_wrapper.UnpackScales(quant_param.scale, scales).IsOK() || scales.size() != 1) {
+    return false;
+  }
+
+  std::vector<int32_t> offsets;
+  if (quant_param.zero_point != nullptr) {
+    ONNXTensorElementDataType zp_type;
+    if (!qnn_model_wrapper.UnpackZeroPoints(quant_param.zero_point, offsets, zp_type).IsOK() ||
+        offsets.size() != 1) {
+      return false;
+    }
+  } else {
+    offsets.assign(1, 0);
+  }
+
+  scale = scales[0];
+  zero_point = offsets[0];
+  return true;
+}
+
+// Returns true if `node_unit` is a QDQGroup whose wrapping Q/DQ pair is a true no-op:
+// exactly one DQ node and one Q node, and both sides share the same (scale, zero_point).
+// A mismatch means the pair performs a real requantization, not a redundant round-trip,
+// so the caller must keep rejecting fusion in that case to avoid silently discarding it.
+bool IsRedundantQdqWrap(const QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit) {
+  if (node_unit.UnitType() != OrtNodeUnit::Type::QDQGroup) {
+    return false;
+  }
+
+  if (node_unit.GetDQNodes().size() != 1 || node_unit.GetQNodes().size() != 1) {
+    return false;
+  }
+
+  const auto& inputs = node_unit.Inputs();
+  const auto& outputs = node_unit.Outputs();
+  if (inputs.empty() || outputs.empty() || !inputs[0].quant_param.has_value() ||
+      !outputs[0].quant_param.has_value()) {
+    return false;
+  }
+
+  float dq_scale = 0.0f;
+  int32_t dq_zero_point = 0;
+  float q_scale = 0.0f;
+  int32_t q_zero_point = 0;
+  if (!UnpackScalarQuantParam(qnn_model_wrapper, *inputs[0].quant_param, dq_scale, dq_zero_point) ||
+      !UnpackScalarQuantParam(qnn_model_wrapper, *outputs[0].quant_param, q_scale, q_zero_point)) {
+    return false;
+  }
+
+  constexpr float kScaleTol = 1e-6f;
+  return std::abs(dq_scale - q_scale) <= kScaleTol && dq_zero_point == q_zero_point;
+}
+
 bool TryMatchErfAddPattern1(
     const OrtNodeUnit* div_node_unit,
     const OrtNodeUnit& erf_node_unit,
@@ -379,8 +440,11 @@ std::unique_ptr<IQnnNodeGroup> GeluFusion::TryFusion(
     return nullptr;
   }
 
-  // Reject fusion if QDQ nodes are found inside the GELU topology to possibly avoid accuracy variation.
-  if (erf_node_unit.UnitType() == OrtNodeUnit::Type::QDQGroup) {
+  // Erf may be wrapped in a QDQGroup (DQ -> Erf -> Q). Only accept it when that wrap is a
+  // true no-op (same scale/zero_point on both sides) -- a real requantization inside the
+  // GELU topology is rejected to avoid silently discarding it.
+  if (erf_node_unit.UnitType() == OrtNodeUnit::Type::QDQGroup &&
+      !IsRedundantQdqWrap(qnn_model_wrapper, erf_node_unit)) {
     return nullptr;
   }
 

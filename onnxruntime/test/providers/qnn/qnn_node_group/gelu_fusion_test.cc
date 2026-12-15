@@ -1138,6 +1138,131 @@ TEST_F(QnnHTPBackendTests, GeluFusionPattern_QDQ_InternalQDQ_ShouldNotFuse) {
   AssertOpInQnnGraph(json_qnn_graph_dir, "Gelu", 0);
 }
 
+// Helper function to build QDQ GELU Pattern 2 where Erf is ALSO wrapped in its own Q/DQ pair.
+// If `erf_qdq_scale`/`erf_qdq_zero_point` match `output_qparams`'s boundary encoding, the wrap
+// around Erf is a true no-op (redundant round-trip) and fusion should still succeed. If they
+// differ, the wrap performs a real requantization and fusion must be rejected.
+template <typename QuantType>
+GetTestQDQModelFn<QuantType> BuildQDQGeluPattern2WithErfQDQTestCase(const TestInputDef<float>& input_def,
+                                                                    float erf_qdq_scale,
+                                                                    QuantType erf_qdq_zero_point) {
+  return [input_def, erf_qdq_scale, erf_qdq_zero_point](
+             ModelTestBuilder& builder,
+             std::vector<QuantParams<QuantType>>& output_qparams) -> void {
+    constexpr float sqrt_2 = 1.4142135381698608f;
+    constexpr float half = 0.5f;
+    constexpr float one = 1.0f;
+
+    builder.graph_->set_name("qdq_gelu_pattern2_erf_qdq_graph");
+
+    // input
+    MakeTestInput(builder, "input", input_def);
+    const QuantParams<QuantType> input_qparams = GetTestInputQuantParams<QuantType>(input_def);
+    const std::string input_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_in", "input", input_qparams.scale, input_qparams.zero_point);
+
+    // Constants: float initializers (no QDQ to keep pattern operators as SingleNode)
+    builder.MakeScalarInitializer<float>("one", one);
+    builder.MakeScalarInitializer<float>("half", half);
+    builder.MakeScalarInitializer<float>("sqrt2", sqrt_2);
+
+    builder.AddNode("Div_sqrt2",
+                    "Div",
+                    {input_qdq, "sqrt2"},
+                    {"div_out"},
+                    kOnnxDomain);
+
+    // Erf is wrapped in its own Q -> DQ pair (makes Erf a QDQGroup).
+    const std::string erf_in_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_erf_in", "div_out", erf_qdq_scale, erf_qdq_zero_point);
+
+    builder.AddNode("Erf",
+                    "Erf",
+                    {erf_in_qdq},
+                    {"erf_out"},
+                    kOnnxDomain);
+
+    const std::string erf_out_qdq =
+        AddQDQNodePair<QuantType>(builder, "qdq_erf_out", "erf_out", erf_qdq_scale, erf_qdq_zero_point);
+
+    builder.AddNode("Add_one",
+                    "Add",
+                    {erf_out_qdq, "one"},
+                    {"add_out"},
+                    kOnnxDomain);
+
+    builder.AddNode("Mul_input",
+                    "Mul",
+                    {input_qdq, "add_out"},
+                    {"mul_out"},
+                    kOnnxDomain);
+
+    builder.AddNode("Mul_half",
+                    "Mul",
+                    {"mul_out", "half"},
+                    {"Y"},
+                    kOnnxDomain);
+
+    AddQDQNodePairWithOutputAsGraphOutput<QuantType>(builder, "qdq_out", "Y",
+                                                     output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+}
+
+// Positive test: Erf wrapped in a redundant (same scale/zero_point) Q/DQ pair should still fuse.
+TEST_F(QnnHTPBackendTests, GeluFusionPattern2_QDQ_RedundantErfQDQ_ShouldFuse) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  const std::filesystem::path json_qnn_graph_dir = "GeluFusionPattern2_QDQ_RedundantErfQDQ";
+  std::filesystem::remove_all(json_qnn_graph_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
+  auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
+
+  ProviderOptions provider_options = GetProviderOptions();
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
+  auto input_def = TestInputDef<float>({1, 2, 3, 4}, false, -10.0f, 10.0f);
+
+  // The Q and DQ around Erf share this exact scale/zero_point, so the wrap is provably
+  // redundant (the same scheme is applied then immediately undone, not a real requantization).
+  constexpr float kErfQdqScale = 0.05f;
+  constexpr uint8_t kErfQdqZeroPoint = 128;
+
+  TestQDQModelAccuracy(BuildGeluPattern2TestCase(input_def, false),
+                       BuildQDQGeluPattern2WithErfQDQTestCase<uint8_t>(input_def, kErfQdqScale, kErfQdqZeroPoint),
+                       provider_options,
+                       /*opset_version=*/13,
+                       /*expected_ep_assignment=*/ExpectedEPNodeAssignment::All);
+
+  AssertOpInQnnGraph(json_qnn_graph_dir, "Gelu");
+}
+
+// Negative test: Erf wrapped in a Q/DQ pair with a DIFFERENT scale (real requantization) must
+// still be rejected -- the redundancy check must not blindly accept any QDQGroup Erf.
+TEST_F(QnnHTPBackendTests, GeluFusionPattern2_QDQ_MismatchedErfQDQ_ShouldNotFuse) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  const std::filesystem::path json_qnn_graph_dir = "GeluFusionPattern2_QDQ_MismatchedErfQDQ";
+  std::filesystem::remove_all(json_qnn_graph_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_qnn_graph_dir));
+  auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
+
+  ProviderOptions provider_options = GetProviderOptions();
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
+  auto input_def = TestInputDef<float>({1, 2, 3, 4}, false, -10.0f, 10.0f);
+
+  // Deliberately different scale/zero_point than the graph-output boundary -- this is a real
+  // requantization around Erf, so fusion must be rejected.
+  constexpr float kErfScale = 0.02f;
+  constexpr uint8_t kErfZeroPoint = 100;
+
+  TestQDQModelAccuracy(BuildGeluPattern2TestCase(input_def, false),
+                       BuildQDQGeluPattern2WithErfQDQTestCase<uint8_t>(input_def, kErfScale, kErfZeroPoint),
+                       provider_options,
+                       /*opset_version=*/13,
+                       /*expected_ep_assignment=*/ExpectedEPNodeAssignment::Some);
+
+  AssertOpInQnnGraph(json_qnn_graph_dir, "Gelu", 0);
+}
+
 // Negative test: GELU Pattern with incorrect skip connection topology should NOT fuse
 // Helper function to build QDQ GELU Pattern with wrong skip connection
 template <typename QuantType>
