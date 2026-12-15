@@ -355,6 +355,8 @@ OrtStatus* GenieNodeComputeInfo::ComputeImpl(OrtNodeComputeInfo* this_ptr,
         &output_data_info);
 
     RETURN_IF(rc != 0, "GenieNode_getData failed");
+    // OutputCallback populates these vectors during Node_getData; both are empty before the call.
+    // Validate them here before allocating the ORT output, including when no callback ran.
     RETURN_IF(output_data_info.output_shape.empty() || output_data_info.output_data.empty(),
               "Genie output data or shape is invalid");
 
