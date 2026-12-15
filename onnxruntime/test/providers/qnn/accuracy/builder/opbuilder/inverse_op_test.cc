@@ -9,7 +9,9 @@
 #include <functional>
 
 #include "gtest/gtest.h"
-#include "test/providers/qnn/infra/inverse_test_utils.h"
+#define QNN_INVERSE_ENABLE_SESSION_TEST_SUPPORT
+#include "test/providers/qnn/test_support/builder/opbuilder/inverse/inverse_specs.h"
+#undef QNN_INVERSE_ENABLE_SESSION_TEST_SUPPORT
 #include "test/providers/qnn/test_support/builder/opbuilder/inverse/inverse_graph_assertions.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
