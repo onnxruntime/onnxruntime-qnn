@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <cstring>
+
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
 #include "core/providers/qnn/builder/opbuilder/folded_static_utils.h"
@@ -385,6 +387,58 @@ Ort::Status ProcessVariadicToBinaryChain(QnnModelWrapper& qnn_model_wrapper,
   return Ort::Status();
 }
 
+Ort::Status FoldDequantizeNodeIfNeeded(QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit, bool& folded) {
+  folded = false;
+  if (node_unit.OpType() != "DequantizeLinear") {
+    return Ort::Status();
+  }
+
+  const auto& input = node_unit.Inputs()[0];
+  const auto& outputs = node_unit.Outputs();
+  RETURN_IF(outputs.size() > 1, "SimpleOpBuilder::FoldDequantizeNodeIfNeeded, Dequantize has more than one output");
+  const auto& output = outputs[0];
+
+  TensorInfo input_info = {};
+  RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input, input_info));
+
+  const bool to_be_folded = input_info.is_initializer &&
+                            input_info.qnn_data_type == QNN_DATATYPE_SFIXED_POINT_32 &&
+                            !qnn_model_wrapper.IsGraphOutput(output.name);
+  if (!to_be_folded) {
+    return Ort::Status();
+  }
+
+  const auto& input_qp = input_info.quant_param;
+  RETURN_IF_NOT(input_qp.IsPerTensor(),
+                "SimpleOpBuilder::FoldDequantizeNodeIfNeeded, QNN supports only per tensor quantization");
+  float scale = 0.0f;
+  int32_t offset = 0;
+  RETURN_IF_ERROR(input_qp.GetPerTensorScaleOffset(scale, offset));
+
+  std::vector<uint8_t> bytes;
+  RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(input_info.initializer_tensor, bytes));
+
+  RETURN_IF_NOT(bytes.size() % 4 == 0,
+                "SimpleOpBuilder::FoldDequantizeNodeIfNeeded, expected unpacked bytes to be multiple of INT32 size");
+  size_t count = bytes.size() / sizeof(int32_t);
+  std::vector<uint8_t> dq_bytes(count * sizeof(float));
+  for (size_t i = 0; i < count; i++) {
+    int32_t val = 0;
+    std::memcpy(&val, &bytes[i * sizeof(int32_t)], sizeof(int32_t));
+    float dq_val = static_cast<float>(static_cast<int64_t>(val) + offset) * scale;
+    std::memcpy(&dq_bytes[i * sizeof(float)], &dq_val, sizeof(float));
+  }
+
+  QnnTensorWrapper tensor(output.name, QNN_TENSOR_TYPE_STATIC,
+                          QNN_DATATYPE_FLOAT_32, QnnQuantParamsWrapper(),
+                          std::move(input_info.shape), std::move(dq_bytes));
+  RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(tensor)),
+                "SimpleOpBuilder::FoldDequantizeNodeIfNeeded, failed to add output tensor wrapper");
+
+  folded = true;
+  return Ort::Status();
+}
+
 Ort::Status SimpleOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_model_wrapper,
                                                          const OrtNodeUnit& node_unit,
                                                          std::vector<std::string>&& input_names,
@@ -550,6 +604,14 @@ Ort::Status SimpleOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
   if ((op_type == "Sum" || op_type == "Max" || op_type == "Min") && input_names.size() > 2) {
     return ProcessVariadicToBinaryChain(qnn_model_wrapper, node_unit, input_names,
                                         GetQnnOpType(op_type), do_op_validation);
+  }
+
+  if (op_type == "DequantizeLinear") {
+    bool folded = false;
+    RETURN_IF_ERROR(FoldDequantizeNodeIfNeeded(qnn_model_wrapper, node_unit, folded));
+    if (folded) {
+      return Ort::Status();
+    }
   }
 
   // A Convert-compatible op's declared output precision may differ from what it now natively

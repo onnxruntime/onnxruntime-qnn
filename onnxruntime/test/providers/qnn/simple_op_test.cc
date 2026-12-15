@@ -171,6 +171,87 @@ TEST_F(QnnIRBackendTests, Rank3GeluWithoutTransposeConsumerIsNotFlattened) {
   AssertGeluTensorShapeInQnnGraph(dump_dir, {1, 2, 3});
 }
 
+// Builds: output = Add(x, DequantizeLinear(bias_q)), where bias_q is a constant initializer of type BiasQType with a
+// per-tensor scale/zero-point. This is the standalone constant-DQ pattern (e.g. an int32 LSTM bias) whose DQ is not
+// absorbed into a QDQ node group. x is a float graph input of shape [2] + bias_shape.
+template <typename BiasQType>
+static GetTestModelFn BuildConstBiasDQAddModel(const std::vector<int64_t>& bias_shape,
+                                               const std::vector<BiasQType>& bias_q_data,
+                                               float scale,
+                                               BiasQType zero_point) {
+  return [bias_shape, bias_q_data, scale, zero_point](ModelTestBuilder& builder) {
+    std::vector<int64_t> x_shape{2};
+    x_shape.insert(x_shape.end(), bias_shape.begin(), bias_shape.end());
+    size_t num_x_elems = 1;
+    for (int64_t dim : x_shape) {
+      num_x_elems *= static_cast<size_t>(dim);
+    }
+
+    builder.MakeInput<float>("x", x_shape, GetFloatDataInRange(-1.0f, 1.0f, num_x_elems));
+    builder.MakeInitializer<BiasQType>("bias_q", bias_shape, bias_q_data);
+    builder.AddDequantizeLinearNode<BiasQType>("bias_dq", "bias_q", scale, zero_point, "bias_f32");
+    builder.AddNode("add", "Add", {"x", "bias_f32"}, {"output"});
+    builder.MakeOutput<float>("output", x_shape);
+  };
+}
+
+// Returns n values (i - n/2) * step, i.e. a ramp that is negative for the first half.
+static std::vector<int32_t> MakeInt32Ramp(size_t n, int32_t step) {
+  std::vector<int32_t> data(n);
+  for (size_t i = 0; i < n; ++i) {
+    data[i] = (static_cast<int32_t>(i) - static_cast<int32_t>(n / 2)) * step;
+  }
+  return data;
+}
+
+// Runs a dump-only HTP IR-backend compile of Add(x, DQ(constant bias)) with CPU fallback disabled, then
+// calls check_graph on the dumped QNN graph directory.
+static void RunConstBiasDQAddIrTest(const std::string& dump_dir_name,
+                                    const GetTestModelFn& build_model,
+                                    const std::function<void(const std::filesystem::path&)>& check_graph) {
+  const std::filesystem::path dump_dir = dump_dir_name;
+  std::filesystem::remove_all(dump_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(dump_dir));
+  auto cleanup = gsl::finally([&dump_dir]() { std::filesystem::remove_all(dump_dir); });
+
+  const ProviderOptions provider_options = MakeHtpIrDumpProviderOptions(dump_dir);
+
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(model, build_model, 21);
+
+  RegisteredEpDeviceUniquePtr registered_ep_device;
+  Ort::SessionOptions session_options;
+  session_options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
+  RegisterQnnEpLibrary(registered_ep_device, session_options, "QNNExecutionProvider", provider_options);
+  Ort::Session session(*GetOrtEnv(), model->model_data.data(), model->model_data.size(), session_options);
+
+  check_graph(dump_dir);
+}
+
+// A DequantizeLinear over a constant int32 initializer (e.g. an LSTM bias) is folded to a static float tensor at
+// compile time. HTP's Dequantize has no SFIXED_POINT_32 input, so no Dequantize op may be emitted.
+TEST_F(QnnIRBackendTests, ConstInt32DequantizeIsFolded) {
+  RunConstBiasDQAddIrTest(
+      "ConstInt32DequantizeIsFolded",
+      BuildConstBiasDQAddModel<int32_t>({8}, MakeInt32Ramp(8, 1000), 1e-3f, 0),
+      [](const std::filesystem::path& dump_dir) {
+        AssertOpInQnnGraph(dump_dir, "Dequantize", 0);
+        AssertOpInQnnGraph(dump_dir, "ElementWiseAdd", 1);
+      });
+}
+
+// A DequantizeLinear over a constant 8-bit initializer is not folded and still lowers to a QNN Dequantize.
+TEST_F(QnnIRBackendTests, ConstInt8DequantizeIsNotFolded) {
+  const std::vector<int8_t> bias_q = {-100, -50, -10, 0, 10, 50, 100, 120};
+  RunConstBiasDQAddIrTest(
+      "ConstInt8DequantizeIsNotFolded",
+      BuildConstBiasDQAddModel<int8_t>({8}, bias_q, 0.05f, static_cast<int8_t>(0)),
+      [](const std::filesystem::path& dump_dir) {
+        AssertOpInQnnGraph(dump_dir, "Dequantize", 1);
+        AssertOpInQnnGraph(dump_dir, "ElementWiseAdd", 1);
+      });
+}
+
 // Test float DepthToSpace on the QNN CPU backend.
 // TODO: Flaky test tails often.
 // Value of: expected_tensor.DataAsSpan<float>()
@@ -2957,6 +3038,58 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_EpContext_GenerateAndReload) {
                        session_option_pairs2);
 
   std::filesystem::remove(context_model_file);
+}
+
+// Runs Add(x, DQ(constant bias)) on HTP and compares against CPU EP. All nodes must be assigned to QNN EP.
+template <typename BiasQType>
+static void RunConstBiasDQAddOnHtp(const std::vector<int64_t>& bias_shape,
+                                   const std::vector<BiasQType>& bias_q_data,
+                                   float scale,
+                                   BiasQType zero_point,
+                                   float tolerance = 0.01f) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+
+  RunQnnModelTest(BuildConstBiasDQAddModel<BiasQType>(bias_shape, bias_q_data, scale, zero_point),
+                  provider_options,
+                  /*opset_version=*/13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(tolerance)});
+}
+
+// Constant int32 DQ with zero zero-point: folded at compile time, result matches CPU EP.
+TEST_F(QnnHTPBackendTests, ConstInt32Dequantize_Basic) {
+  RunConstBiasDQAddOnHtp<int32_t>({8}, MakeInt32Ramp(8, 1000), 1e-3f, 0);
+}
+
+// Non-zero zero-points (positive and negative). Catches a sign error in the zero-point/offset handling.
+TEST_F(QnnHTPBackendTests, ConstInt32Dequantize_NonZeroZeroPoint) {
+  RunConstBiasDQAddOnHtp<int32_t>({8}, MakeInt32Ramp(8, 1000), 1e-3f, 7);
+  RunConstBiasDQAddOnHtp<int32_t>({8}, MakeInt32Ramp(8, 1000), 1e-3f, -5);
+}
+
+// Negative values and magnitudes above 2^24 (not exactly representable in float32).
+TEST_F(QnnHTPBackendTests, ConstInt32Dequantize_NegativeAndLargeValues) {
+  const std::vector<int32_t> bias_q = {-33554433, -20000000, -1, 0, 1, 16777217, 20000000, 33554433};
+  RunConstBiasDQAddOnHtp<int32_t>({8}, bias_q, 1e-7f, 0);
+}
+
+// Bias rank variants. The folded tensor takes its shape from the DQ input.
+TEST_F(QnnHTPBackendTests, ConstInt32Dequantize_Rank1) {
+  RunConstBiasDQAddOnHtp<int32_t>({16}, MakeInt32Ramp(16, 500), 1e-3f, 3);
+}
+
+TEST_F(QnnHTPBackendTests, ConstInt32Dequantize_Rank2) {
+  RunConstBiasDQAddOnHtp<int32_t>({4, 8}, MakeInt32Ramp(32, 250), 1e-3f, 3);
+}
+
+TEST_F(QnnHTPBackendTests, ConstInt32Dequantize_Rank3) {
+  RunConstBiasDQAddOnHtp<int32_t>({2, 3, 4}, MakeInt32Ramp(24, 250), 1e-3f, 3);
+}
+
+// Constant 8-bit DQ is not folded and still runs on HTP via a normal Dequantize.
+TEST_F(QnnHTPBackendTests, ConstInt8Dequantize_NotFolded) {
+  const std::vector<int8_t> bias_q = {-100, -50, -10, 0, 10, 50, 100, 120};
+  RunConstBiasDQAddOnHtp<int8_t>({8}, bias_q, 0.05f, static_cast<int8_t>(2));
 }
 
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
