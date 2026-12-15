@@ -2089,8 +2089,7 @@ Ort::Status QnnBackendManager::LoadCachedQnnContextFromBuffer(
     int64_t group_max_spill_fill_size,
     int64_t declared_max_spill_fill_size,
     const qnn::EpContextIoDispatch& io_dispatch,
-    bool is_multi_soc_buffer,
-    uint64_t* preflight_derived_max_spill_fill_size) {
+    bool is_multi_soc_buffer) {
   bool result = nullptr == qnn_sys_interface_.systemContextCreate ||
                 nullptr == qnn_sys_interface_.systemContextGetBinaryInfo ||
                 nullptr == qnn_sys_interface_.systemContextFree;
@@ -2153,10 +2152,6 @@ Ort::Status QnnBackendManager::LoadCachedQnnContextFromBuffer(
   RETURN_IF_ERROR(ValidateSpillFillBufferSize(declared_max_spill_fill_size,
                                               derived_max_spill_fill_size,
                                               group_max_spill_fill_size));
-  if (preflight_derived_max_spill_fill_size != nullptr) {
-    *preflight_derived_max_spill_fill_size = derived_max_spill_fill_size;
-    return Ort::Status();
-  }
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
   // Cannot use contextCreateFromBinaryWithCallback() unless context bin version is >= 3.3.3

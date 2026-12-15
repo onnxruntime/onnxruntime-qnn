@@ -111,6 +111,7 @@ class QnnUnit_BackendSystemDlcPluginTest : public ::testing::Test {
     // Reached by QnnBackendManager::QnnErrorHandleToString on every QNN failure path.
     QnnInterface().errorGetMessage = ErrorGetMessage;
     QnnInterface().contextFree = ContextFree;
+    QnnInterface().contextCreateFromBinary = ContextCreateFromBinary;
 
     plugin_ = std::make_unique<qnn::QnnBackendSystemDlcPlugin>(backend_manager_.GetMutable());
   }
@@ -195,6 +196,9 @@ class QnnUnit_BackendSystemDlcPluginTest : public ::testing::Test {
 
   Qnn_ErrorHandle_t sys_ctx_create_result = QNN_SUCCESS;
   Qnn_ErrorHandle_t get_binary_info_result = QNN_SUCCESS;
+  size_t context_create_count = 0;
+  std::vector<uint64_t> registered_spill_fill_sizes;
+  std::vector<Qnn_ContextHandle_t> registered_first_group_handles;
   std::vector<const void*> get_binary_info_buffers;
   std::vector<QnnSystemContext_Handle_t> get_binary_info_sys_ctx;
 
@@ -345,6 +349,28 @@ class QnnUnit_BackendSystemDlcPluginTest : public ::testing::Test {
     return QNN_SUCCESS;
   }
 
+  // Stop at the SDK boundary so these tests can inspect validated configs without
+  // deserializing graphs or requiring a QNN library.
+  static Qnn_ErrorHandle_t ContextCreateFromBinary(Qnn_BackendHandle_t, Qnn_DeviceHandle_t,
+                                                   const QnnContext_Config_t** configs,
+                                                   const void*, Qnn_ContextBinarySize_t,
+                                                   Qnn_ContextHandle_t*, Qnn_ProfileHandle_t) {
+    ++current_->context_create_count;
+    if (configs != nullptr) {
+      for (size_t idx = 0; configs[idx] != nullptr; ++idx) {
+        if (configs[idx]->option != QNN_CONTEXT_CONFIG_OPTION_CUSTOM || configs[idx]->customConfig == nullptr) {
+          continue;
+        }
+        const auto* custom = static_cast<const QnnHtpContext_CustomConfig_t*>(configs[idx]->customConfig);
+        if (custom->option == QNN_HTP_CONTEXT_CONFIG_OPTION_REGISTER_MULTI_CONTEXTS) {
+          current_->registered_spill_fill_sizes.push_back(custom->groupRegistration.maxSpillFillBuffer);
+          current_->registered_first_group_handles.push_back(custom->groupRegistration.firstGroupHandle);
+        }
+      }
+    }
+    return kStubError;
+  }
+
   static Qnn_ErrorHandle_t ContextFree(Qnn_ContextHandle_t /*context*/, Qnn_ProfileHandle_t /*profile*/) {
     return QNN_SUCCESS;
   }
@@ -382,12 +408,12 @@ TEST(QnnUnit_SpillFillUtilsTest, ValidateSpillFillBufferSize_EnforcesBinaryAndGr
   EXPECT_TRUE(qnn::ValidateSpillFillBufferSize(300, 300, 300).IsOK());
   EXPECT_TRUE(qnn::ValidateSpillFillBufferSize(300, 300, 500).IsOK());
 
-  ExpectErrorContains(qnn::ValidateSpillFillBufferSize(200, 300, 300), "does not match the spill-fill size 300");
-  ExpectErrorContains(qnn::ValidateSpillFillBufferSize(301, 300, 301), "does not match the spill-fill size 300");
+  EXPECT_TRUE(qnn::ValidateSpillFillBufferSize(200, 300, 300).IsOK());
+  ExpectErrorContains(qnn::ValidateSpillFillBufferSize(301, 300, 301), "exceeds the spill-fill size 300");
   ExpectErrorContains(qnn::ValidateSpillFillBufferSize(301, 301, 300), "exceeds the EPContext group max_size 300");
   ExpectErrorContains(qnn::ValidateSpillFillBufferSize(std::numeric_limits<int64_t>::max(), 300,
                                                        std::numeric_limits<int64_t>::max()),
-                      "does not match");
+                      "exceeds the spill-fill size");
   ExpectErrorContains(qnn::ValidateSpillFillBufferSize(-1, 300, 300), "must not be negative");
   ExpectErrorContains(qnn::ValidateSpillFillBufferSize(0, 300, -1), "must not be negative");
 }
@@ -412,43 +438,7 @@ TEST(QnnUnit_SpillFillUtilsTest, GetMaxSpillFillBufferSizeFromGraphInfo_UsesOnly
   EXPECT_EQ(qnn::GetMaxSpillFillBufferSizeFromGraphInfo(nullptr, 0), 0u);
 }
 
-TEST_F(QnnUnit_BackendSystemDlcPluginTest, PreflightQnnContexts_MissingAttributesDeriveGroupAndOrder) {
-  InstallFakeGraphApiStubs(env_.stub_ort_api);
-  OrtGlobalApiOverride api_override(&env_.stub_ort_api);
-  GraphSpec smaller;
-  smaller.spill_fill_buffer_size = 100;
-  AddRecord({smaller});
-  GraphSpec larger;
-  larger.spill_fill_buffer_size = 300;
-  AddRecord({larger});
-
-  FakeOpAttr first_binary = FakeOpAttr::MakeString(qnn::EP_CACHE_CONTEXT,
-                                                   std::string(static_cast<const char*>(RecordData(0)), RecordSize(0)));
-  FakeOpAttr second_binary = FakeOpAttr::MakeString(qnn::EP_CACHE_CONTEXT,
-                                                    std::string(static_cast<const char*>(RecordData(1)), RecordSize(1)));
-  FakeNode first_node{"first", "EPContext", "", 1, {}, {}};
-  first_node.attrs[qnn::EP_CACHE_CONTEXT] = &first_binary;
-  FakeNode second_node{"second", "EPContext", "", 1, {}, {}};
-  second_node.attrs[qnn::EP_CACHE_CONTEXT] = &second_binary;
-  FakeGraph first_graph{{first_node}, {}, {}, {}};
-  FakeGraph unrelated_graph{{}, {}, {}, {}};
-  FakeGraph second_graph{{second_node}, {}, {}, {}};
-  const OrtGraph* graphs[] = {first_graph.AsGraph(), unrelated_graph.AsGraph(), second_graph.AsGraph()};
-  std::vector<int> main_context_pos_list{0, 2};
-  int64_t group_size = 0;
-
-  ASSERT_TRUE(qnn::PreflightQnnContexts(graphs, env_.stub_ort_api, ORT_TSTR("model.onnx"),
-                                        backend_manager_.GetMutable(), env_.logger,
-                                        qnn::EpContextIoDispatch(), main_context_pos_list, group_size)
-                  .IsOK());
-
-  EXPECT_EQ(group_size, 300);
-  EXPECT_EQ(main_context_pos_list, (std::vector<int>{2, 0}));
-  EXPECT_EQ(get_binary_info_buffers.size(), 2u);
-  EXPECT_EQ(backend_manager_.GetMutable()->GetQnnContextSize(), 0u);
-}
-
-TEST_F(QnnUnit_BackendSystemDlcPluginTest, PreflightQnnContexts_StaleSecondDeclarationFailsBeforeCreatingContext) {
+TEST_F(QnnUnit_BackendSystemDlcPluginTest, LoadQnnCtxFromOnnxGraph_LargestDeclarationRejectedBeforeGroupCreation) {
   InstallFakeGraphApiStubs(env_.stub_ort_api);
   OrtGlobalApiOverride api_override(&env_.stub_ort_api);
   GraphSpec graph;
@@ -457,54 +447,86 @@ TEST_F(QnnUnit_BackendSystemDlcPluginTest, PreflightQnnContexts_StaleSecondDecla
 
   FakeOpAttr binary = FakeOpAttr::MakeString(qnn::EP_CACHE_CONTEXT,
                                              std::string(static_cast<const char*>(RecordData(0)), RecordSize(0)));
-  FakeOpAttr stale_size = FakeOpAttr::MakeInt64(qnn::MAX_SIZE, 200);
+  FakeOpAttr valid_size = FakeOpAttr::MakeInt64(qnn::MAX_SIZE, 300);
+  FakeOpAttr invalid_size = FakeOpAttr::MakeInt64(qnn::MAX_SIZE, std::numeric_limits<int64_t>::max());
+  FakeNode valid_node{"valid", "EPContext", "", 1, {}, {}};
+  valid_node.attrs[qnn::EP_CACHE_CONTEXT] = &binary;
+  valid_node.attrs[qnn::MAX_SIZE] = &valid_size;
+  FakeNode invalid_node{"invalid", "EPContext", "", 1, {}, {}};
+  invalid_node.attrs[qnn::EP_CACHE_CONTEXT] = &binary;
+  invalid_node.attrs[qnn::MAX_SIZE] = &invalid_size;
+  FakeGraph valid_graph{{valid_node}, {}, {}, {}};
+  FakeGraph unrelated_graph{{}, {}, {}, {}};
+  FakeGraph invalid_graph{{invalid_node}, {}, {}, {}};
+  const OrtGraph* graphs[] = {valid_graph.AsGraph(), unrelated_graph.AsGraph(), invalid_graph.AsGraph()};
+  std::vector<int> positions{0, 2};
+  int64_t group_size = 0;
+
+  ASSERT_TRUE(qnn::TryGetMaxSpillFillSize(graphs, env_.stub_ort_api, 2, group_size, positions).IsOK());
+  ASSERT_EQ(positions, (std::vector<int>{2, 0}));
+  ASSERT_EQ(group_size, std::numeric_limits<int64_t>::max());
+  EXPECT_TRUE(get_binary_info_buffers.empty());
+
+  qnn::QnnModelLookupTable models;
+  const auto status = qnn::LoadQnnCtxFromOnnxGraph(graphs[positions[0]], env_.stub_ort_api, ORT_TSTR("model.onnx"),
+                                                   backend_manager_.GetMutable(), models, env_.logger, group_size,
+                                                   qnn::EpContextIoDispatch());
+  ExpectErrorContains(status, "exceeds the spill-fill size 300");
+  EXPECT_EQ(get_binary_info_buffers.size(), 1u);
+  EXPECT_EQ(context_create_count, 0u);
+  EXPECT_TRUE(registered_spill_fill_sizes.empty());
+  EXPECT_TRUE(models.empty());
+  EXPECT_EQ(backend_manager_.GetMutable()->GetQnnContextSize(), 0u);
+}
+
+TEST_F(QnnUnit_BackendSystemDlcPluginTest, LoadQnnCtxFromOnnxGraph_MissingAttributesPreserveDisabledGroup) {
+  InstallFakeGraphApiStubs(env_.stub_ort_api);
+  OrtGlobalApiOverride api_override(&env_.stub_ort_api);
+  GraphSpec graph;
+  graph.spill_fill_buffer_size = 300;
+  AddRecord({graph});
+  FakeOpAttr binary = FakeOpAttr::MakeString(qnn::EP_CACHE_CONTEXT,
+                                             std::string(static_cast<const char*>(RecordData(0)), RecordSize(0)));
   FakeNode first_node{"first", "EPContext", "", 1, {}, {}};
   first_node.attrs[qnn::EP_CACHE_CONTEXT] = &binary;
   FakeNode second_node{"second", "EPContext", "", 1, {}, {}};
   second_node.attrs[qnn::EP_CACHE_CONTEXT] = &binary;
-  second_node.attrs[qnn::MAX_SIZE] = &stale_size;
   FakeGraph first_graph{{first_node}, {}, {}, {}};
   FakeGraph second_graph{{second_node}, {}, {}, {}};
   const OrtGraph* graphs[] = {first_graph.AsGraph(), second_graph.AsGraph()};
-  std::vector<int> main_context_pos_list{0, 1};
-  int64_t group_size = 0;
+  std::vector<int> positions{0, 1};
+  int64_t group_size = -1;
 
-  const auto status = qnn::PreflightQnnContexts(graphs, env_.stub_ort_api, ORT_TSTR("model.onnx"),
-                                                backend_manager_.GetMutable(), env_.logger,
-                                                qnn::EpContextIoDispatch(), main_context_pos_list, group_size);
+  ASSERT_TRUE(qnn::TryGetMaxSpillFillSize(graphs, env_.stub_ort_api, 2, group_size, positions).IsOK());
+  ASSERT_EQ(group_size, 0);
+  EXPECT_EQ(positions, (std::vector<int>{0, 1}));
+  EXPECT_TRUE(get_binary_info_buffers.empty());
 
-  ExpectErrorContains(status, "does not match the spill-fill size 300");
-  EXPECT_EQ(group_size, 0);
-  EXPECT_EQ(main_context_pos_list, (std::vector<int>{0, 1}));
-  EXPECT_EQ(get_binary_info_buffers.size(), 2u);
-  EXPECT_EQ(backend_manager_.GetMutable()->GetQnnContextSize(), 0u);
+  qnn::QnnModelLookupTable models;
+  const auto status = qnn::LoadQnnCtxFromOnnxGraph(graphs[positions[0]], env_.stub_ort_api, ORT_TSTR("model.onnx"),
+                                                   backend_manager_.GetMutable(), models, env_.logger, group_size,
+                                                   qnn::EpContextIoDispatch());
+  ExpectErrorContains(status, "contextCreateFromBinary failed");
+  EXPECT_EQ(get_binary_info_buffers.size(), 1u);
+  EXPECT_EQ(context_create_count, 1u);
+  EXPECT_TRUE(registered_spill_fill_sizes.empty());
 }
 
-TEST_F(QnnUnit_BackendSystemDlcPluginTest,
-       LoadCachedQnnContextFromBuffer_PreflightReturnsDerivedSizeWithoutCreatingContext) {
+TEST_F(QnnUnit_BackendSystemDlcPluginTest, LoadCachedQnnContextFromBuffer_SmallerDeclarationUsesValidatedGroup) {
   GraphSpec graph;
-  graph.spill_fill_buffer_size = 300;
+  graph.spill_fill_buffer_size = 100;
   AddRecord({graph});
+  ASSERT_TRUE(backend_manager_.GetMutable()->AddQnnContextHandle(FakeContextHandle()).IsOK());
+  qnn::QnnModelLookupTable models;
 
-  std::unordered_map<std::string, std::unique_ptr<qnn::QnnModel>> qnn_models;
-  uint64_t derived_max_spill_fill_size = 0;
-  ASSERT_TRUE(backend_manager_.GetMutable()
-                  ->LoadCachedQnnContextFromBuffer(
-                      reinterpret_cast<char*>(const_cast<void*>(RecordData(0))),
-                      RecordSize(0),
-                      "",
-                      "node",
-                      qnn_models,
-                      /*group_max_spill_fill_size=*/0,
-                      /*declared_max_spill_fill_size=*/300,
-                      qnn::EpContextIoDispatch(),
-                      /*is_multi_soc_buffer=*/false,
-                      &derived_max_spill_fill_size)
-                  .IsOK());
-
-  EXPECT_EQ(derived_max_spill_fill_size, 300u);
-  EXPECT_TRUE(qnn_models.empty());
-  EXPECT_EQ(backend_manager_.GetMutable()->GetQnnContextSize(), 0u);
+  const auto status = backend_manager_.GetMutable()->LoadCachedQnnContextFromBuffer(
+      reinterpret_cast<char*>(const_cast<void*>(RecordData(0))), RecordSize(0), "", "node", models,
+      /*group_max_spill_fill_size=*/300, /*declared_max_spill_fill_size=*/50, qnn::EpContextIoDispatch());
+  ExpectErrorContains(status, "contextCreateFromBinary failed");
+  EXPECT_EQ(get_binary_info_buffers.size(), 1u);
+  EXPECT_EQ(context_create_count, 1u);
+  EXPECT_EQ(registered_spill_fill_sizes, (std::vector<uint64_t>{300}));
+  EXPECT_EQ(registered_first_group_handles, (std::vector<Qnn_ContextHandle_t>{FakeContextHandle()}));
 }
 
 TEST_F(QnnUnit_BackendSystemDlcPluginTest,
@@ -525,7 +547,7 @@ TEST_F(QnnUnit_BackendSystemDlcPluginTest,
           301,
           qnn::EpContextIoDispatch(),
           /*is_multi_soc_buffer=*/false),
-      "does not match the spill-fill size 300");
+      "exceeds the spill-fill size 300");
 
   ASSERT_EQ(get_binary_info_buffers.size(), 1u);
   EXPECT_EQ(get_binary_info_buffers[0], RecordData(0));
@@ -1148,7 +1170,7 @@ TEST_F(QnnUnit_BackendSystemDlcPluginTest,
           301,
           qnn::EpContextIoDispatch(),
           /*is_multi_soc_buffer=*/true),
-      "does not match the spill-fill size 300");
+      "exceeds the spill-fill size 300");
 }
 
 #else  // !QNN_SYSTEM_DLC_API_ENABLED

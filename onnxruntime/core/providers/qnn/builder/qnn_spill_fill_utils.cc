@@ -53,10 +53,9 @@ Ort::Status ValidateSpillFillBufferSize(int64_t declared_max_spill_fill_size,
   RETURN_IF(group_max_spill_fill_size < 0, "EPContext group max_size must not be negative.");
 
 #ifdef QNN_HTP_SPILL_FILL_BUFFER_AVAILABLE
-  RETURN_IF(declared_max_spill_fill_size != 0 &&
-                static_cast<uint64_t>(declared_max_spill_fill_size) != derived_max_spill_fill_size,
+  RETURN_IF(static_cast<uint64_t>(declared_max_spill_fill_size) > derived_max_spill_fill_size,
             ("EPContext max_size " + std::to_string(declared_max_spill_fill_size) +
-             " does not match the spill-fill size " + std::to_string(derived_max_spill_fill_size) +
+             " exceeds the spill-fill size " + std::to_string(derived_max_spill_fill_size) +
              " declared by the context binary.")
                 .c_str());
   RETURN_IF(group_max_spill_fill_size > 0 &&

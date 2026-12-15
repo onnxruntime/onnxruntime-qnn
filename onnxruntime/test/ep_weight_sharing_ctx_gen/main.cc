@@ -72,7 +72,6 @@ static void UpdateEpContextModel(const std::vector<std::basic_string<ORTCHAR_T>>
             is_main_context = attr.i();
           }
           if (attr.name() == "max_size") {
-            max_size = attr.i();
             max_size_index = i;
           }
         }
