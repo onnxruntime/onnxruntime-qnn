@@ -221,9 +221,9 @@ class QnnEp : public OrtEp, public ApiPtrs {
     const QnnEp& ep_;
   };
 
-  // Retrieves per-thread HTP power configurations from run options
+  // Retrieves per-thread HTP power configurations from parsed run options
   void GetPerThreadHtpPowerConfigs(qnn::PerThreadHtpPowerConfigs_t& per_thread_htp_power_configs,
-                                   const ::OrtRunOptions* run_options);
+                                   const QnnEpRunOptions& run_options);
 
   void CreateHtpPowerConfigId() const;
   // Will return false if htp_power_config_id_ has no value
