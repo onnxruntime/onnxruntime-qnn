@@ -12,6 +12,41 @@
 
 namespace onnxruntime {
 namespace qnn {
+namespace {
+
+// Requantize before padding so Pad and its optional StridedSlice only move
+// integer codes. HTP Pad can otherwise silently ignore differing encodings.
+Ort::Status RequantizePadInput(QnnModelWrapper& model, const OrtNodeUnit& node,
+                               std::vector<std::string>& input_names, bool do_op_validation) {
+  if (!IsNpuBackend(model.GetQnnBackendType()) || input_names.size() != 1 || node.Outputs().size() != 1) {
+    return Ort::Status();
+  }
+  const auto& input = model.GetQnnTensorWrapper(input_names[0]);
+  const auto& input_quant = input.GetQnnQuantParams();
+  TensorInfo output{};
+  RETURN_IF_ERROR(model.GetTensorInfo(node.Outputs()[0], output));
+  if (!input_quant.IsPerTensor() || !output.quant_param.IsPerTensor() ||
+      input.GetTensorDataType() != output.qnn_data_type) {
+    return Ort::Status();
+  }
+  const auto& in = input_quant.Get().scaleOffsetEncoding;
+  const auto& out = output.quant_param.Get().scaleOffsetEncoding;
+  if (in.scale == out.scale && in.offset == out.offset) {
+    return Ort::Status();
+  }
+  const std::string converted = utils::UniqueNameGenerator().New(node, "_requantized_input");
+  QnnTensorWrapper tensor(converted, QNN_TENSOR_TYPE_NATIVE, output.qnn_data_type,
+                          output.quant_param.Copy(), std::vector<uint32_t>(input.GetTensorDims()));
+  RETURN_IF_NOT(model.AddTensorWrapper(std::move(tensor)), "Failed to add Pad requantization tensor.");
+  RETURN_IF_NOT(model.CreateQnnNode(converted, QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_CONVERT,
+                                    {input_names[0]}, {converted}, {}, do_op_validation),
+                "Failed to add Pad requantization node.");
+  input_names[0] = converted;
+  return Ort::Status();
+}
+
+}  // namespace
+
 class PadOpBuilder : public BaseOpBuilder {
  public:
   PadOpBuilder() : BaseOpBuilder("PadOpBuilder") {}
@@ -79,7 +114,7 @@ Ort::Status PadOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
 
   RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, inputs[0], logger, input_names));
 
-  return Ort::Status();
+  return RequantizePadInput(qnn_model_wrapper, node_unit, input_names, do_op_validation);
 }
 
 Ort::Status ProcessConstantValue(QnnModelWrapper& qnn_model_wrapper,
@@ -315,14 +350,13 @@ Ort::Status PadOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_model
 
     if (has_positive) {
       // Step 1. Add Pad to handle any positive values
-      TensorInfo input_info = {};
-      RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(node_unit.Inputs()[0], input_info));
+      const auto& input_tensor = qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]);
 
       std::string pad_name = utils::UniqueNameGenerator().New(node_unit, "_Pad");
       QnnTensorWrapper pad_output(pad_output_name,
                                   QNN_TENSOR_TYPE_NATIVE,
-                                  input_info.qnn_data_type,
-                                  input_info.quant_param.Copy(),
+                                  input_tensor.GetTensorDataType(),
+                                  input_tensor.GetQnnQuantParams().Copy(),
                                   std::vector<uint32_t>(pad_output_shape));
       RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(pad_output)), "Failed to add Pad output tensor.");
 
