@@ -1860,6 +1860,29 @@ Ort::Status DeriveScaleOffsetForDtype(Qnn_DataType_t from_dtype, int32_t from_of
                                     to_dtype, to_scale, to_offset, to_symmetric);
 }
 
+Ort::Status FlipFixedPoint8Sign(gsl::span<const uint8_t> src_bytes, Qnn_DataType_t src_dtype,
+                                float src_scale, int32_t src_offset,
+                                std::vector<uint8_t>& dst_bytes, Qnn_DataType_t& dst_dtype,
+                                float& dst_scale, int32_t& dst_offset) {
+  RETURN_IF_NOT(src_dtype == QNN_DATATYPE_SFIXED_POINT_8 || src_dtype == QNN_DATATYPE_UFIXED_POINT_8,
+                "FlipFixedPoint8Sign: src_dtype must be SFIXED_POINT_8 or UFIXED_POINT_8.");
+
+  const bool src_is_signed = (src_dtype == QNN_DATATYPE_SFIXED_POINT_8);
+  const int32_t shift = src_is_signed ? 128 : -128;
+
+  dst_bytes.assign(src_bytes.size(), 0);
+  for (size_t i = 0; i < src_bytes.size(); ++i) {
+    const int32_t src_val = src_is_signed
+                                ? static_cast<int32_t>(reinterpret_cast<const int8_t&>(src_bytes[i]))
+                                : static_cast<int32_t>(src_bytes[i]);
+    dst_bytes[i] = static_cast<uint8_t>(src_val + shift);
+  }
+  dst_dtype = src_is_signed ? QNN_DATATYPE_UFIXED_POINT_8 : QNN_DATATYPE_SFIXED_POINT_8;
+  dst_scale = src_scale;
+  dst_offset = src_offset - shift;
+  return Ort::Status();
+}
+
 Ort::Status InsertConvertOp(QnnModelWrapper& qnn_model_wrapper,
                             const std::string& convert_input_name,
                             const std::string& convert_output_name,
