@@ -3,11 +3,13 @@
 
 """Target routing stays observe-only and fails safe on incompatible evidence."""
 
+import ast
 import copy
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -205,6 +207,58 @@ def test_shadow_workflow_uses_existing_jobs_and_active_producer_artifact():
     assert windows["qnn_internal_test_symbols"] is True
     assert windows["run_tests"] is True
     assert windows["build_test_same_runner"] is False
+
+
+def _render_artifact_name(template, inputs):
+    """Evaluate the literal/inputs comparisons used by artifact-name expressions."""
+
+    def value(term):
+        term = term.strip()
+        comparison = re.fullmatch(r"inputs\.(\w+)\s*(==|!=)\s*'([^']*)'", term)
+        if comparison:
+            key, operator, expected = comparison.groups()
+            equal = inputs[key] == expected
+            return equal if operator == "==" else not equal
+        if term.startswith("inputs."):
+            return inputs[term.removeprefix("inputs.")]
+        return ast.literal_eval(term)
+
+    def expression(match):
+        for alternative in match.group(1).split("||"):
+            result = True
+            for term in alternative.split("&&"):
+                if result:
+                    result = value(term)
+            if result:
+                break
+        return str(result)
+
+    return re.sub(r"\$\{\{(.*?)\}\}", expression, template)
+
+
+@pytest.mark.parametrize("runner_arch", ["ARM64", "X64"])
+@pytest.mark.parametrize("python_version", ["3.12", "None"])
+def test_shadow_windows_artifact_name_matches_producer(runner_arch, python_version):
+    repo = SCRIPT.parents[3]
+    workflow = yaml.safe_load((repo / ".github/workflows/qualcomm-internal-build-and-test.yml").read_text())
+    single_os = yaml.safe_load((repo / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml").read_text())
+    inputs = {"windows_arm64_runner_arch": runner_arch, "target_py_vsn": python_version}
+    windows = workflow["jobs"]["build-and-test-windows-arm64"]["with"]
+    target_python = _render_artifact_name(windows["target_py_vsn"], inputs)
+    producer = next(step for step in single_os["jobs"]["test"]["steps"] if step.get("name") == "Upload Test Results")
+    target_inputs = {
+        "target_os": "windows",
+        "target_arch": "arm64",
+        "qnn_internal_test_symbols": True,
+        "target_py_vsn": target_python,
+    }
+    produced_name = _render_artifact_name(producer["with"]["name"], target_inputs)
+    downloader = next(
+        step
+        for step in workflow["jobs"]["windows-arm64-v73-routing-shadow"]["steps"]
+        if step.get("name") == "Download Windows ARM64 target evidence"
+    )
+    assert _render_artifact_name(downloader["with"]["name"], inputs) == produced_name
 
 
 @pytest.mark.parametrize(
