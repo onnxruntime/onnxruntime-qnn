@@ -16,7 +16,7 @@
 #include "HTP/QnnHtpGraph.h"
 
 #include "core/providers/qnn/ort_api.h"
-#include "core/providers/qnn/qnn_ep_options.h"
+#include "core/providers/qnn/ep_options/qnn_ep_options.h"
 #include "core/providers/qnn/builder/ep_context_io_dispatch.h"
 #include "core/providers/qnn/builder/qnn_configs_helper.h"
 #include "core/providers/qnn/builder/qnn_def.h"
@@ -223,7 +223,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
 
   // Retrieves per-thread HTP power configurations from parsed run options
   void GetPerThreadHtpPowerConfigs(qnn::PerThreadHtpPowerConfigs_t& per_thread_htp_power_configs,
-                                   const QnnEpRunOptions& run_options);
+                                   const qnn::QnnEpRunOptions& run_options);
 
   void CreateHtpPowerConfigId() const;
   // Will return false if htp_power_config_id_ has no value
@@ -242,7 +242,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
   const OrtSessionOptions& session_options_;
 
   // All parsed session options. Not const: a few fields are overwritten after parsing, see [EP-mut] in QnnEpOptions.
-  QnnEpOptions options_;
+  qnn::QnnEpOptions options_;
 
   bool retain_compiler_backend_ = false;
 #if defined(_WIN32)

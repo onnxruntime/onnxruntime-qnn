@@ -1,9 +1,10 @@
-// Copyright (c) Microsoft Corporation. All rights reserved.
-// Licensed under the MIT License
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: MIT
 
-// Parsing of QNN EP session options. See QnnEpOptions and ParseQnnEpOptions() in qnn_ep_options.h.
+// Parsing of QNN EP session options. See QnnEpOptions in qnn_ep_options.h and ParseQnnEpOptions() in
+// qnn_ep_session_options.h.
 
-#include "core/providers/qnn/qnn_ep_options.h"
+#include "core/providers/qnn/ep_options/qnn_ep_session_options.h"
 
 #include <algorithm>
 #include <array>
@@ -19,27 +20,16 @@
 
 // Defines the QNN_*_AVAILABLE build gates tested by the adjust stage below.
 #include "core/providers/qnn/builder/qnn_def.h"
+#include "core/providers/qnn/ep_options/qnn_ep_options_utils.h"
 #include "core/providers/qnn/builder/op_package/op_package_parser.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/op_affinity/qnn_op_affinity_map.h"
 #include "core/providers/qnn/soc_utility/soc_utils.h"
 
 namespace onnxruntime {
+namespace qnn {
 
-static std::string MakeSharedLibraryPath(std::string_view name) {
-#if defined(_WIN32)
-  return std::string(name) + ".dll";
-#else
-  return "lib" + std::string(name) + ".so";
-#endif
-}
-
-const std::string kDefaultCpuBackendPath = MakeSharedLibraryPath("QnnCpu");
-const std::string kDefaultGenieBackendPath = MakeSharedLibraryPath("Genie");
-const std::string kDefaultGpuBackendPath = MakeSharedLibraryPath("QnnGpu");
-const std::string kDefaultHtpBackendPath = MakeSharedLibraryPath("QnnHtp");
-const std::string kDefaultSaverBackendPath = MakeSharedLibraryPath("QnnSaver");
-const std::string kDefaultIrBackendPath = MakeSharedLibraryPath("QnnIr");
+namespace {
 
 // File-scope (unlike the other backend type name constants defined inside ParseBackendTypeName)
 // because kGenieBackendTypeName is also referenced from other call sites in this file.
@@ -47,27 +37,9 @@ constexpr std::string_view kGenieBackendTypeName{"genie"};
 
 constexpr const char* kQnnOpAffinityKey = "op_affinity";
 
-// Best-effort mapping from a resolved backend library path to the QnnBackendType it will load.
-// Both the 'backend_type' and 'backend_path' provider options funnel into a single backend_path
-// string (ParseBackendTypeName turns the former into the latter).
-static std::optional<qnn::QnnBackendType> InferBackendTypeFromPath(const std::string& backend_path) {
-  const std::string filename = std::filesystem::path(backend_path).filename().string();
-
-  if (filename == kDefaultCpuBackendPath) {
-    return qnn::QnnBackendType::CPU;
-  }
-  if (filename == kDefaultGpuBackendPath) {
-    return qnn::QnnBackendType::GPU;
-  }
-  if (filename == kDefaultHtpBackendPath) {
-    return qnn::QnnBackendType::HTP;
-  }
-  return std::nullopt;
-}
-
-static bool ParseBackendTypeName(std::string_view backend_type_name,
-                                 std::string& backend_path,
-                                 const Ort::Logger& logger) {
+bool ParseBackendTypeName(std::string_view backend_type_name,
+                          std::string& backend_path,
+                          const Ort::Logger& logger) {
   constexpr std::string_view kCpuBackendTypeName{"cpu"};
   constexpr std::string_view kGpuBackendTypeName{"gpu"};
   constexpr std::string_view kHtpBackendTypeName{"htp"};
@@ -115,108 +87,77 @@ static bool ParseBackendTypeName(std::string_view backend_type_name,
   return false;
 }
 
-static GenieLog_Level_t ResolveGenieLogLevel(std::string_view lvl) {
+GenieLog_Level_t ResolveGenieLogLevel(std::string_view lvl) {
   if (lvl == "warn") return GENIE_LOG_LEVEL_WARN;
   if (lvl == "verbose") return GENIE_LOG_LEVEL_VERBOSE;
   if (lvl == "info") return GENIE_LOG_LEVEL_INFO;
   return GENIE_LOG_LEVEL_ERROR;
 }
 
-static void ParseProfilingLevel(std::string profiling_level_string,
-                                qnn::ProfilingLevel& profiling_level,
-                                const Ort::Logger& logger) {
+void ParseProfilingLevel(std::string profiling_level_string,
+                         ProfilingLevel& profiling_level,
+                         const Ort::Logger& logger) {
   std::transform(profiling_level_string.begin(), profiling_level_string.end(),
                  profiling_level_string.begin(), [](unsigned char c) { return std::tolower(c); });
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_INFO, ("profiling_level: " + profiling_level_string).c_str());
   if (profiling_level_string == "off") {
-    profiling_level = qnn::ProfilingLevel::OFF;
+    profiling_level = ProfilingLevel::OFF;
   } else if (profiling_level_string == "basic") {
-    profiling_level = qnn::ProfilingLevel::BASIC;
+    profiling_level = ProfilingLevel::BASIC;
   } else if (profiling_level_string == "detailed") {
-    profiling_level = qnn::ProfilingLevel::DETAILED;
+    profiling_level = ProfilingLevel::DETAILED;
   } else if (profiling_level_string == "optrace") {
-    profiling_level = qnn::ProfilingLevel::OPTRACE;
+    profiling_level = ProfilingLevel::OPTRACE;
   } else {
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING, "Profiling level not valid.");
   }
 }
 
-void ParseHtpPerformanceMode(std::string htp_performance_mode_string,
-                             qnn::HtpPerformanceMode& htp_performance_mode,
+void ParseQnnContextPriority(std::string context_priority_string,
+                             ContextPriority& context_priority,
                              const Ort::Logger& logger) {
-  std::transform(htp_performance_mode_string.begin(), htp_performance_mode_string.end(),
-                 htp_performance_mode_string.begin(), [](unsigned char c) { return std::tolower(c); });
-  ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("Htp performance mode: " + htp_performance_mode_string).c_str());
-  if (htp_performance_mode_string == "burst") {
-    htp_performance_mode = qnn::HtpPerformanceMode::kHtpBurst;
-  } else if (htp_performance_mode_string == "balanced") {
-    htp_performance_mode = qnn::HtpPerformanceMode::kHtpBalanced;
-  } else if (htp_performance_mode_string == "default") {
-    htp_performance_mode = qnn::HtpPerformanceMode::kHtpDefault;
-  } else if (htp_performance_mode_string == "high_performance") {
-    htp_performance_mode = qnn::HtpPerformanceMode::kHtpHighPerformance;
-  } else if (htp_performance_mode_string == "high_power_saver") {
-    htp_performance_mode = qnn::HtpPerformanceMode::kHtpHighPowerSaver;
-  } else if (htp_performance_mode_string == "low_balanced") {
-    htp_performance_mode = qnn::HtpPerformanceMode::kHtpLowBalanced;
-  } else if (htp_performance_mode_string == "low_power_saver") {
-    htp_performance_mode = qnn::HtpPerformanceMode::kHtpLowPowerSaver;
-  } else if (htp_performance_mode_string == "power_saver") {
-    htp_performance_mode = qnn::HtpPerformanceMode::kHtpPowerSaver;
-  } else if (htp_performance_mode_string == "extreme_power_saver") {
-    htp_performance_mode = qnn::HtpPerformanceMode::kHtpExtremePowerSaver;
-  } else if (htp_performance_mode_string == "sustained_high_performance") {
-    htp_performance_mode = qnn::HtpPerformanceMode::kHtpSustainedHighPerformance;
-  } else {
-    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING, "Htp performance mode not valid.");
-  }
-}
-
-static void ParseQnnContextPriority(std::string context_priority_string,
-                                    qnn::ContextPriority& context_priority,
-                                    const Ort::Logger& logger) {
   std::transform(context_priority_string.begin(), context_priority_string.end(),
                  context_priority_string.begin(), [](unsigned char c) { return std::tolower(c); });
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("QNN context priority: " + context_priority_string).c_str());
   if (context_priority_string == "low") {
-    context_priority = qnn::ContextPriority::LOW;
+    context_priority = ContextPriority::LOW;
   } else if (context_priority_string == "normal_low") {
-    context_priority = qnn::ContextPriority::NORMAL_LOW;
+    context_priority = ContextPriority::NORMAL_LOW;
   } else if (context_priority_string == "normal") {
-    context_priority = qnn::ContextPriority::NORMAL;
+    context_priority = ContextPriority::NORMAL;
   } else if (context_priority_string == "normal_high") {
-    context_priority = qnn::ContextPriority::NORMAL_HIGH;
+    context_priority = ContextPriority::NORMAL_HIGH;
   } else if (context_priority_string == "high") {
-    context_priority = qnn::ContextPriority::HIGH;
+    context_priority = ContextPriority::HIGH;
   } else if (context_priority_string == "high_plus") {
-    context_priority = qnn::ContextPriority::HIGH_PLUS;
+    context_priority = ContextPriority::HIGH_PLUS;
   } else if (context_priority_string == "critical") {
-    context_priority = qnn::ContextPriority::CRITICAL;
+    context_priority = ContextPriority::CRITICAL;
   } else if (context_priority_string == "critical_plus") {
-    context_priority = qnn::ContextPriority::CRITICAL_PLUS;
+    context_priority = ContextPriority::CRITICAL_PLUS;
   } else {
-    context_priority = qnn::ContextPriority::UNDEFINED;
+    context_priority = ContextPriority::UNDEFINED;
     std::string msg = "QNN context priority: " + context_priority_string + " not valid, set to undefined.";
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING, msg.c_str());
   }
 }
 
-static void ParseHtpGraphFinalizationOptimizationMode(
+void ParseHtpGraphFinalizationOptimizationMode(
     const std::string& htp_graph_finalization_opt_mode_string,
-    qnn::HtpGraphFinalizationOptimizationMode& htp_graph_finalization_opt_mode,
+    HtpGraphFinalizationOptimizationMode& htp_graph_finalization_opt_mode,
     const Ort::Logger& logger) {
   ORT_CXX_LOG(logger,
               ORT_LOGGING_LEVEL_VERBOSE,
               ("HTP graph finalization optimization mode: " + htp_graph_finalization_opt_mode_string).c_str());
 
   if (htp_graph_finalization_opt_mode_string.empty() || htp_graph_finalization_opt_mode_string == "0") {
-    htp_graph_finalization_opt_mode = qnn::HtpGraphFinalizationOptimizationMode::kDefault;
+    htp_graph_finalization_opt_mode = HtpGraphFinalizationOptimizationMode::kDefault;
   } else if (htp_graph_finalization_opt_mode_string == "1") {
-    htp_graph_finalization_opt_mode = qnn::HtpGraphFinalizationOptimizationMode::kMode1;
+    htp_graph_finalization_opt_mode = HtpGraphFinalizationOptimizationMode::kMode1;
   } else if (htp_graph_finalization_opt_mode_string == "2") {
-    htp_graph_finalization_opt_mode = qnn::HtpGraphFinalizationOptimizationMode::kMode2;
+    htp_graph_finalization_opt_mode = HtpGraphFinalizationOptimizationMode::kMode2;
   } else if (htp_graph_finalization_opt_mode_string == "3") {
-    htp_graph_finalization_opt_mode = qnn::HtpGraphFinalizationOptimizationMode::kMode3;
+    htp_graph_finalization_opt_mode = HtpGraphFinalizationOptimizationMode::kMode3;
   } else {
     ORT_CXX_LOG(logger,
                 ORT_LOGGING_LEVEL_WARNING,
@@ -224,9 +165,9 @@ static void ParseHtpGraphFinalizationOptimizationMode(
   }
 }
 
-static void ParseVtcmSize(const std::string& vtcm_size_in_mb_string,
-                          int32_t& vtcm_size_in_mb,
-                          const Ort::Logger& logger) {
+void ParseVtcmSize(const std::string& vtcm_size_in_mb_string,
+                   int32_t& vtcm_size_in_mb,
+                   const Ort::Logger& logger) {
   int32_t parsed = 0;
   if (!TryParseInteger(vtcm_size_in_mb_string, parsed) || parsed <= 0) {
     ORT_CXX_LOG(logger,
@@ -237,19 +178,19 @@ static void ParseVtcmSize(const std::string& vtcm_size_in_mb_string,
   vtcm_size_in_mb = parsed;
 }
 
-static void ParseHtpArchitecture(const std::string& htp_arch_string,
-                                 QnnHtpDevice_Arch_t& qnn_htp_arch,
-                                 const Ort::Logger& logger) {
-  if (const auto architecture = qnn::soc::ParseHtpArchitecture(htp_arch_string)) {
+void ParseHtpArchitecture(const std::string& htp_arch_string,
+                          QnnHtpDevice_Arch_t& qnn_htp_arch,
+                          const Ort::Logger& logger) {
+  if (const auto architecture = soc::ParseHtpArchitecture(htp_arch_string)) {
     qnn_htp_arch = static_cast<QnnHtpDevice_Arch_t>(*architecture);
   } else {
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING, ("Invalid HTP architecture: " + htp_arch_string).c_str());
   }
 }
 
-static void ParseSocModel(const std::string& soc_model_string, uint32_t& soc_model, const Ort::Logger& logger) {
+void ParseSocModel(const std::string& soc_model_string, uint32_t& soc_model, const Ort::Logger& logger) {
   // First try a chip-family name lookup (e.g. "SM8750", case-insensitive).
-  uint32_t name_value = qnn::soc::MapSocModelFromSocName(soc_model_string);
+  uint32_t name_value = soc::MapSocModelFromSocName(soc_model_string);
   if (name_value != 0) {
     soc_model = name_value;
     return;
@@ -268,10 +209,10 @@ static void ParseSocModel(const std::string& soc_model_string, uint32_t& soc_mod
   soc_model = parsed;
 }
 
-static void MatchSocModelAndHtpArch(const uint32_t soc_model,
-                                    QnnHtpDevice_Arch_t& htp_arch,
-                                    const Ort::Logger& logger) {
-  uint32_t mapped_htp_arch = qnn::soc::MapHtpArchFromSocModel(soc_model);
+void MatchSocModelAndHtpArch(const uint32_t soc_model,
+                             QnnHtpDevice_Arch_t& htp_arch,
+                             const Ort::Logger& logger) {
+  uint32_t mapped_htp_arch = soc::MapHtpArchFromSocModel(soc_model);
   if (mapped_htp_arch == 0) {
     ORT_CXX_LOG(logger,
                 ORT_LOGGING_LEVEL_VERBOSE,
@@ -298,11 +239,11 @@ static void MatchSocModelAndHtpArch(const uint32_t soc_model,
   }
 }
 
-static bool ParseBoolOption(const OrtApi& ort_api,
-                            const OrtSessionOptions& session_options,
-                            const std::string& key,
-                            bool default_value,
-                            const Ort::Logger& logger) {
+bool ParseBoolOption(const OrtApi& ort_api,
+                     const OrtSessionOptions& session_options,
+                     const std::string& key,
+                     bool default_value,
+                     const Ort::Logger& logger) {
   bool result = default_value;
   std::string value_str;
   GetSessionConfigEntryOrDefault(ort_api, session_options, key, default_value ? "1" : "0", value_str);
@@ -324,12 +265,12 @@ static bool ParseBoolOption(const OrtApi& ort_api,
 }
 
 template <typename T>
-static void ParseIntegerOption(const OrtApi& ort_api,
-                               const OrtSessionOptions& session_options,
-                               const std::string& key,
-                               T default_value,
-                               T& out,
-                               const Ort::Logger& logger) {
+void ParseIntegerOption(const OrtApi& ort_api,
+                        const OrtSessionOptions& session_options,
+                        const std::string& key,
+                        T default_value,
+                        T& out,
+                        const Ort::Logger& logger) {
   out = default_value;
   std::string value_str;
   GetSessionConfigEntryOrDefault(ort_api, session_options, key, std::to_string(default_value), value_str);
@@ -345,13 +286,7 @@ static void ParseIntegerOption(const OrtApi& ort_api,
   }
 }
 
-static std::string FormatEPConfigKey(const std::string& ep_name, const std::string& key) {
-  return GetProviderOptionPrefix(ep_name) + key;
-}
-
-static constexpr const char* kHtpReusedIoLimitMb = "htp_reused_io_limit_mb";
-
-namespace {
+constexpr const char* kHtpReusedIoLimitMb = "htp_reused_io_limit_mb";
 
 // Facts found by the parse stage that the adjust / check stages need but that are not option values.
 struct ParseState {
@@ -361,14 +296,13 @@ struct ParseState {
   bool htp_graph_splitting_num_prepare_threads_given = false;  // Value was set and parsed successfully.
 };
 
-}  // namespace
-
-static void ParsePerSocHtpConfigs(const OrtApi& ort_api,
-                                  const OrtSessionOptions& session_options,
-                                  const std::string& ep_name,
-                                  const Ort::Logger& logger,
-                                  QnnEpOptions& options,
-                                  ParseState& state) {
+void ParsePerSocHtpConfigs(const OrtApi& ort_api,
+                           const OrtSessionOptions& session_options,
+                           const std::string& ep_name,
+                           const Ort::Logger& logger,
+                           QnnEpOptions& options,
+                           ParseState& state) {
+  // soc_model, htp_arch
   std::string soc_model_per_soc_str;
   GetSessionConfigEntryOrDefault(ort_api, session_options, FormatEPConfigKey(ep_name, "soc_model"), "",
                                  soc_model_per_soc_str);
@@ -387,7 +321,7 @@ static void ParsePerSocHtpConfigs(const OrtApi& ort_api,
 
   if (!soc_model_per_soc_str.empty()) {
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("User specified soc_model: " + soc_model_per_soc_str).c_str());
-    for (std::string_view soc_model_str : qnn::utils::SplitString(soc_model_per_soc_str, ",")) {
+    for (std::string_view soc_model_str : utils::SplitString(soc_model_per_soc_str, ",")) {
       uint32_t soc_model = QNN_SOC_MODEL_UNKNOWN;
       ParseSocModel(std::string(soc_model_str), soc_model, logger);
       options.soc_model_per_soc.push_back(soc_model);
@@ -396,7 +330,7 @@ static void ParsePerSocHtpConfigs(const OrtApi& ort_api,
 
   if (!htp_arch_per_soc_str.empty()) {
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("User specified htp_arch: " + htp_arch_per_soc_str).c_str());
-    for (std::string_view htp_arch_str : qnn::utils::SplitString(htp_arch_per_soc_str, ",")) {
+    for (std::string_view htp_arch_str : utils::SplitString(htp_arch_per_soc_str, ",")) {
       QnnHtpDevice_Arch_t htp_arch = QNN_HTP_DEVICE_ARCH_NONE;
       ParseHtpArchitecture(std::string(htp_arch_str), htp_arch, logger);
       options.htp_arch_per_soc.push_back(htp_arch);
@@ -438,7 +372,7 @@ static void ParsePerSocHtpConfigs(const OrtApi& ort_api,
       return values;
     }
 
-    for (std::string_view token : qnn::utils::SplitString(option_str, ",")) {
+    for (std::string_view token : utils::SplitString(option_str, ",")) {
       values.push_back(parse_element(token));
     }
 
@@ -453,7 +387,7 @@ static void ParsePerSocHtpConfigs(const OrtApi& ort_api,
     return values;
   };
 
-  // Per-SoC vtcm size.
+  // vtcm_mb
   std::vector<int32_t> vtcm_size_in_mb_per_soc = parse_per_soc_option(
       "vtcm_mb",
       options.htp_graph_configs.vtcm_size_in_mb,
@@ -466,7 +400,7 @@ static void ParsePerSocHtpConfigs(const OrtApi& ort_api,
   // Construct Per-SoC HTP configs.
   options.htp_graph_configs_per_soc.reserve(num_socs);
   for (size_t idx = 0; idx < num_socs; ++idx) {
-    qnn::HtpGraphConfigs_t config = options.htp_graph_configs;
+    HtpGraphConfigs_t config = options.htp_graph_configs;
     config.vtcm_size_in_mb = vtcm_size_in_mb_per_soc[idx];
     options.htp_graph_configs_per_soc.push_back(std::move(config));
   }
@@ -477,11 +411,12 @@ static void ParsePerSocHtpConfigs(const OrtApi& ort_api,
 
 // Enable use of QNN Saver if the user provides a path the QNN Saver backend library.
 // Otherwise, read the QNN IR (DLC dump) options. QnnEp::InitQnnSerializerConfig() creates the config from these.
-static void ParseQnnSerializerOptions(const OrtApi& ort_api,
-                                      const OrtSessionOptions& session_options,
-                                      const std::string& ep_name,
-                                      const Ort::Logger& logger,
-                                      QnnEpOptions& options) {
+void ParseQnnSerializerOptions(const OrtApi& ort_api,
+                               const OrtSessionOptions& session_options,
+                               const std::string& ep_name,
+                               const Ort::Logger& logger,
+                               QnnEpOptions& options) {
+  // qnn_saver_path
   static const std::string QNN_SAVER_PATH_KEY = "qnn_saver_path";
   GetSessionConfigEntryOrDefault(ort_api,
                                  session_options,
@@ -493,6 +428,7 @@ static void ParseQnnSerializerOptions(const OrtApi& ort_api,
     return;
   }
 
+  // dump_qnn_ir_dlc
   static const std::string DUMP_QNN_IR_DLC = "dump_qnn_ir_dlc";
   options.dump_qnn_ir_dlc = ParseBoolOption(ort_api,
                                             session_options,
@@ -500,6 +436,7 @@ static void ParseQnnSerializerOptions(const OrtApi& ort_api,
                                             false,
                                             logger);
 
+  // dump_qnn_ir_dlc_dir
   static const std::string DUMP_QNN_IR_DLC_DIR = "dump_qnn_ir_dlc_dir";
   GetSessionConfigEntryOrDefault(ort_api,
                                  session_options,
@@ -507,6 +444,7 @@ static void ParseQnnSerializerOptions(const OrtApi& ort_api,
                                  "",
                                  options.dump_qnn_ir_dlc_dir);
 
+  // qnn_ir_backend_path
   static const std::string QNN_IR_BACKEND_PATH = "qnn_ir_backend_path";
   options.qnn_ir_backend_path = kDefaultIrBackendPath;
   GetSessionConfigEntryOrDefault(ort_api,
@@ -516,17 +454,59 @@ static void ParseQnnSerializerOptions(const OrtApi& ort_api,
                                  options.qnn_ir_backend_path);
 }
 
+// Number of threads used to prepare split subgraphs in parallel. Requires QAIRT SDK 2.51+.
+// UINT32_MAX (default) enables auto-selection: min(max(1, hardware_concurrency), num_splits).
+// Only meaningful when enable_htp_graph_splitting=1.
+void ParseHtpGraphSplittingNumPrepareThreads(const OrtApi& ort_api,
+                                             const OrtSessionOptions& session_options,
+                                             const std::string& ep_name,
+                                             const Ort::Logger& logger,
+                                             QnnEpOptions& options,
+                                             ParseState& state) {
+  std::string num_threads_str;
+  GetSessionConfigEntryOrDefault(ort_api,
+                                 session_options,
+                                 FormatEPConfigKey(ep_name, "htp_graph_splitting_num_prepare_threads"),
+                                 "",
+                                 num_threads_str);
+  if (!num_threads_str.empty()) {
+    bool parse_ok = false;
+    try {
+      unsigned long parsed = std::stoul(num_threads_str);
+      if (parsed > static_cast<unsigned long>(UINT32_MAX)) {
+        ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                    ("htp_graph_splitting_num_prepare_threads value '" + num_threads_str +
+                     "' exceeds UINT32_MAX. Using UINT32_MAX (auto-select).")
+                        .c_str());
+      } else {
+        options.htp_graph_splitting_num_prepare_threads = static_cast<uint32_t>(parsed);
+        parse_ok = true;
+      }
+    } catch (const std::exception& e) {
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                  ("htp_graph_splitting_num_prepare_threads: invalid value '" + num_threads_str +
+                   "' (" + e.what() + "). Using UINT32_MAX (auto-select).")
+                      .c_str());
+    }
+    if (parse_ok) {
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                  ("htp_graph_splitting_num_prepare_threads: " + num_threads_str).c_str());
+      state.htp_graph_splitting_num_prepare_threads_given = true;
+    }
+  }
+}
+
 // Stage 1 - parse: read each option and convert it to a value, in the order QnnEp used to read them.
 // Throws only on a malformed value, or when two options set the same thing.
-static void ParseOptions(const OrtApi& ort_api,
-                         const OrtSessionOptions& session_options,
-                         const std::string& ep_name,
-                         const Ort::Logger& logger,
-                         QnnEpOptions& options,
-                         ParseState& state) {
+void ParseOptions(const OrtApi& ort_api,
+                  const OrtSessionOptions& session_options,
+                  const std::string& ep_name,
+                  const Ort::Logger& logger,
+                  QnnEpOptions& options,
+                  ParseState& state) {
   // === ORT-defined session options and workflow ===
   {
-    // Get disable_cpu_ep_fallback setting from session options
+    // session.disable_cpu_ep_fallback
     std::string disable_cpu_ep_fallback_str;
     GetSessionConfigEntryOrDefault(ort_api,
                                    session_options,
@@ -535,7 +515,7 @@ static void ParseOptions(const OrtApi& ort_api,
                                    disable_cpu_ep_fallback_str);
     options.disable_cpu_ep_fallback = disable_cpu_ep_fallback_str == "1";
 
-    // Get context cache settings
+    // ep.context_enable
     std::string context_cache_enabled_str;
     GetSessionConfigEntryOrDefault(ort_api,
                                    session_options,
@@ -545,6 +525,7 @@ static void ParseOptions(const OrtApi& ort_api,
     options.context_cache_enabled = context_cache_enabled_str == "1";
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("Context cache enable: " + context_cache_enabled_str).c_str());
 
+    // ep.context_embed_mode
     std::string embed_mode;
     GetSessionConfigEntryOrDefault(ort_api,
                                    session_options,
@@ -564,6 +545,7 @@ static void ParseOptions(const OrtApi& ort_api,
                 ORT_LOGGING_LEVEL_VERBOSE,
                 ("User specified context cache embed mode " + embed_mode).c_str());
 
+    // ep.context_file_path
     GetSessionConfigEntryOrDefault(ort_api,
                                    session_options,
                                    kOrtSessionOptionEpContextFilePath,
@@ -573,6 +555,7 @@ static void ParseOptions(const OrtApi& ort_api,
                 ORT_LOGGING_LEVEL_VERBOSE,
                 ("User specified context cache path: " + options.context_cache_path).c_str());
 
+    // genie_log_level
     std::string genie_log_level;
     GetSessionConfigEntryOrDefault(ort_api,
                                    session_options,
@@ -584,6 +567,7 @@ static void ParseOptions(const OrtApi& ort_api,
                 ORT_LOGGING_LEVEL_VERBOSE,
                 ("User specified Genie Log level: " + genie_log_level).c_str());
 
+    // ep.context_node_name_prefix
     // For the case that workaround QNN context PD memory limit, user need split the model into pieces and
     // generate the QNN context model separately.
     // It could happen that the generated EPContext node in separate graph has same node name.
@@ -597,6 +581,7 @@ static void ParseOptions(const OrtApi& ort_api,
                 ORT_LOGGING_LEVEL_VERBOSE,
                 ("User specified QNN context node name prefix: " + options.context_node_name_prefix).c_str());
 
+    // ep.share_ep_contexts
     std::string share_ep_contexts_str;
     GetSessionConfigEntryOrDefault(ort_api,
                                    session_options,
@@ -608,6 +593,7 @@ static void ParseOptions(const OrtApi& ort_api,
                 ORT_LOGGING_LEVEL_VERBOSE,
                 ("User specified option - share EP contexts across sessions: " + share_ep_contexts_str).c_str());
 
+    // ep.stop_share_ep_contexts
     std::string stop_share_ep_contexts_str;
     GetSessionConfigEntryOrDefault(ort_api,
                                    session_options,
@@ -619,6 +605,7 @@ static void ParseOptions(const OrtApi& ort_api,
                 ORT_LOGGING_LEVEL_VERBOSE,
                 ("User specified option - stop share EP contexts across sessions: " + stop_share_ep_contexts_str).c_str());
 
+    // enable_htp_prepare_only
     std::string prepare_only_str;
     GetSessionConfigEntryOrDefault(ort_api,
                                    session_options,
@@ -630,6 +617,7 @@ static void ParseOptions(const OrtApi& ort_api,
                 ORT_LOGGING_LEVEL_VERBOSE,
                 ("User specified option - enable_htp_prepare_only: " + prepare_only_str).c_str());
 
+    // enable_htp_prepare_and_load
     std::string prepare_and_load_str;
     GetSessionConfigEntryOrDefault(ort_api,
                                    session_options,
@@ -647,7 +635,7 @@ static void ParseOptions(const OrtApi& ort_api,
   {
     std::optional<std::string> backend_path_from_options{};
 
-    // Get backend type and path from session options
+    // backend_type, backend_path
     std::string backend_type;
     std::string backend_path_option;
 
@@ -686,6 +674,7 @@ static void ParseOptions(const OrtApi& ort_api,
   ParseQnnSerializerOptions(ort_api, session_options, ep_name, logger, options);
 
   // === Profiling ===
+  // profiling_level
   static const std::string PROFILING_LEVEL = "profiling_level";
   std::string profiling_level_str;
   GetSessionConfigEntryOrDefault(ort_api,
@@ -695,6 +684,7 @@ static void ParseOptions(const OrtApi& ort_api,
                                  profiling_level_str);
   ParseProfilingLevel(profiling_level_str, options.profiling_level, logger);
 
+  // profiling_file_path
   GetSessionConfigEntryOrDefault(ort_api,
                                  session_options,
                                  FormatEPConfigKey(ep_name, "profiling_file_path"),
@@ -703,10 +693,11 @@ static void ParseOptions(const OrtApi& ort_api,
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("Profiling file path: " + options.profiling_file_path).c_str());
 
   // === HTP performance ===
-  // Get RPC control latency from session options.
+  // rpc_control_latency
   ParseIntegerOption(ort_api, session_options, FormatEPConfigKey(ep_name, "rpc_control_latency"),
                      uint32_t{0}, options.rpc_control_latency, logger);
 
+  // htp_performance_mode
   // default htp_performance_mode from QNN EP option.
   // set it once only for each thread as default so user don't need to set it for every session run
   std::string htp_performance_mode_str;
@@ -719,7 +710,7 @@ static void ParseOptions(const OrtApi& ort_api,
     ParseHtpPerformanceMode(htp_performance_mode_str, options.htp_performance_mode, logger);
   }
 
-  // QNN context priority
+  // qnn_context_priority
   std::string context_priority_str;
   GetSessionConfigEntryOrDefault(ort_api,
                                  session_options,
@@ -731,6 +722,7 @@ static void ParseOptions(const OrtApi& ort_api,
   }
 
   // === HTP misc ===
+  // htp_share_resource_optimization, enable_vtcm_backup_buffer_sharing
   // HTP shared resource optimization levels: 0 disables sharing, 1 shares
   // sequential graphs without VA optimization, and 2 also optimizes VA usage.
   std::string htp_share_resource_optimization_str;
@@ -766,6 +758,7 @@ static void ParseOptions(const OrtApi& ort_api,
               ORT_LOGGING_LEVEL_VERBOSE,
               ("htp_share_resource_optimization: " + std::to_string(options.htp_share_resource_optimization)).c_str());
 
+  // disable_file_mapped_weights
   std::string disable_file_mapped_weights_str;
   GetSessionConfigEntryOrDefault(ort_api, session_options, FormatEPConfigKey(ep_name, "disable_file_mapped_weights"),
                                  "0", disable_file_mapped_weights_str);
@@ -775,10 +768,11 @@ static void ParseOptions(const OrtApi& ort_api,
                 ORT_LOGGING_LEVEL_WARNING, ("User specified disable_file_mapped_weights: " + std::to_string(!options.enable_file_mapped_weights)).c_str());
   }
 
+  // device_id
   ParseIntegerOption(ort_api, session_options, FormatEPConfigKey(ep_name, "device_id"),
                      uint32_t{0}, options.device_id, logger);
 
-  // Op packages
+  // op_packages
   std::string op_packages_str;
   GetSessionConfigEntryOrDefault(ort_api, session_options, FormatEPConfigKey(ep_name, "op_packages"), "",
                                  op_packages_str);
@@ -787,7 +781,7 @@ static void ParseOptions(const OrtApi& ort_api,
   }
 
   // === HTP graph configs ===
-  // HTP graph finalization optimization mode
+  // htp_graph_finalization_optimization_mode
   std::string htp_graph_finalization_opt_mode_str;
   GetSessionConfigEntryOrDefault(ort_api,
                                  session_options,
@@ -804,7 +798,7 @@ static void ParseOptions(const OrtApi& ort_api,
                                               logger);
   }
 
-  // HTP FP16 precision mode
+  // enable_htp_fp16_precision
   options.htp_graph_configs.enable_htp_fp16_precision =
       ParseBoolOption(ort_api,
                       session_options,
@@ -812,6 +806,7 @@ static void ParseOptions(const OrtApi& ort_api,
                       false,
                       logger);
 
+  // enable_htp_monolithic_lstm
   // HTP monolithic lstm. Default false: lower LSTM as ORT-side per-timestep unrolled cells
   // (expand at ORT). Set to true to run the monolithic LSTM kernel on HTP.
   static constexpr const char* kEnableHtpMonolithicLstm = "enable_htp_monolithic_lstm";
@@ -823,6 +818,7 @@ static void ParseOptions(const OrtApi& ort_api,
                       logger);
   options.model_settings.enable_htp_monolithic_lstm = options.htp_graph_configs.enable_htp_monolithic_lstm;
 
+  // enable_htp_fp16_clamp_overflow
   // HTP fp16 clamp overflow. Default false. On HTP Arch v79+ (e.g. Glymur/v81),
   // fp16 Conv accumulator overflow becomes NaN and propagates to the output
   // (pre-v79 kept it finite). When true, saturate such overflow to the fp16 max
@@ -836,6 +832,7 @@ static void ParseOptions(const OrtApi& ort_api,
                       logger);
 
 #if ORT_QNN_HTP_MATMUL_LUT_SUPPORTED
+  // enable_htp_matmul_lut
   options.htp_graph_configs.enable_htp_matmul_lut = ParseBoolOption(ort_api,
                                                                     session_options,
                                                                     FormatEPConfigKey(ep_name, "enable_htp_matmul_lut"),
@@ -843,6 +840,15 @@ static void ParseOptions(const OrtApi& ort_api,
                                                                     logger);
 #endif
 
+  // enable_htp_predication
+  // HTP predication graph finalize config
+  options.htp_graph_configs.enable_htp_predication = ParseBoolOption(ort_api,
+                                                                     session_options,
+                                                                     FormatEPConfigKey(ep_name, "enable_htp_predication"),
+                                                                     false,
+                                                                     logger);
+
+  // enable_htp_cross_device_prepare
   // Option to enable cross device prepare. Requires QAIRT >= 2.51.
   static constexpr const char* ENABLE_HTP_CROSS_DEVICE_PREPARE = "enable_htp_cross_device_prepare";
   options.enable_htp_cross_device_prepare = ParseBoolOption(ort_api,
@@ -851,6 +857,7 @@ static void ParseOptions(const OrtApi& ort_api,
                                                             false,
                                                             logger);
 
+  // htp_num_cores
   // HTP num cores — parsed before ParsePerSocHtpConfigs so the value is available for per-SoC config construction.
   ParseIntegerOption(ort_api, session_options, FormatEPConfigKey(ep_name, "htp_num_cores"),
                      uint32_t{0}, options.htp_graph_configs.htp_num_cores, logger);
@@ -859,7 +866,7 @@ static void ParseOptions(const OrtApi& ort_api,
   // Try to parse multi-SoC HTP options first. If not multi-SoC htp_arch/soc_model is given, fallback to normal parsing.
   ParsePerSocHtpConfigs(ort_api, session_options, ep_name, logger, options, state);
   if (!options.enable_multi_soc_ep_context) {
-    // HTP architecture
+    // htp_arch
     std::string htp_arch_str;
     GetSessionConfigEntryOrDefault(ort_api, session_options, FormatEPConfigKey(ep_name, "htp_arch"), "",
                                    htp_arch_str);
@@ -868,7 +875,7 @@ static void ParseOptions(const OrtApi& ort_api,
       ParseHtpArchitecture(htp_arch_str, options.htp_arch, logger);
     }
 
-    // SoC model
+    // soc_model
     std::string soc_model_str;
     GetSessionConfigEntryOrDefault(ort_api, session_options, FormatEPConfigKey(ep_name, "soc_model"), "0",
                                    soc_model_str);
@@ -879,7 +886,7 @@ static void ParseOptions(const OrtApi& ort_api,
       state.soc_model_given = true;
     }
 
-    // VTCM MB
+    // vtcm_mb
     std::string vtcm_mb_str;
     GetSessionConfigEntryOrDefault(ort_api, session_options, FormatEPConfigKey(ep_name, "vtcm_mb"), "0",
                                    vtcm_mb_str);
@@ -888,7 +895,7 @@ static void ParseOptions(const OrtApi& ort_api,
     }
   }
 
-  // Parallel graph prepare.
+  // num_graph_prepare_threads
   std::string num_graph_prepare_threads_str;
   GetSessionConfigEntryOrDefault(ort_api,
                                  session_options,
@@ -970,7 +977,7 @@ static void ParseOptions(const OrtApi& ort_api,
   }
 #endif  // _WIN32 && QNN_ARCH_ARM64
 
-  // HTP spill fill buffer
+  // enable_htp_spill_fill_buffer
   std::string enable_htp_spill_fill_buffer_str;
   GetSessionConfigEntryOrDefault(ort_api,
                                  session_options,
@@ -980,6 +987,7 @@ static void ParseOptions(const OrtApi& ort_api,
   options.enable_spill_fill_buffer = enable_htp_spill_fill_buffer_str == "1";
 
   // === Model settings ===
+  // offload_graph_io_quantization
   options.model_settings.offload_graph_io_quantization =
       ParseBoolOption(ort_api,
                       session_options,
@@ -987,13 +995,15 @@ static void ParseOptions(const OrtApi& ort_api,
                       true,
                       logger);
 
+  // htp_bf16_enable
   options.model_settings.htp_bf16_enable = ParseBoolOption(ort_api,
                                                            session_options,
                                                            FormatEPConfigKey(ep_name, "htp_bf16_enable"),
                                                            false,
                                                            logger);
 
-  // op_affinity: path to a JSON config gating which backend claims specific op types
+  // op_affinity
+  // path to a JSON config gating which backend claims specific op types
   std::string op_affinity_path;
   GetSessionConfigEntryOrDefault(ort_api, session_options,
                                  FormatEPConfigKey(ep_name, kQnnOpAffinityKey), "", op_affinity_path);
@@ -1001,7 +1011,7 @@ static void ParseOptions(const OrtApi& ort_api,
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
                 (std::string(kQnnOpAffinityKey) + ": " + op_affinity_path).c_str());
     try {
-      options.model_settings.op_affinity = qnn::OpAffinityMap::FromConfigFile(std::filesystem::path(op_affinity_path));
+      options.model_settings.op_affinity = OpAffinityMap::FromConfigFile(std::filesystem::path(op_affinity_path));
     } catch (const std::exception& e) {
       std::string message = "Failed to load op_affinity config file '" + op_affinity_path +
                             "': " + e.what();
@@ -1012,6 +1022,7 @@ static void ParseOptions(const OrtApi& ort_api,
     state.op_affinity_given = true;
   }
 
+  // enable_block_quant_weight_optimization
   options.model_settings.enable_block_quant_weight_optimization =
       ParseBoolOption(ort_api,
                       session_options,
@@ -1019,12 +1030,14 @@ static void ParseOptions(const OrtApi& ort_api,
                       false,
                       logger);
 
+  // use_native_matmul
   options.model_settings.use_native_matmul = ParseBoolOption(ort_api,
                                                              session_options,
                                                              FormatEPConfigKey(ep_name, "use_native_matmul"),
                                                              false,
                                                              logger);
 
+  // force_symmetric_uint16_on_matmul
   const auto symmetric_uint16_key = FormatEPConfigKey(ep_name, "force_symmetric_uint16_on_matmul");
   std::string symmetric_uint16_value;
   GetSessionConfigEntryOrDefault(ort_api,
@@ -1045,12 +1058,14 @@ static void ParseOptions(const OrtApi& ort_api,
                   .c_str());
 
   // === Debug / dump ===
+  // dump_json_qnn_graph
   options.dump_json_qnn_graph = ParseBoolOption(ort_api,
                                                 session_options,
                                                 FormatEPConfigKey(ep_name, "dump_json_qnn_graph"),
                                                 false,
                                                 logger);
 
+  // json_qnn_graph_dir
   static const std::string QNN_GRAPH_DUMP_DIR = "json_qnn_graph_dir";
   std::string json_graph_dir_str;
   GetSessionConfigEntryOrDefault(ort_api,
@@ -1066,12 +1081,14 @@ static void ParseOptions(const OrtApi& ort_api,
   static constexpr const char* kEnableFrameworkOpTrace = "enable_framework_op_trace";
   static constexpr const char* kFrameworkOpTraceDir = "framework_op_trace_dir";
 
+  // enable_framework_op_trace
   options.enable_framework_op_trace = ParseBoolOption(ort_api,
                                                       session_options,
                                                       FormatEPConfigKey(ep_name, kEnableFrameworkOpTrace),
                                                       false,
                                                       logger);
 
+  // framework_op_trace_dir
   std::string trace_dir_str;
   GetSessionConfigEntryOrDefault(ort_api,
                                  session_options,
@@ -1087,12 +1104,14 @@ static void ParseOptions(const OrtApi& ort_api,
   static constexpr const char* kDumpQnnEpInputGraph = "dump_qnn_ep_input_graph";
   static constexpr const char* kDumpQnnEpInputGraphDir = "dump_qnn_ep_input_graph_dir";
 
+  // dump_qnn_ep_input_graph
   options.dump_qnn_ep_input_graph = ParseBoolOption(ort_api,
                                                     session_options,
                                                     FormatEPConfigKey(ep_name, kDumpQnnEpInputGraph),
                                                     false,
                                                     logger);
 
+  // dump_qnn_ep_input_graph_dir
   if (options.dump_qnn_ep_input_graph) {
     // Resolve the dump directory only when the dump itself is enabled. An unset/empty value
     // is defaulted to the current working directory by QnnEp.
@@ -1104,6 +1123,7 @@ static void ParseOptions(const OrtApi& ort_api,
   }
 
   // === HTP misc (cont.) ===
+  // extended_udma
   static const std::string QNN_HTP_EXTENDED_UDMA_MODE = "extended_udma";
   options.enable_htp_extended_udma_mode = ParseBoolOption(ort_api,
                                                           session_options,
@@ -1111,15 +1131,18 @@ static void ParseOptions(const OrtApi& ort_api,
                                                           false,
                                                           logger);
 
+  // htp_reused_io_limit_mb
   // Caps the reused IO buffer size at context load. See docs; 0 = SDK default.
   ParseIntegerOption(ort_api, session_options, FormatEPConfigKey(ep_name, kHtpReusedIoLimitMb),
                      uint64_t{0}, options.htp_reused_io_limit_mb, logger);
 
+  // htp_context_init_acceleration
   options.htp_context_init_acceleration = ParseBoolOption(
       ort_api, session_options,
       FormatEPConfigKey(ep_name, "htp_context_init_acceleration"),
       false, logger);
 
+  // enable_htp_graph_splitting
   // HTP Graph Splitting (Graph Program Executor). Requires QAIRT SDK 2.49+ at runtime.
   // Supported in both JIT and AOT workflows.
   options.enable_htp_graph_splitting = ParseBoolOption(ort_api,
@@ -1128,43 +1151,10 @@ static void ParseOptions(const OrtApi& ort_api,
                                                        false,
                                                        logger);
 
-  // Number of threads used to prepare split subgraphs in parallel. Requires QAIRT SDK 2.51+.
-  // UINT32_MAX (default) enables auto-selection: min(max(1, hardware_concurrency), num_splits).
-  // Only meaningful when enable_htp_graph_splitting=1.
-  {
-    std::string num_threads_str;
-    GetSessionConfigEntryOrDefault(ort_api,
-                                   session_options,
-                                   FormatEPConfigKey(ep_name, "htp_graph_splitting_num_prepare_threads"),
-                                   "",
-                                   num_threads_str);
-    if (!num_threads_str.empty()) {
-      bool parse_ok = false;
-      try {
-        unsigned long parsed = std::stoul(num_threads_str);
-        if (parsed > static_cast<unsigned long>(UINT32_MAX)) {
-          ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
-                      ("htp_graph_splitting_num_prepare_threads value '" + num_threads_str +
-                       "' exceeds UINT32_MAX. Using UINT32_MAX (auto-select).")
-                          .c_str());
-        } else {
-          options.htp_graph_splitting_num_prepare_threads = static_cast<uint32_t>(parsed);
-          parse_ok = true;
-        }
-      } catch (const std::exception& e) {
-        ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
-                    ("htp_graph_splitting_num_prepare_threads: invalid value '" + num_threads_str +
-                     "' (" + e.what() + "). Using UINT32_MAX (auto-select).")
-                        .c_str());
-      }
-      if (parse_ok) {
-        ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
-                    ("htp_graph_splitting_num_prepare_threads: " + num_threads_str).c_str());
-        state.htp_graph_splitting_num_prepare_threads_given = true;
-      }
-    }
-  }
+  // htp_graph_splitting_num_prepare_threads
+  ParseHtpGraphSplittingNumPrepareThreads(ort_api, session_options, ep_name, logger, options, state);
 
+  // skip_qnn_version_check
   // Option to skip QNN API interface version check to use other QNN library other than default.
   static const std::string SKIP_QNN_VERSION_CHECK = "skip_qnn_version_check";
   options.skip_qnn_version_check = ParseBoolOption(ort_api,
@@ -1173,6 +1163,7 @@ static void ParseOptions(const OrtApi& ort_api,
                                                    false,
                                                    logger);
 
+  // skip_backend_op_validation
   // When dumping to DLC on a device-less host, the target backend validates op configs against an
   // arch-agnostic op table and over-rejects arch-specific (v73+) ops. This option skips that
   // validation, falling back to the serializer's generic checks. Default false keeps validation on.
@@ -1185,6 +1176,7 @@ static void ParseOptions(const OrtApi& ort_api,
 
   // === Allocators ===
   // QnnEp chooses the allocator from these after creating the backend manager.
+  // enable_htp_shared_memory_allocator
   static const std::string QNN_HTP_SHARED_MEMORY_ALLOCATOR_ENABLED = "enable_htp_shared_memory_allocator";
   options.model_settings.htp_shared_memory = ParseBoolOption(ort_api,
                                                              session_options,
@@ -1192,6 +1184,7 @@ static void ParseOptions(const OrtApi& ort_api,
                                                              false,
                                                              logger);
 
+  // enable_dx12_shared_memory_allocator
   static const std::string QNN_DX12_SHARED_MEMORY_ALLOCATOR_ENABLED = "enable_dx12_shared_memory_allocator";
   options.enable_dx12_shared_memory_allocator =
       ParseBoolOption(ort_api,
@@ -1203,7 +1196,7 @@ static void ParseOptions(const OrtApi& ort_api,
 
 // Stage 2 - adjust: change option values based on build gates or on other options.
 // Never throws. Each rule logs when it changes a value the user set.
-static void AdjustOptions(const ParseState& state, const Ort::Logger& logger, QnnEpOptions& options) {
+void AdjustOptions(const ParseState& state, const Ort::Logger& logger, QnnEpOptions& options) {
   // --- Build gates: features the QNN SDK used in this build does not support ---
 #ifndef QNN_HTP_FP16_CLAMP_OVERFLOW_AVAILABLE
   // Warn once at parse time (not per graph) if the option was requested but the SDK lacks support.
@@ -1214,17 +1207,26 @@ static void AdjustOptions(const ParseState& state, const Ort::Logger& logger, Qn
   }
 #endif
 
+#ifndef QNN_HTP_PREDICATION_AVAILABLE
+  if (options.htp_graph_configs.enable_htp_predication) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                "enable_htp_predication was requested but the QNN HTP SDK in use does "
+                "not support it (requires QAIRT >= 2.49). Ignoring.");
+    options.htp_graph_configs.enable_htp_predication = false;
+    // The per-SoC configs were copied from htp_graph_configs while parsing.
+    for (HtpGraphConfigs_t& config : options.htp_graph_configs_per_soc) {
+      config.enable_htp_predication = false;
+    }
+  }
+#endif
+
 #ifndef QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
   if (options.enable_htp_cross_device_prepare) {
-    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING, "HTP cross device prepare is not available in current build.");
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                "HTP cross device prepare is not available in current build. The option will be ignored.");
     options.enable_htp_cross_device_prepare = false;
   }
 #endif  // QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
-  ORT_CXX_LOG(logger,
-              ORT_LOGGING_LEVEL_VERBOSE,
-              ("enable_htp_cross_device_prepare effective value: " +
-               std::to_string(options.enable_htp_cross_device_prepare))
-                  .c_str());
 
 #ifndef QNN_HTP_REUSED_IO_LIMIT_AVAILABLE
   if (options.htp_reused_io_limit_mb > 0) {
@@ -1269,7 +1271,7 @@ static void AdjustOptions(const ParseState& state, const Ort::Logger& logger, Qn
 #endif
 
   // --- htp_performance_mode -> rpc_polling_time ---
-  if (qnn::HtpPerformanceMode::kHtpBurst == options.htp_performance_mode) {
+  if (HtpPerformanceMode::kHtpBurst == options.htp_performance_mode) {
     options.rpc_polling_time = 9999;
   }
 
@@ -1291,8 +1293,7 @@ static void AdjustOptions(const ParseState& state, const Ort::Logger& logger, Qn
     for (size_t soc_idx = 0; soc_idx < options.soc_model_per_soc.size(); ++soc_idx) {
       MatchSocModelAndHtpArch(options.soc_model_per_soc[soc_idx], options.htp_arch_per_soc[soc_idx], logger);
     }
-  }
-  if (state.soc_model_given) {
+  } else if (state.soc_model_given) {
     MatchSocModelAndHtpArch(options.soc_model, options.htp_arch, logger);
   }
 
@@ -1320,7 +1321,7 @@ static void AdjustOptions(const ParseState& state, const Ort::Logger& logger, Qn
 // Stage 3 - check: validate combinations of options, after AdjustOptions().
 // Throws on an unsupported combination; logs on a combination that works but is likely a mistake.
 // The order matters when several checks fail: the first one wins.
-static void CheckOptions(const QnnEpOptions& options, const ParseState& state, const Ort::Logger& logger) {
+void CheckOptions(const QnnEpOptions& options, const ParseState& state, const Ort::Logger& logger) {
   // --- multi-SoC requirements. Checked first: multi-SoC forces prepare_only, which the checks below test. ---
   if (options.enable_multi_soc_ep_context) {
 #if QNN_ARCH_ARM64
@@ -1390,7 +1391,7 @@ static void CheckOptions(const QnnEpOptions& options, const ParseState& state, c
   // --- op_affinity vs backend_type / backend_path ---
   // Reject a config that pins an op to a different non-CPU backend
   if (state.op_affinity_given) {
-    if (const std::optional<qnn::QnnBackendType> session_backend = InferBackendTypeFromPath(options.backend_path);
+    if (const std::optional<QnnBackendType> session_backend = InferBackendTypeFromPath(options.backend_path);
         session_backend.has_value()) {
       const Ort::Status status = options.model_settings.op_affinity.ValidateForSessionBackend(*session_backend);
       if (!status.IsOK()) {
@@ -1471,6 +1472,8 @@ static void CheckOptions(const QnnEpOptions& options, const ParseState& state, c
   }
 }
 
+}  // namespace
+
 QnnEpOptions ParseQnnEpOptions(const OrtApi& ort_api,
                                const OrtSessionOptions& session_options,
                                const std::string& ep_name,
@@ -1483,4 +1486,5 @@ QnnEpOptions ParseQnnEpOptions(const OrtApi& ort_api,
   return options;
 }
 
+}  // namespace qnn
 }  // namespace onnxruntime

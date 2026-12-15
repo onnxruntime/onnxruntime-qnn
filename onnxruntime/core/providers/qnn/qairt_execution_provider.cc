@@ -6,6 +6,7 @@
 #include "core/providers/qnn/runtime/qairt/qairt_profiling_manager.h"
 #include "core/providers/qnn/builder/qnn_model.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
+#include "core/providers/qnn/ep_options/qnn_ep_options_utils.h"
 #include "core/providers/qnn/qnn_ep_profiler.h"
 #include <cstring>
 #include <filesystem>
@@ -66,7 +67,7 @@ OrtStatus* QnnEp::ValidateQairtProviderOptions() try {
   // These options have no QAIRT implementation yet. Check explicit requests here,
   // rather than letting shared option parsing imply that the SDK applied them.
   const bool is_htp = qairt_backend_manager_->GetBackendType() == qnn::QnnBackendType::HTP;
-  if (is_htp && model_settings_.force_symmetric_uint16_on_matmul) {
+  if (is_htp && options_.model_settings.force_symmetric_uint16_on_matmul) {
     return ort_api.CreateStatus(ORT_EP_FAIL,
                                 "QAIRT force_symmetric_uint16_on_matmul requires HTP architecture detection, which is not implemented.");
   }
@@ -85,23 +86,23 @@ OrtStatus* QnnEp::ValidateQairtProviderOptions() try {
       continue;
     }
     std::string value;
-    RETURN_IF_NOT_NULL(GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey(option.first), "", value));
+    RETURN_IF_NOT_NULL(GetSessionConfigEntryOrDefault(ort_api, session_options_, qnn::FormatEPConfigKey(name_, option.first), "", value));
     if (!value.empty() && value != option.second) {
       const auto message = std::string("QAIRT option is not implemented: ") + option.first;
       return ort_api.CreateStatus(ORT_EP_FAIL, message.c_str());
     }
   }
   if (is_htp &&
-      (htp_graph_configs_.enable_htp_monolithic_lstm || htp_graph_configs_.enable_htp_fp16_precision ||
-       htp_graph_configs_.enable_htp_fp16_clamp_overflow || htp_graph_configs_.vtcm_size_in_mb > 0 ||
-       htp_graph_configs_.htp_graph_finalization_opt_mode != qnn::HtpGraphFinalizationOptimizationMode::kDefault ||
-       htp_graph_configs_.htp_num_cores > 0 || enable_htp_graph_splitting_ || enable_htp_extended_udma_mode_ ||
-       model_settings_.htp_bf16_enable || default_htp_performance_mode_ != qnn::HtpPerformanceMode::kHtpDefault ||
-       default_rpc_control_latency_ || default_rpc_polling_time_)) {
+      (options_.htp_graph_configs.enable_htp_monolithic_lstm || options_.htp_graph_configs.enable_htp_fp16_precision ||
+       options_.htp_graph_configs.enable_htp_fp16_clamp_overflow || options_.htp_graph_configs.vtcm_size_in_mb > 0 ||
+       options_.htp_graph_configs.htp_graph_finalization_opt_mode != qnn::HtpGraphFinalizationOptimizationMode::kDefault ||
+       options_.htp_graph_configs.htp_num_cores > 0 || options_.enable_htp_graph_splitting || options_.enable_htp_extended_udma_mode ||
+       options_.model_settings.htp_bf16_enable || options_.htp_performance_mode != qnn::HtpPerformanceMode::kHtpDefault ||
+       options_.rpc_control_latency || options_.rpc_polling_time)) {
     return ort_api.CreateStatus(ORT_EP_FAIL, "Requested QAIRT HTP graph or performance options require backend-extension support.");
   }
-  if (qairt_requires_shared_memory_ || qairt_has_op_packages_ || enable_multi_soc_ep_context_ ||
-      share_ep_contexts_ || enable_spill_fill_buffer_ || prepare_only_ || prepare_and_load_) {
+  if (qairt_requires_shared_memory_ || qairt_has_op_packages_ || options_.enable_multi_soc_ep_context ||
+      options_.share_ep_contexts || options_.enable_spill_fill_buffer || options_.prepare_only || options_.prepare_and_load) {
     return ort_api.CreateStatus(ORT_EP_FAIL,
                                 "QAIRT shared memory, op packages, shared/multi-SoC contexts and prepare modes are not implemented.");
   }
@@ -135,8 +136,8 @@ OrtStatus* QnnEp::CompileQairtModels(const OrtGraph** graphs, const OrtNode** fu
         return ort_api.CreateStatus(ORT_INVALID_GRAPH, "QAIRT compilation cannot mix EPContext and fresh graph partitions.");
       }
     }
-    if (enable_framework_op_trace_) {
-      auto trace_path = qnn::DeriveTracePathFromContextModel(ContextPath(graphs[0], ort_api, context_cache_path_cfg_));
+    if (options_.enable_framework_op_trace) {
+      auto trace_path = qnn::DeriveTracePathFromContextModel(ContextPath(graphs[0], ort_api, options_.context_cache_path));
       qnn::OpTraceLookup lookup;
       if (qnn::LoadTraceLookupFromFile(trace_path, lookup, logger_)) {
         qairt_profiling_manager_->MergeOpTraceLookup(std::move(lookup));
@@ -149,7 +150,7 @@ OrtStatus* QnnEp::CompileQairtModels(const OrtGraph** graphs, const OrtNode** fu
       const OrtNode* node = nullptr;
       RETURN_IF_NOT_NULL(ort_api.Graph_GetNodes(graphs[position], &node, 1));
       std::vector<char> bytes;
-      RETURN_IF_NOT_OK(ReadContext(node, ContextPath(graphs[position], ort_api, context_cache_path_cfg_), *io_dispatch_, bytes));
+      RETURN_IF_NOT_OK(ReadContext(node, ContextPath(graphs[position], ort_api, options_.context_cache_path), *io_dispatch_, bytes));
       std::vector<qnn::QairtBackendManager::CachedGraph> loaded;
       qnn::QairtProfilingManager::Scope scope;
       qnn::QnnEpProfiler* profiler = nullptr;
@@ -195,13 +196,13 @@ OrtStatus* QnnEp::CompileQairtModels(const OrtGraph** graphs, const OrtNode** fu
     auto model = std::make_unique<qnn::QnnModel>(qairt_backend_manager_, qairt_profiling_manager_,
                                                  static_cast<const ApiPtrs&>(*this));
     qnn::QnnModelContext context{*graphs[i], *fused_nodes[i], logger_,
-                                 &onnx_graph_io_->inputs, &onnx_graph_io_->outputs, &model_settings_,
+                                 &onnx_graph_io_->inputs, &onnx_graph_io_->outputs, &options_.model_settings,
                                  nullptr, &tensor_name_overrides_, std::string{}};
-    if (enable_framework_op_trace_) {
+    if (options_.enable_framework_op_trace) {
       context.op_trace_output = op_trace_builder_.NewSubgraphSlot();
     }
-    if (dump_json_qnn_graph_) {
-      context.json_qnn_graph_path = (std::filesystem::path(json_qnn_graph_dir_) / (name + ".json")).string();
+    if (options_.dump_json_qnn_graph) {
+      context.json_qnn_graph_path = (std::filesystem::path(options_.json_qnn_graph_dir) / (name + ".json")).string();
     }
     RETURN_IF_NOT_OK(model->ComposeGraph(context));
     RETURN_IF_NOT_OK(model->FinalizeGraphs(logger_));
@@ -209,17 +210,17 @@ OrtStatus* QnnEp::CompileQairtModels(const OrtGraph** graphs, const OrtNode** fu
     qnn_models_.emplace(name, std::move(model));
     node_compute_infos[i] = new QnnNodeComputeInfo(*this);
   }
-  if (context_cache_enabled_ && count) {
+  if (options_.context_cache_enabled && count) {
     std::vector<unsigned char> binary;
     RETURN_IF_NOT_OK(qairt_backend_manager_->ExportContext(binary));
-    const auto context_path = FILEPATH_TO_STRING(ContextPath(graphs[0], ort_api, context_cache_path_cfg_));
+    const auto context_path = FILEPATH_TO_STRING(ContextPath(graphs[0], ort_api, options_.context_cache_path));
     RETURN_IF_NOT_OK(qnn::CreateEPContextNodes(fused_nodes, count, ep_context_nodes, ort_api, model_editor_api,
                                                binary.data(), binary.size(), qairt_backend_manager_->GetSdkVersion(), qnn_models_,
-                                               context_path, qnn_context_embed_mode_,
+                                               context_path, options_.context_embed_mode,
                                                0, logger_, false, false, name_, tensor_name_overrides_, false, *io_dispatch_));
   }
   tensor_name_overrides_.clear();
-  if (enable_framework_op_trace_ && count) {
+  if (options_.enable_framework_op_trace && count) {
     AppendSingleSocTrace();
     WriteFrameworkOpTrace(graphs[0]);
   }
