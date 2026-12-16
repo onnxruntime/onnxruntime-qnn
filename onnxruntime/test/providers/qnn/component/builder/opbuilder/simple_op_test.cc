@@ -20,11 +20,27 @@ namespace test {
 
 namespace {
 
+// Fixture-local adapter; operator definitions remain in their own specs headers.
+struct SimpleFoldSpec {
+  const char* name;
+  const char* op;
+  size_t input_count;
+  bool broadcast;
+  bool int64;
+};
+
 // Preserve the original cross-op scenario order and suite/case identities.
 const std::vector<SimpleFoldSpec> kSimpleFoldSpecs = [] {
-  auto specs = kSimpleSumFoldSpecs;
-  specs.insert(specs.end(), kSimpleMaxFoldSpecs.begin(), kSimpleMaxFoldSpecs.end());
-  specs.insert(specs.end(), kSimpleMinFoldSpecs.begin(), kSimpleMinFoldSpecs.end());
+  std::vector<SimpleFoldSpec> specs;
+  for (const auto& spec : kSimpleSumFoldSpecs) {
+    specs.push_back({spec.name, spec.op, spec.input_count, spec.broadcast, spec.int64});
+  }
+  for (const auto& spec : kSimpleMaxFoldSpecs) {
+    specs.push_back({spec.name, spec.op, spec.input_count, spec.broadcast, spec.int64});
+  }
+  for (const auto& spec : kSimpleMinFoldSpecs) {
+    specs.push_back({spec.name, spec.op, spec.input_count, spec.broadcast, spec.int64});
+  }
   return specs;
 }();
 

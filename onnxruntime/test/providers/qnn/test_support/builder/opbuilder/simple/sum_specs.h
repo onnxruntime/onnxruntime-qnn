@@ -6,8 +6,6 @@
 #include <cstddef>
 #include <vector>
 
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/variadic_fold_spec.h"
-
 namespace onnxruntime {
 namespace test {
 
@@ -27,8 +25,16 @@ inline const std::vector<SimpleSumSpec> kSimpleSumSpecs = {
     {"VariadicOp_Sum_3Inputs_U16", 3, false, true, 17},
 };
 
+struct SimpleSumFoldSpec {
+  const char* name;
+  const char* op;
+  size_t input_count;
+  bool broadcast;
+  bool int64;
+};
+
 // Common lowering exposed by legacy CPU cases, without CPU numerical parity.
-inline const std::vector<SimpleFoldSpec> kSimpleSumFoldSpecs = {
+inline const std::vector<SimpleSumFoldSpec> kSimpleSumFoldSpecs = {
     {"VariadicOp_Sum_3Inputs", "Sum", 3, false, false},
     {"VariadicOp_Sum_2Inputs", "Sum", 2, false, false},
     {"VariadicOp_Sum_3Inputs_BroadcastMixedRank", "Sum", 3, true, false},

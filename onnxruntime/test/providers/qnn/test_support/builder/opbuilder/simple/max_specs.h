@@ -3,15 +3,22 @@
 
 #pragma once
 
+#include <cstddef>
 #include <vector>
-
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/variadic_fold_spec.h"
 
 namespace onnxruntime {
 namespace test {
 
+struct SimpleMaxFoldSpec {
+  const char* name;
+  const char* op;
+  size_t input_count;
+  bool broadcast;
+  bool int64;
+};
+
 // Common lowering exposed by legacy CPU cases, without CPU numerical parity.
-inline const std::vector<SimpleFoldSpec> kSimpleMaxFoldSpecs = {
+inline const std::vector<SimpleMaxFoldSpec> kSimpleMaxFoldSpecs = {
     {"VariadicOp_Max_3Inputs_Int64Output", "Max", 3, false, true},
 };
 
