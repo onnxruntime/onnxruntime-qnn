@@ -64,8 +64,10 @@ QnnHtpDevice_Arch_t QnnModelWrapper::GetHtpArch() const {
 }
 
 bool QnnModelWrapper::IsV68FloatCheckRequired(std::string_view op_type) const {
+  const QnnHtpDevice_Arch_t arch = GetHtpArch();
   return IsNpuBackend(GetQnnBackendType()) &&
-         GetHtpArch() <= QNN_HTP_DEVICE_ARCH_V68 &&
+         arch != QNN_HTP_DEVICE_ARCH_NONE &&
+         arch <= QNN_HTP_DEVICE_ARCH_V68 &&
          op_type != "QuantizeLinear" &&
          op_type != "DequantizeLinear";
 }
