@@ -80,7 +80,8 @@ inline void AssertIdentityTransposeGraph(const nlohmann::json& json, const Ident
   AssertQnnGraphNode(node.value(), "Transpose", {input_name}, {output_name});
   const auto& parameters = node.value().at("tensor_params").at("perm");
   ASSERT_EQ(parameters.size(), 1u);
-  const auto& perm = parameters.cbegin().value();
+  const auto perm_it = parameters.cbegin();
+  const auto& perm = perm_it.value();
   std::vector<uint32_t> identity(spec.shape.size());
   std::iota(identity.begin(), identity.end(), 0);
   EXPECT_EQ(perm.at("data"), nlohmann::json(identity));
@@ -108,11 +109,11 @@ inline MockNodeUnit MakeIdentityNode(const IdentitySpec& spec) {
     const auto* output_zp = g_mock_init_reg.AddScalarUint8("output_zp", params.zero_point);
     auto input = MakeMockQDQIODef("data", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, spec.shape, input_scale, input_zp);
     auto output = MakeMockQDQIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, spec.shape, output_scale, output_zp);
-    return MakeMockQDQNodeUnit("Identity", {input}, {output}, "identity_node");
+    return MakeMockQDQNodeUnit("Identity", {input}, {output}, "identity_node", "", spec.opset);
   }
   const auto dtype = spec.kind == IdentityDataKind::Int32 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
   return MakeMockNodeUnit("Identity", {MakeMockIODef("data", dtype, spec.shape)},
-                          {MakeMockIODef("output", dtype, spec.shape)}, "identity_node");
+                          {MakeMockIODef("output", dtype, spec.shape)}, "identity_node", "", spec.opset);
 }
 
 }  // namespace
