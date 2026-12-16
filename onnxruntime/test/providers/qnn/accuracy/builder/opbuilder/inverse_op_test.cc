@@ -12,7 +12,6 @@
 #define QNN_INVERSE_ENABLE_SESSION_TEST_SUPPORT
 #include "test/providers/qnn/test_support/builder/opbuilder/inverse/inverse_utils.h"
 #undef QNN_INVERSE_ENABLE_SESSION_TEST_SUPPORT
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
@@ -131,7 +130,7 @@ TEST_P(QnnAcc_Inverse_AccuracyTest, Case) {
   std::vector<QuantParams<uint8_t>> output_params;
   std::function<void(const Ort::Session&)> check = [&](const Ort::Session& session) {
     nlohmann::json graph;
-    ASSERT_NO_FATAL_FAILURE(ReadSingleQnnGraphDump(graph_dir, graph));
+    ASSERT_NO_FATAL_FAILURE(ReadInverseQnnGraphDump(graph_dir, graph));
     if (spec.qdq) {
       ASSERT_EQ(output_params.size(), 1u);
       ASSERT_NO_FATAL_FAILURE(AssertInverseQdqGraph(graph, spec.shape,
