@@ -1964,57 +1964,23 @@ Build archives include CustomOp libraries, target metadata and test scripts with
 
 ### Use a custom package for an existing ONNX operator
 
-An operator whose schema is already available in ORT can use a QNN custom package with a
-1-to-1 ONNX signature. Keep the model's original domain, op type, and opset. Register the
-package through `op_packages`; ORT uses the existing schema for model validation and shape
-inference. `ORT_QNN_CUSTOM_OP_DOMAINS` is only needed for new custom ONNX domains.
+An operator whose schema is already available in ORT can use a QNN custom package with a 1-to-1 ONNX signature. Keep the model's original domain, op type, and opset. Register the package through `op_packages`; ORT uses the existing schema for model validation and shape inference. `ORT_QNN_CUSTOM_OP_DOMAINS` is only needed for new custom ONNX domains.
 
 The package must support the node's inputs, outputs, tensor types/shapes, and attributes:
 
-- The QNN operation name must match the ONNX `op_type`. Matching uses the op type, rather
-  than a node name, domain, or opset.
-- Inputs and outputs retain the model node's positional order. An explicitly absent
-  optional input/output is represented by a `QNN_TENSOR_TYPE_NULL` tensor; later tensors
-  do not shift into the missing slot. For example, ONNX inputs `[x, empty, max]` become
-  QNN inputs `[x, NULL, max]`. The package must accept null tensors in its optional slots.
-  This also applies to custom-domain UDOs; packages that depended on a compact tensor
-  list must be updated. Omitted trailing slots are not padded to the schema's full arity.
-  The package must interpret an omitted suffix as absent, or the model must explicitly
-  include empty trailing slots when the package requires a fixed input/output count.
-  The generic UDO path replaces the native op builder, so the package must handle the
-  ONNX signature without relying on that builder's operation-specific transformations.
-- Attributes become named QNN parameters, including schema defaults materialized by ORT.
-  `INT`/`INTS` attributes become QNN `INT_32` parameters. Attribute order is not guaranteed.
-- The supported target is a standalone node unit. Existing QDQ groups are not unpacked,
-  and another native fusion may consume the target before UDO routing. Registration
-  does not guarantee an override in those cases; use a standalone target without
-  competing grouping/fusion when relying on this mapping.
-- For a standalone target, QNN EP tries safe DQ/Q fusion first. Values bypassed by
-  fusion must have an exclusive consumer and must not be graph outputs. If the boundary
-  is unsafe or package validation rejects fusion, QNN EP tries the unfused operator,
-  retaining the surrounding DQ/Q nodes. Both paths require validation.
-- When both UDO candidates are rejected, QNN EP continues with the remaining fusion
-  candidates and native op builder. If native support is also rejected, assignment to
-  another EP depends on the session configuration. Explicit package loading/registration
-  errors still fail QNN backend initialization.
-- `INFO` logs identify validated UDO candidates, their node, package, and fused/unfused
-  path. `VERBOSE` logs include rejection reasons and continuation to fallback checks.
+- The QNN operation name must match the ONNX `op_type`. Matching uses the op type, rather than a node name, domain, or opset.
+- Inputs and outputs retain the model node's positional order. An explicitly absent optional input/output is represented by a `QNN_TENSOR_TYPE_NULL` tensor; later tensors do not shift into the missing slot. For example, ONNX inputs `[x, empty, max]` become QNN inputs `[x, NULL, max]`. The package must accept null tensors in its optional slots. This also applies to custom-domain UDOs; packages that depended on a compact tensor list must be updated. Omitted trailing slots are not padded to the schema's full arity. The package must interpret an omitted suffix as absent, or the model must explicitly include empty trailing slots when the package requires a fixed input/output count. The generic UDO path replaces the native op builder, so the package must handle the ONNX signature without relying on that builder's operation-specific transformations.
+- Attributes become named QNN parameters, including schema defaults materialized by ORT. `INT`/`INTS` attributes become QNN `INT_32` parameters. Attribute order is not guaranteed.
+- The supported target is a standalone node unit. Existing QDQ groups are not unpacked, and another native fusion may consume the target before UDO routing. Registration does not guarantee an override in those cases; use a standalone target without competing grouping/fusion when relying on this mapping.
+- For a standalone target, QNN EP tries safe DQ/Q fusion first. Values bypassed by fusion must have an exclusive consumer and must not be graph outputs. If the boundary is unsafe or package validation rejects fusion, QNN EP tries the unfused operator, retaining the surrounding DQ/Q nodes. Both paths require validation.
+- When both UDO candidates are rejected, QNN EP continues with the remaining fusion candidates and native op builder. If native support is also rejected, assignment to another EP depends on the session configuration. Explicit package loading/registration errors still fail QNN backend initialization.
+- `INFO` logs identify validated UDO candidates, their node, package, and fused/unfused path. `VERBOSE` logs include rejection reasons and continuation to fallback checks.
 
-The package must document its supported ONNX domains and opsets. Registration matches
-only `op_type`, so same-name operators from different domains or opsets attempt the same
-package. Tensor/attribute validation alone does not prove that differing schemas have
-the same semantics.
+The package must document its supported ONNX domains and opsets. Registration matches only `op_type`, so same-name operators from different domains or opsets attempt the same package. Tensor/attribute validation alone does not prove that differing schemas have the same semantics.
 
-UDO registration currently modifies a process-wide fusion registry. UDO candidates are
-prepended to the existing list, preserving native fusion candidates. Registrations persist
-across sessions, repeated registrations accumulate candidates with the newest first, and
-concurrent access is not synchronized. Applications must serialize registration and graph
-preparation, and avoid relying on session isolation or different packages for the same op
-type in different sessions. Per-session registration is a follow-up.
+UDO registration currently modifies a process-wide fusion registry. UDO candidates are prepended to the existing list, preserving native fusion candidates. Registrations persist across sessions, repeated registrations accumulate candidates with the newest first, and concurrent access is not synchronized. Applications must serialize registration and graph preparation, and avoid relying on session isolation or different packages for the same op type in different sessions. Per-session registration is a follow-up.
 
-For example, assume an HTP package named `AttentionOpPackage` implements
-`GroupQueryAttention` with the ONNX signature. A model containing
-`com.microsoft::GroupQueryAttention` can keep its existing contrib schema:
+For example, assume an HTP package named `AttentionOpPackage` implements `GroupQueryAttention` with the ONNX signature. A model containing `com.microsoft::GroupQueryAttention` can keep its existing contrib schema:
 
 ```python
 import onnxruntime as ort
@@ -2034,12 +2000,7 @@ options.add_provider_for_devices(devices, ep_options)
 session = ort.InferenceSession("model.onnx", sess_options=options)
 ```
 
-Use the package's exported interface symbol; QNN EP derives the QNN package name by
-removing its `InterfaceProvider` suffix. For an HTP package with separate host and Hexagon
-builds, offline x86 preparation uses the host library with target `CPU`, while device
-execution uses the Hexagon library with target `HTP`; `backend_path` still selects HTP.
-Register the appropriate package when preparing the graph and when loading its compiled
-context for inference.
+Use the package's exported interface symbol; QNN EP derives the QNN package name by removing its `InterfaceProvider` suffix. For an HTP package with separate host and Hexagon builds, offline x86 preparation uses the host library with target `CPU`, while device execution uses the Hexagon library with target `HTP`; `backend_path` still selects HTP. Register the appropriate package when preparing the graph and when loading its compiled context for inference.
 
 ### UDO Workflow
 
