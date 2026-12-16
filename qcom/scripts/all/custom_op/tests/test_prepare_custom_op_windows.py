@@ -498,3 +498,62 @@ def test_powershell_external_signing_artifacts(tmp_path, mode):
         assert {p.name for p in run.iterdir()} == {"package.cat", "package.inf"}
     else:
         assert not list(run.iterdir())
+
+
+@pytest.mark.parametrize("legacy_results", [False, True])
+def test_restage_preserves_acceptance_evidence(artifacts, legacy_results):
+    linux, windows, sdk = artifacts
+    package = prepare(linux, windows, sdk)
+    results = (package if legacy_results else windows) / "aot-results-previous"
+    results.mkdir()
+    for name in ("aot-result.json", "load.results.xml", "load.results.xml.log"):
+        (results / name).write_text("acceptance evidence")
+    before = {p.name: p.read_bytes() for p in results.iterdir()}
+    if legacy_results:
+        manifest = (package / "aot-inputs.json").read_bytes()
+        with pytest.raises(ValueError, match="acceptance results"):
+            prepare(linux, windows, sdk)
+        assert (package / "aot-inputs.json").read_bytes() == manifest
+    else:
+        assert prepare(linux, windows, sdk) == package
+    assert {p.name: p.read_bytes() for p in results.iterdir()} == before
+
+
+@pytest.mark.parametrize("matches", [False, True])
+def test_windows_sdk_change_invalidates_configuration_outputs(tmp_path, matches):
+    pwsh = os.environ.get("CUSTOM_OP_TEST_PWSH") or shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell is required to exercise Windows SDK invalidation")
+    build = tmp_path / "build"
+    output = build / "Release"
+    output.mkdir(parents=True)
+    (output / "QnnHtp.dll").write_text("old runtime")
+    stamp = build / "qairt-sdk-identity-Release.json"
+    stamp.write_text("old identity")
+    script = Path(__file__).parents[3] / "windows/build.ps1"
+    probe = tmp_path / "sdk-change.ps1"
+    probe.write_text(
+        "param($Script, $BuildDir, [int]$CheckExit)\n$ErrorActionPreference = 'Stop'\n"
+        "$Mode = 'build'; $Config = 'Release'; $Update = $false\n"
+        "$SdkIdentityTool = 'unused'; $QairtSdkRoot = 'unused'\n"
+        "$SdkIdentityFile = Join-Path $BuildDir 'qairt-sdk-identity-Release.json'\n"
+        "function python.exe { $global:LASTEXITCODE = $CheckExit }\n"
+        "$Tokens = $null; $Errors = $null\n"
+        "$Ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$Tokens, [ref]$Errors)\n"
+        "if ($Errors.Count) { throw ($Errors | Out-String) }\n"
+        "$Block = $Ast.Find({param($Node) $Node -is [Management.Automation.Language.IfStatementAst] "
+        "-and $Node.Clauses[0].Item1.Extent.Text -eq '$Mode -eq \"build\"' "
+        "-and $Node.Extent.Text.Contains('--check-build')}, $true)\n"
+        "if (-not $Block) { throw 'SDK check block not found' }\n"
+        "Invoke-Expression $Block.Extent.Text\n"
+        "if ($Update -ne ($CheckExit -ne 0)) { throw 'Incorrect update decision' }\n"
+    )
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(probe), str(script), str(build), "0" if matches else "1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output.exists() == matches
+    assert stamp.exists() == matches

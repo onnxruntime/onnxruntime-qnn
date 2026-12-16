@@ -5,7 +5,7 @@
 param(
     [Parameter(Mandatory = $true)][ValidateSet(73, 81)][int]$HtpArch,
     [Parameter(Mandatory = $true)][string]$SigningArtifactsDirectory,
-    [string]$ResultDirectory = (Join-Path $PSScriptRoot ("aot-results-" + [Guid]::NewGuid().ToString("N")))
+    [string]$ResultDirectory = (Join-Path (Split-Path $PSScriptRoot -Parent) ("aot-results-" + [Guid]::NewGuid().ToString("N")))
 )
 
 $ErrorActionPreference = "Stop"

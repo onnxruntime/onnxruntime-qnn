@@ -211,7 +211,9 @@ fresh process must reject a missing DSP package without crashing.
 
 Target/load/error XML reports and logs, the input hashes, and an
 `aot-result.json` success record are retained in a new `aot-results-*`
-directory. A failed command, skipped or missing test, modified input, or target
+directory beside `custom_op/`, outside the replaceable package. Existing result
+directories cannot be reused. Move legacy results out of `custom_op/` before
+restaging; staging rejects packages containing acceptance records. A failed command, skipped or missing test, modified input, or target
 mismatch fails the run. Catalog presence alone does not establish that signing
 succeeded; successful on-device inference is the required evidence. Preserve both
 V73 and V81 results as manual QA acceptance evidence for Windows coverage.

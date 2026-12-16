@@ -110,10 +110,18 @@ $OrtIdentityFile = Join-Path $BuildDir "ort-build-identity-$Config.txt"
 $SdkIdentityTool = "$RepoRoot\qcom\scripts\all\qairt_sdk_identity.py"
 $SdkIdentityFile = Join-Path $BuildDir "qairt-sdk-identity-$Config.json"
 
-# Reconfigure when an SDK build changes in place, even with the same path.
+# Refresh outputs when an SDK build changes in place, even with the same path.
 if ($Mode -eq "build") {
     python.exe $SdkIdentityTool --sdk "$QairtSdkRoot" --check-build (Join-Path $BuildDir $Config)
-    if ($LASTEXITCODE -ne 0) { $Update = $true }
+    if ($LASTEXITCODE -ne 0) {
+        # SDK runtime copies run at POST_BUILD and require a fresh build.
+        $ConfigOutput = Join-Path $BuildDir $Config
+        if (Test-Path -LiteralPath $ConfigOutput) {
+            Remove-Item -LiteralPath $ConfigOutput -Recurse -Force
+        }
+        Remove-Item -LiteralPath $SdkIdentityFile -ErrorAction SilentlyContinue
+        $Update = $true
+    }
 }
 
 if ($Mode -eq "generate_sln") {

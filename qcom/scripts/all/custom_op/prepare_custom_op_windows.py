@@ -49,6 +49,9 @@ def prepare(linux_build: Path, windows_build: Path, sdk: Path, contexts: Path | 
     for name in required_runtime:
         require_file(runtime / name)
     destination = windows_build / "custom_op"
+    # Older runners stored acceptance evidence inside the replaceable package.
+    if destination.exists() and (any(destination.glob("aot-results-*")) or any(destination.rglob("aot-result.json"))):
+        raise ValueError("Move existing AOT acceptance results outside custom_op before restaging")
     with tempfile.TemporaryDirectory(prefix="custom-op-wos-", dir=windows_build) as temporary:
         stage = Path(temporary)
         binaries_dir = stage / "binaries"
