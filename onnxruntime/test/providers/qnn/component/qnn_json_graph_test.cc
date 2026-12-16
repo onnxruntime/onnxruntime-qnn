@@ -171,6 +171,14 @@ TEST(QnnUnit_UtilsTest, QnnJSONGraph_StringScalarParam) {
   EXPECT_EQ(graph.Finalize()["graph"]["nodes"]["custom"]["scalar_params"]["string_param"]
                             [std::to_string(QNN_DATATYPE_STRING)],
             "NONE");
+
+  param.scalarParam.stringValue = nullptr;
+  qnn::QnnOpConfigWrapper null_op("custom_null", "custom_package", "CustomOp", {}, {}, {param});
+  qnn::utils::QnnJSONGraph null_graph;
+  null_graph.AddOp(null_op);
+  EXPECT_TRUE(null_graph.Finalize()["graph"]["nodes"]["custom_null"]["scalar_params"]["string_param"]
+                                   [std::to_string(QNN_DATATYPE_STRING)]
+                                       .is_null());
 }
 
 static void RunJsonGraphScalarParamTest(const char* op_name, Qnn_DataType_t scalar_dt) {
