@@ -1934,15 +1934,83 @@ For an end-to-end MyAdd UDO reference, including HTP simulator and on-device com
 
 ORT QNN EP Custom Op examples and tests target the HTP backend. The `:CPU` op-package target denotes the host registration library of an HTP package; it does not select the QNN CPU backend. A manual ORT CPU EP kernel can still be registered for accuracy comparisons. QNN CPU op packages remain supported at runtime; the supplied Custom Op examples and tests cover HTP.
 
+#### Package roles and registration
+
+An ONNX domain, a QNN package name, and a library path serve different purposes.
+For MyAdd, the ONNX model uses `example::MyAdd`, while the QNN package name is
+`MyAddOpPackage`. The first `op_packages` field is the op type, `MyAdd`,
+not the package name. `ORT_QNN_CUSTOM_OP_DOMAINS="example:MyAdd"` registers the ONNX schema;
+`op_packages` supplies the QNN implementation. Set the environment variable
+before loading the QNN plugin. It does not provide a CPU implementation: the
+registered placeholder returns an error if the custom node is not compiled by
+QNN. Register a real ORT CPU EP kernel separately if CPU execution is needed.
+
+The MyAdd HTP package has two libraries with the same filename and package name:
+
+| Artifact relative to the test executable | Role | `op_packages` target |
+| --- | --- | --- |
+| `custom_op/op_packages/htp/libQnnMyAddOpPackage.so` | Preparation library built for Linux x86_64 or Android ARM64; the Linux variant also supports simulator execution | `CPU` |
+| `custom_op/op_packages/htp/hexagon-v<arch>/libQnnMyAddOpPackage.so` | DSP execution library built for the selected HTP architecture | `HTP` |
+
+Use the preparation library for JIT and context generation. Android also
+registers the DSP library for execution. Loading a pure EPContext uses the DSP
+library without the preparation library or custom ONNX domain registration:
+
+| Session | Model | Domain registration | MyAdd package registration |
+| --- | --- | --- | --- |
+| Linux x86_64 JIT or AOT generation | Original ONNX graph | `example:MyAdd` | Preparation library with `:CPU` |
+| Android JIT or AOT generation | Original ONNX graph | `example:MyAdd` | Android preparation library with `:CPU` and matching DSP library with `:HTP` |
+| Pure AOT loading on Android, Linux ARM64 or Windows ARM64 | EPContext model and its external binary | Not needed for MyAdd inside EPContext | Matching DSP library with `:HTP` |
+
+For example, the DSP-only registration is
+`MyAdd:libQnnMyAddOpPackage.so:MyAddOpPackageInterfaceProvider:HTP`. The loader
+must be able to find the architecture-matched DSP library. Preserve the external
+binary beside its EPContext model so relative references resolve. If a mixed
+model retains custom ONNX nodes outside EPContext, those nodes still require
+schema registration and an execution implementation; the pure-context rule does
+not apply to them.
+
+#### Test workflows
+
+Build and archive stages produce packages; AOT compilation occurs during the
+context-generation test, when QNN prepares and finalizes the graph. Loading that
+context is a separate session in a fresh process.
+
+| Target | JIT | Context generation | Context loading |
+| --- | --- | --- | --- |
+| Linux x86_64 | HTP simulator | Linux test process, using the selected target tuple | Linux test process |
+| Android ARM64 | On device | On the same Android device | Fresh Android process |
+| Linux ARM64 | Outside the packaged workflow | Linux x86_64 producer | ARM64 device using matching producer outputs |
+| Native Windows ARM64 | Outside the packaged workflow | Linux x86_64 producer with Windows target metadata | Windows device using the staged hybrid AOT package |
+
+Android does not need a Linux ORT context producer. Linux ARM64 and Windows
+ARM64 consumers need contexts produced and checked by a full Linux x86_64 ORT
+test build. The dedicated `build_custom_op_packages` task builds libraries only;
+it does not generate contexts. Use matching QAIRT SDK inputs for packages,
+contexts and consumer runtime; an SDK change requires rebuilding packages and
+regenerating contexts for that configuration.
+
+See the [build guide](./build.md#customop-test-artifacts) for archive production,
+the [packaged test workflow](../../qcom/scripts/all/custom_op/README.md) for
+artifact handoff and execution, and the [test guide](../../onnxruntime/test/providers/qnn/README.md#customop-tests)
+for test selection. These workflows do not require generation tools on QA test hosts.
+
 #### Limitations
 
-Op-package generation and the Hexagon toolchain require a Linux x86_64 build host and a Python 3.10 or 3.12 generator interpreter. The generator interpreter is selected independently of the wheel's target Python version. Linux x86_64 simulator tests and Android aarch64 JIT/context execution on HTP V81 with QAIRT 2.52 were manually validated. Linux ARM64 device execution remains unvalidated.
+Op-package generation requires a Linux x86_64 build host, LLVM, the Hexagon
+toolchain and a Python 3.10 or 3.12 generator interpreter. The generator is
+selected independently of the wheel's Python target. See the
+[CustomOp build settings](./build.md#customop-test-artifacts) for generation
+defaults and ON/OFF controls.
 
-Native Windows ARM64 hybrid AOT supports consuming Linux-generated Custom Op EPContexts and requires externally prepared DSP package signing artifacts. HTP V81 was manually validated; the V73 profile still requires on-device validation. Windows JIT, graph preparation, x64, ARM64EC, and ARM64X are outside this workflow. The repository does not provide or invoke a signing tool. See the [Windows ARM64 hybrid AOT workflow](../../qcom/scripts/all/custom_op/README.md#windows-arm64-hybrid-aot) for target profiles, staging and signing requirements, execution commands, and validation results. Windows device testing remains a manual QA acceptance step; automatic CI artifact handoff is deferred.
-
-The `onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` CMake option defaults to ON for Linux x86_64 and OFF for Android. With the wrapper, set `ORT_QNN_BUILD_UDO_OP_PACKAGES=ON` to enable Android packages or `OFF` to skip package generation and its tool downloads. An enabled Android fixture checks the built DSP architecture against the device before JIT tests. The graph-preparation fixture supports Linux x86_64 and Android aarch64; other targets skip those tests. Parsing tests reside in `component/qnn_custom_op_test.cc`.
-
-Build archives include CustomOp libraries, target metadata and test scripts without executing tests or generating contexts. The packaged `custom_op/run_custom_op_tests.sh` runs JIT and context-generation/loading unit tests in separate processes on Linux x86_64 and Android aarch64. Contexts are test outputs under `custom_op_contexts/`, outside the packaged assets. Android generates its context on-device without a Linux ORT producer dependency. Linux ARM64 AOT tests consume SDK-matched contexts produced by the Linux x86_64 test stage; their build archives contain DSP packages and runtime libraries only. Android CI enables the op-package build and runs the filtered test script. No build toolchain is required on test hosts. Target settings and archive commands are in the sample README.
+Native Windows ARM64 hybrid AOT requires externally prepared DSP package
+signing artifacts. The repository does not provide or invoke a signing tool.
+HTP V81 was manually validated; the current V73 profile and Linux ARM64 device
+execution still require validation. Windows JIT, graph preparation, x64,
+ARM64EC, and ARM64X are outside the packaged workflow. Windows device testing
+remains a manual QA acceptance step; automatic CI artifact handoff is deferred.
+See the [Windows ARM64 hybrid AOT workflow](../../qcom/scripts/all/custom_op/README.md#windows-arm64-hybrid-aot)
+for target profiles, staging, signing prerequisites and acceptance criteria.
 
 ### UDO Workflow
 
