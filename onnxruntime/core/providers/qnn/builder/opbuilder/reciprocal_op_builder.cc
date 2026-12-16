@@ -62,12 +62,13 @@ Ort::Status ReciprocalOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qn
   Qnn_DataType_t divisor_qnn_data_type = input_info.qnn_data_type;
 
   if (input_info.quant_param.IsQuantized()) {
-    // Create a quantized divisor tensor
-    double divisor_value = 1.0;
+    // Give the constant its own encoding (scale 1, offset 0) so that 1.0 is exactly representable.
+    // With the input's encoding, 1.0 saturates whenever the input range ends below 1.
+    constexpr float divisor_scale = 1.0f;
+    constexpr int32_t divisor_offset = 0;
+    divisor_quant_param = QnnQuantParamsWrapper::PerTensor(divisor_scale, divisor_offset);
     int quantized_divisor_value;
-    RETURN_IF_ERROR(utils::Quantize(divisor_value, divisor_quant_param.Get().scaleOffsetEncoding.scale,
-                                    divisor_quant_param.Get().scaleOffsetEncoding.offset,
-                                    divisor_qnn_data_type, quantized_divisor_value));
+    RETURN_IF_ERROR(utils::Quantize(1.0, divisor_scale, divisor_offset, divisor_qnn_data_type, quantized_divisor_value));
     size_t element_size = qnn::utils::GetElementSizeByType(divisor_qnn_data_type);
     divisor_data.resize(element_size);
     std::memcpy(divisor_data.data(), &quantized_divisor_value, element_size);
