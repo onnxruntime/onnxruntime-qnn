@@ -5,7 +5,7 @@
     (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
 
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/gather/gather_graph_assertions.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/gather/gather_utils.h"
 
 namespace onnxruntime {
 namespace test {

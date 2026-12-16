@@ -7,8 +7,7 @@
 #include <string>
 
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/nonzero/nonzero_graph_assertions.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/nonzero/nonzero_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/nonzero/nonzero_utils.h"
 
 namespace onnxruntime {
 namespace test {
