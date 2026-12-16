@@ -5,13 +5,20 @@
     (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
-#include "test/providers/qnn/test_support/builder/opbuilder/gather/gather_graph_assertions.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/nonzero/nonzero_accuracy_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/gather/gather_utils.h"
 
 namespace onnxruntime {
 namespace test {
+
+// The variable-width oracle is implemented by the NonZero Accuracy owner.
+// Both owners are compiled into the same target under the same Accuracy gate.
+void RunNonZeroAccuracy(const NonZeroSpec& spec, const GetTestModelFn& build_model,
+                        const std::function<void(const nlohmann::json&)>& check_graph,
+                        std::vector<Ort::Value>& expected, std::vector<Ort::Value>& actual,
+                        size_t output_count, bool skip_fp16_on_linux_arm64);
 
 class QnnAcc_NonZero_Accuracy_GatherTest : public QnnHTPBackendTests {};
 

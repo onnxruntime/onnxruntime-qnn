@@ -12,7 +12,7 @@
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/nonzero/nonzero_graph_assertions.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/nonzero/nonzero_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -122,7 +122,8 @@ void CheckConsumers(bool include_unsupported) {
 }  // namespace
 
 // Backend profile is HTP, but rejection occurs at the static-shape boundary,
-// before runtime/backend validation. Session fallback is owned separately.
+// before runtime/backend validation. No graph or numerical partner is needed;
+// the unchanged legacy case retains its session/CPU-fallback checks.
 TEST(QnnUnit_NonZero_OpBuilderTest, RejectsDynamicOutputShape) {
   OpBuilderTestContext ctx;
   SetupNonZeroStubs(ctx);

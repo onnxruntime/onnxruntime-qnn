@@ -5,15 +5,49 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <numeric>
 #include <string>
 #include <vector>
 
 #include "QnnTypes.h"
+#include "nlohmann/json.hpp"
+#include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/nonzero/nonzero_specs.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
+#include "test/unittest_util/qdq_test_utils.h"
 
 namespace onnxruntime {
 namespace test {
+
+inline int64_t NonZeroCapacity(const NonZeroSpec& spec) {
+  return std::accumulate(spec.input_shape.begin(), spec.input_shape.end(), int64_t{1}, std::multiplies<>{});
+}
+
+inline ProviderOptions NonZeroHtpProviderOptions() {
+  return {{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
+}
+
+inline void BuildNonZeroModel(ModelTestBuilder& builder, const NonZeroSpec& spec) {
+  if (spec.kind == NonZeroInputKind::Bool) {
+    MakeTestInput<bool>(builder, "X", TestInputDef<bool>(spec.input_shape, false, spec.bool_data));
+  } else {
+    MakeTestInput<float>(builder, "X", TestInputDef<float>(spec.input_shape, false, spec.float_data));
+  }
+  std::string input = "X";
+  if (spec.kind == NonZeroInputKind::QdqU8) {
+    input = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X", 0.02f, uint8_t{0});
+  } else if (spec.kind == NonZeroInputKind::QdqU16) {
+    input = AddQDQNodePair<uint16_t>(builder, "qdq_in", "X", 0.02f, uint16_t{0});
+  }
+  builder.AddNode("nonzero_node", "NonZero", {input}, {"Y"}, kOnnxDomain);
+  builder.MakeOutput<int64_t>("Y", std::vector<int64_t>{static_cast<int64_t>(spec.input_shape.size()),
+                                                        NonZeroCapacity(spec)});
+}
+
+inline GetTestModelFn BuildNonZeroModelFn(const NonZeroSpec& spec) {
+  return [spec](ModelTestBuilder& builder) { BuildNonZeroModel(builder, spec); };
+}
 
 inline const nlohmann::json* FindNonZeroGraphNode(const nlohmann::json& nodes,
                                                   const std::string& type,
