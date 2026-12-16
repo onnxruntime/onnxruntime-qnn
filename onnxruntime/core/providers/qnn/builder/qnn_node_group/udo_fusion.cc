@@ -73,7 +73,7 @@ Ort::Status GetInputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
       const auto input_node_unit_it = node_unit_map.find(input_node);
       RETURN_IF(input_node_unit_it == node_unit_map.end(), "Input node has no OrtNodeUnit mapping.");
       const OrtNodeUnit* input_node_unit = input_node_unit_it->second;
-      if (input_node_unit->OpType() != DEQUANTIZE_LINEAR) {
+      if (input_node_unit->OpType() != kOpDequantizeLinear) {
         continue;
       }
 
@@ -128,7 +128,7 @@ Ort::Status GetOutputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
       const auto output_node_unit_it = node_unit_map.find(output_node);
       RETURN_IF(output_node_unit_it == node_unit_map.end(), "Output node has no OrtNodeUnit mapping.");
       const OrtNodeUnit* output_node_unit = output_node_unit_it->second;
-      if (output_node_unit->OpType() != QUANTIZE_LINEAR) {
+      if (output_node_unit->OpType() != kOpQuantizeLinear) {
         continue;
       }
 
