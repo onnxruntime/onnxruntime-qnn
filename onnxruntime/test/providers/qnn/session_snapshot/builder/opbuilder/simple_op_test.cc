@@ -2,15 +2,34 @@
 // SPDX-License-Identifier: MIT
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <memory>
 #include <string>
 #include <vector>
 #include "gtest/gtest.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 
 namespace onnxruntime {
 namespace test {
 namespace {
+
+template <typename QType>
+inline GetTestModelFn BuildSimpleSumSessionModel(const SimpleSumSpec& spec) {
+  auto f32 = BuildSimpleSumF32(spec);
+  auto qdq = BuildSimpleSumQDQ<QType>(spec);
+  return [f32, qdq, opset = spec.opset](ModelTestBuilder& builder) {
+    std::unique_ptr<ModelAndBuilder> model;
+    CreateModelInMemory(model, f32, opset);
+    std::vector<Ort::Value> outputs;
+    InferenceModelCPU(model->model_data, "sum_snapshot_f32", model->builder.feeds_, outputs);
+    ASSERT_EQ(outputs.size(), 1u);
+    const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+    ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+    std::vector<QuantParams<QType>> params{GetDataQuantParams<QType>(
+        gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()))};
+    qdq(builder, params);
+  };
+}
 
 void CheckSumGraph(const nlohmann::json& graph, const SimpleSumSpec& spec) {
   const auto& tensors = graph.at("graph").at("tensors");
