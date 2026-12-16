@@ -917,6 +917,7 @@ TEST_P(QnnUnit_ModelWrapperStringDiagnosticsTest, CreateQnnNode_ValidationReache
 
 TEST_P(QnnUnit_ModelWrapperStringDiagnosticsTest, ComposeQnnGraph_ReachesBackendWithOwnedString) {
   auto wrapper = ctx_.CreateWrapper(qnn::ModelSettings{});
+  ASSERT_TRUE(ctx_.InitializeCompositionGraph(*wrapper));
   const std::string param_key = AddStringParameter(*wrapper);
 
   ASSERT_TRUE(wrapper->CreateQnnNode("string_node", "test.package", "StringOp",
