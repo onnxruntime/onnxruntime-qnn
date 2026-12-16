@@ -346,6 +346,46 @@ python qcom/build_and_test.py test_ort_qdc_linux_aarch64_oe_gcc11_2
 python qcom/build_and_test.py test_ort_qdc_windows_arm64
 ```
 
+## CustomOp test artifacts
+
+The MyAdd test package is generated on a Linux x86_64 build host. HTP preparation
+libraries use LLVM, and DSP libraries use the Hexagon toolchain. The wrapper
+fetches those tools only when CustomOp package generation is enabled. The
+op-package generator uses Python 3.10 or 3.12 independently of the wheel's
+Python target. QA consumers need the packaged runtime and tests, without these
+build tools.
+
+`onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` controls generation in CMake. The wrapper
+passes `ORT_QNN_BUILD_UDO_OP_PACKAGES` through the build environment, including
+Docker builds. Generation defaults to ON for supported Linux x86_64 builds and
+OFF for Android. Enable Android packages explicitly, or disable generation to
+omit CustomOp assets and their tool downloads:
+
+```sh
+ORT_QNN_BUILD_UDO_OP_PACKAGES=ON python qcom/build_and_test.py archive_ort_android_aarch64
+ORT_QNN_BUILD_UDO_OP_PACKAGES=OFF python qcom/build_and_test.py archive_ort_linux_x86_64
+```
+
+Use `archive_ort_linux_x86_64` for the Linux simulator test archive. Linux ARM64
+archive tasks on an x86_64 host obtain their DSP libraries from the dedicated
+`build_custom_op_packages` dependency. Its output is
+`build/custom-op-packages/<config>/custom_op/`; it builds package libraries
+without a full Linux ORT build. Full Linux x86_64 ORT tests are still required
+when producing AOT contexts for Linux ARM64 or Windows ARM64.
+
+Archives preserve the CustomOp libraries, target metadata, SDK identity and
+runner beside the test executable. `custom_op_policy.txt=OFF` excludes stale
+CustomOp assets. Archive production does not generate contexts or run tests.
+Android generates its contexts on-device; Linux ARM64 receives separately
+validated Linux producer outputs during testing. Windows ARM64 hybrid AOT
+requires same-SDK Linux context outputs, a Windows build, explicit staging and
+external signing artifacts before the final Windows archive is delivered.
+
+See the [packaged CustomOp README](../../qcom/scripts/all/custom_op/README.md)
+for producer/consumer commands, including Windows staging and required runtime
+files. [CustomOp tests](../../onnxruntime/test/providers/qnn/README.md#customop-tests)
+describes execution from those artifacts.
+
 ## Build Artifacts
 
 ### Directory Structure

@@ -227,3 +227,44 @@ require these assets.
 # Note
 - An issue on QNN backends can prevent the test artifacts from being successfully saved.
 - The `onnxruntime_provider_test.exe` does not automatically delete the artifact directories, so you may want to prune them after a debugging session.
+
+## CustomOp tests
+
+MyAdd tests exercise HTP package registration, custom-domain registration, JIT,
+context generation and fresh-process AOT loading. The package's `:CPU` target is
+an HTP preparation library, not a QNN CPU backend implementation. Parsing tests
+in `component/qnn_custom_op_test.cc` are independent of the package-dependent
+inference tests in `udo_op_test.cc`.
+
+Run the packaged workflow beside `onnxruntime_provider_test` on Linux x86_64
+or Android:
+
+```sh
+sh custom_op/run_custom_op_tests.sh
+```
+
+Linux x86_64 tests use the HTP simulator. Android queries the device target,
+runs JIT and generates its context on-device before loading it in another
+process. Native Linux ARM64 runs the AOT-only fixture with same-SDK Linux
+producer contexts. Windows ARM64 uses the standalone PowerShell runner and
+staged Linux producer contexts; it does not run JIT or graph preparation.
+
+When generation is enabled, missing required packages fail package-dependent
+tests. When disabled, those tests may skip; independent configuration-error
+tests remain available. The packaged acceptance runners reject failed, skipped,
+missing or zero-executed tests. An OFF archive supports ordinary tests but does
+not constitute a CustomOp acceptance package.
+
+QA receives the test executable, ORT/QNN runtime dependencies and complete
+`custom_op/` tree. Linux ARM64 additionally needs validated producer contexts;
+Windows needs the final staged package plus separately supplied signing
+catalogs/descriptors. Preserve the archive layout and metadata, and run from the
+binary directory. Keep reports, logs and input provenance for each tested
+configuration. Windows AOT results default beside `custom_op/`, so restaging
+does not replace them; move legacy results out of the package before restaging.
+
+See the [packaged CustomOp README](../../../../qcom/scripts/all/custom_op/README.md)
+for platform commands, handoff requirements and target selection, and the
+[CustomOp documentation](../../../../docs/execution_providers/QNN-ExecutionProvider.md#qnn-user-defined-operation-udo)
+for package roles and JIT/AOT registration. Windows acceptance remains manual;
+these documentation changes do not establish new device coverage.
