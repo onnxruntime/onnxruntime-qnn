@@ -1,10 +1,10 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 //
-// Component-tier tests for the HTP v68 FP32/FP16 rejection at GetCapability time. No live QNN library required.
+// Component-tier tests for the HTP v68 FP32 rejection at GetCapability time. No live QNN library required.
 //
-//   QnnUnit_HtpV68BaseOpBuilderTest         - BaseOpBuilder::IsOpSupported rejects FP32/FP16 on v68 through
-//                                             ProcessDataTypes and stays silent on v69.
+//   QnnUnit_HtpV68BaseOpBuilderTest         - BaseOpBuilder::IsOpSupported rejects FP32 on v68 through
+//                                             ProcessDataTypes and stays silent on v69; FP16 is not rejected.
 //   QnnUnit_HtpV68Rank6ToRank5FusionTest    - TryQnnFusions rejects a fusion whose members carry FP32/FP16 tensors
 //   QnnUnit_HtpV68HardSigmoidMulFusionTest    on v68, so the members fall back to individual node units. Non-float
 //                                             fusions on v68 and float fusions on v69 are still accepted.
@@ -74,8 +74,10 @@ TEST(QnnUnit_HtpV68BaseOpBuilderTest, IsOpSupported_ReluFp32_Rejected) {
   EXPECT_FALSE(status.IsOK()) << "FP32 Relu must be rejected on HTP v68";
 }
 
-TEST(QnnUnit_HtpV68BaseOpBuilderTest, IsOpSupported_AddFp16_Rejected) {
+TEST(QnnUnit_HtpV68BaseOpBuilderTest, IsOpSupported_AddFp16_NotRejectedByV68Gate) {
+  // HTP v68 supports FP16; the v68 gate only rejects FP32.
   OpBuilderTestContext ctx;
+  ctx.qnn_interface.backendValidateOpConfig = StubValidateAlwaysOk;
   auto wrapper = MakeV68HtpWrapper(ctx);
   ASSERT_NE(wrapper, nullptr);
 
@@ -88,7 +90,10 @@ TEST(QnnUnit_HtpV68BaseOpBuilderTest, IsOpSupported_AddFp16_Rejected) {
   ASSERT_NE(builder, nullptr);
 
   Ort::Status status = builder->IsOpSupported(*wrapper, node_unit, ctx.ort_logger);
-  EXPECT_FALSE(status.IsOK()) << "FP16 Add must be rejected on HTP v68";
+  if (!status.IsOK()) {
+    EXPECT_EQ(status.GetErrorMessage().find(kV68FloatRejection), std::string::npos)
+        << "v68 FP32 gate must not fire on FP16 Add; got: " << status.GetErrorMessage();
+  }
 }
 
 TEST(QnnUnit_HtpV68BaseOpBuilderTest, IsOpSupported_InverseFp32_Rejected) {

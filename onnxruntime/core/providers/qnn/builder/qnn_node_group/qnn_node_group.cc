@@ -46,17 +46,8 @@
 namespace onnxruntime {
 namespace qnn {
 
-// Returns true when the HTP v68 float-rejection check applies to this node.
-// QuantizeLinear and DequantizeLinear are always exempt as type-bridging ops.
-static bool IsV68FloatCheckRequired(const QnnModelWrapper& qmw, std::string_view op_type) {
-  return utils::IsNpuBackend(qmw.GetQnnBackendType()) &&
-         qmw.GetHtpArch() == QNN_HTP_DEVICE_ARCH_V68 &&
-         op_type != "QuantizeLinear" &&
-         op_type != "DequantizeLinear";
-}
-
-// Rejects FP32/FP16 tensors that are incompatible with HTP v68. Called only when
-// IsV68FloatCheckRequired already returned true; callers are responsible for that guard.
+// Rejects FP32/FP16 tensors that are incompatible with HTP v68 (or earlier). Called only when
+// QnnModelWrapper::IsV68FloatCheckRequired already returned true; callers are responsible for that guard.
 // The op_builder is consulted via IOpBuilder::IsValidV68FloatInput to allow specific initializer
 // inputs that the builder converts internally (e.g. bias, scale metadata).
 // Pass nullptr to apply a stricter check when the builder is not yet known.
@@ -68,35 +59,32 @@ static Ort::Status RejectV68IncompatibleFloatTensors(QnnModelWrapper& qmw, const
   if (!inputs.empty() && inputs[0].Exists()) {
     TensorInfo info{};
     RETURN_IF_ERROR(qmw.GetTensorInfo(inputs[0], info));
-    primary_data_is_float = utils::IsQnnFloatDataType(info.qnn_data_type);
+    primary_data_is_float = info.qnn_data_type == QNN_DATATYPE_FLOAT_32;
   }
 
   for (size_t i = 0; i < inputs.size(); ++i) {
     const auto& input = inputs[i];
-    if (!input.Exists()) {
-      continue;
+    if (input.Exists()) {
+      TensorInfo info{};
+      RETURN_IF_ERROR(qmw.GetTensorInfo(input, info));
+      if (info.qnn_data_type == QNN_DATATYPE_FLOAT_32) {
+        // Allow specific initializer inputs that the op builder converts internally.
+        const bool is_exempt = i > 0 && info.is_initializer && !primary_data_is_float &&
+                               op_builder && op_builder->IsValidV68FloatInput(i);
+        if (!is_exempt) {
+          return MAKE_EP_FAIL("QNN EP does not support FP32 tensors on HTP v68 or earlier.");
+        }
+      }
     }
-    TensorInfo info{};
-    RETURN_IF_ERROR(qmw.GetTensorInfo(input, info));
-    if (!utils::IsQnnFloatDataType(info.qnn_data_type)) {
-      continue;
-    }
-    // Allow specific initializer inputs that the op builder converts internally.
-    if (i > 0 && info.is_initializer && !primary_data_is_float &&
-        op_builder && op_builder->IsValidV68FloatInput(i)) {
-      continue;
-    }
-    return MAKE_EP_FAIL("QNN EP does not support FP32 or FP16 tensors on HTP v68.");
   }
 
   for (const auto& output : node_unit.Outputs()) {
-    if (!output.Exists()) {
-      continue;
-    }
-    TensorInfo info{};
-    RETURN_IF_ERROR(qmw.GetTensorInfo(output, info));
-    if (utils::IsQnnFloatDataType(info.qnn_data_type)) {
-      return MAKE_EP_FAIL("QNN EP does not support FP32 or FP16 tensors on HTP v68.");
+    if (output.Exists()) {
+      TensorInfo info{};
+      RETURN_IF_ERROR(qmw.GetTensorInfo(output, info));
+      if (info.qnn_data_type == QNN_DATATYPE_FLOAT_32) {
+        return MAKE_EP_FAIL("QNN EP does not support FP32 tensors on HTP v68 or earlier.");
+      }
     }
   }
   return Ort::Status();
@@ -126,7 +114,7 @@ class QnnNodeUnitWrapper : public IQnnNodeGroup {
 
     // V68 float guard: applied here so it covers all op builders, including those that override
     // IsOpSupported without delegating to BaseOpBuilder::IsOpSupported (Conv, BN, Buffer, etc.).
-    if (IsV68FloatCheckRequired(qmw, op_type)) {
+    if (qmw.IsV68FloatCheckRequired(op_type)) {
       RETURN_IF_ERROR(RejectV68IncompatibleFloatTensors(qmw, *node_unit_, op_builder));
     }
 
@@ -245,7 +233,9 @@ static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
           }
           // Fusions bypass QnnNodeUnitWrapper::IsSupported, so apply the V68 float guard to every member.
           // Rejecting here lets the members fall back to individual NodeUnits, which hit the same guard.
-          if (IsV68FloatCheckRequired(qnn_model_wrapper, member->OpType())) {
+          // Skip if the fusion declares it handles float inputs internally (IsV68FloatSafe).
+          if (!fused_node_group->IsV68FloatSafe() &&
+              qnn_model_wrapper.IsV68FloatCheckRequired(member->OpType())) {
             const IOpBuilder* member_builder = qnn::GetOpBuilder(member->OpType());
             if (!RejectV68IncompatibleFloatTensors(qnn_model_wrapper, *member, member_builder).IsOK()) {
               return nullptr;
