@@ -19,10 +19,10 @@ CanImportMemory(HOST_ALLOCATION), and cannot be combined with
 --plugin_ep_force_cpu_allocator.
 ---
  .../test/perftest/command_args_parser.cc      |  14 ++
- onnxruntime/test/perftest/ort_test_session.cc | 192 +++++++++++++++++-
+ onnxruntime/test/perftest/ort_test_session.cc | 194 +++++++++++++++++-
  onnxruntime/test/perftest/ort_test_session.h  |   6 +
  .../test/perftest/test_configuration.h        |   1 +
- 4 files changed, 209 insertions(+), 4 deletions(-)
+ 4 files changed, 211 insertions(+), 4 deletions(-)
 
 diff --git a/onnxruntime/test/perftest/command_args_parser.cc b/onnxruntime/test/perftest/command_args_parser.cc
 index 953072d..cc99f37 100644
@@ -57,7 +57,7 @@ index 953072d..cc99f37 100644
    test_config.run_config.compile_ep_context = absl::GetFlag(FLAGS_compile_ep_context);
  
 diff --git a/onnxruntime/test/perftest/ort_test_session.cc b/onnxruntime/test/perftest/ort_test_session.cc
-index 13fabd1..e0e7403 100644
+index 13fabd1..e9b6879 100644
 --- a/onnxruntime/test/perftest/ort_test_session.cc
 +++ b/onnxruntime/test/perftest/ort_test_session.cc
 @@ -5,6 +5,8 @@
@@ -77,7 +77,7 @@ index 13fabd1..e0e7403 100644
  #define strdup _strdup
  #endif
  extern const OrtApi* g_ort;
-@@ -41,6 +44,167 @@ extern const OrtApi* g_ort;
+@@ -41,6 +44,169 @@ extern const OrtApi* g_ort;
  namespace onnxruntime {
  namespace perftest {
  
@@ -226,7 +226,9 @@ index 13fabd1..e0e7403 100644
 +#ifdef _WIN32
 +    return _aligned_malloc(size, kAlignment);
 +#else
-+    return std::aligned_alloc(kAlignment, size);
++    // posix_memalign, unlike aligned_alloc, is available on every Android API level.
++    void* buffer = nullptr;
++    return posix_memalign(&buffer, kAlignment, size) == 0 ? buffer : nullptr;
 +#endif
 +  }
 +
@@ -245,7 +247,7 @@ index 13fabd1..e0e7403 100644
  RunTiming OnnxRuntimeTestSession::Run() {
    // Select input set: round-robin for multi-shape mode, random otherwise.
    size_t id;
-@@ -113,6 +277,10 @@ OnnxRuntimeTestSession::OnnxRuntimeTestSession(Ort::Env& env, std::random_device
+@@ -113,6 +279,10 @@ OnnxRuntimeTestSession::OnnxRuntimeTestSession(Ort::Env& env, std::random_device
        env_(env) {
    Ort::SessionOptions session_options;
  
@@ -256,7 +258,7 @@ index 13fabd1..e0e7403 100644
    // Add EP devices if any (created by plugin EP)
    if (!performance_test_config.registered_plugin_eps.empty()) {
      std::vector<Ort::ConstEpDevice> selected_ep_devices =
-@@ -125,8 +293,15 @@ OnnxRuntimeTestSession::OnnxRuntimeTestSession(Ort::Env& env, std::random_device
+@@ -125,8 +295,15 @@ OnnxRuntimeTestSession::OnnxRuntimeTestSession(Ort::Env& env, std::random_device
      }
  
      // Pick an allocator from the plugin EP devices unless IO binding already set one,
@@ -274,7 +276,7 @@ index 13fabd1..e0e7403 100644
        if (performance_test_config.plugin_ep_force_cpu_allocator) {
          fprintf(stdout, "[Plugin EP] Forcing CPU allocator (--plugin_ep_force_cpu_allocator was specified).\n");
        } else if (auto plugin_ep_allocator = perftest::utils::GetPluginEpAllocator(env, selected_ep_devices)) {
-@@ -1032,8 +1207,10 @@ select from 'TF8', 'TF16', 'UINT8', 'FLOAT', 'ITENSOR'. \n)");
+@@ -1032,8 +1209,10 @@ select from 'TF8', 'TF16', 'UINT8', 'FLOAT', 'ITENSOR'. \n)");
      // String tensors require host-accessible memory; skip pre-allocation for them when allocator_
      // is device-only and let the session allocate them itself.
      bool is_string_output = tensor_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING;
@@ -287,7 +289,7 @@ index 13fabd1..e0e7403 100644
        outputs_.emplace_back(Ort::Value(nullptr));
      } else {
        auto new_value = Ort::Value::CreateTensor(allocator_, output_shape.data(), output_shape.size(), tensor_info.GetElementType());
-@@ -1043,6 +1220,10 @@ select from 'TF8', 'TF16', 'UINT8', 'FLOAT', 'ITENSOR'. \n)");
+@@ -1043,6 +1222,10 @@ select from 'TF8', 'TF16', 'UINT8', 'FLOAT', 'ITENSOR'. \n)");
  }
  
  void OnnxRuntimeTestSession::PreLoadTestData(size_t test_data_id, size_t input_id, Ort::Value&& value) {
@@ -298,7 +300,7 @@ index 13fabd1..e0e7403 100644
    StoreTestData(test_data_id, input_id, StageInputForPluginEpAllocator(std::move(value)));
  }
  
-@@ -1209,6 +1390,9 @@ void OnnxRuntimeTestSession::CreateAndStoreGeneratedInput(size_t test_data_id, s
+@@ -1209,6 +1392,9 @@ void OnnxRuntimeTestSession::CreateAndStoreGeneratedInput(size_t test_data_id, s
    Ort::Value input_tensor = Ort::Value::CreateTensor(allocator_, dims.data(),
                                                       dims.size(), element_type);
    InitializeTensorWithSeed(seed, input_tensor);
