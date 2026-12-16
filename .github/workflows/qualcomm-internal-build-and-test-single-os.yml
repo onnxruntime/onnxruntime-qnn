@@ -124,6 +124,9 @@ on:
     inputs: *common_inputs
 
 env:
+  # Node actions must also trust certificates installed in the runner's system store.
+  NODE_USE_SYSTEM_CA: "1"
+
   ORT_NIGHTLY_BUILD: "${{ inputs.nightly_build == true && '1' || '0' }}"
 
   # Cross compilation on Windows adds a folder to the build directory.
