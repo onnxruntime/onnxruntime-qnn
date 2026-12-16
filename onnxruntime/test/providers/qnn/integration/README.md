@@ -59,6 +59,7 @@ tests still in the root does not override this rule. See the
 
 One scenario may need several tiers. Reuse maintained shared specs from
 `test_support/` and avoid repeating the same check in each tier.
+See the [test-tier examples](../README.md#test-tier-examples) for concrete test references.
 
 ## Platform availability
 

@@ -42,9 +42,26 @@ not make a test an Integration test: Accuracy and Session Snapshot also use sess
 | Numerical results and expected EP node assignment | `accuracy/` |
 | Interactions or flows between EP components through a real ORT session | `integration/` |
 
-One scenario may need checks in more than one tier. Reuse maintained shared specs
-from `test_support/` so shapes, attributes, and backend settings stay aligned.
-Each test should add a distinct check; avoid copying the same test into several tiers.
+### Test-tier examples
+
+The migrated Tile tests split rejection, graph structure, and numerical checks
+across three tiers. Clip and Transpose show two other validation purposes.
+
+| Tier | What this example checks | Existing test |
+|---|---|---|
+| Component | Tile rejects dynamic repeats without an ORT session; checks the failure status and the `dynamic repeats` error message. | [Tile Component](component/builder/opbuilder/tile_test.cc): `QnnUnit_Tile_ComponentTest.Tile_DynamicRepeats_Unsupported` |
+| Snapshot | Tile's op builder composes a QNN graph and compares it with a golden for U8/U16 cases. | [Tile Snapshot](snapshot/builder/opbuilder/tile_test.cc): `QnnSnapshot_Tile_OpBuilder_QDQTest.Case/Tile_U8_Rank4` and `Case/Tile_U16_Rank4` |
+| Accuracy | Tile runs U8/U16 QDQ models, checks numerical results against CPU references, and requires all nodes to be assigned to QNN EP. | [Tile Accuracy](accuracy/builder/opbuilder/tile_test.cc): `QnnAcc_Tile_Accuracy_QDQTest.Case/Tile_U8_Rank4` and `Case/Tile_U16_Rank4` |
+| Session Snapshot | Clip compares the QNN graph dumped during ORT session initialization, after pre-partition optimization and partition transforms, with a golden. | [Clip Session Snapshot](session_snapshot/builder/opbuilder/clip_test.cc): `QnnSnapshot_Clip_Session_QDQFloatTest.Case/Clip_U8_DefaultMinMax_Rank4` |
+| Integration | A Transpose model passes through the model editor, real session creation, execution, and output metadata APIs; checks one output with shape `[1,4,3]`. | [Transpose session flow](integration/ort_api_test.cc): `QnnInteg_OrtApiTest.TransposeAttr_CoversOrtNodeAttrHelperFoundInt64s` |
+
+Not every operator needs tests in all five tiers. One scenario can span several
+tiers, but each tier should check a different responsibility. Using an ORT session
+alone does not make a test an Integration test.
+
+Reuse maintained shared specs, such as the [Tile specs](test_support/builder/opbuilder/tile/tile_specs.h),
+to keep shapes, attributes, and backend settings aligned. Check existing tests and
+coverage before adding cases, and avoid repeating the same check in several tiers.
 
 ### Legacy test files
 

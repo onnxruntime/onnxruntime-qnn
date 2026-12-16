@@ -69,6 +69,7 @@ including the maintained paths in legacy files whose HTP tests have migrated.
 
 The same scenario can need checks in several tiers. Reuse maintained specs from
 `test_support/` and use each tier to check a different part of the scenario.
+See the [test-tier examples](../README.md#test-tier-examples) for concrete test references.
 
 ## Benefits
 
