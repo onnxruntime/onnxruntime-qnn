@@ -320,12 +320,7 @@ def archive_windows(
         _add_msvc_redist(zf, vc_redist_dir, target_platform, Path("build") / target_platform / config)
 
 
-def archive_android(
-    target_platform: str,
-    config: str,
-    qairt_sdk_root: Path,
-    repo_root: Path = REPO_ROOT,
-) -> None:
+def archive_android(target_platform: str, config: str, qairt_sdk_root: Path, repo_root: Path = REPO_ROOT) -> None:
     """Like archive_linux but also includes QNN aarch64-android + hexagon libs from QAIRT SDK."""
     build_root = repo_root / "build"
     archive_path = build_root / f"onnxruntime-tests-{target_platform}.zip"
@@ -374,10 +369,6 @@ if __name__ == "__main__":
     elif args.target_platform.startswith("linux-"):
         archive_linux(args.target_platform, args.config)
     elif args.target_platform.startswith("windows-"):
-        archive_windows(
-            args.target_platform,
-            args.config,
-            vc_redist_dir=args.vc_redist_dir,
-        )
+        archive_windows(args.target_platform, args.config, vc_redist_dir=args.vc_redist_dir)
     else:
         raise ValueError(f"Unknown platform {args.target_platform}.")

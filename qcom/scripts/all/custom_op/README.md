@@ -118,8 +118,12 @@ is available. Linux host generation and packaging regression checks can run
 without a Windows device. Windows Custom Op CI handoff and QDC integration
 are deferred.
 
-Windows producer profiles use `73:60:8` and `81:88:8`, independently of
-Android/Linux profiles (whose V81 SoC is `87`). Linux archives package Windows
+The context target format is `<htp_arch>:<soc_model>:<vtcm_mb>`. Windows
+producer profiles use `73:60:8` and `81:88:8`: the V81 profile selects HTP
+architecture V81, QNN SoC model ID 88, and 8 MB of VTCM. These values configure
+Linux-side context generation for the Windows device; they are not a device
+identifier or SDK version. Windows profiles are independent of Android/Linux
+profiles (whose V81 SoC is `87`). Linux archives package Windows
 target metadata under `custom_op/windows/targets/`
 using `custom_op_windows_targets.json`. The Linux test runner generates and
 validates contexts separately under `custom_op_windows_contexts/`. Windows
@@ -133,8 +137,7 @@ the reported target and the concrete context target. It requires exact HTP
 architecture/VTCM and compares concrete reported SoC IDs exactly. Dynamic SDM
 does not establish the physical SoC identity; successful HTP-only context
 loading and numerical inference remain required. Unknown or different concrete
-SoC IDs fail. Previous Dynamic SDM context runs do not validate these new
-concrete Windows producer profiles; rerun both Windows devices.
+SoC IDs fail.
 
 Use the same QAIRT SDK pin for the Linux and Windows builds. The Linux producer
 builds both the x86_64 host package and the target DSP packages with Hexagon
