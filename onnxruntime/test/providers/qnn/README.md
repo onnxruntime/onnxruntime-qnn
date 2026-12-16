@@ -12,6 +12,8 @@ directory, with shared infrastructure factored out alongside them.
 test/providers/qnn/
 ├── *.cc                # Op-level accuracy tests (QnnHTPBackendTests, QnnCPUBackendTests, …)
 │                       #   — legacy integration tier; being migrated into the tiers below
+├── legacy/             # Existing legacy cases moved out of the root during migration;
+│                       #   still compiled and run until separately retired or replaced
 ├── infra/              # Cross-tier mocks, stub backends and golden utilities;
 │                       #   independent of any tier directory
 ├── test_support/       # Shared test data/helpers and builder-grouped operator specs/assertions;
@@ -41,6 +43,20 @@ test/providers/qnn/
 
 The long-term plan is to migrate op-level tests from the `qnn/` root into the
 tiers above. (Aspirational; no fixed timeline.) Until then, both coexist.
+
+### Legacy test files
+
+`legacy/` holds existing tests retained during migration. Moving a file here does
+not disable its tests: CMake includes this directory, and the original suite names
+and Google Test filters remain unchanged.
+
+Do not add new CPU, GPU, or HTP cases to files in `legacy/`. Add new coverage to the
+appropriate focused tier listed above, sharing operator specs through
+`test_support/` where applicable. Migrate or retire existing CPU and GPU cases in
+separate changes when their replacement coverage or retirement is established.
+
+For example, `legacy/tile_test.cc` retains two enabled CPU cases; its HTP cases
+have migrated to the focused Tile Component, Snapshot, and Accuracy tests.
 
 ## Source alignment and file naming
 

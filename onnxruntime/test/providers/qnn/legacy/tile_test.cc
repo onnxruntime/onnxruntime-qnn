@@ -2,7 +2,8 @@
 // Licensed under the MIT License.
 
 // Legacy Tile HTP tests have migrated to the focused test infrastructure.
-// Do not add new tests to this legacy file; only existing CPU tests remain.
+// Do not add new CPU, GPU, or HTP tests to this legacy file.
+// Only the existing CPU tests remain here.
 // These CPU tests stay enabled until their separate retirement.
 // Add HTP scenarios to:
 //   test_support/builder/opbuilder/tile/tile_specs.h
