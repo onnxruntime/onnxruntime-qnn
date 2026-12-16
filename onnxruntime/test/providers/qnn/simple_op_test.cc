@@ -1199,7 +1199,9 @@ void RunAbsRank6Test(const std::vector<int64_t>& shape, const std::vector<float>
         } else {
           EXPECT_EQ(actual[i], std::fabs(input_data[i]));
           EXPECT_EQ(actual[i], reference[i]);
-          if (actual[i] == 0.0f) EXPECT_FALSE(std::signbit(actual[i]));
+          if (actual[i] == 0.0f) {
+            EXPECT_FALSE(std::signbit(actual[i]));
+          }
         }
       } else {
         if (std::isnan(input_data[i].ToFloat())) {
@@ -1393,7 +1395,9 @@ void VerifyUnaryCpuReference(const UnaryRankOutputs& outputs, const std::string&
         EXPECT_EQ(value, expected) << op << " output " << output << " element " << index;
         // CPU and HTP may produce different zero signs for Relu.
         // QNN rank-6/compact comparisons still require identical bytes.
-        if (op != "Relu" && value == 0.0f && expected == 0.0f) EXPECT_EQ(std::signbit(value), std::signbit(expected));
+        if (op != "Relu" && value == 0.0f && expected == 0.0f) {
+          EXPECT_EQ(std::signbit(value), std::signbit(expected));
+        }
       }
     }
   }
