@@ -172,17 +172,6 @@ def add_debugging_sanitizer_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def add_documentation_args(parser: argparse.ArgumentParser) -> None:
-    """Adds arguments related to documentation generation."""
-    parser.add_argument(
-        "--gen_doc",
-        nargs="?",
-        const="yes",
-        type=str,
-        help="Generate operator/type docs. Use '--gen_doc validate' to check against /docs.",
-    )
-
-
 def add_cross_compile_args(parser: argparse.ArgumentParser) -> None:
     """Adds arguments for cross-compiling to non-Windows target CPU architectures."""
     parser.add_argument(
@@ -319,7 +308,7 @@ def add_size_reduction_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--include_ops_by_config",
         type=str,
-        help="Include only ops specified in the config file (see docs/Reduced_Operator_Kernel_build.md).",
+        help="Include only ops specified in the config file.",
     )
     parser.add_argument(
         "--enable_reduced_operator_type_support",
@@ -498,7 +487,6 @@ def parse_arguments() -> argparse.Namespace:
     add_testing_args(parser)
     add_general_profiling_args(parser)
     add_debugging_sanitizer_args(parser)
-    add_documentation_args(parser)
     add_cross_compile_args(parser)  # Non-Windows cross-compile args
     add_android_args(parser)
     add_dependency_args(parser)
@@ -549,7 +537,7 @@ def parse_arguments() -> argparse.Namespace:
 
     # Default behavior (update/build/test) if no action flags are specified
     # Determine if it's a cross-compiled build (approximated by checking common cross-compile flags)
-    if not (args.update or args.build or args.test or args.clean or args.gen_doc):
+    if not (args.update or args.build or args.test or args.clean):
         args.update = True
         args.build = True
         # Only default to running tests for native builds if tests aren't explicitly skipped
