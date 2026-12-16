@@ -7,6 +7,8 @@
 
 #include <array>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -378,6 +380,14 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
     };
     backend_->BackendType() = qnn::QnnBackendType::HTP;
     backend_->QnnInterface().backendValidateOpConfig = ValidateUdoOp;
+    const auto affinity_path = std::filesystem::temp_directory_path() / "udo_gqa_htp_affinity.json";
+    {
+      std::ofstream config(affinity_path);
+      config << R"({"op_type":{"GroupQueryAttention":"HTP"}})";
+      ASSERT_TRUE(config.good());
+    }
+    settings_.op_affinity = qnn::OpAffinityMap::FromConfigFile(affinity_path);
+    std::filesystem::remove(affinity_path);
     scale_.initializer_value = &scale_value_;
     x_.consumers = {&graph_.nodes[0]};
     dq_x_.producer = &graph_.nodes[0];
@@ -404,8 +414,10 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
       outputs.indices.emplace(value->name, outputs.names.size());
       outputs.names.push_back(value->name);
     }
+    // Match the session default, which must preserve the explicit HTP config.
+    settings_.op_affinity.SeedDefaultIfAbsent("GroupQueryAttention", qnn::QnnBackendType::CPU);
     wrapper_ = std::make_unique<qnn::QnnModelWrapper>(*graph_.AsGraph(), ctx_.MakeApiPtrs(), logger_,
-                                                      *backend_->Get(), inputs, outputs, qnn::ModelSettings{});
+                                                      *backend_->Get(), inputs, outputs, settings_);
     ASSERT_TRUE(qnn::GetQnnNodeGroups(groups_, *wrapper_, node_unit_map_, node_units_.size(), logger_).IsOK());
   }
 
@@ -430,8 +442,20 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
   std::unique_ptr<OrtNodeUnit> observer_unit_;
   std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_unit_map_;
   std::unique_ptr<qnn::QnnModelWrapper> wrapper_;
+  qnn::ModelSettings settings_;
   std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> groups_;
 };
+
+TEST_F(QnnUnit_UdoTest, DefaultCpuAffinityRejectsUdoFusionAndRollsBackTensors) {
+  settings_ = {};
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  ASSERT_EQ(groups_.size(), 3u);
+  for (const auto& group : groups_) {
+    EXPECT_EQ(group->Type(), "OrtNodeUnit");
+  }
+  EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+}
 
 TEST_F(QnnUnit_UdoTest, FusedAcceptanceClaimsQdqAndPreservesContribTarget) {
   ASSERT_NO_FATAL_FAILURE(GetGroups());
