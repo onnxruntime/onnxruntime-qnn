@@ -5,7 +5,6 @@
 
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <vector>
 
 namespace onnxruntime {
@@ -53,57 +52,6 @@ inline std::vector<StftSpec> GetStftSnapshotSpecs() {
     if (!spec.FallsBack()) specs.push_back(spec);
   }
   return specs;
-}
-
-inline std::vector<float> MakeStftSignal(const StftSpec& spec) {
-  std::vector<float> values(128, 1.0f);
-  if (spec.signed_signal) {
-    // Fixed binary fractions exercise nonzero spectral components without a
-    // random generator or dependence on seed/draw order.
-    constexpr float pattern[] = {0.0f, 0.0078125f, -0.015625f, 0.0234375f,
-                                 0.0f, -0.0078125f, 0.015625f, -0.0234375f};
-    for (size_t i = 0; i < values.size(); ++i) values[i] = pattern[i % 8];
-  }
-  return values;
-}
-
-// Same raw-data calls and input creation order as legacy MakeTestInput. Keep
-// this short adapter independent of the mock/session API header boundary.
-template <typename Scalar, typename ModelBuilder>
-inline void BuildStftModelWithScalar(ModelBuilder& builder, const StftSpec& spec) {
-  builder.template MakeInput<float>("signal", spec.SignalShape(), MakeStftSignal(spec));
-  if (spec.constant_step) {
-    builder.template MakeInitializer<Scalar>("frame_step", {}, std::vector<Scalar>{8});
-  } else {
-    builder.template MakeInput<Scalar>("frame_step", {}, std::vector<Scalar>{8});
-  }
-  if (spec.has_window) builder.template MakeInitializer<float>("window", {16}, std::vector<float>(16, 1.0f));
-  if (spec.has_length) {
-    if (spec.constant_length) {
-      builder.template MakeInitializer<Scalar>("frame_length", {}, std::vector<Scalar>{16});
-    } else {
-      builder.template MakeInput<Scalar>("frame_length", {}, std::vector<Scalar>{16});
-    }
-  }
-  std::vector<std::string> inputs{"signal", "frame_step"};
-  if (spec.has_window || spec.has_length) inputs.push_back(spec.has_window ? "window" : "");
-  if (spec.has_length) inputs.push_back("frame_length");
-  builder.MakeOutput("Y");
-  if (spec.onesided) {
-    builder.AddNode("STFT", "STFT", inputs, {"Y"}, "",
-                    {builder.MakeScalarAttribute("onesided", *spec.onesided)});
-  } else {
-    builder.AddNode("STFT", "STFT", inputs, {"Y"}, "");
-  }
-}
-
-template <typename ModelBuilder>
-inline void BuildStftModel(ModelBuilder& builder, const StftSpec& spec) {
-  if (spec.scalar_int64) {
-    BuildStftModelWithScalar<int64_t>(builder, spec);
-  } else {
-    BuildStftModelWithScalar<int32_t>(builder, spec);
-  }
 }
 
 }  // namespace test
