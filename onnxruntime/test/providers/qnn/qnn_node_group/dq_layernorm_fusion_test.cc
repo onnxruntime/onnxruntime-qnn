@@ -250,8 +250,11 @@ void RunAndVerifyLayerNormOutput(const GetTestModelFn& build_test_case, Provider
 
 // Unsigned X (UFIXED_POINT_8) + signed scale (SFIXED_POINT_8): the exact combination the QNN HTP
 // LayerNorm validator rejects. DQLayerNormFusion must resign the scale to UFIXED_POINT_8 so the
-// node stays on HTP. Bias is a matched (non-resigned) 8-bit pass-through -- this test is about
-// the scale-resign path only.
+// node stays on HTP. Bias is int32 -- the only bias dtype ORT's QDQ selector
+// (OrtNormalizationNodeGroupSelector::Check in qdq_node_group_selector.cc) will ever group into a
+// QDQGroup NodeUnit alongside X/scale/output (it rejects the whole group outright if bias is
+// present and not int32), so this is the only bias configuration that can reach TryFusion at all
+// via the real partitioning pipeline. This test is about the scale-resign path only.
 TEST_F(QnnHTPBackendTests, DQLayerNormFusion_UnsignedX_SignedScale) {
   const std::filesystem::path json_dir = "DQLayerNormFusion_UnsignedX_SignedScale";
   std::filesystem::remove_all(json_dir);
@@ -265,7 +268,7 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_UnsignedX_SignedScale) {
 
   RunAndVerifyLayerNormOutput(
       BuildDQLayerNormSignFixupTestCase(/*x_signed=*/false, /*scale_signed=*/true, /*scale_per_channel=*/false,
-                                        BiasKind::kMatched8Bit),
+                                        BiasKind::kInt32),
       opts, 17, ExpectedEPNodeAssignment::All);
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
@@ -276,8 +279,8 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_UnsignedX_SignedScale) {
 }
 
 // Reverse direction: signed X (SFIXED_POINT_8) + unsigned scale (UFIXED_POINT_8). Same mismatch,
-// opposite sign; the fusion must resign the scale to SFIXED_POINT_8. Bias is a matched 8-bit
-// pass-through.
+// opposite sign; the fusion must resign the scale to SFIXED_POINT_8. Bias is int32 (see comment
+// on DQLayerNormFusion_UnsignedX_SignedScale above for why).
 TEST_F(QnnHTPBackendTests, DQLayerNormFusion_SignedX_UnsignedScale) {
   const std::filesystem::path json_dir = "DQLayerNormFusion_SignedX_UnsignedScale";
   std::filesystem::remove_all(json_dir);
@@ -291,7 +294,7 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_SignedX_UnsignedScale) {
 
   RunAndVerifyLayerNormOutput(
       BuildDQLayerNormSignFixupTestCase(/*x_signed=*/true, /*scale_signed=*/false, /*scale_per_channel=*/false,
-                                        BiasKind::kMatched8Bit),
+                                        BiasKind::kInt32),
       opts, 17, ExpectedEPNodeAssignment::All);
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
@@ -301,8 +304,8 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_SignedX_UnsignedScale) {
 }
 
 // X and scale already share the same sign (both unsigned): the fusion must not fire (no mismatch
-// to fix), and the default op-builder path already handles this combination directly. Bias is a
-// matched 8-bit pass-through. Verifies that matched scale/bias doesn't trigger the fusion.
+// to fix), and the default op-builder path already handles this combination directly. Bias is
+// int32. Verifies that a matched scale doesn't trigger the fusion.
 TEST_F(QnnHTPBackendTests, DQLayerNormFusion_Skip_AlreadyMatchingSign) {
   const std::filesystem::path json_dir = "DQLayerNormFusion_Skip_AlreadyMatchingSign";
   std::filesystem::remove_all(json_dir);
@@ -316,7 +319,7 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_Skip_AlreadyMatchingSign) {
 
   RunAndVerifyLayerNormOutput(
       BuildDQLayerNormSignFixupTestCase(/*x_signed=*/false, /*scale_signed=*/false, /*scale_per_channel=*/false,
-                                        BiasKind::kMatched8Bit),
+                                        BiasKind::kInt32),
       opts, 17, ExpectedEPNodeAssignment::All);
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
@@ -326,8 +329,17 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_Skip_AlreadyMatchingSign) {
                           std::make_pair(0.01f, -128));
 }
 
-// Unsigned X + matched unsigned scale + mismatched signed bias: scale doesn't need resign, but
-// bias does. The fusion must activate and resign only the bias, leaving the matched scale untouched.
+// Unsigned X + matched unsigned scale + mismatched signed 8-bit bias. In principle this is a
+// "bias-only mismatch" DQLayerNormFusion could fix (scale already matches, only bias needs
+// resigning -- see CreateOrValidateOnQnn's independent bias handling). In practice, ORT's QDQ
+// selector (OrtNormalizationNodeGroupSelector::Check in qdq_node_group_selector.cc) requires any
+// present bias to be int32 for LayerNormalization to form a QDQGroup NodeUnit at all; an 8-bit
+// bias of either sign fails that check, so the whole X/scale/bias/output pattern never reaches
+// DQLayerNormFusion::TryFusion -- it falls through to the default LayerNormalizationOpBuilder,
+// which runs the op with float scale/bias instead of trying (and failing) to keep them quantized.
+// This test proves that fallback still produces correct results and still lands on HTP overall
+// (ExpectedEPNodeAssignment::All), per the "document the limitation and test the fallback"
+// guidance for cases outside this fusion's reach.
 TEST_F(QnnHTPBackendTests, DQLayerNormFusion_BiasOnly_UnsignedX_MismatchedSignedBias) {
   const std::filesystem::path json_dir = "DQLayerNormFusion_BiasOnly_UnsignedX_MismatchedSignedBias";
   std::filesystem::remove_all(json_dir);
@@ -345,16 +357,13 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_BiasOnly_UnsignedX_MismatchedSigned
       opts, 17, ExpectedEPNodeAssignment::All);
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
-  // Scale was already matched -- must stay untouched (original UFIXED_POINT_8, offset -128).
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_UFIXED_POINT_8,
-                          std::make_pair(0.01f, -128));
-  // Bias was the mismatched operand -- must be converted to UFIXED_POINT_8, offset = 0 - 128 = -128.
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/2, QNN_DATATYPE_UFIXED_POINT_8,
-                          std::make_pair(0.01f, -128));
+  // Confirms the fallback path: the selector never formed a QDQGroup, so DQLayerNormFusion never
+  // ran, and scale/bias reach the default builder as plain (unquantized) float.
+  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_FLOAT_32);
 }
 
-// Signed X + matched signed scale + mismatched unsigned bias: symmetric to the above,
-// verifying the reverse direction.
+// Signed X + matched signed scale + mismatched unsigned 8-bit bias: symmetric to the above,
+// same selector-driven fallback.
 TEST_F(QnnHTPBackendTests, DQLayerNormFusion_BiasOnly_SignedX_MismatchedUnsignedBias) {
   const std::filesystem::path json_dir = "DQLayerNormFusion_BiasOnly_SignedX_MismatchedUnsignedBias";
   std::filesystem::remove_all(json_dir);
@@ -372,12 +381,7 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_BiasOnly_SignedX_MismatchedUnsigned
       opts, 17, ExpectedEPNodeAssignment::All);
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
-  // Scale was already matched -- must stay untouched (original SFIXED_POINT_8, offset 0).
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_SFIXED_POINT_8,
-                          std::make_pair(0.01f, 0));
-  // Bias was the mismatched operand -- must be converted to SFIXED_POINT_8, offset = -128 - (-128) = 0.
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/2, QNN_DATATYPE_SFIXED_POINT_8,
-                          std::make_pair(0.01f, 0));
+  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_FLOAT_32);
 }
 
 // Mismatched sign but per-channel (not per-tensor) scale quantization: the fusion cannot resign a
@@ -396,10 +400,12 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_Skip_PerChannelScale) {
       EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-2f)});
 }
 
-// Unsigned X + mismatched signed scale + mismatched signed bias: resigning both scale and bias to
-// UFIXED_POINT_8 lands on UFIXED_POINT_8/UFIXED_POINT_8/UFIXED_POINT_8, a QNN-supported INT8
-// config. Exercises the bias-resign branch in CreateOrValidateOnQnn (the scale-only tests above
-// never touch it, since their bias is a matched 8-bit pass-through via BiasKind::kMatched8Bit).
+// Unsigned X + mismatched signed scale + mismatched signed 8-bit bias. Even though the scale
+// mismatch alone is exactly what DQLayerNormFusion fixes, the 8-bit bias here blocks the ORT QDQ
+// selector from forming a QDQGroup NodeUnit at all (same reason as the BiasOnly_* fallback tests
+// above), so the fusion never gets a chance to fix the scale either -- the whole node falls
+// through to the default builder's float path. Confirms that fallback is still correct and
+// still lands entirely on HTP.
 TEST_F(QnnHTPBackendTests, DQLayerNormFusion_UnsignedX_MismatchedBias) {
   const std::filesystem::path json_dir = "DQLayerNormFusion_UnsignedX_MismatchedBias";
   std::filesystem::remove_all(json_dir);
@@ -417,16 +423,11 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_UnsignedX_MismatchedBias) {
       opts, 17, ExpectedEPNodeAssignment::All);
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
-  // Both scale and bias were mismatched -- both must land on UFIXED_POINT_8.
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_UFIXED_POINT_8,
-                          std::make_pair(0.01f, -128));
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/2, QNN_DATATYPE_UFIXED_POINT_8,
-                          std::make_pair(0.01f, -128));
+  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_FLOAT_32);
 }
 
-// Signed X + mismatched unsigned scale + mismatched unsigned bias: resigning both lands on
-// SFIXED_POINT_8/SFIXED_POINT_8/SFIXED_POINT_8. Real HTP hardware accepts and correctly computes
-// this combination (verified: no output mismatch), so the fusion firing here is correct.
+// Signed X + mismatched unsigned scale + mismatched unsigned 8-bit bias: symmetric to the above,
+// same selector-driven fallback.
 TEST_F(QnnHTPBackendTests, DQLayerNormFusion_SignedX_MismatchedBias) {
   const std::filesystem::path json_dir = "DQLayerNormFusion_SignedX_MismatchedBias";
   std::filesystem::remove_all(json_dir);
@@ -444,11 +445,7 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_SignedX_MismatchedBias) {
       opts, 17, ExpectedEPNodeAssignment::All);
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
-  // Both scale and bias were mismatched -- both must land on SFIXED_POINT_8.
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_SFIXED_POINT_8,
-                          std::make_pair(0.01f, 0));
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/2, QNN_DATATYPE_SFIXED_POINT_8,
-                          std::make_pair(0.01f, 0));
+  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_FLOAT_32);
 }
 
 // Boundary coverage for the exact +/-128 zero-point shift: forces the first/last channel's gamma
@@ -468,14 +465,11 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_Boundary_UnsignedX_SignedScale) {
 
   RunAndVerifyLayerNormOutput(
       BuildDQLayerNormSignFixupTestCase(/*x_signed=*/false, /*scale_signed=*/true, /*scale_per_channel=*/false,
-                                        BiasKind::kMatched8Bit, /*boundary_gamma=*/true),
+                                        BiasKind::kInt32, /*boundary_gamma=*/true),
       opts, 17, ExpectedEPNodeAssignment::All);
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
   AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_UFIXED_POINT_8,
-                          std::make_pair(0.01f, -128));
-  // Bias is matched (unsigned) -- must stay untouched, not accidentally resigned a second time.
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/2, QNN_DATATYPE_UFIXED_POINT_8,
                           std::make_pair(0.01f, -128));
 }
 
@@ -493,14 +487,11 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_Boundary_SignedX_UnsignedScale) {
 
   RunAndVerifyLayerNormOutput(
       BuildDQLayerNormSignFixupTestCase(/*x_signed=*/true, /*scale_signed=*/false, /*scale_per_channel=*/false,
-                                        BiasKind::kMatched8Bit, /*boundary_gamma=*/true),
+                                        BiasKind::kInt32, /*boundary_gamma=*/true),
       opts, 17, ExpectedEPNodeAssignment::All);
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
   AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_SFIXED_POINT_8,
-                          std::make_pair(0.01f, 0));
-  // Bias is matched (signed) -- must stay untouched.
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/2, QNN_DATATYPE_SFIXED_POINT_8,
                           std::make_pair(0.01f, 0));
 }
 
@@ -527,14 +518,17 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_UnsignedX_SignedScale_NoBias) {
                           std::make_pair(0.01f, -128));
 }
 
-// Non-default zero points on both scale and bias: exercises FlipFixedPoint8Sign's offset
-// arithmetic away from the common zero_point=0/128 case that every other test above uses.
-// ONNX zero_point=5 for the signed scale -> QNN offset=-5 -> after the +128 shift (signed to
-// unsigned), resigned offset = -5 - 128 = -133. ONNX zero_point=7 for the (mismatched, signed)
-// bias -> QNN offset=-7 -> resigned offset = -7 - 128 = -135.
-// (zero_point=5/7, not something larger like 10, to keep gamma's raw q in [80,120] plus the zero
-// point within int8 range -- a bigger zero point here would silently overflow the *test's own*
-// int8 initializer data, not anything under test.)
+// Non-default zero point on the scale: exercises FlipFixedPoint8Sign's offset arithmetic away
+// from the common zero_point=0/128 case that every other test above uses. ONNX zero_point=5 for
+// the signed scale -> QNN offset=-5 -> after the +128 shift (signed to unsigned), resigned
+// offset = -5 - 128 = -133. (zero_point=5, not something larger like 10, to keep gamma's raw q
+// in [80,120] plus the zero point within int8 range -- a bigger zero point here would silently
+// overflow the *test's own* int8 initializer data, not anything under test.)
+//
+// Bias is int32: a non-default zero point on an 8-bit bias can't be covered the same way here,
+// since ORT's QDQ selector (OrtNormalizationNodeGroupSelector::Check) only forms a QDQGroup
+// NodeUnit when bias is int32 or absent -- an 8-bit bias of any zero point never reaches
+// TryFusion through the real partitioning pipeline (see the fallback tests below).
 TEST_F(QnnHTPBackendTests, DQLayerNormFusion_NonDefaultZeroPoints) {
   const std::filesystem::path json_dir = "DQLayerNormFusion_NonDefaultZeroPoints";
   std::filesystem::remove_all(json_dir);
@@ -548,21 +542,19 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_NonDefaultZeroPoints) {
 
   RunAndVerifyLayerNormOutput(
       BuildDQLayerNormSignFixupTestCase(/*x_signed=*/false, /*scale_signed=*/true, /*scale_per_channel=*/false,
-                                        BiasKind::kMismatched8Bit, /*boundary_gamma=*/false,
-                                        /*boundary_beta=*/false, /*scale_zero_point=*/5,
-                                        /*bias_zero_point=*/7),
+                                        BiasKind::kInt32, /*boundary_gamma=*/false,
+                                        /*boundary_beta=*/false, /*scale_zero_point=*/5),
       opts, 17, ExpectedEPNodeAssignment::All);
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
   AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_UFIXED_POINT_8,
                           std::make_pair(0.01f, -133));
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/2, QNN_DATATYPE_UFIXED_POINT_8,
-                          std::make_pair(0.01f, -135));
 }
 
-// Bias boundary coverage: forces the bias's first/last channel to the raw-byte extremes (mirrors
-// the scale Boundary_* tests above) while the bias itself is the mismatched (resigned) operand --
-// the earlier boundary tests only ever resign scale, with bias as an untouched pass-through.
+// Bias at the raw-byte extremes (mirrors the scale Boundary_* tests above) with an 8-bit
+// mismatched bias -- same selector-driven fallback as the tests above (bias boundary values
+// don't change whether ORT's QDQ selector groups the pattern; it rejects any non-int32 bias
+// regardless of its contents). Confirms the fallback is numerically correct even at the extremes.
 TEST_F(QnnHTPBackendTests, DQLayerNormFusion_Boundary_BiasOnly) {
   const std::filesystem::path json_dir = "DQLayerNormFusion_Boundary_BiasOnly";
   std::filesystem::remove_all(json_dir);
@@ -581,8 +573,7 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_Boundary_BiasOnly) {
       opts, 17, ExpectedEPNodeAssignment::All);
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/2, QNN_DATATYPE_UFIXED_POINT_8,
-                          std::make_pair(0.01f, -128));
+  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_FLOAT_32);
 }
 
 // Scale/bias at rank 3 ({1, 1, C}), broadcastable but matching X's rank -- as opposed to every
@@ -601,7 +592,7 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_BroadcastRank3ScaleBias) {
 
   RunAndVerifyLayerNormOutput(
       BuildDQLayerNormSignFixupTestCase(/*x_signed=*/false, /*scale_signed=*/true, /*scale_per_channel=*/false,
-                                        BiasKind::kMatched8Bit, /*boundary_gamma=*/false,
+                                        BiasKind::kInt32, /*boundary_gamma=*/false,
                                         /*boundary_beta=*/false, /*scale_zero_point=*/std::nullopt,
                                         /*bias_zero_point=*/std::nullopt, /*axis=*/-1,
                                         /*broadcast_scale_bias=*/true),
@@ -628,7 +619,7 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_ExplicitPositiveAxis) {
 
   RunAndVerifyLayerNormOutput(
       BuildDQLayerNormSignFixupTestCase(/*x_signed=*/false, /*scale_signed=*/true, /*scale_per_channel=*/false,
-                                        BiasKind::kMatched8Bit, /*boundary_gamma=*/false,
+                                        BiasKind::kInt32, /*boundary_gamma=*/false,
                                         /*boundary_beta=*/false, /*scale_zero_point=*/std::nullopt,
                                         /*bias_zero_point=*/std::nullopt, /*axis=*/2),
       opts, 17, ExpectedEPNodeAssignment::All);

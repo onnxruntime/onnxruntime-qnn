@@ -41,6 +41,17 @@ class QnnModelWrapper;
 ///                                        v          v
 ///                              scale_resigned   bias_resigned (if also 8-bit and mismatched)
 ///
+/// Bias handling in practice: CreateOrValidateOnQnn resigns an 8-bit mismatched bias independently
+/// of scale (see TryFusion's scale_needs_resign/bias_needs_resign). However, ORT's QDQ selector
+/// (OrtNormalizationNodeGroupSelector::Check in qdq_node_group_selector.cc) only forms a QDQGroup
+/// NodeUnit for LayerNormalization when its bias -- if present -- is int32; an 8-bit bias of
+/// either sign fails that check regardless of match/mismatch, so the whole node falls through to
+/// the default op-builder (as float) before TryFusion ever sees it. The bias-resign branch here is
+/// therefore correct but not reachable through the current partitioning pipeline; it exists for
+/// forward-compatibility if that selector constraint is ever relaxed, and is unit-tested directly
+/// via qnn::utils::FlipFixedPoint8Sign (see qnn_utils_test.cc). The DQLayerNormFusion_*MismatchedBias*
+/// tests in dq_layernorm_fusion_test.cc document and verify the actual (fallback) behavior.
+///
 /// Why a separate IQnnNodeGroup instead of extending LayerNormalizationOpBuilder directly: this
 /// fusion must claim the whole QDQ NodeUnit -- including deciding whether to resign the static
 /// scale/bias initializers -- before LayerNormalizationOpBuilder::IsOpSupported ever runs. The
