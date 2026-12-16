@@ -16,6 +16,14 @@
 #include "QnnOpDef.h"
 #include "QnnTypes.h"
 
+#include "test/providers/qnn/test_support/builder/opbuilder/inverse/inverse_specs.h"
+
+// Full ORT sessions and direct QNN mocks have separate header boundaries.
+// Session tiers opt in to the shared model helpers before including utils.
+#if !defined(ORT_MINIMAL_BUILD) && defined(QNN_INVERSE_ENABLE_SESSION_TEST_SUPPORT)
+#include "test/providers/qnn/qnn_test_utils.h"
+#endif
+
 namespace onnxruntime {
 namespace test {
 
@@ -288,6 +296,67 @@ inline void AssertInverseQdqGraph(const nlohmann::json& graph,
   EXPECT_EQ(output_boundaries, 1u);
   EXPECT_EQ(dequantizers, 2u);
 }
+
+#if !defined(ORT_MINIMAL_BUILD) && defined(QNN_INVERSE_ENABLE_SESSION_TEST_SUPPORT)
+
+// Accuracy and Session Snapshot share the exact ordered input draws.
+inline TestInputDef<float> MakeInverseInput(const InverseSpec& spec) {
+  if (!spec.data.empty()) {
+    return TestInputDef<float>(spec.shape, false, spec.data);
+  }
+  RandomValueGenerator generator{std::optional<RandomValueGenerator::RandomSeedType>{2345}};
+  return TestInputDef<float>(spec.shape, false, generator.Uniform<float>(spec.shape, spec.min, spec.max));
+}
+
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
+
+// Shared QDQ model construction preserves contrib dtype/domain and
+// CPU-derived output parameters; observation adds no reference inference.
+template <typename QuantType>
+GetTestQDQModelFn<QuantType> BuildQDQInverseTestCase(const std::vector<TestInputDef<float>>& input_defs,
+                                                     const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
+                                                     bool use_contrib_qdq = false,
+                                                     std::vector<QuantParams<QuantType>>* observed_output_params = nullptr) {
+  return [input_defs, attrs, use_contrib_qdq, observed_output_params](ModelTestBuilder& builder,
+                                                                      std::vector<QuantParams<QuantType>>& output_qparams) {
+    builder.graph_->set_name("qdq_inverse_graph");
+    if (observed_output_params != nullptr) {
+      *observed_output_params = output_qparams;
+    }
+
+    // Process input 0
+    MakeTestInput(builder, "X", input_defs[0]);
+    QuantParams<QuantType> input0_qparams = GetTestInputQuantParams<QuantType>(input_defs[0]);
+    ::testing::Test::RecordProperty("input_data", nlohmann::json(input_defs[0].GetRawData()).dump());
+    ::testing::Test::RecordProperty("input_scale", nlohmann::json(input0_qparams.scale).dump());
+    ::testing::Test::RecordProperty("input_zero_point", std::to_string(input0_qparams.zero_point));
+    ::testing::Test::RecordProperty("output_scale", nlohmann::json(output_qparams[0].scale).dump());
+    ::testing::Test::RecordProperty("output_zero_point", std::to_string(output_qparams[0].zero_point));
+    std::string input0_qdq = AddQDQNodePair<QuantType>(builder, "qdq_x", "X", input0_qparams.scale,
+                                                       input0_qparams.zero_point, use_contrib_qdq);
+
+    // Op -> Y
+    std::vector<ONNX_NAMESPACE::AttributeProto> attributes = attrs;
+    builder.AddNode("inverse",
+                    "Inverse",
+                    {input0_qdq},
+                    {"Y"},
+                    kMSDomain,
+                    attributes);
+
+    // Y -> Q -> DQ -> output
+    AddQDQNodePairWithOutputAsGraphOutput<QuantType>(builder,
+                                                     "qdq_out",
+                                                     "Y",
+                                                     output_qparams[0].scale,
+                                                     output_qparams[0].zero_point,
+                                                     use_contrib_qdq);
+  };
+}
+
+#endif
+
+#endif  // Full ORT session support
 
 }  // namespace test
 }  // namespace onnxruntime

@@ -5,14 +5,31 @@
     (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
 
 #include "gtest/gtest.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/inverse/inverse_graph_assertions.h"
 #define QNN_INVERSE_ENABLE_SESSION_TEST_SUPPORT
-#include "test/providers/qnn/test_support/builder/opbuilder/inverse/inverse_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/inverse/inverse_utils.h"
 #undef QNN_INVERSE_ENABLE_SESSION_TEST_SUPPORT
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 
 namespace onnxruntime {
 namespace test {
+
+namespace {
+
+// Session Snapshot computes the same CPU-derived output range as Accuracy.
+void GetInverseOutputQuantParams(const TestInputDef<float>& input,
+                                 std::vector<QuantParams<uint8_t>>& params) {
+  std::unique_ptr<ModelAndBuilder> reference;
+  CreateModelInMemory(reference, BuildOpTestCase<float>("Inverse_node", "Inverse", {input}, {}, {}, kMSDomain), 18);
+  ASSERT_NE(reference, nullptr);
+  std::vector<Ort::Value> outputs;
+  InferenceModelCPU(reference->model_data, "inverse_snapshot_reference", reference->builder.feeds_, outputs);
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+  ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  params = {GetDataQuantParams<uint8_t>(gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()))};
+}
+
+}  // namespace
 
 class QnnSnapshot_Inverse_SessionTest : public QnnHTPBackendTests,
                                         public ::testing::WithParamInterface<InverseSpec> {};
