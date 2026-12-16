@@ -6,7 +6,8 @@ Subject: [PATCH 1/4] cpp model test runner uses plugin EP
 ---
  cmake/CMakeLists.txt                          |   5 +
  cmake/onnxruntime_unittests.cmake             |  87 +-
- onnxruntime/test/onnx/TestCase.cc             |  22 +
+ onnxruntime/test/onnx/TestCase.cc             |  30 +-
+ onnxruntime/test/onnx/TestCase.h              |   3 +-
  onnxruntime/test/onnx/dataitem_request.cc     |  13 +-
  .../onnx/plugin_ep/command_args_parser.cc     | 370 ++++++++
  .../test/onnx/plugin_ep/command_args_parser.h |  68 ++
@@ -25,7 +26,7 @@ Subject: [PATCH 1/4] cpp model test runner uses plugin EP
  .../internal_api}/compare_ortvalue.cc         |   0
  .../values/public_api/compare_ortvalue.cc     | 849 ++++++++++++++++++
  .../util/values/public_api/compare_ortvalue.h |  35 +
- 21 files changed, 2638 insertions(+), 41 deletions(-)
+ 22 files changed, 2645 insertions(+), 45 deletions(-)
  create mode 100644 onnxruntime/test/onnx/plugin_ep/command_args_parser.cc
  create mode 100644 onnxruntime/test/onnx/plugin_ep/command_args_parser.h
  create mode 100644 onnxruntime/test/onnx/plugin_ep/main.cc
@@ -196,10 +197,32 @@ index 1974b5d..9fa7810 100644
    if(onnxruntime_BUILD_BENCHMARKS)
      SET(BENCHMARK_DIR ${TEST_SRC_DIR}/onnx/microbenchmark)
 diff --git a/onnxruntime/test/onnx/TestCase.cc b/onnxruntime/test/onnx/TestCase.cc
-index 86eb962..c45eb3b 100644
+index 86eb962..b240c49 100644
 --- a/onnxruntime/test/onnx/TestCase.cc
 +++ b/onnxruntime/test/onnx/TestCase.cc
-@@ -1588,6 +1588,28 @@ std::unique_ptr<std::set<BrokenTest>> GetBrokenTests(const std::string& provider
+@@ -807,7 +807,8 @@ void LoadTests(const std::vector<std::basic_string<PATH_CHAR_TYPE>>& input_paths
+                const std::unordered_set<std::basic_string<ORTCHAR_T>>& disabled_tests,
+                std::unique_ptr<std::set<BrokenTest>> broken_tests,
+                std::unique_ptr<std::set<std::string>> broken_tests_keyword_set,
+-               const std::function<void(std::unique_ptr<ITestCase>)>& process_function) {
++               const std::function<void(std::unique_ptr<ITestCase>)>& process_function,
++               bool qnn_enabled) {
+   std::vector<std::basic_string<PATH_CHAR_TYPE>> paths(input_paths);
+   while (!paths.empty()) {
+     std::filesystem::path node_data_root_path = paths.back();
+@@ -865,8 +866,9 @@ void LoadTests(const std::vector<std::basic_string<PATH_CHAR_TYPE>>& input_paths
+
+ #if !defined(ORT_MINIMAL_BUILD) && !defined(USE_QNN) && !defined(USE_VSINPU)
+       // to skip some models like *-int8 or *-qdq
+-      if ((reinterpret_cast<OnnxModelInfo*>(model_info.get()))->HasDomain(ONNX_NAMESPACE::AI_ONNX_TRAINING_DOMAIN) ||
+-          (reinterpret_cast<OnnxModelInfo*>(model_info.get()))->HasDomain(ONNX_NAMESPACE::AI_ONNX_PREVIEW_TRAINING_DOMAIN)) {
++      if (!qnn_enabled &&
++          ((reinterpret_cast<OnnxModelInfo*>(model_info.get()))->HasDomain(ONNX_NAMESPACE::AI_ONNX_TRAINING_DOMAIN) ||
++           (reinterpret_cast<OnnxModelInfo*>(model_info.get()))->HasDomain(ONNX_NAMESPACE::AI_ONNX_PREVIEW_TRAINING_DOMAIN))) {
+         fprintf(stderr, "Skip test case:: %s %s\n", ToUTF8String(test_case_name_in_log).c_str(), " as it has training domain");
+         continue;
+       }
+@@ -1588,6 +1590,28 @@ std::unique_ptr<std::set<BrokenTest>> GetBrokenTests(const std::string& provider
      // the CPU-materialized node runner (onnx#7959) exposes the same marginal FFT precision failure
      // that onnx_backend_test_series_filters.jsonc already excludes globally.
      broken_tests->insert({"bitcast_bool_to_uint8", "ORT BitCast kernel does not register bool type"});
@@ -228,6 +251,20 @@ index 86eb962..c45eb3b 100644
    }
  
  #ifdef DISABLE_CONTRIB_OPS
+diff --git a/onnxruntime/test/onnx/TestCase.h b/onnxruntime/test/onnx/TestCase.h
+index f129ed7..8ab936c 100644
+--- a/onnxruntime/test/onnx/TestCase.h
++++ b/onnxruntime/test/onnx/TestCase.h
+@@ -116,7 +116,8 @@ void LoadTests(const std::vector<std::basic_string<PATH_CHAR_TYPE>>& input_paths
+                const std::unordered_set<std::basic_string<ORTCHAR_T>>& disabled_tests,
+                std::unique_ptr<std::set<BrokenTest>> broken_test_list,
+                std::unique_ptr<std::set<std::string>> broken_tests_keyword_set,
+-               const std::function<void(std::unique_ptr<ITestCase>)>& process_function);
++               const std::function<void(std::unique_ptr<ITestCase>)>& process_function,
++               bool qnn_enabled = false);
+
+ std::unique_ptr<std::set<BrokenTest>> GetBrokenTests(const std::string& provider_name);
+
 diff --git a/onnxruntime/test/onnx/dataitem_request.cc b/onnxruntime/test/onnx/dataitem_request.cc
 index e391f88..769e972 100644
 --- a/onnxruntime/test/onnx/dataitem_request.cc
@@ -1495,7 +1532,7 @@ index 0000000..4727e56
 +              [&owned_tests, &tests](std::unique_ptr<ITestCase> l) {
 +                tests.push_back(l.get());
 +                owned_tests.push_back(std::move(l));
-+              });
++              }, qnn_enabled);
 +
 +    auto tp = TestEnv::CreateThreadPool(Env::Default());
 +    TestEnv test_env(env, sf, tp.get(), std::move(tests), stat, test_config.inference_mode);
