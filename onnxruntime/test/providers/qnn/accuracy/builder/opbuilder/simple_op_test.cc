@@ -10,8 +10,7 @@
 
 #include "gtest/gtest.h"
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_graph_assertions.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 
 namespace onnxruntime {
@@ -37,7 +36,6 @@ INSTANTIATE_TEST_SUITE_P(
     , QnnAcc_SimpleOp_Accuracy_SumTest, ::testing::ValuesIn(kSimpleSumSpecs),
     [](const ::testing::TestParamInfo<SimpleSumSpec>& i) { return std::string(i.param.name); });
 #endif
-
 
 // Reuse legacy HTP setup, including platform discovery before architecture skips.
 class QnnAcc_LeakyRelu_AccuracyTest : public QnnHTPBackendTests,
