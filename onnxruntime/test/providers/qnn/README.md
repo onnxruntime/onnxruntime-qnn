@@ -50,15 +50,19 @@ tiers above. (Aspirational; no fixed timeline.) Until then, both coexist.
 not disable its tests: CMake includes this directory, and the original suite names
 and Google Test filters remain unchanged.
 
-Do not add new CPU, GPU, or HTP cases to files in `legacy/`. Add new coverage to the
-appropriate focused tier listed above, sharing operator specs through
-`test_support/` where applicable. Migrate or retire existing CPU and GPU cases in
-separate changes when their replacement coverage or retirement is established.
+Prefer the focused tiers above for new coverage, including GPU scenarios, and
+share operator specs through `test_support/` where applicable. Maintain existing
+legacy cases and their fixes until migration or retirement.
+
+If a new case cannot yet run in the focused infrastructure, a temporary addition
+to a legacy file is allowed when its limitation and migration follow-up are
+documented. Migrate or retire existing CPU and GPU cases in separate changes when
+their replacement coverage or retirement is established.
 
 For example, `legacy/tile_test.cc` retains two enabled CPU cases; its HTP cases
 have migrated to the focused Tile Component, Snapshot, and Accuracy tests.
 
-New Tile GPU accuracy cases belong in `accuracy/builder/opbuilder/tile_test.cc`.
+Prefer `accuracy/builder/opbuilder/tile_test.cc` for new Tile GPU accuracy cases.
 Extend that file with a separate GPU suite, GPU-specific specs, and GPU backend
 options. Keep the GPU testcase identities distinct from the HTP cases so routing
 preserves the backend being tested. The current Tile QDQ suite/specs and Snapshot

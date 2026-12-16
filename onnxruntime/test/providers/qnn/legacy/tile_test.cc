@@ -2,7 +2,13 @@
 // Licensed under the MIT License.
 
 // Legacy Tile HTP tests have migrated to the focused test infrastructure.
-// Do not add new CPU, GPU, or HTP tests to this legacy file.
+// Prefer the focused test tiers for new coverage, including GPU scenarios.
+// Add numerical GPU tests to the corresponding accuracy/ test file,
+// using a separate GPU suite and backend options.
+// Maintain existing legacy cases here until migration or retirement.
+// If a new case cannot yet run in the focused infrastructure, document
+// the limitation and migration follow-up for its temporary addition here.
+// See test/providers/qnn/README.md for test placement guidance.
 // Only the existing CPU tests remain here.
 // These CPU tests stay enabled until their separate retirement.
 // Add HTP scenarios to:
