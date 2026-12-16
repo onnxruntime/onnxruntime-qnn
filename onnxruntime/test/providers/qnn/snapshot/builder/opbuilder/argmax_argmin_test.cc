@@ -42,7 +42,7 @@ void RunArgMaxMinSnapshot(const ArgMaxMinSpec& spec, const char* case_name) {
   if (spec.axis) attrs.push_back(FakeOpAttr::MakeInt64("axis", *spec.axis));
   if (spec.keepdims) attrs.push_back(FakeOpAttr::MakeInt64("keepdims", *spec.keepdims));
   auto node_unit = MakeMockQDQNodeUnit(spec.op_type, {input}, {output}, "argm", "", kArgMaxMinOpset, 0,
-                                     std::move(attrs));
+                                       std::move(attrs));
   const auto status = builder->AddToModelBuilder(*wrapper, node_unit, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(/*build_json_qnn_graph=*/true));
