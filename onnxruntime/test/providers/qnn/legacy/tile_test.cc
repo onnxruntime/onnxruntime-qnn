@@ -11,6 +11,11 @@
 //   component/builder/opbuilder/tile_test.cc
 //   snapshot/builder/opbuilder/tile_test.cc
 //   accuracy/builder/opbuilder/tile_test.cc
+// For new GPU accuracy coverage, also use:
+//   accuracy/builder/opbuilder/tile_test.cc
+// Add a separate GPU suite/specs and GPU backend options there. The current
+// Tile QDQ suite/specs and Snapshot helpers support HTP only; GPU Snapshot
+// support requires a separate follow-up.
 
 #if !defined(ORT_MINIMAL_BUILD)
 

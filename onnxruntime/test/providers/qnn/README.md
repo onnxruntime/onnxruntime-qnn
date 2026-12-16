@@ -58,6 +58,13 @@ separate changes when their replacement coverage or retirement is established.
 For example, `legacy/tile_test.cc` retains two enabled CPU cases; its HTP cases
 have migrated to the focused Tile Component, Snapshot, and Accuracy tests.
 
+New Tile GPU accuracy cases belong in `accuracy/builder/opbuilder/tile_test.cc`.
+Extend that file with a separate GPU suite, GPU-specific specs, and GPU backend
+options. Keep the GPU testcase identities distinct from the HTP cases so routing
+preserves the backend being tested. The current Tile QDQ suite/specs and Snapshot
+helpers support HTP only; GPU Snapshot support is a separate follow-up. Accuracy
+cases can run independently until matching GPU Snapshot coverage is available.
+
 ## Source alignment and file naming
 
 Within each tier, follow the corresponding production directory structure where
