@@ -4,13 +4,9 @@
 #include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/udo_fusion.h"
 
-#include <algorithm>
-#include <cassert>
 #include <gsl/gsl>
-#include <limits>
 #include <map>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -18,9 +14,7 @@
 
 #include <QnnOpDef.h>
 
-#include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
-#include "core/providers/qnn/builder/qnn_node_group/utils.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/ort_api.h"
 
@@ -81,7 +75,7 @@ Ort::Status GetInputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
 
       // Check if input quant node has already been handled. Should not be the case if the calling
       // fusion function has been called in topological order, but check to be safe.
-      RETURN_IF(input_node_unit->OpType() == kOpDequantizeLinear && qnn_node_group_map.count(input_node_unit) != 0,
+      RETURN_IF(qnn_node_group_map.count(input_node_unit) != 0,
                 "Input quant node has been added");
 
       RETURN_IF(input_node_unit->UnitType() != OrtNodeUnit::Type::SingleNode, "Input node is not in single format.");
@@ -395,15 +389,11 @@ UDOQDQFusion::UDOQDQFusion(
       output_node_units_(output_node_units) {
   // only return input dq nodes / node unit / output q nodes since they are the same group
   for (auto& input_node_unit : input_node_units_) {
-    if (input_node_unit.second->OpType() == kOpDequantizeLinear) {
-      all_nodes_.push_back(input_node_unit.second);
-    }
+    all_nodes_.push_back(input_node_unit.second);
   }
   all_nodes_.push_back(node_unit_);
   for (auto& output_node_unit : output_node_units_) {
-    if (output_node_unit.second->OpType() == kOpQuantizeLinear) {
-      all_nodes_.push_back(output_node_unit.second);
-    }
+    all_nodes_.push_back(output_node_unit.second);
   }
 }
 Ort::Status UDOQDQFusion::IsSupported(QnnModelWrapper& qmw, const Ort::Logger& logger) const {
@@ -415,8 +405,7 @@ Ort::Status UDOQDQFusion::AddToModelBuilder(QnnModelWrapper& qmw, const Ort::Log
 }
 
 gsl::span<const OrtNodeUnit* const> UDOQDQFusion::GetNodeUnits() const {
-  auto res = gsl::make_span<const OrtNodeUnit* const>(all_nodes_.data(), all_nodes_.size());
-  return res;
+  return gsl::make_span<const OrtNodeUnit* const>(all_nodes_.data(), all_nodes_.size());
 }
 
 const OrtNodeUnit* UDOQDQFusion::GetTargetNodeUnit() const {

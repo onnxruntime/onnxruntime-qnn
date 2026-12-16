@@ -1964,23 +1964,25 @@ Build archives include CustomOp libraries, target metadata and test scripts with
 
 ### Use a custom package for an existing ONNX operator
 
-An operator whose schema is already available in ORT can use a QNN custom package with a 1-to-1 ONNX signature. Keep the model's original domain, op type, and opset. Register the package through `op_packages`; ORT uses the existing schema for model validation and shape inference. `ORT_QNN_CUSTOM_OP_DOMAINS` is only needed for new custom ONNX domains.
+An operator whose schema is already available in ORT can use a QNN custom package with a 1-to-1 ONNX signature. Keep the model's original domain, op type, and opset. Register the package through `op_packages`; ORT uses the existing schema for model validation and shape inference. `ORT_QNN_CUSTOM_OP_DOMAINS` is only needed for new custom ONNX domains. The generic UDO path replaces the native op builder, so the package must implement the ONNX signature without relying on that builder's operation-specific transformations.
 
 The package must support the node's inputs, outputs, tensor types/shapes, and attributes:
 
-- The QNN operation name must match the ONNX `op_type`. Matching uses the op type, rather than a node name, domain, or opset.
-- Inputs and outputs retain the model node's positional order. An explicitly absent optional input/output is represented by a `QNN_TENSOR_TYPE_NULL` tensor; later tensors do not shift into the missing slot. For example, ONNX inputs `[x, empty, max]` become QNN inputs `[x, NULL, max]`. The package must accept null tensors in its optional slots. This also applies to custom-domain UDOs; packages that depended on a compact tensor list must be updated. Omitted trailing slots are not padded to the schema's full arity. The package must interpret an omitted suffix as absent, or the model must explicitly include empty trailing slots when the package requires a fixed input/output count. The generic UDO path replaces the native op builder, so the package must handle the ONNX signature without relying on that builder's operation-specific transformations.
+- The QNN operation name must match the ONNX `op_type`. Registration matches only `op_type`, so same-name operators from different domains or opsets attempt the same package. The package must document its supported ONNX domains and opsets; tensor/attribute validation alone does not prove that differing schemas have the same semantics.
+- Inputs and outputs retain the model node's positional order. An explicitly absent optional input/output is represented by a `QNN_TENSOR_TYPE_NULL` tensor; later tensors do not shift into the missing slot. For example, ONNX inputs `[x, empty, max]` become QNN inputs `[x, NULL, max]`. The package must accept null tensors in its optional slots. This also applies to custom-domain UDOs; packages that depended on a compact tensor list must be updated. Omitted trailing slots are not padded to the schema's full arity. The package must interpret an omitted suffix as absent, or the model must explicitly include empty trailing slots when the package requires a fixed input/output count.
 - Attributes become named QNN parameters, including schema defaults materialized by ORT. `INT`/`INTS` attributes become QNN `INT_32` parameters. Attribute order is not guaranteed.
 - The supported target is a standalone node unit. Existing QDQ groups are not unpacked, and another native fusion may consume the target before UDO routing. Registration does not guarantee an override in those cases; use a standalone target without competing grouping/fusion when relying on this mapping.
-- For a standalone target, QNN EP tries safe DQ/Q fusion first. Values bypassed by fusion must have an exclusive consumer and must not be graph outputs. If the boundary is unsafe or package validation rejects fusion, QNN EP tries the unfused operator, retaining the surrounding DQ/Q nodes. Both paths require validation.
+- For a standalone target, QNN EP tries safe DQ/Q fusion first. Values bypassed by fusion must have an exclusive consumer and must not be graph outputs. If the boundary is unsafe or package validation rejects fusion, QNN EP tries the unfused operator, retaining the surrounding DQ/Q nodes. Each candidate must pass QNN backend op-config validation before QNN EP accepts it.
 - When both UDO candidates are rejected, QNN EP continues with the remaining fusion candidates and native op builder. If native support is also rejected, assignment to another EP depends on the session configuration. Explicit package loading/registration errors still fail QNN backend initialization.
 - `INFO` logs identify validated UDO candidates, their node, package, and fused/unfused path. `VERBOSE` logs include rejection reasons and continuation to fallback checks.
 
-The package must document its supported ONNX domains and opsets. Registration matches only `op_type`, so same-name operators from different domains or opsets attempt the same package. Tensor/attribute validation alone does not prove that differing schemas have the same semantics.
-
 UDO registration currently modifies a process-wide fusion registry. UDO candidates are prepended to the existing list, preserving native fusion candidates. Registrations persist across sessions, repeated registrations accumulate candidates with the newest first, and concurrent access is not synchronized. Applications must serialize registration and graph preparation, and avoid relying on session isolation or different packages for the same op type in different sessions. Per-session registration is a follow-up.
 
-For example, assume an HTP package named `AttentionOpPackage` implements `GroupQueryAttention` with the ONNX signature. A model containing `com.microsoft::GroupQueryAttention` can keep its existing contrib schema:
+For example, assume an HTP package named `AttentionOpPackage` implements `GroupQueryAttention` with the ONNX signature. A model containing `com.microsoft::GroupQueryAttention` can keep its existing contrib schema. GQA defaults to CPU affinity, so explicitly select HTP in `affinity_config.json` to allow the custom package to run on HTP:
+
+```json
+{"op_type": {"GroupQueryAttention": "HTP"}}
+```
 
 ```python
 import onnxruntime as ort
@@ -1990,6 +1992,7 @@ ort.register_execution_provider_library("QNNExecutionProvider", qnn_ep.get_libra
 devices = [d for d in ort.get_ep_devices() if d.ep_name == "QNNExecutionProvider"]
 ep_options = {
     "backend_path": qnn_ep.get_qnn_htp_path(),
+    "op_affinity": "/path/to/affinity_config.json",
     "op_packages": (
         "GroupQueryAttention:/path/to/libQnnAttentionOpPackage.so:"
         "AttentionOpPackageInterfaceProvider:HTP"
