@@ -11,6 +11,7 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/qnn_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/argmax_argmin/argmax_argmin_specs.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
 namespace onnxruntime {
@@ -43,7 +44,7 @@ void RunArgMaxMinQdqU8(const std::string& op_type, TestInputDef<float> input_def
   TestQDQModelAccuracy(
       BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, attrs),
       BuildQDQArgMaxMinModel<uint8_t>(op_type, input_def, attrs), provider_options,
-      /*opset=*/13, expected_assignment);
+      /*opset=*/kArgMaxMinOpset, expected_assignment);
 }
 
 void RunBothArgMaxMin(TestInputDef<float> input_def,
@@ -53,31 +54,29 @@ void RunBothArgMaxMin(TestInputDef<float> input_def,
   RunArgMaxMinQdqU8("ArgMin", std::move(input_def), attrs, expected_assignment);
 }
 
+void RunArgMaxMinSpecs(const std::vector<ArgMaxMinSpec>& specs) {
+  for (const auto& spec : specs) {
+    SCOPED_TRACE(spec.op_type);
+    RunArgMaxMinQdqU8(spec.op_type,
+                      TestInputDef<float>(spec.input_shape, false, kArgMaxMinInputMin, kArgMaxMinInputMax),
+                      GetArgMaxMinAttributes(spec), ExpectedEPNodeAssignment::All);
+  }
+}
+
 class QnnAcc_ArgMaxMin_AccuracyTest : public QnnHTPBackendTests {};
 
 }  // namespace
 
 TEST_F(QnnAcc_ArgMaxMin_AccuracyTest, DefaultAttrs_QdqU8) {
-  RunArgMaxMinQdqU8("ArgMax", TestInputDef<float>({1, 3, 4}, false, -10.0f, 10.0f), {},
-                    ExpectedEPNodeAssignment::All);
-  RunArgMaxMinQdqU8("ArgMin", TestInputDef<float>({1, 3, 4, 4}, false, -10.0f, 10.0f), {},
-                    ExpectedEPNodeAssignment::All);
+  RunArgMaxMinSpecs(kArgMaxMinDefaultAttrsSpecs);
 }
 
 TEST_F(QnnAcc_ArgMaxMin_AccuracyTest, AxisLast_QdqU8) {
-  RunBothArgMaxMin(TestInputDef<float>({1, 3, 4, 4}, false, -10.0f, 10.0f),
-                   {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
-                   ExpectedEPNodeAssignment::All);
+  RunArgMaxMinSpecs(kArgMaxMinAxisLastSpecs);
 }
 
 TEST_F(QnnAcc_ArgMaxMin_AccuracyTest, KeepDimsFalse_QdqU8) {
-  RunArgMaxMinQdqU8("ArgMax", TestInputDef<float>({1, 3, 4, 4}, false, -10.0f, 10.0f),
-                    {test::MakeAttribute("axis", static_cast<int64_t>(-1)),
-                     test::MakeAttribute("keepdims", static_cast<int64_t>(0))},
-                    ExpectedEPNodeAssignment::All);
-  RunArgMaxMinQdqU8("ArgMin", TestInputDef<float>({1, 3, 4, 4}, false, -10.0f, 10.0f),
-                    {test::MakeAttribute("keepdims", static_cast<int64_t>(0))},
-                    ExpectedEPNodeAssignment::All);
+  RunArgMaxMinSpecs(kArgMaxMinKeepDimsFalseSpecs);
 }
 
 TEST_F(QnnAcc_ArgMaxMin_AccuracyTest, SelectLastIndexNonZero_FallsBack) {
