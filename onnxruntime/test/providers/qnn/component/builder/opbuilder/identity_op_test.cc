@@ -3,6 +3,8 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <cmath>
+
 #include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/identity/identity_utils.h"
@@ -38,7 +40,11 @@ void CheckOutputScale(float factor, bool expect_snap) {
 }  // namespace
 
 TEST(QnnUnit_Identity_ComponentTest, NearlyEqualOutputScaleSnapsToInput) {
-  CheckOutputScale(1.0001f, true);
+  CheckOutputScale(std::nextafter(1.0f, 2.0f), true);
+}
+
+TEST(QnnUnit_Identity_ComponentTest, LegacyPerturbationPreservesOutputScale) {
+  CheckOutputScale(1.0001f, false);
 }
 
 TEST(QnnUnit_Identity_ComponentTest, DistinctOutputScalePreserved) {
