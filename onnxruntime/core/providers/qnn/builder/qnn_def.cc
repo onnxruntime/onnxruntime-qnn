@@ -93,16 +93,23 @@ void SetQnnTensorDataType(Qnn_Tensor_t& qnn_tensor, Qnn_DataType_t data_type) {
 }
 
 void SetQnnTensorDim(Qnn_Tensor_t& qnn_tensor, const std::vector<uint32_t>& dimensions) {
+  // Rank-0 tensors have no dimensions, but keep a stable non-null backing pointer for backend
+  // adapters that inspect the dimensions pointer before checking rank. The rank remains zero, so
+  // this placeholder is not part of the tensor shape.
+  static uint32_t scalar_dimensions_placeholder = 1;
+  uint32_t* dimensions_data = dimensions.empty()
+                                  ? &scalar_dimensions_placeholder
+                                  : const_cast<uint32_t*>(dimensions.data());
   if (QNN_TENSOR_VERSION_1 == qnn_tensor.version) {
     qnn_tensor.v1.rank = static_cast<uint32_t>(dimensions.size());
-    qnn_tensor.v1.dimensions = const_cast<uint32_t*>(dimensions.data());
+    qnn_tensor.v1.dimensions = dimensions_data;
     return;
   }
 
 #ifdef QNN_TENSOR_V2_INIT
   if (QNN_TENSOR_VERSION_2 == qnn_tensor.version) {
     qnn_tensor.v2.rank = static_cast<uint32_t>(dimensions.size());
-    qnn_tensor.v2.dimensions = const_cast<uint32_t*>(dimensions.data());
+    qnn_tensor.v2.dimensions = dimensions_data;
     return;
   }
 #endif  // QNN_TENSOR_V2_INIT

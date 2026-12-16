@@ -81,6 +81,38 @@ Ort::Status ValidateDirection(const OrtNodeUnit& node_unit, const char* op_displ
   return Ort::Status();
 }
 
+Ort::Status ProcessRnnScalarResetInput(QnnModelWrapper& qnn_model_wrapper,
+                                       const OrtNodeUnitIODef& input,
+                                       std::vector<std::string>& input_names) {
+  RETURN_IF_NOT(input.shape.has_value() && input.shape->empty(),
+                "QNN EP: Stateful RNN reset input must have a scalar (rank-0) ONNX shape.");
+
+  const std::string& input_name = input.name;
+  if (qnn_model_wrapper.IsQnnTensorWrapperExist(input_name)) {
+    const QnnTensorWrapper& input_tensor = qnn_model_wrapper.GetQnnTensorWrapper(input_name);
+    RETURN_IF_NOT(input_tensor.GetTensorRank() == 0,
+                  ("QNN EP: Stateful RNN reset input '" + input_name +
+                   "' was already added to the QNN graph with a non-scalar shape.")
+                      .c_str());
+    input_names.push_back(input_name);
+    return Ort::Status();
+  }
+
+  TensorInfo input_info = {};
+  RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input, input_info));
+  // GetOnnxShape normally maps ONNX scalars to [1] for general QNN operators. The Stateful RNN
+  // reset contract is different: QNN's Gru/Lstm validators require a true rank-0 BOOL_8 tensor.
+  input_info.shape.clear();
+
+  QnnTensorWrapper input_tensor;
+  RETURN_IF_ERROR(qnn_model_wrapper.MakeTensorWrapper(input_info, input_name, input_tensor));
+  RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(input_tensor)),
+                "Failed to add scalar reset tensor for Stateful RNN.");
+  input_names.push_back(input_name);
+
+  return Ort::Status();
+}
+
 }  // namespace
 
 Ort::Status GruBaseOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
@@ -110,9 +142,14 @@ Ort::Status GruBaseOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
   const auto& onnx_inputs = node_unit.Inputs();
   // Iterate every ONNX input, including trailing stateful reset inputs. Non-existent optional
   // inputs are represented by an empty name so downstream index math stays aligned.
+  const std::optional<size_t> reset_input_index = OnnxResetInputIndex();
   for (size_t i = 0; i < onnx_inputs.size(); i++) {
     if (onnx_inputs[i].Exists()) {
-      RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, onnx_inputs[i], logger, input_names));
+      if (reset_input_index.has_value() && i == *reset_input_index) {
+        RETURN_IF_ERROR(ProcessRnnScalarResetInput(qnn_model_wrapper, onnx_inputs[i], input_names));
+      } else {
+        RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, onnx_inputs[i], logger, input_names));
+      }
     } else {
       input_names.emplace_back("");
     }
@@ -280,9 +317,14 @@ Ort::Status LstmBaseOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
   const auto& onnx_inputs = node_unit.Inputs();
   // Iterate every ONNX input, including trailing stateful reset inputs. Non-existent optional
   // inputs are represented by an empty name so downstream index math stays aligned.
+  const std::optional<size_t> reset_input_index = OnnxResetInputIndex();
   for (size_t i = 0; i < onnx_inputs.size(); i++) {
     if (onnx_inputs[i].Exists()) {
-      RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, onnx_inputs[i], logger, input_names));
+      if (reset_input_index.has_value() && i == *reset_input_index) {
+        RETURN_IF_ERROR(ProcessRnnScalarResetInput(qnn_model_wrapper, onnx_inputs[i], input_names));
+      } else {
+        RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, onnx_inputs[i], logger, input_names));
+      }
     } else {
       input_names.emplace_back("");
     }
