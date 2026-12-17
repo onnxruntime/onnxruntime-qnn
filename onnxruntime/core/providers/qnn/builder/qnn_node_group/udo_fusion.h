@@ -17,9 +17,8 @@ namespace qnn {
 
 class QnnModelWrapper;
 /// <summary>
-/// Represents a fusion of a DQ - UDO - Q
-/// This is translated into a QNN custom op. One day this should be implemented in the QDQ actions.
-/// The contained OrtNodeUnits are of type SingleNode since they are not a part of a QDQ node unit.
+/// Represents a standalone UDO, optionally fused with its surrounding DQ/Q nodes.
+/// All contained OrtNodeUnits are SingleNode units, not pre-existing QDQ groups.
 /// </summary>
 class UDOQDQFusion : public IQnnNodeGroup {
  public:
@@ -38,23 +37,24 @@ class UDOQDQFusion : public IQnnNodeGroup {
   std::string_view Type() const override { return "UDOQDQFusion"; }
 
   /// <summary>
-  /// Traverses graph to check if the given starting OrtNodeUnit is part of a valid sequence.
-  /// If so, returns a IQnnNodeGroup that contains the UDO, 2x DQ and Q OrtNodeUnits.
+  /// Validates a standalone UDO with either its original I/O or safely fused DQ/Q I/O.
   /// </summary>
   /// <param name="qnn_model_wrapper">Used for validation and traverse/query the graph</param>
-  /// <param name="input_dq_unit">DQ  node unit that could start the sequence</param>
+  /// <param name="udo_node_unit">Standalone UDO target node unit</param>
   /// <param name="node_to_node_unit">Maps a Node to a OrtNodeUnit.</param>
   /// <param name="node_unit_to_qnn_node_group">Maps a OrtNodeUnit to a IQnnNodeGroup.</param>
   /// <param name="logger"></param>
+  /// <param name="fuse_qdq">Whether to discover and fuse surrounding DQ/Q nodes</param>
   /// <returns>A valid IQnnNodeGroup on success or an empty std::unique_ptr otherwise</returns>
   static std::unique_ptr<IQnnNodeGroup> TryFusion(
       const std::string& op_type,
       const std::string& op_package,
       QnnModelWrapper& qnn_model_wrapper,
-      const OrtNodeUnit& input_dq_unit,
+      const OrtNodeUnit& udo_node_unit,
       const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
       const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
-      const Ort::Logger& logger);
+      const Ort::Logger& logger,
+      bool fuse_qdq);
 
  private:
   const std::string op_type_;
