@@ -77,7 +77,7 @@ TEST_P(QnnSnapshot_Stft_OpBuilderTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_Stft_OpBuilderTest, ::testing::ValuesIn(GetStftSnapshotSpecs()),
+    , QnnSnapshot_Stft_OpBuilderTest, ::testing::ValuesIn(GetStftGraphSpecs()),
     [](const ::testing::TestParamInfo<StftSpec>& info) { return std::string(info.param.name); });
 
 }  // namespace test

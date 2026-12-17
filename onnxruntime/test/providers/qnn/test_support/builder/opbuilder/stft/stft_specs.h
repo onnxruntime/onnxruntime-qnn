@@ -46,10 +46,19 @@ inline const std::vector<StftSpec>& GetStftSpecs() {
   return specs;
 }
 
-inline std::vector<StftSpec> GetStftSnapshotSpecs() {
+// Snapshot and Accuracy use the same catalog, preserving exact one-to-one IDs.
+inline std::vector<StftSpec> GetStftGraphSpecs() {
   std::vector<StftSpec> specs;
   for (const auto& spec : GetStftSpecs()) {
     if (!spec.FallsBack()) specs.push_back(spec);
+  }
+  return specs;
+}
+
+inline std::vector<StftSpec> GetStftFallbackSpecs() {
+  std::vector<StftSpec> specs;
+  for (const auto& spec : GetStftSpecs()) {
+    if (spec.FallsBack()) specs.push_back(spec);
   }
   return specs;
 }
