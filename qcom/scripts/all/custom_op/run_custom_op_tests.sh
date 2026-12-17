@@ -33,10 +33,11 @@ run_test() {
 
 aot_only=0
 context_root=${ORT_QNN_UDO_CONTEXT_DIR:-$build/custom_op_contexts}
+targets_dir=${ORT_QNN_UDO_TARGETS_DIR:-$package/targets}
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64)
     arches=""
-    for target in "$package"/targets/*.txt; do
+    for target in "$targets_dir"/*.txt; do
       [ -f "$target" ] || continue
       arch=$(basename -- "$target" .txt)
       arches="$arches $arch"
@@ -122,7 +123,7 @@ for arch in $arches; do
   if [ -n "${device_target:-}" ]; then
     export ORT_QNN_UDO_CONTEXT_TARGET="$device_target"
   else
-    export ORT_QNN_UDO_CONTEXT_TARGET="$(cat "$package/targets/$arch.txt")"
+    export ORT_QNN_UDO_CONTEXT_TARGET="$(cat "$targets_dir/$arch.txt")"
   fi
   run_test 'QnnHTPUdoTests.UDO_AOT_GenerateContext' "$build/custom_op_aot_generate_v$arch.results.xml"
   run_test 'QnnHTPUdoTests.UDO_AOT_LoadContext' "$build/custom_op_aot_reload_v$arch.results.xml"
