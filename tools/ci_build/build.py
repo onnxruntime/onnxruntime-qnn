@@ -8,7 +8,6 @@ import platform
 import re
 import shlex
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -359,7 +358,7 @@ def generate_build_tree(
     if ort_home and os.path.exists(ort_home):
         cmake_args += ["-Donnxruntime_ORT_HOME=" + Path(ort_home).as_posix()]
 
-    if args.use_full_protobuf or args.gen_doc or args.enable_generic_interface:
+    if args.use_full_protobuf or args.enable_generic_interface:
         cmake_args += ["-Donnxruntime_USE_FULL_PROTOBUF=ON", "-DProtobuf_USE_STATIC_LIBS=ON"]
 
     if args.android:
@@ -855,68 +854,6 @@ def build_nuget_package(
         log.info(f"nuget package was created in the {config} build output directory.")
 
 
-def generate_documentation(source_dir, build_dir, configs, validate):
-    # Randomly choose one build config
-    config = next(iter(configs))
-    cwd = get_config_build_dir(build_dir, config)
-    if is_windows():
-        cwd = os.path.join(cwd, config)
-
-    contrib_op_doc_path = os.path.join(source_dir, "docs", "ContribOperators.md")
-    opkernel_doc_path = os.path.join(source_dir, "docs", "OperatorKernels.md")
-    shutil.copy(os.path.join(source_dir, "tools", "python", "gen_contrib_doc.py"), cwd)
-    shutil.copy(os.path.join(source_dir, "tools", "python", "gen_opkernel_doc.py"), cwd)
-    # limit to just com.microsoft (excludes purely internal stuff like com.microsoft.nchwc).
-    run_subprocess(
-        [sys.executable, "gen_contrib_doc.py", "--output_path", contrib_op_doc_path, "--domains", "com.microsoft"],
-        cwd=cwd,
-    )
-    # we currently limit the documentation created by a build to a subset of EP's.
-    # Run get_opkernel_doc.py directly if you need/want documentation from other EPs that are enabled in the build.
-    run_subprocess(
-        [
-            sys.executable,
-            "gen_opkernel_doc.py",
-            "--output_path",
-            opkernel_doc_path,
-            "--providers",
-            "CPU",
-            "CUDA",
-            "DML",
-        ],
-        cwd=cwd,
-    )
-
-    if validate:
-        try:
-            have_diff = False
-
-            def diff_file(path, regenerate_qualifiers=""):
-                diff = subprocess.check_output(["git", "diff", "--ignore-blank-lines", path], cwd=source_dir).decode(
-                    "utf-8"
-                )
-                if diff:
-                    nonlocal have_diff
-                    have_diff = True
-                    log.warning(
-                        f"The updated document {path} is different from the checked in version. "
-                        f"Please regenerate the file{regenerate_qualifiers}, or copy the updated version from the "
-                        "CI build's published artifacts if applicable."
-                    )
-                    log.debug("diff:\n" + diff)  # noqa: G003
-
-            diff_file(opkernel_doc_path, " with CPU, CUDA and DML execution providers enabled")
-            diff_file(contrib_op_doc_path)
-
-            if have_diff:
-                # Output for the CI to publish the updated md files as an artifact
-                print("##vso[task.setvariable variable=DocUpdateNeeded]true")
-                raise BuildError("Generated documents have diffs. Check build output for details.")
-
-        except subprocess.CalledProcessError:
-            raise BuildError("git diff returned non-zero error code")  # noqa: B904
-
-
 def main():
     log.debug("Command line arguments:\n  {}".format(" ".join(shlex.quote(arg) for arg in sys.argv[1:])))  # noqa: G001
 
@@ -1127,15 +1064,6 @@ def main():
                     else None
                 ),
             )
-
-    if args.gen_doc:
-        # special case CI where we create the build config separately to building
-        if args.update and not args.build:
-            pass
-        else:
-            # assumes build has occurred for easier use in CI where we don't always build via build.py and need to run
-            # documentation generation as a separate task post-build
-            generate_documentation(source_dir, build_dir, configs, args.gen_doc == "validate")
 
     log.info("Build complete")
 
