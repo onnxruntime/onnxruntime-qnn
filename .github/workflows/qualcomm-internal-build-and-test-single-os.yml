@@ -77,6 +77,10 @@ on:
         description: "Publish nightly production test results to Artifactory, including failed runs."
         default: false
         type: boolean
+      qa_tag:
+        description: "QA folder tag for nightly production test results."
+        default: ""
+        type: string
       test_wheel:
         description: "If true, also run a smoke test on the wheel."
         default: false
@@ -334,6 +338,7 @@ jobs:
         run: >
           "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
           qcom/scripts/artifactory/publish_test_results.py
+          --qa-tag "${{ inputs.qa_tag }}"
           --results-dir "build/${{ inputs.target_os }}-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}"
           --target-os "${{ inputs.target_os }}"
           --target-arch "${{ inputs.target_arch }}"
@@ -527,6 +532,7 @@ jobs:
         run: >
           "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
           qcom/scripts/artifactory/publish_test_results.py
+          --qa-tag "${{ inputs.qa_tag }}"
           --results-dir "build/${{ inputs.target_os }}-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}"
           --target-os "${{ inputs.target_os }}"
           --target-arch "${{ inputs.target_arch }}"

@@ -126,9 +126,11 @@ platform, build configuration, Accuracy setting, and test-step outcome. Missing
 JUnit reports are recorded as an empty list, including when tests fail before
 writing a report. Each platform/configuration/Python version and run attempt has
 a separate artifact name. Existing GitHub test-result artifacts remain available.
-Results are stored under
-`ci/qnn-ep-test-store/nightly-production-results/archive/`, using the existing
-seven-day test-store archive retention policy.
+Results are stored under `qa/<qa_tag>/test-results/`, alongside the nightly build
+artifacts, using the existing 60-day retention policy for `qa/nightly-*` folders.
+The release workflow resolves the QA tag once and shares it with both build/test
+jobs and QA artifact publication. Direct build-artifacts callers must provide
+`qa_tag` to enable test-result publication.
 
 1. QNN supports several backends. You can use the standard Google‑Test syntax for filtering:
     - `onnxruntime_provider_test.exe --gtest_filter=QnnCPUBackendTests.*`

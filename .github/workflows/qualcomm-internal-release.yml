@@ -42,11 +42,26 @@ env:
   BUILD_ARTIFACTORY_REPO: "${{ secrets.BUILD_ARTIFACTORY_REPO }}"
 
 jobs:
+  setup:
+    name: Resolve Shared QA Tag
+    runs-on: [Linux, self-hosted, Build]
+    outputs:
+      qa_tag: ${{ steps.tag.outputs.qa_tag }}
+    steps:
+      - id: tag
+        env:
+          REQUESTED_QA_TAG: ${{ inputs.qa_tag }}
+        run: |
+          qa_tag="${REQUESTED_QA_TAG:-nightly-$(date --rfc-3339=date)-${GITHUB_SHA:0:10}}"
+          printf 'qa_tag=%s\n' "$qa_tag" >> "$GITHUB_OUTPUT"
+
   build-artifacts:
+    needs: setup
     uses: ./.github/workflows/qualcomm-internal-build-artifacts.yml
     secrets: inherit
     with:
       nightly_build: ${{ inputs.nightly_build }}
+      qa_tag: ${{ needs.setup.outputs.qa_tag }}
       build_android_aarch64: true
       build_android_aarch64_aar: true
       build_linux_aarch64_oe_gcc11_2: true
@@ -112,7 +127,7 @@ jobs:
   publish-qa-artifacts:
     name: "Publish QA artifacts to Artifactory"
     runs-on: [Linux, self-hosted, Build]
-    needs: [build-artifacts]
+    needs: [setup, build-artifacts]
 
     steps:
       - uses: actions/checkout@v6
@@ -438,12 +453,9 @@ jobs:
           [ "$count" -eq 1 ] || { echo "ERROR: Expected 1 POM package, found $count"; exit 1; }
 
       - name: Set QA Build Tag
-        run: |
-          if [ -z "${{ inputs.qa_tag }}" ]; then
-            echo "QA_TAG=nightly-$(date --rfc-3339=date)-${GITHUB_SHA:0:10}" >> ${GITHUB_ENV}
-          else
-            echo "QA_TAG=${{ inputs.qa_tag }}" >> ${GITHUB_ENV}
-          fi
+        env:
+          SHARED_QA_TAG: ${{ needs.setup.outputs.qa_tag }}
+        run: printf 'QA_TAG=%s\n' "$SHARED_QA_TAG" >> "$GITHUB_ENV"
 
       - name: Collect Test Archives
         # cp (not mv): archives must remain in build/ so the Upload Artifacts to QA Artifactory

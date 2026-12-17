@@ -63,7 +63,7 @@ def test_cli_publishes_unique_attempt_and_safe_metadata(tmp_path, attempt):
     checkout = tmp_path / "checkout"
     scripts = checkout / "qcom/scripts/artifactory"
     scripts.mkdir(parents=True)
-    for name in ("publish_test_results.py", "publish_ci.py", "artifactory.py"):
+    for name in ("publish_test_results.py", "publish_qa.py", "artifactory.py"):
         (scripts / name).write_bytes((SCRIPT.parent / name).read_bytes())
     results = checkout / "build/windows-arm64/Release"
     results.mkdir(parents=True)
@@ -93,6 +93,8 @@ def test_cli_publishes_unique_attempt_and_safe_metadata(tmp_path, attempt):
         [
             sys.executable,
             str(scripts / SCRIPT.name),
+            "--qa-tag",
+            "nightly-2026-12-17-aaaaaaaaaa",
             "--results-dir",
             str(results),
             "--target-os",
@@ -113,29 +115,27 @@ def test_cli_publishes_unique_attempt_and_safe_metadata(tmp_path, attempt):
     command = json.loads(commands.read_text())
     assert command[:2] == ["rt", "upload"]
     assert f"-test-results-123-attempt{attempt}/" in command[-1]
-    assert "/ci/qnn-ep-test-store/nightly-production-results/archive/" in command[-1]
-    assert "-aaaaaaaaaa/" in command[-1]
+    assert "/qa/nightly-2026-12-17-aaaaaaaaaa/test-results/" in command[-1]
     output = next((checkout / "build/nightly-test-results").glob("*.zip"))
     with zipfile.ZipFile(output) as archive:
         metadata_text = archive.read("metadata.json").decode()
         metadata = json.loads(metadata_text)
         assert metadata["run_url"].endswith(f"/runs/123/attempts/{attempt}")
         assert metadata["run_qnn_accuracy"] is True
+        assert metadata["qa_tag"] == "nightly-2026-12-17-aaaaaaaaaa"
         assert metadata["test_step_outcome"] == "failure"
         assert "must-not-be-recorded" not in metadata_text
 
 
-def test_results_use_existing_seven_day_archive_retention():
-    path = "ci/qnn-ep-test-store/nightly-production-results/archive/2026-12-17-aaaaaaaaaa/windows-arm64-Release-py3.12-test-results-123-attempt1"
+def test_results_use_existing_sixty_day_qa_retention():
+    path = "qa/nightly-2026-12-17-aaaaaaaaaa/test-results/windows-arm64-Release-py3.12-test-results-123-attempt1"
     specs = REPO / "qcom/scripts/artifactory/aql"
     ci = json.loads((specs / "expired_ci_artifacts.json").read_text())["files"][0]["aql"]["items.find"]["$and"]
-    exclusion = next(item["path"]["$nmatch"] for item in ci if "path" in item and "$nmatch" in item["path"])
-    assert fnmatch.fnmatchcase(path, exclusion)
-    archive = json.loads((specs / "expired_golden_artifacts.json").read_text())["files"][0]["aql"]["items.find"][
-        "$and"
-    ][0]
+    ci_pattern = next(item["path"]["$match"] for item in ci if "path" in item and "$match" in item["path"])
+    assert not fnmatch.fnmatchcase(path, ci_pattern)
+    archive = json.loads((specs / "expired_qa_artifacts.json").read_text())["files"][0]["aql"]["items.find"]["$and"][0]
     assert fnmatch.fnmatchcase(path, archive["path"]["$match"])
-    assert archive["created"]["$before"] == "7d"
+    assert archive["created"]["$before"] == "60d"
 
 
 def test_workflow_publication_requires_explicit_nightly_opt_in():
@@ -156,3 +156,27 @@ def test_workflow_publication_requires_explicit_nightly_opt_in():
         ):
             assert condition in upload["if"]
         assert any(step.get("id") == "platform_validation" for step in steps)
+
+
+@pytest.mark.parametrize("requested_tag", ["nightly-custom-tag", ""])
+def test_release_shares_one_qa_tag_with_tests_and_artifacts(tmp_path, requested_tag):
+    release = yaml.safe_load((REPO / ".github/workflows/qualcomm-internal-release.yml").read_text())
+    jobs = release["jobs"]
+    setup = jobs["setup"]["steps"][0]
+    output = tmp_path / "outputs"
+    env = dict(os.environ, REQUESTED_QA_TAG=requested_tag, GITHUB_SHA="a" * 40, GITHUB_OUTPUT=str(output))
+    subprocess.run(["bash", "-c", setup["run"]], env=env, check=True)
+    tag = output.read_text().strip().removeprefix("qa_tag=")
+    if requested_tag:
+        assert tag == requested_tag
+    else:
+        assert tag.startswith("nightly-") and tag.endswith("-aaaaaaaaaa")
+    assert jobs["build-artifacts"]["with"]["qa_tag"] == "${{ needs.setup.outputs.qa_tag }}"
+    assert "setup" in jobs["publish-qa-artifacts"]["needs"]
+    qa_tag_step = next(step for step in jobs["publish-qa-artifacts"]["steps"] if step.get("name") == "Set QA Build Tag")
+    assert qa_tag_step["env"]["SHARED_QA_TAG"] == "${{ needs.setup.outputs.qa_tag }}"
+    artifacts = yaml.safe_load((REPO / ".github/workflows/qualcomm-internal-build-artifacts.yml").read_text())
+    for name in ("build-linux-aarch64-manylinux_2_34", "build-linux-x86_64-ubuntu-22-04", "build-windows"):
+        caller = artifacts["jobs"][name]["with"]
+        assert caller["qa_tag"] == "${{ inputs.qa_tag }}"
+        assert "inputs.qa_tag != ''" in caller["publish_test_results"]
