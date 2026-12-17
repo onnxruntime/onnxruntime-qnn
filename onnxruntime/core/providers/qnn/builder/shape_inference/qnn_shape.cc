@@ -38,7 +38,7 @@ bool CanRemoveSingletonDims(gsl::span<const uint32_t> logical, gsl::span<const u
 }
 }  // namespace
 
-bool NeedsShapeHandling(const OrtGraph& graph) {
+bool NeedsShapeHandling(const OrtGraph& graph, const Ort::Logger* logger) {
   try {
     auto is_static = [](const Ort::ConstValueInfo& value) {
       if (static_cast<const OrtValueInfo*>(value) == nullptr) {
@@ -65,8 +65,11 @@ bool NeedsShapeHandling(const OrtGraph& graph) {
       }
     }
     for (const auto& node : view.GetNodes()) {
-      if (!node.GetSubgraphs().empty()) {
-        return true;
+      for (const auto& subgraph : node.GetSubgraphs()) {
+        const OrtGraph* nested = static_cast<const OrtGraph*>(subgraph.sub_graph);
+        if (nested == nullptr || NeedsShapeHandling(*nested, logger)) {
+          return true;
+        }
       }
       const auto inputs = node.GetInputs();
       const auto outputs = node.GetOutputs();
@@ -74,30 +77,12 @@ bool NeedsShapeHandling(const OrtGraph& graph) {
           !std::all_of(outputs.begin(), outputs.end(), is_static)) {
         return true;
       }
-      const auto domain = node.GetDomain();
-      if (!domain.empty() && domain != "ai.onnx") {
-        continue;
-      }
-      const auto op = node.GetOperatorType();
-      if (op == "NonZero" || op == "NonMaxSuppression" || op == "Compress") {
-        return true;
-      }
-      // These operators derive extents from tensor contents, not just tensor dimensions.
-      const bool all_controls = op == "Range" || op == "ConstantOfShape";
-      if (all_controls || op == "Reshape" || op == "Expand" || op == "Tile" || op == "TopK" ||
-          op == "Resize" || op == "Slice" || op == "Split" || op == "OneHot" || op == "Pad") {
-        for (size_t i = all_controls ? 0 : 1; i < inputs.size(); ++i) {
-          if ((op == "Resize" && i == 1) || ((op == "OneHot" || op == "Pad") && i == 2)) {
-            continue;  // ROI/fill/value inputs do not determine the output shape.
-          }
-          if (static_cast<const OrtValueInfo*>(inputs[i]) != nullptr && !inputs[i].IsConstantInitializer()) {
-            return true;
-          }
-        }
-      }
     }
     return false;
-  } catch (const Ort::Exception&) {
+  } catch (const Ort::Exception& e) {
+    if (logger != nullptr) {
+      ORT_CXX_LOG((*logger), ORT_LOGGING_LEVEL_VERBOSE, e.what());
+    }
     return true;  // Unreadable metadata cannot establish a static graph.
   }
 }
@@ -165,6 +150,8 @@ Ort::Status ValidateArtifactSignatures(const OrtGraph* graph) {
   return Ort::Status();
 }
 
+namespace {
+
 void LogShapeMismatches(const shape::InferenceContext& context, const std::string& where,
                         const Ort::Logger& logger) {
   // Disagreements keep the graph's declarations; report them once so they can be investigated.
@@ -182,6 +169,8 @@ void LogShapeMismatches(const shape::InferenceContext& context, const std::strin
                     .c_str());
   }
 }
+
+}  // namespace
 
 Ort::Status RestoreShapeContract(QnnModel& qnn_model, const OrtGraph& graph, const OrtNode& fused_node,
                                  const OrtNode& ep_context_node, const std::string& expected_graph_name,
@@ -209,30 +198,47 @@ Ort::Status RestoreShapeContract(QnnModel& qnn_model, const OrtGraph& graph, con
     return Ort::Status();
   }
   qnn::shape::ShapeContract contract;
-  RETURN_IF_ERROR(qnn::ToOrtStatus(qnn::shape::DeserializeContract(encoded, contract)));
+  RETURN_IF_ERROR(qnn::shape::DeserializeContract(encoded, contract));
   RETURN_IF(contract.graph_name != expected_graph_name,
             ("[shape artifact] contract belongs to graph '" + contract.graph_name + "', not '" + expected_graph_name + "'").c_str());
   RETURN_IF(contract.backend != expected_backend,
             ("[shape artifact] contract was generated for backend " + contract.backend + ", not " + expected_backend).c_str());
-  RETURN_IF_ERROR(qnn::ToOrtStatus(qnn::shape::BindToWrapper(contract, wrapper_inputs, wrapper_outputs)));
+  RETURN_IF_ERROR(qnn::shape::BindToWrapper(contract, wrapper_inputs, wrapper_outputs));
   return qnn_model.AttachShapeContract(std::move(contract), qnn::QnnModel::PhysicalBindingMode::kVerify, &name_overrides);
 }
 
+void QnnEpShape::ResetCompileState() {
+  capability_context.reset();
+  snapshot.reset();
+  signature = {};
+  standard_inference.reset();
+}
+
+void QnnEpShape::FinishCapability(bool has_accepted_partition) {
+  if (has_accepted_partition) {
+    capability_context.reset();  // Compile uses the owned snapshot, not this graph view.
+  } else {
+    ResetCompileState();
+  }
+}
+
+void QnnEpShape::RefineCapabilityNodeUnits(std::vector<std::unique_ptr<OrtNodeUnit>>& node_units) const {
+  if (capability_context) {
+    for (auto& node_unit : node_units) {
+      RefineNodeUnitShapes(*node_unit, *capability_context);
+    }
+  }
+}
+
 void QnnEpShape::BuildCapabilityShapeContext(const OrtApi& api, const OrtGraph* graph, const Ort::Logger& logger) {
-  requires_shape_handling = NeedsShapeHandling(*graph);
-  if (!requires_shape_handling) {
-    capability_context.reset();
-    snapshot.reset();
-    signature = {};
-    standard_inference.reset();
+  if (!NeedsShapeHandling(*graph, &logger)) {
+    ResetCompileState();
     return;
   }
   auto skip = [this, &logger](const std::string& reason) {
     // Unresolved facts are not an error: the graph is handled exactly as without inference.
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING, ("Shape inference skipped: " + reason).c_str());
-    capability_context.reset();
-    snapshot.reset();
-    signature = {};
+    ResetCompileState();
   };
 
   qnn::shape::InferenceGraph inference_graph;
@@ -248,16 +254,37 @@ void QnnEpShape::BuildCapabilityShapeContext(const OrtApi& api, const OrtGraph* 
   auto context = std::make_unique<qnn::shape::InferenceContext>(registry,
                                                                 standard_inference->CompileInference());
   // Each capability view is rebuilt; layout/fusion changes cannot leave cached facts behind.
-  if (!context->Build(inference_graph)) {
-    skip(context->ConflictSummary());
+  status = context->Build(inference_graph);
+  if (!status.IsOK()) {
+    context.reset();
+    skip(status.GetErrorMessage());
     return;
   }
 
-  qnn::LogShapeMismatches(*context, "graph", logger);
+  LogShapeMismatches(*context, "graph", logger);
 
   signature = qnn::shape::DeriveCompileSignature(inference_graph, *context);
   snapshot = context->Snapshot();
   capability_context = std::move(context);
+}
+
+Ort::Status QnnEpShape::ComposeGraph(const OrtApi& api, QnnModel& model, const QnnModelContext& context,
+                                     QnnBackendType backend, std::optional<shape::ShapeContract>& contract) {
+  QnnModelContext composition = context;
+  std::unique_ptr<shape::InferenceContext> partition_context;
+  contract.reset();
+  if (NeedsShapeHandling(context.ort_graph, &context.logger)) {
+    if (!standard_inference) {
+      standard_inference = std::make_unique<OrtShapeInference>(api);
+    }
+    partition_context = std::make_unique<shape::InferenceContext>(registry, standard_inference->CompileInference());
+    contract.emplace();
+    RETURN_IF_ERROR(BuildPartitionShapeContract(api, context.ort_graph, context.fused_node, *partition_context,
+                                                *contract, backend, context.logger));
+    composition.shape_context = partition_context.get();
+    composition.shape_contract = &*contract;
+  }
+  return model.ComposeGraph(composition);
 }
 
 Ort::Status QnnEpShape::BuildPartitionShapeContract(const OrtApi& api, const OrtGraph& graph, const OrtNode& fused_node,
@@ -273,11 +300,11 @@ Ort::Status QnnEpShape::BuildPartitionShapeContract(const OrtApi& api, const Ort
   Ort::Status status = qnn::BuildShapeInferenceGraph(api, graph, qnn::kShapeMainScope, inference_graph);
   if (status.IsOK()) {
     // Start from validated inherited full-graph facts, then recompute this partition's view.
-    const bool ok = partition_context.Build(inference_graph, snapshot ? &*snapshot : nullptr);
-    RETURN_IF(!ok, ("[shape contract] accepted partition " + fused_node_name +
-                    " failed revalidation: " + partition_context.ConflictSummary())
-                       .c_str());
-    qnn::LogShapeMismatches(partition_context, "partition " + fused_node_name, logger);
+    status = partition_context.Build(inference_graph, snapshot ? &*snapshot : nullptr);
+    RETURN_IF(!status.IsOK(), ("[shape contract] accepted partition " + fused_node_name +
+                               " failed revalidation: " + status.GetErrorMessage())
+                                  .c_str());
+    LogShapeMismatches(partition_context, "partition " + fused_node_name, logger);
     std::vector<qnn::shape::PartitionIo> inputs;
     std::vector<qnn::shape::PartitionIo> outputs;
     for (const auto& input : wrapper_inputs) {
@@ -286,7 +313,7 @@ Ort::Status QnnEpShape::BuildPartitionShapeContract(const OrtApi& api, const Ort
     for (const auto& output : wrapper_outputs) {
       outputs.push_back({output.name, output.ort_index});
     }
-    RETURN_IF_ERROR(qnn::ToOrtStatus(qnn::shape::BuildPartitionContract(partition_context, inputs, outputs, contract)));
+    RETURN_IF_ERROR(qnn::shape::BuildPartitionContract(partition_context, inputs, outputs, contract));
   } else {
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
                 ("Partition shape inference skipped, using exact fused-node metadata: " + status.GetErrorMessage())
@@ -308,11 +335,8 @@ std::vector<shape::PhysicalBinding> QnnModelShape::GetPhysicalBindings(
   }
   auto add = [&](const QnnTensorWrapper& tensor, bool is_input) {
     shape::PhysicalBinding binding = MakePhysicalBinding(tensor, is_input);
-    if (name_overrides != nullptr) {
-      auto it = name_overrides->find(binding.name);
-      if (it != name_overrides->end()) {
-        binding.name = it->second;
-      }
+    if (const auto* name = utils::GetTensorNameOverride(binding.name, name_overrides)) {
+      binding.name = *name;
     }
     bindings.push_back(std::move(binding));
   };
@@ -331,7 +355,7 @@ Ort::Status QnnModelShape::AttachShapeContract(shape::ShapeContract incoming, Ph
   RETURN_IF(mode == PhysicalBindingMode::kVerify && incoming.physical.empty(),
             "[shape artifact] contract has no physical bindings to verify");
   RETURN_IF(!graph_info, "Cannot attach a shape contract before the QNN graph exists.");
-  RETURN_IF_ERROR(ToOrtStatus(incoming.Validate()));
+  RETURN_IF_ERROR(incoming.Validate());
   std::vector<shape::PhysicalBinding> current = GetPhysicalBindings(graph_info, name_overrides);
   auto validate_io = [&](const std::vector<shape::IoContract>& logical,
                          gsl::span<const QnnTensorWrapper> tensors, size_t offset) -> Ort::Status {
@@ -340,13 +364,8 @@ Ort::Status QnnModelShape::AttachShapeContract(shape::ShapeContract incoming, Ph
     const auto end = begin + tensors.size();
     for (size_t i = 0; i < logical.size(); ++i) {
       const auto& io = logical[i];
-      std::string binding_name = io.name;
-      if (name_overrides != nullptr) {
-        auto name = name_overrides->find(binding_name);
-        if (name != name_overrides->end()) {
-          binding_name = name->second;
-        }
-      }
+      const auto* override_name = utils::GetTensorNameOverride(io.name, name_overrides);
+      const std::string& binding_name = override_name != nullptr ? *override_name : io.name;
       auto it = std::find_if(begin, end, [&](const shape::PhysicalBinding& binding) {
         return binding.name == binding_name;
       });
@@ -364,12 +383,17 @@ Ort::Status QnnModelShape::AttachShapeContract(shape::ShapeContract incoming, Ph
       const std::string description = std::string(is_input ? "input " : "output ") + io.name;
       RETURN_IF(it == end, ("[shape artifact] no physical binding for logical " + description).c_str());
 
-      // FixedShape uses capacity only for a proven bounded dimension; scalar normalization is shared with builders.
+      // Validate already checked the range; conversion must not throw at the artifact boundary.
       std::vector<uint32_t> expected_dims;
-      RETURN_IF_NOT(QnnModelWrapper::GetOnnxShape(shape::FixedShape(io.dims), expected_dims) &&
-                        (expected_dims == it->dims ||
-                         (is_input && std::all_of(io.dims.begin(), io.dims.end(), [](const shape::Dim& dim) { return dim.IsExact(); }) &&
-                          CanRemoveSingletonDims(expected_dims, it->dims))),
+      for (const shape::Dim& dim : io.dims) {
+        expected_dims.push_back(static_cast<uint32_t>(dim.value));
+      }
+      if (expected_dims.empty()) {
+        expected_dims.push_back(1);  // Same scalar normalization as the builders.
+      }
+      RETURN_IF_NOT((expected_dims == it->dims ||
+                     (is_input && std::all_of(io.dims.begin(), io.dims.end(), [](const shape::Dim& dim) { return dim.IsExact(); }) &&
+                      CanRemoveSingletonDims(expected_dims, it->dims))),
                     ("[shape artifact] logical shape does not match physical " + description).c_str());
       Qnn_DataType_t expected_dtype = QNN_DATATYPE_UNDEFINED;
       const auto& tensor = tensors[static_cast<size_t>(it - begin)];
@@ -386,9 +410,9 @@ Ort::Status QnnModelShape::AttachShapeContract(shape::ShapeContract incoming, Ph
   if (mode == PhysicalBindingMode::kCapture) {
     incoming.physical = std::move(current);
   } else {
-    RETURN_IF_ERROR(ToOrtStatus(shape::ValidatePhysicalBindings(incoming, current)));
+    RETURN_IF_ERROR(shape::ValidatePhysicalBindings(incoming, current));
   }
-  RETURN_IF_ERROR(ToOrtStatus(incoming.Validate()));
+  RETURN_IF_ERROR(incoming.Validate());
   output_shapes.clear();
   for (const shape::IoContract& output : incoming.outputs) {
     output_shapes.emplace(output.ort_index, shape::FixedShape(output.dims));

@@ -19,31 +19,40 @@ namespace qnn {
 
 class QnnModel;
 class GraphInfo;
+struct QnnModelContext;
 
-// Missing tensor facts or data-dependent shapes retain the inference/contract path.
-bool NeedsShapeHandling(const OrtGraph& graph);
+// Complete static declarations retain the existing path, including existing padded operators.
+bool NeedsShapeHandling(const OrtGraph& graph, const Ort::Logger* logger = nullptr);
 
 // Owns compile-only inference state; models retain their runtime contracts independently.
-struct QnnEpShape {
+class QnnEpShape {
+ public:
   QnnEpShape() = default;
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(QnnEpShape);
 
   void BuildCapabilityShapeContext(const OrtApi& api, const OrtGraph* graph, const Ort::Logger& logger);
+  void FinishCapability(bool has_accepted_partition);
+  const shape::InferenceContext* GetCapabilityContext() const { return capability_context.get(); }
+  void RefineCapabilityNodeUnits(std::vector<std::unique_ptr<OrtNodeUnit>>& node_units) const;
+  void ResetCompileState();
+  Ort::Status ComposeGraph(const OrtApi& api, QnnModel& model, const QnnModelContext& context,
+                           QnnBackendType backend, std::optional<shape::ShapeContract>& contract);
   Ort::Status BuildPartitionShapeContract(const OrtApi& api, const OrtGraph& graph, const OrtNode& fused_node,
                                           shape::InferenceContext& partition_context, shape::ShapeContract& contract,
                                           QnnBackendType backend, const Ort::Logger& logger);
 
+ private:
   // Registry and adapter must outlive the inference contexts that reference them.
   const shape::RuleRegistry registry;
   std::unique_ptr<OrtShapeInference> standard_inference;
   std::unique_ptr<shape::InferenceContext> capability_context;
   std::optional<shape::InferenceSnapshot> snapshot;
   shape::CompileSignature signature;
-  bool requires_shape_handling = true;
 };
 
 // Model-owned contract and allocation shapes; no graph or backend handles are retained.
-struct QnnModelShape {
+class QnnModelShape {
+ public:
   QnnModelShape() = default;
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(QnnModelShape);
 
@@ -57,17 +66,22 @@ struct QnnModelShape {
                                   const std::unordered_map<std::string, std::string>* name_overrides = nullptr);
 
   const shape::ShapeContract* GetShapeContract() const { return contract ? &*contract : nullptr; }
+  const std::vector<int64_t>* GetOutputShape(size_t ort_index) const {
+    auto it = output_shapes.find(ort_index);
+    return it == output_shapes.end() ? nullptr : &it->second;
+  }
+  void Clear() {
+    contract.reset();
+    output_shapes.clear();
+  }
 
+ private:
   std::optional<shape::ShapeContract> contract;
   std::unordered_map<size_t, std::vector<int64_t>> output_shapes;
 };
 
 // Checks compiled input signatures against effective model inputs. Legacy artifacts are skipped.
 Ort::Status ValidateArtifactSignatures(const OrtGraph* graph);
-
-// Summarizes declaration mismatches in a single warning.
-void LogShapeMismatches(const shape::InferenceContext& context, const std::string& where,
-                        const Ort::Logger& logger);
 
 // Restores the current wrapper's contract onto a loaded/shared model and verifies its backend.
 Ort::Status RestoreShapeContract(QnnModel& qnn_model, const OrtGraph& graph, const OrtNode& fused_node,

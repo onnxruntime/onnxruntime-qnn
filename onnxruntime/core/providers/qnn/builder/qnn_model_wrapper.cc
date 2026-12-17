@@ -34,7 +34,8 @@ QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
                                  const ModelSettings& model_settings,
                                  std::unordered_map<std::string, std::string>* tensor_name_overrides,
                                  OpTraceCollector* op_trace_collector,
-                                 bool is_post_layout_transform)
+                                 bool is_post_layout_transform,
+                                 const shape::InferenceContext* shape_inference_context)
     : ort_graph_(ort_graph),
       logger_(logger),
       backend_manager_(&backend_manager),
@@ -45,7 +46,8 @@ QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
       api_ptrs_(api_ptrs),
       tensor_name_overrides_(tensor_name_overrides),
       op_trace_collector_(op_trace_collector),
-      is_post_layout_transform_(is_post_layout_transform) {
+      is_post_layout_transform_(is_post_layout_transform),
+      shape_inference_context_(shape_inference_context) {
   if (graph_emitter_ == nullptr) {
     owned_graph_emitter_ = backend_manager.CreateGraphEmitter();
     graph_emitter_ = owned_graph_emitter_.get();
@@ -106,11 +108,7 @@ void QnnModelWrapper::SetTensorNameOverride(const std::string& internal,
 }
 
 const std::string* QnnModelWrapper::GetTensorNameOverride(const std::string& internal) const {
-  if (tensor_name_overrides_ == nullptr) {
-    return nullptr;
-  }
-  auto it = tensor_name_overrides_->find(internal);
-  return it != tensor_name_overrides_->end() ? &it->second : nullptr;
+  return utils::GetTensorNameOverride(internal, tensor_name_overrides_);
 }
 
 Ort::Status QnnModelWrapper::MakeTensorWrapper(const OrtNodeUnitIODef& tensor, QnnTensorWrapper& tensor_wrapper) const {
@@ -954,41 +952,25 @@ const shape::TensorFact* QnnModelWrapper::GetCompileTensorFact(const std::string
 
   // Branch definitions shadow main-graph facts. Only genuine captures may use the main context;
   // unreadable scope metadata cannot prove that a same-named value is a capture.
-  const OrtApi& api = api_ptrs_.ort_api;
-  for (auto it = branch_graph_scope_stack_.rbegin(); it != branch_graph_scope_stack_.rend(); ++it) {
-    size_t count = 0;
-    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNumInputs(*it, &count), api);
-    std::vector<const OrtValueInfo*> definitions(count);
-    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetInputs(*it, definitions.data(), count), api);
-
-    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNumInitializers(*it, &count), api);
-    size_t offset = definitions.size();
-    definitions.resize(offset + count);
-    if (count > 0) {
-      ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetInitializers(*it, definitions.data() + offset, count), api);
-    }
-
-    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNumNodes(*it, &count), api);
-    std::vector<const OrtNode*> nodes(count);
-    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNodes(*it, nodes.data(), count), api);
-    for (const OrtNode* node : nodes) {
-      ORT_RETURN_NULLPTR_ON_ERROR(api.Node_GetNumOutputs(node, &count), api);
-      offset = definitions.size();
-      definitions.resize(offset + count);
-      if (count > 0) {
-        ORT_RETURN_NULLPTR_ON_ERROR(api.Node_GetOutputs(node, definitions.data() + offset, count), api);
+  try {
+    for (auto it = branch_graph_scope_stack_.rbegin(); it != branch_graph_scope_stack_.rend(); ++it) {
+      const Ort::ConstGraph branch(*it);
+      auto definitions = branch.GetInputs();
+      const auto initializers = branch.GetInitializers();
+      definitions.insert(definitions.end(), initializers.begin(), initializers.end());
+      for (const auto& node : branch.GetNodes()) {
+        const auto outputs = node.GetOutputs();
+        definitions.insert(definitions.end(), outputs.begin(), outputs.end());
+      }
+      for (const auto& value : definitions) {
+        if (static_cast<const OrtValueInfo*>(value) != nullptr && value.GetName() == tensor_name) {
+          return nullptr;
+        }
       }
     }
-    for (const OrtValueInfo* value : definitions) {
-      if (value == nullptr) {
-        continue;
-      }
-      const char* name = nullptr;
-      ORT_RETURN_NULLPTR_ON_ERROR(api.GetValueInfoName(value, &name), api);
-      if (name != nullptr && tensor_name == name) {
-        return nullptr;
-      }
-    }
+  } catch (const Ort::Exception& e) {
+    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, e.what());
+    return nullptr;
   }
   return fact;
 }
@@ -997,9 +979,8 @@ Ort::Status QnnModelWrapper::GetTensorInfo(const OrtNodeUnitIODef& tensor, Tenso
   const std::string& name = tensor.name;
   OrtNodeUnitIODef resolved = tensor;
   if (const shape::TensorFact* fact = GetCompileTensorFact(name)) {
-    RETURN_IF(fact->padding.kind == shape::Padding::Kind::kUnresolved ||
-                  (fact->HasCapacityDims() && fact->padding.kind == shape::Padding::Kind::kNone),
-              ("Unqualified capacity/padding behavior for tensor " + name).c_str());
+    RETURN_IF(fact->HasUnqualifiedCapacity(),
+              ("Unqualified capacity behavior for tensor " + name).c_str());
     RefineCompileShape(resolved, *shape_inference_context_);
   }
 
@@ -1247,12 +1228,14 @@ Ort::Status QnnModelWrapper::AddStaticBiasTensor(const std::string& bias_name,
 }
 
 void QnnModelWrapper::GetGraphInputOutputTensorWrapper(const std::vector<std::string>& tensor_name_list,
-                                                       std::vector<QnnTensorWrapper>& wrappers_list) {
+                                                       std::vector<QnnTensorWrapper>& wrappers_list, bool is_input) {
   for (const auto& tensor_name : tensor_name_list) {
     auto it = model_tensors_map_.find(tensor_name);
     if (it == model_tensors_map_.end()) {
       // An elided input must not prevent collecting subsequent physical tensors.
-      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, ("No physical tensor for graph I/O: " + tensor_name).c_str());
+      const auto severity = is_input ? ORT_LOGGING_LEVEL_VERBOSE : ORT_LOGGING_LEVEL_ERROR;
+      ORT_CXX_LOG(logger_, severity,
+                  ("No physical tensor for graph I/O: " + tensor_name).c_str());
       continue;
     }
 

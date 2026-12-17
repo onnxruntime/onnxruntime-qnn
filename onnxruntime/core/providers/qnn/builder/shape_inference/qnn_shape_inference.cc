@@ -61,6 +61,11 @@ bool TensorFact::HasCapacityDims() const {
   return std::any_of(dims.begin(), dims.end(), [](const Dim& d) { return d.IsCapacity(); });
 }
 
+bool TensorFact::HasUnqualifiedCapacity() const {
+  return capacity_qualification == CapacityQualification::kUnqualified ||
+         (HasCapacityDims() && capacity_qualification == CapacityQualification::kNone);
+}
+
 std::optional<std::vector<int64_t>> TensorFact::CompileShape() const {
   if (!HasFixedShape()) {
     return std::nullopt;
@@ -176,18 +181,10 @@ bool MergeFacts(TensorFact& existing, const TensorFact& incoming, std::string& r
     existing.compile_values = incoming.compile_values;
   }
 
-  if (incoming.padding.kind != Padding::Kind::kNone) {
-    // Disagreeing tail facts are not a contradiction of the shape; only the weaker claim survives.
-    existing.padding = incoming.padding.kind == Padding::Kind::kUnresolved ||
-                               existing.padding.kind == Padding::Kind::kNone ||
-                               existing.padding.kind == Padding::Kind::kUnresolved || existing.padding == incoming.padding
-                           ? incoming.padding
-                           : Padding::Unspecified();
+  if (incoming.capacity_qualification != CapacityQualification::kNone) {
+    existing.capacity_qualification = incoming.capacity_qualification;
   }
 
-  if (existing.provenance == Provenance::kDeclaration) {
-    existing.provenance = incoming.provenance;
-  }
   return true;
 }
 
@@ -294,14 +291,11 @@ namespace {
 void SeedInitializerFact(const InferenceInitializer& init, TensorFact& fact) {
   fact = init.fact;
   if (init.immutable) {
-    fact.provenance = Provenance::kImmutableInitializer;
-    constexpr size_t kMaxFoldedValues = 64;
-    if (init.int64_data && init.int64_data->size() <= kMaxFoldedValues && fact.rank_known && fact.dims.size() <= 1) {
+    if (init.int64_data && init.int64_data->size() <= kMaxCompileValues && fact.rank_known && fact.dims.size() <= 1) {
       fact.compile_values = init.int64_data;
     }
   } else {
     // Overridable initializers are graph inputs: their contents are never folded.
-    fact.provenance = Provenance::kOverridableInitializer;
     fact.compile_values.reset();
   }
 }
@@ -325,7 +319,7 @@ void InferenceContext::InferGraph(const InferenceGraph& graph) {
     std::vector<std::optional<TensorFact>> inferred(node.outputs.size());
     const bool capacity_input = std::any_of(node.inputs.begin(), node.inputs.end(), [&](const std::string& name) {
       const TensorFact* input = GetFact({graph.scope, name});
-      return input != nullptr && (input->HasCapacityDims() || input->padding.kind != Padding::Kind::kNone);
+      return input != nullptr && (input->HasCapacityDims() || input->capacity_qualification != CapacityQualification::kNone);
     });
     // Ordinary missing shapes use the standard service, even when a supplement is registered.
     bool needs_standard = capacity_input;
@@ -351,10 +345,10 @@ void InferenceContext::InferGraph(const InferenceGraph& graph) {
         auto decl = graph.declared.find(name);
         output_dtypes.push_back(decl != graph.declared.end() ? decl->second.dtype : kDtypeUndefined);
       }
-      std::string diagnostic;
-      if (!standard_inference_(node, inputs, output_dtypes, inferred, diagnostic)) {
+      Ort::Status status = standard_inference_(node, inputs, output_dtypes, inferred);
+      if (!status.IsOK()) {
         inferred.assign(node.outputs.size(), std::nullopt);
-        AddDiagnostic(InferenceSeverity::kUnresolved, node.name, std::move(diagnostic));
+        AddDiagnostic(InferenceSeverity::kUnresolved, node.name, status.GetErrorMessage());
       }
     }
 
@@ -362,8 +356,10 @@ void InferenceContext::InferGraph(const InferenceGraph& graph) {
     const InferenceRule* rule = registry_.Find(node.domain, node.op_type, node.since_version);
     if (rule != nullptr) {
       RuleContext rule_ctx(*this, graph, node);
-      if (!(*rule)(rule_ctx, supplements)) {
-        AddDiagnostic(InferenceSeverity::kMismatch, node.name, node.op_type + " rule disagrees with the graph");
+      Ort::Status status = (*rule)(rule_ctx, supplements);
+      if (!status.IsOK()) {
+        AddDiagnostic(InferenceSeverity::kMismatch, node.name,
+                      node.op_type + " rule disagrees with the graph: " + status.GetErrorMessage());
         supplements.assign(node.outputs.size(), std::nullopt);
       }
     }
@@ -379,10 +375,13 @@ void InferenceContext::InferGraph(const InferenceGraph& graph) {
       if (decl != graph.declared.end()) {
         fact = decl->second;
       }
+      if (inferred[o]) {
+        inferred[o]->capacity_qualification = CapacityQualification::kNone;  // Numeric inference cannot qualify execution.
+      }
       // Numeric inference does not prove a capacity consumer's execution semantics.
       // A qualified supplement must resolve this marker before capability/composition.
       if (capacity_input) {
-        fact.padding = Padding::Unresolved();
+        fact.capacity_qualification = CapacityQualification::kUnqualified;
       }
       for (const auto* candidate : {&inferred[o], &supplements[o]}) {
         if (!*candidate) {
@@ -391,10 +390,6 @@ void InferenceContext::InferGraph(const InferenceGraph& graph) {
         TensorFact merged = fact;
         std::string reason;
         if (MergeFacts(merged, **candidate, reason)) {
-          if (candidate == &supplements[o] && (*candidate)->HasFixedShape() &&
-              (*candidate)->padding.kind == Padding::Kind::kNone) {
-            merged.padding = Padding{};  // A complete supplement qualifies a non-padded result.
-          }
           fact = std::move(merged);
         } else {
           AddDiagnostic(InferenceSeverity::kMismatch, node.name,
@@ -407,7 +402,7 @@ void InferenceContext::InferGraph(const InferenceGraph& graph) {
   }
 }
 
-bool InferenceContext::Build(const InferenceGraph& graph, const InferenceSnapshot* inherited) {
+Ort::Status InferenceContext::Build(const InferenceGraph& graph, const InferenceSnapshot* inherited) {
   Invalidate();
   root_scope_ = graph.scope;
 
@@ -418,7 +413,6 @@ bool InferenceContext::Build(const InferenceGraph& graph, const InferenceSnapsho
     if (decl != graph.declared.end()) {
       fact = decl->second;
     }
-    fact.provenance = Provenance::kGraphInput;
     SetFact({graph.scope, input}, fact, input);
   }
 
@@ -439,15 +433,13 @@ bool InferenceContext::Build(const InferenceGraph& graph, const InferenceSnapsho
         AddDiagnostic(InferenceSeverity::kConflict, input, "inherited fact contradicts partition view: " + reason);
         continue;
       }
-      if (merged.HasCapacityDims()) {
-        merged.provenance = Provenance::kInherited;
-      }
       it->second = std::move(merged);
     }
   }
 
   InferGraph(graph);
-  return !has_conflict_;
+  RETURN_IF(has_conflict_, ConflictSummary().c_str());
+  return Ort::Status();
 }
 
 }  // namespace shape

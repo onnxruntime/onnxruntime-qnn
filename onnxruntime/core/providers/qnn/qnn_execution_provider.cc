@@ -2017,9 +2017,9 @@ OrtStatus* QnnEp::GetSupportedNodes(const OrtGraph* graph,
                                                         model_settings_,
                                                         &tensor_name_overrides_,
                                                         /*op_trace_collector=*/nullptr,
-                                                        /*is_post_layout_transform=*/is_post_layout_transform_);
+                                                        /*is_post_layout_transform=*/is_post_layout_transform_,
+                                                        shape_.GetCapabilityContext());
   auto& qnn_model_wrapper = *wrapper;
-  qnn_model_wrapper.SetShapeInferenceContext(shape_.capability_context.get());
 
   std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> qnn_node_groups;
   qnn_node_groups.reserve(node_unit_size);
@@ -2402,8 +2402,8 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
 
   bool is_qnn_ctx_model = qnn::GraphHasEpContextNode(graph, ep->ort_api);
 
-  // Session validation enforces compiled input shapes only if the wrapper still declares them.
-  // Only QNN EP can run its EPContext nodes, so they are still claimed and CompileImpl reports the error.
+  // GetCapability errors drop this EP's claims instead of failing session initialization.
+  // Keep EPContext nodes claimed so Compile reports signature mismatches as fatal errors.
   if (is_qnn_ctx_model) {
     Ort::Status signature_status = qnn::ValidateArtifactSignatures(graph);
     if (!signature_status.IsOK()) {
@@ -2526,7 +2526,8 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
     return nullptr;
   }
 
-  return ep->GetOnnxGraphCapability(graph, graph_support_info, num_nodes_in_graph, is_qnn_ctx_model);
+  return ep->GetOnnxGraphCapability(graph, graph_support_info, num_nodes_in_graph, is_qnn_ctx_model,
+                                    /*enable_shape_inference=*/true);
 }
 
 OrtStatus* QnnEp::ValidateCapabilityPreconditions(bool is_qnn_ctx_model) {
@@ -2559,7 +2560,7 @@ OrtStatus* QnnEp::ValidateCapabilityPreconditions(bool is_qnn_ctx_model) {
 }
 
 OrtStatus* QnnEp::GetOnnxGraphCapability(const OrtGraph* graph, OrtEpGraphSupportInfo* graph_support_info,
-                                         size_t num_nodes_in_graph, bool is_qnn_ctx_model) {
+                                         size_t num_nodes_in_graph, bool is_qnn_ctx_model, bool enable_shape_inference) {
   auto* ep = this;
   // Reset the flag in case there are patterns rejected in the first GetCapability pass but supported in the second.
   if (ep->is_post_layout_transform_) {
@@ -2625,16 +2626,15 @@ OrtStatus* QnnEp::GetOnnxGraphCapability(const OrtGraph* graph, OrtEpGraphSuppor
   // Keep the handoff snapshot only when Compile will receive an accepted partition.
   bool has_accepted_partition = false;
   auto release_shape_context = gsl::finally([ep, &has_accepted_partition]() {
-    ep->shape_.capability_context.reset();
-    if (!has_accepted_partition) {
-      ep->shape_.snapshot.reset();
-      ep->shape_.signature = {};
-      ep->shape_.standard_inference.reset();
-    }
+    ep->shape_.FinishCapability(has_accepted_partition);
   });
 
   // Infer before node-group matching.
-  ep->shape_.BuildCapabilityShapeContext(ep->ort_api, graph, ep->logger_);
+  if (enable_shape_inference) {
+    ep->shape_.BuildCapabilityShapeContext(ep->ort_api, graph, ep->logger_);
+  } else {
+    ep->shape_.ResetCompileState();  // QAIRT Compile does not consume the native shape contract.
+  }
 
   // Get node units for the ABI layer
   std::vector<std::unique_ptr<OrtNodeUnit>> node_unit_holder;
@@ -2642,11 +2642,7 @@ OrtStatus* QnnEp::GetOnnxGraphCapability(const OrtGraph* graph, OrtEpGraphSuppor
 
   std::tie(node_unit_holder, node_unit_map) = GetAllOrtNodeUnits(ep->ort_api, graph, ep->logger_);
 
-  if (ep->shape_.capability_context) {
-    for (auto& node_unit : node_unit_holder) {
-      node_unit->RefineShapes(*ep->shape_.capability_context);
-    }
-  }
+  ep->shape_.RefineCapabilityNodeUnits(node_unit_holder);
 
   // Analyze nodes for QNN support
   std::vector<const OrtNode*> supported_nodes;
@@ -2875,31 +2871,13 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
           (fs::path(json_qnn_graph_dir_) / fs::path(fused_node_name + ".json")).string();
     }
 
-    // Revalidate the accepted partition before SetGraphInputOutputInfo/Compose matching. A failure
-    // here fails initialization; ORT does not reassign an accepted partition to CPU.
-    std::unique_ptr<qnn::shape::InferenceContext> partition_shape_context;
     std::optional<qnn::shape::ShapeContract> shape_contract;
-    if (shape_.requires_shape_handling || qnn::NeedsShapeHandling(*graph)) {
-      if (!shape_.standard_inference) {
-        shape_.standard_inference = std::make_unique<qnn::OrtShapeInference>(ort_api);
-      }
-      partition_shape_context = std::make_unique<qnn::shape::InferenceContext>(
-          shape_.registry, shape_.standard_inference->CompileInference());
-      shape_contract.emplace();
-      RETURN_IF_NOT_OK(shape_.BuildPartitionShapeContract(ort_api, *graph, *fused_node, *partition_shape_context, *shape_contract,
-                                                          qnn_backend_manager_->GetQnnBackendType(), logger_));
-      context.shape_context = partition_shape_context.get();
-      context.shape_contract = &*shape_contract;
-    }
-
-    RETURN_IF_NOT_OK(qnn_model->ComposeGraph(context));
+    RETURN_IF_NOT_OK(shape_.ComposeGraph(ort_api, *qnn_model, context, qnn_backend_manager_->GetQnnBackendType(),
+                                         shape_contract));
     if (qnn_backend_manager_->GetQnnBackendType() == qnn::QnnBackendType::HTP &&
         htp_graph_configs.enable_htp_predication) {
       ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, "HTP graph predication enabled during preparation.");
     }
-    context.shape_context = nullptr;
-    context.shape_contract = nullptr;
-
 #if defined(_WIN32) && QNN_ARCH_ARM64
     if (use_multithreaded_prepare) {
       auto& model_info = model_infos.emplace_back();
@@ -3510,6 +3488,9 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
                                            _Out_writes_(count) OrtNode** ep_context_nodes) noexcept {
   QnnEp* ep = static_cast<QnnEp*>(this_ptr);
 
+  // Models own runtime contracts; release compile-only facts on every exit.
+  auto release_shape_state = gsl::finally([ep]() { ep->shape_.ResetCompileState(); });
+
   if (!ep->fatal_init_error_.empty()) {
     return ep->ort_api.CreateStatus(ORT_EP_FAIL, ep->fatal_init_error_.c_str());
   }
@@ -3631,18 +3612,12 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
     RETURN_IF_NOT_NULL(ep->ReloadCompiledContext(graphs, fused_nodes, count));
   }
 
-  // Export and in-session reload both need the graph I/O name mapping.
+  // Release temporary I/O name mappings after context export and optional reload have consumed them.
   ep->tensor_name_overrides_.clear();
 
   // Clean up transient GetCapability→Compile state.
   // onnx_graph_io_ is deferred to here because ReloadCompiledContext needs it.
   ep->onnx_graph_io_.reset();
-  // Models now own their runtime contracts; Run must not retain compile-only fact maps or the adapter.
-  ep->shape_.capability_context.reset();
-  ep->shape_.snapshot.reset();
-  ep->shape_.signature = {};
-  ep->shape_.standard_inference.reset();
-
   if (ep->prepare_only_) {
     ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_INFO,
                 "prepare_only mode: context saved. Releasing QNN device resources.");
@@ -3775,7 +3750,7 @@ OrtStatus* QnnEp::ReloadCompiledContext(const OrtGraph** graphs,
       RETURN_IF_NOT_OK(qnn_model->AttachShapeContract(std::move(contract_it->second),
                                                       qnn::QnnModel::PhysicalBindingMode::kVerify,
                                                       &tensor_name_overrides_));
-    } else if (shape_.requires_shape_handling || qnn::NeedsShapeHandling(*graphs[graph_idx])) {
+    } else if (qnn::NeedsShapeHandling(*graphs[graph_idx], &logger_)) {
       return ort_api.CreateStatus(ORT_EP_FAIL,
                                   ("prepare_and_load: no owned shape contract for " + fused_node_name).c_str());
     }

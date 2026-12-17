@@ -121,7 +121,8 @@ class QnnEp : public OrtEp, public ApiPtrs {
   SelectedBackendInfo GetSelectedBackendInfo() const;
   qnn::QnnBackendType GetSelectedBackendType() const;
   OrtStatus* ValidateCapabilityPreconditions(bool is_qnn_ctx_model);
-  OrtStatus* GetOnnxGraphCapability(const OrtGraph*, OrtEpGraphSupportInfo*, size_t, bool);
+  OrtStatus* GetOnnxGraphCapability(const OrtGraph*, OrtEpGraphSupportInfo*, size_t, bool,
+                                    bool enable_shape_inference = true);
 #ifdef USE_QAIRT_API
   OrtStatus* ValidateQairtProviderOptions();
   OrtStatus* GetQairtCapability(const OrtGraph*, OrtEpGraphSupportInfo*, size_t);

@@ -17,12 +17,20 @@ namespace shape {
 namespace {
 constexpr const char* kSchemaName = "qnn.shape_contract";
 
-ContractStatus ContractError(std::string message) {
-  return ContractStatus::Error(ContractErrorCategory::kContract, std::move(message));
+Ort::Status ContractError(const std::string& message) {
+  return MAKE_EP_FAIL(("[shape contract] " + message).c_str());
 }
 
-ContractStatus ArtifactError(std::string message) {
-  return ContractStatus::Error(ContractErrorCategory::kArtifact, std::move(message));
+Ort::Status ArtifactError(const std::string& message) {
+  return MAKE_EP_FAIL(("[shape artifact] " + message).c_str());
+}
+
+Ort::Status CapacityError(const std::string& message) {
+  return MAKE_EP_FAIL(("[shape capacity] " + message).c_str());
+}
+
+Ort::Status BindingError(const std::string& message) {
+  return MAKE_EP_FAIL(("[shape binding] " + message).c_str());
 }
 
 std::string DescribeBinding(const PhysicalBinding& b) {
@@ -42,26 +50,6 @@ std::string ShapeToString(gsl::span<const int64_t> shape) {
   return s + "]";
 }
 }  // namespace
-
-const char* ContractErrorCategoryName(ContractErrorCategory category) {
-  switch (category) {
-    case ContractErrorCategory::kNone:
-      return "ok";
-    case ContractErrorCategory::kContract:
-      return "contract";
-    case ContractErrorCategory::kArtifact:
-      return "artifact";
-    case ContractErrorCategory::kCapacity:
-      return "capacity";
-    case ContractErrorCategory::kBinding:
-      return "binding";
-  }
-  return "unknown";
-}
-
-std::string ContractStatus::ToString() const {
-  return IsOK() ? "ok" : std::string("[shape ") + ContractErrorCategoryName(category) + "] " + message;
-}
 
 CompileSignature DeriveCompileSignature(const InferenceGraph& graph, const InferenceContext& ctx) {
   CompileSignature signature;
@@ -90,30 +78,43 @@ int64_t FixedExtent(const Dim& d) {
   return d.IsFixed() ? d.value : -1;
 }
 
-ContractStatus ValidateIo(const IoContract& io, const char* kind) {
+Ort::Status ValidateIo(const IoContract& io, const char* kind) {
   if (!io.rank_known) {
     return ContractError(std::string(kind) + " " + io.name + " has no proven rank");
   }
   const bool padded = std::any_of(io.dims.begin(), io.dims.end(), IsCapacity);
-  if (io.padding.kind == Padding::Kind::kUnresolved) {
-    return ContractStatus::Error(ContractErrorCategory::kCapacity,
-                                 std::string(kind) + " " + io.name + " has unqualified capacity/padding behavior");
+  if (io.capacity_qualification != CapacityQualification::kNone &&
+      io.capacity_qualification != CapacityQualification::kQualified) {
+    return CapacityError(std::string(kind) + " " + io.name + " has unqualified capacity behavior");
   }
-  if (padded && io.padding.kind == Padding::Kind::kNone) {
+  if (padded && io.capacity_qualification == CapacityQualification::kNone) {
     return ContractError(std::string(kind) + " " + io.name +
-                         " has a capacity dim but no padding semantics");
+                         " has a capacity dim but no qualification");
   }
   for (size_t a = 0; a < io.dims.size(); ++a) {
     if (FixedExtent(io.dims[a]) < 0) {
       const std::string where = std::string(kind) + " " + io.name + " axis " + std::to_string(a) + " (" +
                                 io.dims[a].ToString() + ")";
       if (io.dims[a].IsCapacity()) {
-        return ContractStatus::Error(ContractErrorCategory::kCapacity, where + " has no proven capacity");
+        return CapacityError(where + " has no proven capacity");
       }
       return ContractError(where + " has no exact value or proven capacity");
     }
+    if (io.dims[a].value > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      return ContractError(std::string(kind) + " " + io.name + " axis " + std::to_string(a) +
+                           " exceeds the QNN dimension range");
+    }
   }
-  return ContractStatus::Ok();
+  int64_t elements = 1;
+  const bool empty = std::any_of(io.dims.begin(), io.dims.end(), [](const Dim& dim) { return dim.value == 0; });
+  for (const Dim& dim : io.dims) {
+    const auto product = CheckedMul(empty ? 0 : elements, dim.value);
+    if (!product) {
+      return ContractError(std::string(kind) + " " + io.name + " element count overflows");
+    }
+    elements = *product;
+  }
+  return Ort::Status();
 }
 }  // namespace
 
@@ -126,16 +127,7 @@ std::vector<int64_t> FixedShape(gsl::span<const Dim> dims) {
   return shape;
 }
 
-const IoContract* ShapeContract::FindInputByOrtIndex(size_t ort_index) const {
-  for (const IoContract& input : inputs) {
-    if (input.ort_index == ort_index) {
-      return &input;
-    }
-  }
-  return nullptr;
-}
-
-ContractStatus ShapeContract::Validate() const {
+Ort::Status ShapeContract::Validate() const {
   if (version != kVersion) {
     return ArtifactError("unsupported shape contract version " + std::to_string(version));
   }
@@ -151,10 +143,7 @@ ContractStatus ShapeContract::Validate() const {
       if (!indices.insert(io.ort_index).second) {
         return ContractError(std::string("duplicate ") + kind + " index for " + io.name);
       }
-      ContractStatus status = ValidateIo(io, kind);
-      if (!status.IsOK()) {
-        return status;
-      }
+      RETURN_IF_ERROR(ValidateIo(io, kind));
     }
   }
   std::set<std::pair<bool, std::string>> physical_names;
@@ -163,13 +152,13 @@ ContractStatus ShapeContract::Validate() const {
       return ContractError("duplicate physical binding " + binding.name);
     }
   }
-  return ContractStatus::Ok();
+  return Ort::Status();
 }
 
-ContractStatus BuildPartitionContract(const InferenceContext& ctx,
-                                      gsl::span<const PartitionIo> inputs,
-                                      gsl::span<const PartitionIo> outputs,
-                                      ShapeContract& contract) {
+Ort::Status BuildPartitionContract(const InferenceContext& ctx,
+                                   gsl::span<const PartitionIo> inputs,
+                                   gsl::span<const PartitionIo> outputs,
+                                   ShapeContract& contract) {
   auto collect = [&ctx](gsl::span<const PartitionIo> ios, const char* kind, std::vector<IoContract>& out) {
     out.clear();
     for (const PartitionIo& io : ios) {
@@ -177,41 +166,33 @@ ContractStatus BuildPartitionContract(const InferenceContext& ctx,
       if (fact == nullptr || !fact->rank_known) {
         return ContractError(std::string("partition ") + kind + " " + io.name + " has no proven rank");
       }
-      IoContract entry{io.name, io.ort_index, fact->dtype, fact->dims, fact->padding};
+      IoContract entry{io.name, io.ort_index, fact->dtype, fact->dims, fact->capacity_qualification};
       out.push_back(std::move(entry));
     }
-    return ContractStatus::Ok();
+    return Ort::Status();
   };
-  ContractStatus status = collect(inputs, "input", contract.inputs);
-  if (status.IsOK()) {
-    status = collect(outputs, "output", contract.outputs);
-  }
-  return status.IsOK() ? contract.Validate() : status;
+  RETURN_IF_ERROR(collect(inputs, "input", contract.inputs));
+  RETURN_IF_ERROR(collect(outputs, "output", contract.outputs));
+  return contract.Validate();
 }
 
-ContractStatus ValidateRunInput(const ShapeContract& contract, size_t ort_index, int32_t dtype,
-                                gsl::span<const int64_t> shape) {
-  const IoContract* input = contract.FindInputByOrtIndex(ort_index);
-  if (input == nullptr) {
-    return ContractStatus::Error(ContractErrorCategory::kBinding,
-                                 "no contract for partition input index " + std::to_string(ort_index));
+Ort::Status ValidateRunInput(const IoContract& input, int32_t dtype,
+                             gsl::span<const int64_t> shape) {
+  if (input.dtype != kDtypeUndefined && dtype != input.dtype) {
+    return BindingError("input " + input.name + " dtype " + std::to_string(dtype) + " does not match " +
+                        std::to_string(input.dtype));
   }
-  if (input->dtype != kDtypeUndefined && dtype != input->dtype) {
-    return ContractStatus::Error(ContractErrorCategory::kBinding,
-                                 "input " + input->name + " dtype " + std::to_string(dtype) + " does not match " +
-                                     std::to_string(input->dtype));
+  if (shape.size() != input.dims.size() ||
+      !std::equal(shape.begin(), shape.end(), input.dims.begin(),
+                  [](int64_t actual, const Dim& compiled) { return actual == FixedExtent(compiled); })) {
+    return BindingError("input " + input.name + " shape " + ShapeToString(shape) +
+                        " does not match the compiled shape " + ShapeToString(FixedShape(input.dims)));
   }
-  const std::vector<int64_t> compiled_shape = FixedShape(input->dims);
-  if (shape.size() != compiled_shape.size() || !std::equal(shape.begin(), shape.end(), compiled_shape.begin())) {
-    return ContractStatus::Error(ContractErrorCategory::kBinding,
-                                 "input " + input->name + " shape " + ShapeToString(shape) +
-                                     " does not match the compiled shape " + ShapeToString(compiled_shape));
-  }
-  return ContractStatus::Ok();
+  return Ort::Status();
 }
 
-ContractStatus BindToWrapper(ShapeContract& contract, gsl::span<const IoContract> wrapper_inputs,
-                             gsl::span<const IoContract> wrapper_outputs) {
+Ort::Status BindToWrapper(ShapeContract& contract, gsl::span<const IoContract> wrapper_inputs,
+                          gsl::span<const IoContract> wrapper_outputs) {
   // Core exports original declarations: outputs may be weaker than the contract, but exact inputs
   // must match the compiled shape. Verify the loaded physical bindings separately.
   auto dims_match = [](gsl::span<const Dim> restored, gsl::span<const Dim> wrapper, bool is_output) {
@@ -242,16 +223,14 @@ ContractStatus BindToWrapper(ShapeContract& contract, gsl::span<const IoContract
       }
       it->ort_index = w.ort_index;
     }
-    return ContractStatus::Ok();
+    return Ort::Status();
   };
-  ContractStatus status = bind(contract.inputs, wrapper_inputs, "input", false);
-  if (status.IsOK()) {
-    status = bind(contract.outputs, wrapper_outputs, "output", true);
-  }
-  return status.IsOK() ? contract.Validate() : status;
+  RETURN_IF_ERROR(bind(contract.inputs, wrapper_inputs, "input", false));
+  RETURN_IF_ERROR(bind(contract.outputs, wrapper_outputs, "output", true));
+  return contract.Validate();
 }
 
-ContractStatus ValidatePhysicalBindings(const ShapeContract& contract, gsl::span<const PhysicalBinding> loaded) {
+Ort::Status ValidatePhysicalBindings(const ShapeContract& contract, gsl::span<const PhysicalBinding> loaded) {
   if (contract.physical.size() != loaded.size()) {
     return ArtifactError("physical binding count " + std::to_string(contract.physical.size()) +
                          " does not match loaded graph (" + std::to_string(loaded.size()) + ")");
@@ -266,7 +245,7 @@ ContractStatus ValidatePhysicalBindings(const ShapeContract& contract, gsl::span
                            " vs loaded " + DescribeBinding(binding));
     }
   }
-  return ContractStatus::Ok();
+  return Ort::Status();
 }
 
 // Serialization
@@ -423,12 +402,10 @@ std::string SerializeContract(const ShapeContract& contract) {
     json arr = json::array();
     for (const IoContract& io : *list) {
       json entry{{"name", io.name}, {"index", io.ort_index}, {"dtype", io.dtype}, {"dims", DimsToJson(io.dims)}};
-      if (io.padding.kind == Padding::Kind::kFill) {
-        entry["tail"] = json{{"k", "fill"}, {"v", io.padding.fill}};
-      } else if (io.padding.kind == Padding::Kind::kUnspecified) {
-        entry["tail"] = json{{"k", "unspecified"}};
-      } else if (io.padding.kind == Padding::Kind::kUnresolved) {
-        entry["tail"] = json{{"k", "unresolved"}};  // Invalid contracts must not lose this marker.
+      if (io.capacity_qualification != CapacityQualification::kNone) {
+        entry["qualification"] = io.capacity_qualification == CapacityQualification::kQualified
+                                     ? "qualified"
+                                     : "unqualified";
       }
       arr.push_back(std::move(entry));
     }
@@ -443,7 +420,7 @@ std::string SerializeContract(const ShapeContract& contract) {
   return j.dump();
 }
 
-ContractStatus DeserializeContract(const std::string& text, ShapeContract& contract) {
+Ort::Status DeserializeContract(const std::string& text, ShapeContract& contract) {
   contract = ShapeContract{};
   const json j = json::parse(text, nullptr, /*allow_exceptions=*/false);
   if (j.is_discarded() || !j.is_object()) {
@@ -510,17 +487,19 @@ ContractStatus DeserializeContract(const std::string& text, ShapeContract& contr
         return ArtifactError(std::string("malformed entry in shape contract ") + key);
       }
       if (item.contains("tail")) {
-        const json& tail = item["tail"];
-        std::string tail_kind;
-        if (!tail.is_object() || !ReadString(tail, "k", tail_kind)) {
-          return ArtifactError(std::string("malformed tail in shape contract ") + key);
+        return ArtifactError("unsupported padding tail metadata");
+      }
+      if (item.contains("qualification")) {
+        std::string qualification;
+        if (!ReadString(item, "qualification", qualification)) {
+          return ArtifactError(std::string("malformed capacity qualification in ") + key);
         }
-        if (tail_kind == "fill" && tail.contains("v") && tail["v"].is_number()) {
-          io.padding = Padding::Fill(tail["v"].get<double>());
-        } else if (tail_kind == "unspecified") {
-          io.padding = Padding::Unspecified();
+        if (qualification == "qualified") {
+          io.capacity_qualification = CapacityQualification::kQualified;
+        } else if (qualification == "unqualified") {
+          io.capacity_qualification = CapacityQualification::kUnqualified;
         } else {
-          return ArtifactError(std::string("unknown tail in shape contract ") + key + ": " + tail_kind);
+          return ArtifactError(std::string("unknown capacity qualification in ") + key + ": " + qualification);
         }
       }
       list->push_back(std::move(io));
@@ -549,11 +528,11 @@ ContractStatus DeserializeContract(const std::string& text, ShapeContract& contr
     contract.physical.push_back(std::move(binding));
   }
 
-  ContractStatus valid = contract.Validate();
+  Ort::Status valid = contract.Validate();
   if (!valid.IsOK()) {
-    return ArtifactError("restored contract is invalid: " + valid.message);
+    return ArtifactError("restored contract is invalid: " + valid.GetErrorMessage());
   }
-  return ContractStatus::Ok();
+  return Ort::Status();
 }
 
 }  // namespace shape

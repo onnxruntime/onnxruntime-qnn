@@ -1,11 +1,11 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 //
-// Compile-time shape facts and rules with owned metadata, no callback-scoped ORT handles.
-// This module stays independent of ort_api.h; qnn_shape_ort_adapter.h bridges the public ORT API.
+// Compile-time shape facts and rules with owned metadata, no callback-scoped graph handles.
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -17,14 +17,17 @@
 
 #include "gsl/span"
 
+#include "core/providers/qnn/ort_api.h"
+
 namespace onnxruntime {
 namespace qnn {
 namespace shape {
 
-// ONNX TensorProto element type values; kept numeric to avoid an ORT/ONNX header dependency.
+// ONNX element type values; no ONNX implementation dependency is required.
 constexpr int32_t kDtypeUndefined = 0;
 constexpr int32_t kDtypeInt32 = 6;
 constexpr int32_t kDtypeInt64 = 7;
+constexpr size_t kMaxCompileValues = 64;
 
 std::optional<int64_t> CheckedMul(int64_t a, int64_t b);
 
@@ -54,34 +57,11 @@ struct Dim {
   std::string ToString() const;
 };
 
-enum class Provenance : uint8_t {
-  kDeclaration,  // Original ONNX/ORT value info.
-  kGraphInput,   // External graph input used to derive the compiled input signature.
-  kImmutableInitializer,
-  kOverridableInitializer,
-  kRule,       // Produced by a registered inference rule.
-  kInherited,  // Imported from a validated full-graph snapshot during partition handoff.
-};
-
-// Contents of the padded region of a capacity-backed tensor (elements beyond the run-dependent count).
-struct Padding {
-  enum class Kind : uint8_t {
-    kNone,         // No padded region.
-    kFill,         // Every padded element equals `fill`.
-    kUnspecified,  // Padded elements hold unspecified values and must not be read.
-    kUnresolved,   // Capacity-influenced result; its consumer/padding behavior is not qualified.
-  };
-
-  Kind kind = Kind::kNone;
-  double fill = 0;
-
-  static Padding Fill(double value) { return Padding{Kind::kFill, value}; }
-  static Padding Unspecified() { return Padding{Kind::kUnspecified, 0}; }
-  static Padding Unresolved() { return Padding{Kind::kUnresolved, 0}; }
-  bool operator==(const Padding& other) const {
-    return kind == other.kind && (kind != Kind::kFill || fill == other.fill);
-  }
-  bool operator!=(const Padding& other) const { return !(*this == other); }
+// Qualification of a fixed-capacity view; no tail values or runtime counts are tracked.
+enum class CapacityQualification : uint8_t {
+  kNone,
+  kQualified,
+  kUnqualified,
 };
 
 // Owned effective compile facts. The original graph declarations are never rewritten.
@@ -92,13 +72,13 @@ struct TensorFact {
   // Only proven compile-known contents, never sample data or runtime count expressions.
   std::optional<std::vector<int64_t>> compile_values;
   // Shape inference alone does not establish padding-safe execution.
-  Padding padding;
-  Provenance provenance = Provenance::kDeclaration;
+  CapacityQualification capacity_qualification = CapacityQualification::kNone;
 
   bool HasExactShape() const;
   std::optional<std::vector<int64_t>> ExactShape() const;
   bool HasFixedShape() const;
   bool HasCapacityDims() const;
+  bool HasUnqualifiedCapacity() const;
   std::optional<std::vector<int64_t>> CompileShape() const;
   // Product of fixed extents; nullopt for unresolved dims or overflow.
   std::optional<int64_t> CapacityElementCount() const;
@@ -194,18 +174,17 @@ class RuleContext {
   const InferenceNode& node_;
 };
 
-// A rule supplies supplementary facts and qualifies capacity/padding behavior for fixed outputs.
-// Returning false discards its results; compatible standard inference facts remain available.
-using InferenceRule = std::function<bool(RuleContext& ctx, std::vector<std::optional<TensorFact>>& outputs)>;
+// A rule supplies supplementary facts; capacity-influenced results require explicit qualification.
+// An error discards its results; compatible standard inference facts remain available.
+using InferenceRule = std::function<Ort::Status(RuleContext& ctx, std::vector<std::optional<TensorFact>>& outputs)>;
 
 // Compile-only ordinary ONNX inference over effective dimensions, including proven capacities.
 // Output dtypes come from Core, not a parallel per-op type table.
-// A false result leaves the node unresolved and supplies a diagnostic.
-using StandardInference = std::function<bool(const InferenceNode&,
-                                             gsl::span<const std::optional<TensorFact>> inputs,
-                                             gsl::span<const int32_t> output_dtypes,
-                                             std::vector<std::optional<TensorFact>>& outputs,
-                                             std::string& diagnostic)>;
+// An error leaves the node unresolved and supplies a diagnostic.
+using StandardInference = std::function<Ort::Status(const InferenceNode&,
+                                                    gsl::span<const std::optional<TensorFact>> inputs,
+                                                    gsl::span<const int32_t> output_dtypes,
+                                                    std::vector<std::optional<TensorFact>>& outputs)>;
 
 class RuleRegistry {
  public:
@@ -240,8 +219,8 @@ class InferenceContext {
       : registry_(registry), standard_inference_(std::move(standard_inference)) {}
 
   // Merges inherited facts into the graph inputs before propagation. Inherited contradictions
-  // return false; disagreements inside the graph retain declarations and report kMismatch.
-  bool Build(const InferenceGraph& graph, const InferenceSnapshot* inherited = nullptr);
+  // return an error; disagreements inside the graph retain declarations and report kMismatch.
+  Ort::Status Build(const InferenceGraph& graph, const InferenceSnapshot* inherited = nullptr);
 
   void Invalidate();
 
@@ -249,7 +228,7 @@ class InferenceContext {
   const std::vector<InferenceDiagnostic>& Diagnostics() const { return diagnostics_; }
   std::string ConflictSummary() const;
 
-  // Effective compile query; capacity and padding markers remain explicit.
+  // Effective compile query; capacity and qualification remain explicit.
   const TensorFact* GetFact(const std::string& name) const;
   const TensorFact* GetFact(const ValueId& id) const;
   const std::string& Scope() const { return root_scope_; }

@@ -2,14 +2,13 @@
 // SPDX-License-Identifier: MIT
 //
 // Per-partition contract for one compile-time input-shape specialization, fixed exact/capacity
-// I/O, padding and physical bindings. Exported/restored with AOT; Run needs no inference context
+// I/O, capacity qualification and physical bindings. Exported/restored with AOT; Run needs no inference context
 // or callback-scoped ORT handles.
 
 #pragma once
 
 #include <cstdint>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "core/providers/qnn/builder/shape_inference/qnn_shape_inference.h"
@@ -18,32 +17,10 @@ namespace onnxruntime {
 namespace qnn {
 namespace shape {
 
-enum class ContractErrorCategory : uint8_t {
-  kNone,
-  kContract,  // Missing exact shape, or an invalid mapping.
-  kCapacity,  // An invalid padded extent or unqualified capacity consumer.
-  kArtifact,  // Malformed, unknown-version or mismatched AOT contract.
-  kBinding,   // Actual partition input does not match its contract.
-};
-
-const char* ContractErrorCategoryName(ContractErrorCategory category);
-
-struct ContractStatus {
-  ContractErrorCategory category = ContractErrorCategory::kNone;
-  std::string message;
-
-  static ContractStatus Ok() { return {}; }
-  static ContractStatus Error(ContractErrorCategory category, std::string message) {
-    return {category, std::move(message)};
-  }
-  bool IsOK() const { return category == ContractErrorCategory::kNone; }
-  std::string ToString() const;
-};
-
 // One external input of the compiled input signature. Unresolved dims are -1.
 struct SignatureEntry {
   std::string name;
-  int32_t dtype = kDtypeUndefined;
+  int32_t dtype = kDtypeUndefined;  // Core-provided type, retained for binding validation.
   std::vector<int64_t> dims;
   std::vector<std::string> symbols;  // Original declaration symbols, kept for diagnostics.
   bool rank_known = true;            // An unused retained input may have no declared rank.
@@ -56,14 +33,14 @@ struct CompileSignature {
 // Derives the compiled input signature from specialized graph-input facts.
 CompileSignature DeriveCompileSignature(const InferenceGraph& graph, const InferenceContext& ctx);
 
-// Fixed public I/O and padding semantics. No runtime count identities are persisted.
+// Fixed public I/O and capacity qualification. No tail values or runtime counts are persisted.
 // Lowering may omit public inputs from physical QNN bindings.
 struct IoContract {
   std::string name;
   uint32_t ort_index = 0;
   int32_t dtype = kDtypeUndefined;
   std::vector<Dim> dims;
-  Padding padding;
+  CapacityQualification capacity_qualification = CapacityQualification::kNone;
   // Wrapper metadata may have no rank; a frozen partition contract always has one.
   bool rank_known = true;
 };
@@ -96,9 +73,8 @@ struct ShapeContract {
   std::vector<IoContract> outputs;
   std::vector<PhysicalBinding> physical;
 
-  // Rejects unresolved extents, missing/unqualified padding and duplicate indices or bindings.
-  ContractStatus Validate() const;
-  const IoContract* FindInputByOrtIndex(size_t ort_index) const;
+  // Rejects unresolved extents, missing qualification and duplicate indices or bindings.
+  Ort::Status Validate() const;
 };
 
 struct PartitionIo {
@@ -108,25 +84,25 @@ struct PartitionIo {
 
 // Builds a partition contract from partition-level facts. Every I/O dim must be exact or carry a
 // proven capacity; otherwise Compile must fail initialization.
-ContractStatus BuildPartitionContract(const InferenceContext& ctx,
-                                      gsl::span<const PartitionIo> inputs,
-                                      gsl::span<const PartitionIo> outputs,
-                                      ShapeContract& contract);
+Ort::Status BuildPartitionContract(const InferenceContext& ctx,
+                                   gsl::span<const PartitionIo> inputs,
+                                   gsl::span<const PartitionIo> outputs,
+                                   ShapeContract& contract);
 
 // Validates one actual partition input before physical binding: dtype, rank and every dim must
 // equal its compiled exact value or capacity. A padded input's extent never encodes a count.
-ContractStatus ValidateRunInput(const ShapeContract& contract, size_t ort_index, int32_t dtype,
-                                gsl::span<const int64_t> shape);
+Ort::Status ValidateRunInput(const IoContract& input, int32_t dtype,
+                             gsl::span<const int64_t> shape);
 
 // AOT restore: matches the restored contract to the current wrapper's I/O by name and rebinds
 // ORT indices (wrapper positions differ from the original fused node). Known wrapper dimensions
 // must agree; output declarations may remain dynamic, but exact inputs must match the compiled shape.
-ContractStatus BindToWrapper(ShapeContract& contract, gsl::span<const IoContract> wrapper_inputs,
-                             gsl::span<const IoContract> wrapper_outputs);
-ContractStatus ValidatePhysicalBindings(const ShapeContract& contract, gsl::span<const PhysicalBinding> loaded);
+Ort::Status BindToWrapper(ShapeContract& contract, gsl::span<const IoContract> wrapper_inputs,
+                          gsl::span<const IoContract> wrapper_outputs);
+Ort::Status ValidatePhysicalBindings(const ShapeContract& contract, gsl::span<const PhysicalBinding> loaded);
 
 std::string SerializeContract(const ShapeContract& contract);
-ContractStatus DeserializeContract(const std::string& text, ShapeContract& contract);
+Ort::Status DeserializeContract(const std::string& text, ShapeContract& contract);
 
 }  // namespace shape
 }  // namespace qnn
