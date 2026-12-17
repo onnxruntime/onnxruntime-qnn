@@ -456,6 +456,84 @@ TEST_F(QnnHTPBackendTests, LayerNorm_fp_decomposed) {
       ExpectedEPNodeAssignment::All);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Scale/bias with leading 1-dims (legal ONNX: unidirectionally broadcastable to X).
+// Repro from GrootDiT: onnx2onnx fuses LN->Mul->Add and leaves scale/bias as [1,1,C].
+// HasNonOneDimBeforeAxis() treats these as "aligned", so they take the kSingle path and QNN
+// rejects the non-1-D tensor (error 3110). These tests expect the EP to claim the node.
+// ---------------------------------------------------------------------------------------------
+
+// Control: 1-D scale and bias (already works).
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_1D_ScaleBias_Control) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// The exact GrootDiT shape pattern: scale and bias both [1,1,C].
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_Rank3_ScaleAndBias) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Rank-3 scale, no bias.
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_Rank3_ScaleOnly) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>(),  // No bias.
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Rank-2 [1,C] scale and bias (rank smaller than X, still not 1-D).
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_Rank2_ScaleAndBias) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Mixed: 1-D scale with rank-3 bias (only bias is non-1-D).
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_Mixed_Scale1D_BiasRank3) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Mixed: rank-3 scale with 1-D bias (only scale is non-1-D).
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_Mixed_ScaleRank3_Bias1D) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Decomposed-path hole (suspected, untested): scale [1,1,C] is aligned so it is NOT externalized and is
+// handed to LN as-is, while bias [1,2,C] is misaligned and forces the decomposition.
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_Decomposed_ScaleLeadingOnes_BiasMisaligned) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 2, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 6)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 }  // namespace test
