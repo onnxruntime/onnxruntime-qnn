@@ -2371,6 +2371,18 @@ TEST_F(QnnHTPBackendTests, QnnContextShareAcrossSessions) {
 
   auto ort_outputs1 = scoped1.session().Run(Ort::RunOptions{}, input_names_c.data(), ort_inputs.data(), ort_inputs.size(),
                                             output_names_c.data(), 1);
+  // The second session must execute the graph retained from the shared binary.
+  auto ort_outputs2 = session2.Run(Ort::RunOptions{}, input_names_c.data(), ort_inputs.data(), ort_inputs.size(),
+                                   output_names_c.data(), 1);
+  ASSERT_EQ(ort_outputs1.size(), 1u);
+  ASSERT_EQ(ort_outputs2.size(), 1u);
+  ASSERT_EQ(ort_outputs1[0].GetTensorTypeAndShapeInfo().GetShape(), input_dim);
+  ASSERT_EQ(ort_outputs2[0].GetTensorTypeAndShapeInfo().GetShape(), input_dim);
+  const std::array<float, 6> expected_outputs{0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f};
+  for (size_t i = 0; i < expected_outputs.size(); ++i) {
+    EXPECT_NEAR(ort_outputs1[0].GetTensorData<float>()[i], expected_outputs[i], 1e-5f);
+    EXPECT_NEAR(ort_outputs2[0].GetTensorData<float>()[i], expected_outputs[i], 1e-5f);
+  }
 #endif
 
   for (auto model_path : onnx_model_paths) {
