@@ -433,12 +433,18 @@ TEST_F(QnnUnit_NodeGroupV68FloatGateTest, Conv_Fp32_RejectedBeforeOpBuilder) {
   ExpectRejectedByV68Gate(RunSingleNodeIsSupported("Conv", {&w}, QNN_HTP_DEVICE_ARCH_V68));
 }
 
-TEST_F(QnnUnit_NodeGroupV68FloatGateTest, Conv_Fp16_RejectedBeforeOpBuilder) {
+TEST_F(QnnUnit_NodeGroupV68FloatGateTest, Conv_Fp16_NotRejectedByV68Gate) {
+  // HTP v68 supports FP16; the v68 gate only rejects FP32.
   x_.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
   y_.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
   FakeValueInfo w{"w", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {4, 4, 3, 3}};
   y_.shape = {1, 4, 6, 6};
-  ExpectRejectedByV68Gate(RunSingleNodeIsSupported("Conv", {&w}, QNN_HTP_DEVICE_ARCH_V68));
+  const Ort::Status status = RunSingleNodeIsSupported("Conv", {&w}, QNN_HTP_DEVICE_ARCH_V68);
+  if (!status.IsOK()) {
+    EXPECT_EQ(status.GetErrorMessage().find(kV68FloatRejection), std::string::npos)
+        << "v68 FP32 gate must not fire on FP16 Conv; got: " << status.GetErrorMessage();
+  }
+  EXPECT_GT(v68_gate_validate_calls, 0) << "The v68 gate blocked FP16 Conv; op builder must run.";
 }
 
 // BatchNormalizationOpBuilder::IsOpSupported calls ProcessDataTypes through its own override, not the base guard.

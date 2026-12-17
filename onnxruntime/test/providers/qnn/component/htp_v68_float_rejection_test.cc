@@ -5,9 +5,10 @@
 //
 //   QnnUnit_HtpV68BaseOpBuilderTest         - BaseOpBuilder::IsOpSupported rejects FP32 on v68 through
 //                                             ProcessDataTypes and stays silent on v69; FP16 is not rejected.
-//   QnnUnit_HtpV68Rank6ToRank5FusionTest    - TryQnnFusions rejects a fusion whose members carry FP32/FP16 tensors
-//   QnnUnit_HtpV68HardSigmoidMulFusionTest    on v68, so the members fall back to individual node units. Non-float
-//                                             fusions on v68 and float fusions on v69 are still accepted.
+//   QnnUnit_HtpV68Rank6ToRank5FusionTest    - TryQnnFusions rejects a fusion whose members carry FP32 tensors on
+//   QnnUnit_HtpV68HardSigmoidMulFusionTest    v68, so the members fall back to individual node units. FP16 fusions
+//                                             are accepted (v68 supports FP16). Non-float fusions on v68 and FP32
+//                                             fusions on v69 are also accepted.
 //
 // The QnnNodeUnitWrapper::IsSupported gate for builders that bypass BaseOpBuilder (Conv, BatchNormalization) is
 // covered by QnnUnit_NodeGroupV68FloatGateTest in qnn_node_group_test.cc.
@@ -172,8 +173,9 @@ TEST(QnnUnit_HtpV68BaseOpBuilderTest, IsOpSupported_ClipUint8_Fp32MinMaxInitiali
 // TryQnnFusions v68 float check.
 //
 // Fusions bypass QnnNodeUnitWrapper::IsSupported, so TryQnnFusions applies the v68 float check to every fusion
-// member. Each fixture builds a graph that exactly one fusion matches and whose backend validation is stubbed to
-// succeed, so the v68 check is the only thing that can reject the fusion. Every graph reads from "x" and writes "y".
+// member. The check only rejects FP32 (HTP v68 supports FP16). Each fixture builds a graph that exactly one fusion
+// matches and whose backend validation is stubbed to succeed, so the v68 check is the only thing that can reject
+// the fusion. Every graph reads from "x" and writes "y".
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -302,9 +304,10 @@ TEST_F(QnnUnit_HtpV68Rank6ToRank5FusionTest, GetQnnNodeGroups_Fp32OnV68_FallsBac
   ExpectRejectedFusionFallsBack(kValidateCount);
 }
 
-TEST_F(QnnUnit_HtpV68Rank6ToRank5FusionTest, GetQnnNodeGroups_Fp16OnV68_FallsBackToNodeUnits) {
+// HTP v68 supports FP16; the v68 gate only rejects FP32, so a FP16 fusion is accepted.
+TEST_F(QnnUnit_HtpV68Rank6ToRank5FusionTest, GetQnnNodeGroups_Fp16OnV68_Fused) {
   ASSERT_NO_FATAL_FAILURE(Group(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, QNN_HTP_DEVICE_ARCH_V68));
-  ExpectRejectedFusionFallsBack(kValidateCount);
+  ExpectFused();
 }
 
 // Fusions are not rejected wholesale on v68: a fusion with no float members is still accepted.
@@ -364,9 +367,10 @@ TEST_F(QnnUnit_HtpV68HardSigmoidMulFusionTest, GetQnnNodeGroups_Fp32OnV68_FallsB
   ExpectRejectedFusionFallsBack(kValidateCount);
 }
 
-TEST_F(QnnUnit_HtpV68HardSigmoidMulFusionTest, GetQnnNodeGroups_Fp16OnV68_FallsBackToNodeUnits) {
+// HTP v68 supports FP16; the v68 gate only rejects FP32, so a FP16 fusion is accepted.
+TEST_F(QnnUnit_HtpV68HardSigmoidMulFusionTest, GetQnnNodeGroups_Fp16OnV68_Fused) {
   ASSERT_NO_FATAL_FAILURE(Group(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, QNN_HTP_DEVICE_ARCH_V68));
-  ExpectRejectedFusionFallsBack(kValidateCount);
+  ExpectFused("HardSigmoidMulFusion");
 }
 
 TEST_F(QnnUnit_HtpV68HardSigmoidMulFusionTest, GetQnnNodeGroups_Fp32OnV69_Fused) {
