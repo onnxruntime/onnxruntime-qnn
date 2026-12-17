@@ -76,6 +76,7 @@ TEST(QnnUnit_Transpose_ComponentTest, StaticInput_FoldsToPermutedStaticOutput) {
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   const auto& folded = wrapper->GetQnnTensorWrapper("output");
   EXPECT_EQ(folded.GetTensorType(), QNN_TENSOR_TYPE_STATIC);
+  EXPECT_EQ(folded.GetTensorDataType(), QNN_DATATYPE_FLOAT_32);
   EXPECT_EQ(folded.GetTensorDims(), (std::vector<uint32_t>{3, 2}));
   const auto& buffer = qnn::GetQnnTensorClientBuf(folded.GetQnnTensor());
   ASSERT_EQ(buffer.dataSize, 6 * sizeof(float));
@@ -99,12 +100,22 @@ TEST(QnnUnit_Transpose_ComponentTest, EmptyInputs_IsNoOp) {
 
 TEST(QnnUnit_Transpose_ComponentTest, OversizedStaticInput_DeclinesFoldAndEmitsTranspose) {
   OpBuilderTestContext ctx;
+  int context_token{};
+  ctx.qnn_interface.graphCreate = [](Qnn_ContextHandle_t context, const char*, const QnnGraph_Config_t**,
+                                     Qnn_GraphHandle_t* graph) {
+    *graph = reinterpret_cast<Qnn_GraphHandle_t>(context);
+    return static_cast<Qnn_ErrorHandle_t>(QNN_GRAPH_NO_ERROR);
+  };
   ctx.qnn_interface.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) {
     return static_cast<Qnn_ErrorHandle_t>(QNN_TENSOR_NO_ERROR);
   };
   ctx.qnn_interface.graphAddNode = CaptureTransposeNode;
   auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
   ASSERT_NE(wrapper, nullptr);
+  ctx.graph_emitter = ctx.backend_manager.GetMutable()->CreateGraphEmitter();
+  ASSERT_NE(ctx.graph_emitter, nullptr);
+  ASSERT_TRUE(wrapper->CreateQnnGraph(*ctx.graph_emitter, reinterpret_cast<Qnn_ContextHandle_t>(&context_token),
+                                      "transpose_component"));
   qnn::utils::UniqueNameGenerator().Reset();
 
   // The fold budget is 1 MiB. A valid FP32 tensor above it must fall back
