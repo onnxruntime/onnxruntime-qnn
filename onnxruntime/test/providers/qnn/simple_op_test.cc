@@ -3373,8 +3373,6 @@ static void RunAcoshDynamicEncodingNegativeTest(AcoshDynamicEncoding dynamic) {
 }
 
 // T8: dynamic (non-initializer) encodings on the input DQ or output Q are rejected; the unit stays on CPU EP.
-// NOTE: expects *no* node of the model on QNN, including the standalone Q/DQ nodes. If QNN EP claims those
-// standalone nodes, relax this to a check that only the Acosh node is left unassigned.
 TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_DynamicInputScale_FallsBackToCpu) {
   RunAcoshDynamicEncodingNegativeTest(AcoshDynamicEncoding::InputScale);
 }
@@ -3392,7 +3390,6 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_DynamicOutputZeroPoint_FallsBackToCp
 }
 
 // T8: per-channel quantization on the input and output (axis 1) is rejected; the unit stays on CPU EP.
-// Same caveat as the dynamic-encoding tests about standalone Q/DQ nodes.
 TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_PerChannel_FallsBackToCpu) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";

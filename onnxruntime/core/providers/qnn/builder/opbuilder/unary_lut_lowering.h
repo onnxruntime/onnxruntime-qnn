@@ -88,7 +88,7 @@ Ort::Status AddLut8BitLowering(QnnModelWrapper& qnn_model_wrapper, const OrtNode
                                   std::move(table_bytes)));
 
   // The HTP Cast returns the stored 0..255 value for both u8 and s8 (s8 is stored biased by +128 in [0, 255]), so it
-  // indexes the table directly; no shift is needed. Guarded on device by the u8 and s8 op tests.
+  // indexes the table directly; no shift is needed.
   const std::string indices_name = utils::NodeUnitBaseName(node_unit) + "_idx_cast";
   RETURN_IF_ERROR(qnn_model_wrapper.AddCastNode(utils::UniqueNameGenerator().New(node_unit, "_Cast"),
                                                 input_name, indices_name, QNN_TENSOR_TYPE_NATIVE,
