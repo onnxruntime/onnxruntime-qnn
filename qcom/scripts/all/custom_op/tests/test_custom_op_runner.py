@@ -99,15 +99,26 @@ def test_packaged_device_runner_selects_queried_device_target(
     assert all(call["target"] == f"{arch}:{soc}:8" for call in calls[2:])
 
 
-def test_linux_runner_generates_and_reloads_contexts_during_testing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("windows_profile", [False, True])
+def test_linux_runner_generates_and_reloads_contexts_during_testing(tmp_path, monkeypatch, windows_profile):
     build = tmp_path
     package = build / "custom_op"
     (package / "targets").mkdir(parents=True)
     (package / "sdk-identity.json").write_text("{}")
-    for arch, target in json.loads(TARGETS.read_text()).items():
+    native = json.loads(TARGETS.read_text())
+    for arch, target in native.items():
         (package / f"targets/{arch}.txt").write_text(
             ":".join(str(target[key]) for key in ("htp_arch", "soc_model", "vtcm_mb"))
         )
+    original_metadata = {p.name: p.read_bytes() for p in (package / "targets").glob("*.txt")}
+    targets = TARGETS.with_name("custom_op_windows_targets.json") if windows_profile else TARGETS
+    selected = json.loads(targets.read_text())
+    if windows_profile:
+        (package / "windows/targets").mkdir(parents=True)
+        for arch, target in selected.items():
+            (package / f"windows/targets/{arch}.txt").write_text(
+                ":".join(str(target[key]) for key in ("htp_arch", "soc_model", "vtcm_mb"))
+            )
     shutil.copyfile(TARGETS.parent / "run_custom_op_tests.sh", package / "run_custom_op_tests.sh")
     runner = build / "onnxruntime_provider_test"
     runner.write_text(
@@ -124,19 +135,26 @@ def test_linux_runner_generates_and_reloads_contexts_during_testing(tmp_path, mo
     )
     runner.chmod(0o755)
     monkeypatch.setenv("ORT_QNN_CUSTOM_OP_DOMAINS", "caller:OtherOp")
+    if windows_profile:
+        monkeypatch.setenv("ORT_QNN_UDO_TARGETS_DIR", str(package / "windows/targets"))
     script = build / "custom_op/run_custom_op_tests.sh"
     result = subprocess.run(["sh", str(script)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in (build / "calls.jsonl").read_text().splitlines()]
     assert calls[0]["name"] == "*UDO_Op_MyAdd*"
-    assert len(calls) == 1 + 2 * len(json.loads(TARGETS.read_text()))
+    assert len(calls) == 1 + 2 * len(json.loads(targets.read_text()))
     for i in range(1, len(calls), 2):
         assert "GenerateContext" in calls[i]["name"]
         assert "LoadContext" in calls[i + 1]["name"]
         assert calls[i]["pid"] != calls[i + 1]["pid"]
     assert all(call["domain"] is None for call in calls)
     assert not (build / "custom_op/contexts").exists()
-    assert (build / "custom_op_contexts/81/target.txt").read_text().strip() == "81:87:8"
+    assert {p.name: p.read_bytes() for p in (package / "targets").glob("*.txt")} == original_metadata
+    assert {p.name for p in (build / "custom_op_contexts").iterdir() if p.is_dir()} == set(selected)
+    for arch, target in selected.items():
+        assert (build / f"custom_op_contexts/{arch}/target.txt").read_text().strip() == ":".join(
+            str(target[key]) for key in ("htp_arch", "soc_model", "vtcm_mb")
+        )
 
 
 @pytest.mark.parametrize(
