@@ -96,3 +96,194 @@ INSTANTIATE_TEST_SUITE_P(
 }  // namespace test
 }  // namespace onnxruntime
 #endif
+
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
+
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+#include "gtest/gtest.h"
+#include "test/providers/qnn/session_snapshot/session_snapshot.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/add_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sub_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/mul_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/div_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/pow_utils.h"
+
+namespace onnxruntime {
+namespace test {
+namespace {
+
+template <typename QType>
+GetTestModelFn BuildArithmeticSessionQDQ(const GetTestModelFn& f32, const GetTestQDQModelFn<QType>& qdq, int opset) {
+  return [f32, qdq, opset](ModelTestBuilder& builder) {
+    std::unique_ptr<ModelAndBuilder> model;
+    CreateModelInMemory(model, f32, opset);
+    std::vector<Ort::Value> outputs;
+    InferenceModelCPU(model->model_data, "arithmetic_snapshot_f32", model->builder.feeds_, outputs);
+    ASSERT_EQ(outputs.size(), 1u);
+    const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+    ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+    std::vector<QuantParams<QType>> params{GetDataQuantParams<QType>(
+        gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()))};
+    qdq(builder, params);
+  };
+}
+
+}  // namespace
+
+class QnnSnapshot_Add_SessionTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<AddSpec> {};
+
+TEST_P(QnnSnapshot_Add_SessionTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = AddProviderOptions(spec);
+#if defined(_WIN32)
+  if (mode == "fp64") {
+    SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  }
+#endif
+  if (mode == "fp64") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  } else if (mode == "u16" || mode == "convert_u16") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildAddF32(spec);
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  GetTestModelFn model;
+  if (mode == "fp64")
+    model = f32;
+  else if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    model = BuildArithmeticSessionQDQ<uint16_t>(f32, BuildAddQDQ<uint16_t>(spec), spec.opset);
+  } else {
+    model = BuildArithmeticSessionQDQ<uint8_t>(f32, BuildAddQDQ<uint8_t>(spec), spec.opset);
+  }
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { CheckAddGraph(graph, spec); }, __FILE__);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnSnapshot_Add_SessionTest, ::testing::ValuesIn(kAddSpecs),
+    [](const ::testing::TestParamInfo<AddSpec>& i) { return std::string(i.param.name); });
+
+class QnnSnapshot_Sub_SessionTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<SubSpec> {};
+
+TEST_P(QnnSnapshot_Sub_SessionTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = SubProviderOptions(spec);
+  if (mode == "u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildSubF32(spec);
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  GetTestModelFn model;
+  if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    model = BuildArithmeticSessionQDQ<uint16_t>(f32, BuildSubQDQ<uint16_t>(spec), spec.opset);
+  } else {
+    model = BuildArithmeticSessionQDQ<uint8_t>(f32, BuildSubQDQ<uint8_t>(spec), spec.opset);
+  }
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { CheckSubGraph(graph, spec); }, __FILE__);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnSnapshot_Sub_SessionTest, ::testing::ValuesIn(kSubSpecs),
+    [](const ::testing::TestParamInfo<SubSpec>& i) { return std::string(i.param.name); });
+
+class QnnSnapshot_Mul_SessionTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<MulSpec> {};
+
+TEST_P(QnnSnapshot_Mul_SessionTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = MulProviderOptions(spec);
+  if (mode == "u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildMulF32(spec);
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  GetTestModelFn model;
+  if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    model = BuildArithmeticSessionQDQ<uint16_t>(f32, BuildMulQDQ<uint16_t>(spec), spec.opset);
+  } else {
+    model = BuildArithmeticSessionQDQ<uint8_t>(f32, BuildMulQDQ<uint8_t>(spec), spec.opset);
+  }
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { CheckMulGraph(graph, spec); }, __FILE__);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnSnapshot_Mul_SessionTest, ::testing::ValuesIn(kMulSpecs),
+    [](const ::testing::TestParamInfo<MulSpec>& i) { return std::string(i.param.name); });
+
+class QnnSnapshot_Div_SessionTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<DivSpec> {};
+
+TEST_P(QnnSnapshot_Div_SessionTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = DivProviderOptions(spec);
+  if (mode == "u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildDivF32(spec);
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  GetTestModelFn model;
+  if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    model = BuildArithmeticSessionQDQ<uint16_t>(f32, BuildDivQDQ<uint16_t>(spec), spec.opset);
+  } else {
+    model = BuildArithmeticSessionQDQ<uint8_t>(f32, BuildDivQDQ<uint8_t>(spec), spec.opset);
+  }
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { CheckDivGraph(graph, spec); }, __FILE__);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnSnapshot_Div_SessionTest, ::testing::ValuesIn(kDivSpecs),
+    [](const ::testing::TestParamInfo<DivSpec>& i) { return std::string(i.param.name); });
+
+class QnnSnapshot_Pow_SessionTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<PowSpec> {};
+
+TEST_P(QnnSnapshot_Pow_SessionTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = PowProviderOptions(spec);
+  // Preserve the legacy simulator skip; no Linux golden lacks a qualified numerical partner.
+  QNN_SKIP_TEST_ON_LINUX("Output value mismatch");
+  if (mode == "u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildPowF32(spec);
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  GetTestModelFn model;
+  if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    model = BuildArithmeticSessionQDQ<uint16_t>(f32, BuildPowQDQ<uint16_t>(spec), spec.opset);
+  } else {
+    model = BuildArithmeticSessionQDQ<uint8_t>(f32, BuildPowQDQ<uint8_t>(spec), spec.opset);
+  }
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { CheckPowGraph(graph, spec); }, __FILE__);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnSnapshot_Pow_SessionTest, ::testing::ValuesIn(kPowSpecs),
+    [](const ::testing::TestParamInfo<PowSpec>& i) { return std::string(i.param.name); });
+
+}  // namespace test
+}  // namespace onnxruntime
+#endif
