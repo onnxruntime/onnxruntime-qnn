@@ -191,6 +191,51 @@ TEST(QnnUnit_UtilsTest, QnnJSONGraph_ScalarParam_Uint16CoversBranch) {
   RunJsonGraphScalarParamTest("op_sp_u16", QNN_DATATYPE_UINT_16);
 }
 
+static void RunJsonGraphStringScalarParamTest(const char* value) {
+  Qnn_Param_t param = QNN_PARAM_INIT;
+  param.paramType = QNN_PARAMTYPE_SCALAR;
+  param.name = "mode";
+  param.scalarParam.dataType = QNN_DATATYPE_STRING;
+  param.scalarParam.stringValue = value;
+
+  qnn::QnnOpConfigWrapper op("string_node", "test.package", "StringOp", {}, {}, {param});
+  qnn::utils::QnnJSONGraph graph;
+  graph.AddOp(op);
+  const auto& actual = graph.Finalize();
+  const std::string data_type_key = std::to_string(static_cast<uint64_t>(QNN_DATATYPE_STRING));
+  const auto& scalar_json = actual.at("graph").at("nodes").at("string_node").at("scalar_params").at("mode");
+  ASSERT_EQ(scalar_json.size(), 1u);
+  const auto& value_json = scalar_json.at(data_type_key);
+  if (value != nullptr) {
+    ASSERT_TRUE(value_json.is_string());
+    EXPECT_EQ(value_json.get<std::string>(), value);
+  } else {
+    EXPECT_TRUE(value_json.is_null());
+  }
+  EXPECT_EQ(nlohmann::json::parse(actual.dump()), actual);
+}
+
+TEST(QnnUnit_JSONGraphTest, StringScalarParam_PreservesValue) {
+  RunJsonGraphStringScalarParamTest("mode");
+}
+
+TEST(QnnUnit_JSONGraphTest, StringScalarParam_EmptyStringPreservesValue) {
+  RunJsonGraphStringScalarParamTest("");
+}
+
+TEST(QnnUnit_JSONGraphTest, StringScalarParam_LongStringPreservesValue) {
+  const std::string value(256, 's');
+  RunJsonGraphStringScalarParamTest(value.c_str());
+}
+
+TEST(QnnUnit_JSONGraphTest, StringScalarParam_EscapedCharactersRoundTrip) {
+  RunJsonGraphStringScalarParamTest("\"quoted\"\\path\n\t");
+}
+
+TEST(QnnUnit_JSONGraphTest, StringScalarParam_NullPointerSerializesNull) {
+  RunJsonGraphStringScalarParamTest(nullptr);
+}
+
 // Fixed field/value expectations are independent of the serializer and snapshot
 // normalizer. In particular, no names, IDs, I/O bindings or quantization are removed.
 static void RunGraphFormatContractTest(bool quantized) {
