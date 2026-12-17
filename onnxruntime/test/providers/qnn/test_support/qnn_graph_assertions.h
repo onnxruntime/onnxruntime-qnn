@@ -194,5 +194,39 @@ class ScopedQnnGraphDump {
   std::map<std::filesystem::path, FileIdentity> before_;
 };
 
+inline void AssertQnnGraphScaleZeroPoint(const nlohmann::json& tensor, float scale, int32_t zero_point) {
+  const auto& encoding = tensor.at("quant_params").at("scale_offset");
+  EXPECT_FLOAT_EQ(encoding.at("scale").get<float>(), scale);
+  EXPECT_EQ(encoding.at("offset").get<int32_t>(), -zero_point);
+}
+
+inline void AssertQnnGraphNodeByOutput(const nlohmann::json& graph, const std::string& type,
+                                       const std::vector<std::string>& inputs,
+                                       const std::vector<std::string>& outputs) {
+  const nlohmann::json* found = nullptr;
+  for (const auto& node : graph.at("graph").at("nodes")) {
+    if (node.at("output_names") == nlohmann::json(outputs)) {
+      ASSERT_EQ(found, nullptr) << "Duplicate output producer";
+      found = &node;
+    }
+  }
+  ASSERT_NE(found, nullptr) << "Missing " << type << " producer";
+  AssertQnnGraphNode(*found, type, inputs, outputs);
+}
+
+inline void ReadQnnGraphDump(const std::filesystem::path& directory, nlohmann::json& graph) {
+  std::vector<std::filesystem::path> files;
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    if (entry.path().extension() == ".json" &&
+        entry.path().filename().string().find("_tensor_log.") == std::string::npos) {
+      files.push_back(entry.path());
+    }
+  }
+  ASSERT_EQ(files.size(), 1u) << "Expected one QNN graph in " << directory;
+  std::ifstream stream(files[0]);
+  ASSERT_TRUE(stream.good());
+  graph = nlohmann::json::parse(stream);
+}
+
 }  // namespace test
 }  // namespace onnxruntime
