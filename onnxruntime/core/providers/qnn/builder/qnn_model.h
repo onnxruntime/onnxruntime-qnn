@@ -59,10 +59,9 @@ class QnnModel {
   QnnModel(QnnBackendManager* qnn_backend_manager,
            const ApiPtrs& api_ptrs)
       : qnn_backend_manager_(qnn_backend_manager),
-        backend_manager_(qnn_backend_manager),
         graph_emitter_(qnn_backend_manager->CreateGraphEmitter()),
         api_ptrs_(api_ptrs) {
-    qnn_backend_type_ = backend_manager_->GetBackendType();
+    qnn_backend_type_ = qnn_backend_manager_->GetQnnBackendType();
   }
 
 #ifdef USE_QAIRT_API
@@ -72,7 +71,6 @@ class QnnModel {
       : qnn_backend_type_(backend->GetBackendType()),
         qairt_backend_manager_(std::move(backend)),
         qairt_profiler_(std::move(profiler)),
-        backend_manager_(qairt_backend_manager_.get()),
         graph_emitter_(qairt_backend_manager_->CreateGraphEmitter()),
         api_ptrs_(api_ptrs) {}
 #endif
@@ -238,6 +236,15 @@ class QnnModel {
   }
 
  private:
+  IBackendManager& GetBackendManager() const {
+#ifdef USE_QAIRT_API
+    if (qairt_backend_manager_) {
+      return *qairt_backend_manager_;
+    }
+#endif
+    return *qnn_backend_manager_;
+  }
+
   QnnGraphEmitter& QnnGraph() { return static_cast<QnnGraphEmitter&>(*graph_emitter_); }
 #ifdef USE_QAIRT_API
   QairtGraphEmitter& QairtGraph() { return static_cast<QairtGraphEmitter&>(*graph_emitter_); }
@@ -259,7 +266,6 @@ class QnnModel {
   std::shared_ptr<QairtProfilingManager> qairt_profiler_;
 
 #endif
-  IBackendManager* backend_manager_ = nullptr;
   std::unique_ptr<IGraphEmitter> graph_emitter_;
   // Mutex acquired during graph execution to support multi-threaded inference of a single session.
   std::mutex graph_exec_mutex_;

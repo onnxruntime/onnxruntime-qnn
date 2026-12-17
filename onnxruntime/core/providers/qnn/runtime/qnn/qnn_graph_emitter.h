@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <functional>
 #include <string>
 
 #include "QnnGraph.h"
@@ -27,8 +26,7 @@ class QnnGraphProfile final : public IGraphProfile {
 // QnnBackendManager and QnnModel.
 class QnnGraphEmitter final : public IGraphEmitter {
  public:
-  using OpValidator = std::function<Ort::Status(const Qnn_OpConfig_t&)>;
-  explicit QnnGraphEmitter(const QNN_INTERFACE_VER_TYPE& qnn_interface, OpValidator validator = {});
+  explicit QnnGraphEmitter(const QNN_INTERFACE_VER_TYPE& qnn_interface);
   ~QnnGraphEmitter() override = default;
 
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnGraphEmitter);
@@ -37,7 +35,6 @@ class QnnGraphEmitter final : public IGraphEmitter {
                           const QnnGraph_Config_t** graph_configs = nullptr) override;
   Ort::Status CreateTensor(Qnn_Tensor_t& tensor) override;
   Ort::Status AddNode(const Qnn_OpConfig_t& op) override;
-  Ort::Status ValidateOp(const Qnn_OpConfig_t& op) override;
 
   Ort::Status RetrieveGraph(Qnn_ContextHandle_t context, const std::string& name);
   Ort::Status Finalize(const IGraphProfile* profile) override;
@@ -73,7 +70,6 @@ class QnnGraphEmitter final : public IGraphEmitter {
 
  private:
   const QNN_INTERFACE_VER_TYPE& qnn_interface_;
-  OpValidator validator_;
   Qnn_ContextHandle_t context_ = nullptr;
   Qnn_GraphHandle_t graph_ = nullptr;
   std::string name_;

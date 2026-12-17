@@ -172,10 +172,6 @@ Ort::Status QairtGraphEmitter::AddNode(const Qnn_OpConfig_t& op) {
   return Ort::Status();
 }
 
-Ort::Status QairtGraphEmitter::ValidateOp(const Qnn_OpConfig_t& op) {
-  return dependencies_.validate_op(op);
-}
-
 Ort::Status QairtGraphEmitter::Finalize(const IGraphProfile* profile) {
   RETURN_IF(qairt_graph_ == nullptr, "QAIRT graph is not initialized.");
   try {

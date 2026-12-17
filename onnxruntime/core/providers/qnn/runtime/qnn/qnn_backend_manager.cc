@@ -59,13 +59,16 @@ namespace onnxruntime {
 namespace qnn {
 
 std::unique_ptr<IGraphEmitter> QnnBackendManager::CreateGraphEmitter() {
-  return std::make_unique<QnnGraphEmitter>(qnn_interface_, [this](const Qnn_OpConfig_t& op) {
-    const auto validator = GetQnnValidatorBackendHandle();
-    const auto status = QnnGraphEmitter::ValidateOp(validator != nullptr ? GetQnnValidatorInterface() : GetQnnInterface(),
-                                                    validator != nullptr ? validator : GetQnnBackendHandle(), op);
-    RETURN_IF(status != QNN_SUCCESS, ("QNN backendValidateOpConfig failed with error code " + std::to_string(status)).c_str());
-    return Ort::Status();
-  });
+  return std::make_unique<QnnGraphEmitter>(qnn_interface_);
+}
+
+Ort::Status QnnBackendManager::ValidateOp(const Qnn_OpConfig_t& op) {
+  // Serializer sessions validate against their target backend when available.
+  const auto validator = GetQnnValidatorBackendHandle();
+  const auto status = QnnGraphEmitter::ValidateOp(validator != nullptr ? GetQnnValidatorInterface() : GetQnnInterface(),
+                                                  validator != nullptr ? validator : GetQnnBackendHandle(), op);
+  RETURN_IF(status != QNN_SUCCESS, ("QNN backendValidateOpConfig failed with error code " + std::to_string(status)).c_str());
+  return Ort::Status();
 }
 
 void QnnBackendManager::InitializeProfilingManager(const QnnBackendManagerConfig& config) {
@@ -3332,7 +3335,7 @@ Ort::Status QnnBackendManager::GetGraphInfoAndBinVersion(QnnSystemContext_Handle
 }
 
 void QnnBackendManager::ReleaseSpecificContextHandle(Qnn_ContextHandle_t old_context) {
-  // Remove nameâ†’handle mappings that reference this context.
+  // Remove name-to-handle mappings that reference this context.
   {
     std::lock_guard<std::mutex> lock(ep_context_handle_map_mutex_);
     for (auto it = ep_context_handle_map_.begin(); it != ep_context_handle_map_.end();) {
@@ -3347,7 +3350,7 @@ void QnnBackendManager::ReleaseSpecificContextHandle(Qnn_ContextHandle_t old_con
   // Remove from the non-owning vector.
   contexts_.erase(std::remove(contexts_.begin(), contexts_.end(), old_context), contexts_.end());
 
-  // Remove from the owning map â€” triggers contextFree via UniqueQnnContextHandle deleter.
+  // Remove from the owning map; this triggers contextFree via the UniqueQnnContextHandle deleter.
   context_map_.erase(old_context);
 }
 

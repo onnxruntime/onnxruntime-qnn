@@ -193,6 +193,16 @@ TEST(QairtProfilingTests, DisabledScopeDoesNotOwnSessionLock) {
   EXPECT_TRUE(manager.Complete(scope).IsOK());
 }
 
+TEST(QairtRuntimeTests, ValidationBeforeSetupFailsExplicitly) {
+  auto manager = std::make_shared<qnn::QairtBackendManager>(qnn::QairtBackendManager::Config{});
+  Qnn_OpConfig_t op = QNN_OPCONFIG_INIT;
+
+  const auto status = manager->ValidateOp(op);
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_EQ(status.GetErrorCode(), ORT_EP_FAIL);
+  EXPECT_NE(std::string(status.GetErrorMessage()).find("Setup must complete"), std::string::npos);
+}
+
 TEST(QairtRuntimeTests, ConfigurationHooksAndRetrievedGraphLifetime) {
   int backend_configs = 0, device_configs = 0, context_configs = 0, graph_configs = 0, retrieves = 0;
   auto configuration = std::make_shared<qnn::QairtBackendConfiguration>();

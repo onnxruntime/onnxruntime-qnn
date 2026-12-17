@@ -74,6 +74,11 @@ const std::string kDefaultGpuBackendPath = MakeSharedLibraryPath("QnnGpu");
 const std::string kDefaultHtpBackendPath = MakeSharedLibraryPath("QnnHtp");
 const std::string kDefaultSaverBackendPath = MakeSharedLibraryPath("QnnSaver");
 const std::string kDefaultIrBackendPath = MakeSharedLibraryPath("QnnIr");
+#ifdef USE_QAIRT_API
+const std::string kDefaultQairtCpuBackendPath = MakeSharedLibraryPath("QairtCpu");
+const std::string kDefaultQairtGpuBackendPath = MakeSharedLibraryPath("QairtGpu");
+const std::string kDefaultQairtHtpBackendPath = MakeSharedLibraryPath("QairtHtp");
+#endif
 
 // File-scope (unlike the other backend type name constants defined inside ParseBackendTypeName)
 // because kGenieBackendTypeName is also referenced from other call sites in this file.
@@ -88,13 +93,13 @@ static std::optional<qnn::QnnBackendType> InferBackendTypeFromPath(const std::st
   const std::string filename = std::filesystem::path(backend_path).filename().string();
 
 #ifdef USE_QAIRT_API
-  if (filename == MakeSharedLibraryPath("QairtCpu")) {
+  if (filename == kDefaultQairtCpuBackendPath) {
     return qnn::QnnBackendType::CPU;
   }
-  if (filename == MakeSharedLibraryPath("QairtGpu")) {
+  if (filename == kDefaultQairtGpuBackendPath) {
     return qnn::QnnBackendType::GPU;
   }
-  if (filename == MakeSharedLibraryPath("QairtHtp")) {
+  if (filename == kDefaultQairtHtpBackendPath) {
     return qnn::QnnBackendType::HTP;
   }
 #endif
@@ -125,13 +130,13 @@ static std::optional<QairtBackendSelection> ResolveQairtBackend(const std::strin
   std::filesystem::path qairt_path(backend_path);
   switch (*backend_type) {
     case qnn::QnnBackendType::CPU:
-      qairt_path.replace_filename(MakeSharedLibraryPath("QairtCpu"));
+      qairt_path.replace_filename(kDefaultQairtCpuBackendPath);
       break;
     case qnn::QnnBackendType::GPU:
-      qairt_path.replace_filename(MakeSharedLibraryPath("QairtGpu"));
+      qairt_path.replace_filename(kDefaultQairtGpuBackendPath);
       break;
     case qnn::QnnBackendType::HTP:
-      qairt_path.replace_filename(MakeSharedLibraryPath("QairtHtp"));
+      qairt_path.replace_filename(kDefaultQairtHtpBackendPath);
       break;
     default:
       return std::nullopt;
@@ -1634,14 +1639,16 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   const bool requires_qnn_backend = qnn_serializer_config || backend_filename == kDefaultIrBackendPath ||
                                     backend_filename == kDefaultSaverBackendPath ||
                                     backend_filename == MakeSharedLibraryPath("QnnMockSSR");
-  const auto qairt_selection = requires_qnn_backend ? std::nullopt : ResolveQairtBackend(backend_path);
+  std::optional<QairtBackendSelection> qairt_selection;
+  if (!requires_qnn_backend) {
+    qairt_selection = ResolveQairtBackend(backend_path);
+  }
   if (qairt_selection.has_value()) {
     qairt_backend_manager_ = std::make_shared<qnn::QairtBackendManager>(
         qnn::QairtBackendManager::Config{qairt_selection->library_path,
                                          qairt_selection->backend_type,
                                          htp_arch,
                                          soc_model});
-    backend_manager_ = qairt_backend_manager_;
     qairt_profiling_manager_ = std::make_shared<qnn::QairtProfilingManager>(
         qairt_backend_manager_, profiling_level, profiling_file_path, enable_framework_op_trace_);
     // Unsupported session requests are checked before creating any SDK resources.
@@ -1685,7 +1692,6 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                        htp_context_init_acceleration},
           static_cast<const ApiPtrs&>(*this), logger_);
     }
-    backend_manager_ = qnn_backend_manager_;
 
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
     retain_compiler_backend_ = prepare_only_ && enable_htp_cross_device_prepare &&
@@ -2006,17 +2012,16 @@ OrtStatus* QnnEp::GetSupportedNodes(const OrtGraph* graph,
   qnn::GraphInputOutputInfo model_outputs;
   init_input_output_info(model_outputs.names, model_outputs.indices, graph_outputs);
 
-  auto wrapper = std::make_unique<qnn::QnnModelWrapper>(*graph,
-                                                        static_cast<const ApiPtrs&>(*this),
-                                                        logger_,
-                                                        *backend_manager_,
-                                                        model_inputs,
-                                                        model_outputs,
-                                                        model_settings_,
-                                                        &tensor_name_overrides_,
-                                                        /*op_trace_collector=*/nullptr,
-                                                        /*is_post_layout_transform=*/is_post_layout_transform_);
-  auto& qnn_model_wrapper = *wrapper;
+  qnn::QnnModelWrapper qnn_model_wrapper(*graph,
+                                         static_cast<const ApiPtrs&>(*this),
+                                         logger_,
+                                         GetBackendManager(),
+                                         model_inputs,
+                                         model_outputs,
+                                         model_settings_,
+                                         &tensor_name_overrides_,
+                                         /*op_trace_collector=*/nullptr,
+                                         /*is_post_layout_transform=*/is_post_layout_transform_);
 
   std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> qnn_node_groups;
   qnn_node_groups.reserve(node_unit_size);
@@ -2521,7 +2526,7 @@ OrtStatus* QnnEp::ValidateCapabilityPreconditions(bool is_qnn_ctx_model) {
   // op_affinity: the GQA builder may trigger the known performance regression on HTP,
   // so HTP sessions default to keeping GQA on CPU
   // -- users can opt into HTP via the op_affinity config once they've validated it.
-  const qnn::QnnBackendType resolved_backend = GetSelectedBackendType();
+  const qnn::QnnBackendType resolved_backend = GetBackendManager().GetBackendType();
   if (resolved_backend == qnn::QnnBackendType::HTP) {
     model_settings_.op_affinity.SeedDefaultIfAbsent("GroupQueryAttention", qnn::QnnBackendType::CPU);
   }
@@ -2535,11 +2540,11 @@ OrtStatus* QnnEp::ValidateCapabilityPreconditions(bool is_qnn_ctx_model) {
   }
 
   // Report error if QNN CPU backend is loaded while CPU fallback is disabled
-  if (disable_cpu_ep_fallback_ && GetSelectedBackendType() == qnn::QnnBackendType::CPU) {
+  if (disable_cpu_ep_fallback_ && GetBackendManager().GetBackendType() == qnn::QnnBackendType::CPU) {
     return ort_api.CreateStatus(ORT_EP_FAIL, "Qnn CPU backend is loaded while CPU fallback is disabled.");
   }
 
-  if ((context_cache_enabled_ || is_qnn_ctx_model) && !qnn::IsQpuBackend(GetSelectedBackendType())) {
+  if ((context_cache_enabled_ || is_qnn_ctx_model) && !qnn::IsQpuBackend(GetBackendManager().GetBackendType())) {
     return ort_api.CreateStatus(ORT_EP_FAIL, "Qnn context cache only works for HTP/DSP/GPU backend.");
   }
 
@@ -2585,7 +2590,7 @@ OrtStatus* QnnEp::GetOnnxGraphCapability(const OrtGraph* graph, OrtEpGraphSuppor
             Qnn_DataType_t qnn_data_type = QNN_DATATYPE_UNDEFINED;
             representable = std::all_of(shape.begin(), shape.end(), [](int64_t d) { return d >= 0; }) &&
                             qnn::utils::OnnxDataTypeToQnnDataType(elem_type, qnn_data_type, /*is_quantized=*/false,
-                                                                  ep->GetSelectedBackendType());
+                                                                  ep->GetBackendManager().GetBackendType());
           }
           if (representable) {
             unconsumed_inputs.push_back({input.GetName(), elem_type, std::move(shape)});
@@ -3379,10 +3384,10 @@ OrtStatus* QnnEp::CompileDlcContextModel(OrtEp* this_ptr,
 }
 
 void QnnEp::AppendSingleSocTrace() {
-  const auto backend_info = GetSelectedBackendInfo();
+  const auto& backend = GetBackendManager();
   // Single-SoC path: encode from live backend state.
-  if (qnn::IsNpuBackend(backend_info.backend_type)) {
-    op_trace_builder_.AppendSoc(backend_info.htp_arch, backend_info.soc_model, device_id_);
+  if (qnn::IsNpuBackend(backend.GetBackendType())) {
+    op_trace_builder_.AppendSoc(backend.GetHtpArch(), backend.GetSocModel(), device_id_);
   } else {
     // Non-NPU backends have no arch/soc_model; pass the QNN "unknown" sentinels.
     op_trace_builder_.AppendSoc(QNN_HTP_DEVICE_ARCH_NONE, QNN_SOC_MODEL_UNKNOWN, device_id_);
@@ -3396,20 +3401,19 @@ void QnnEp::AppendMultiSocTraces() {
   }
 }
 
-QnnEp::SelectedBackendInfo QnnEp::GetSelectedBackendInfo() const {
-  return {backend_manager_->GetBackendType(),
-          backend_manager_->GetHtpArch(),
-          backend_manager_->GetSocModel()};
-}
-
-qnn::QnnBackendType QnnEp::GetSelectedBackendType() const {
-  return GetSelectedBackendInfo().backend_type;
+qnn::IBackendManager& QnnEp::GetBackendManager() const {
+#ifdef USE_QAIRT_API
+  if (qairt_backend_manager_) {
+    return *qairt_backend_manager_;
+  }
+#endif
+  return *qnn_backend_manager_;
 }
 
 void QnnEp::WriteFrameworkOpTrace(const OrtGraph* primary_graph) {
   std::string model_name = std::filesystem::path(GetModelPathString(primary_graph, ort_api)).filename().u8string();
   op_trace_builder_.FinalizeAndWrite(model_name,
-                                     qnn::QnnBackendTypeToString(GetSelectedBackendType()),
+                                     qnn::QnnBackendTypeToString(GetBackendManager().GetBackendType()),
                                      std::filesystem::path(framework_op_trace_dir_) / "qnn_op_trace.json",
                                      logger_);
 }
@@ -3567,8 +3571,6 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
       ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_INFO,
                   "prepare_only mode: compiler backend retained until EP unregistration.");
     }
-    // Both pointers share ownership of the selected QNN manager.
-    ep->backend_manager_.reset();
     ep->qnn_backend_manager_.reset();
   }
 
