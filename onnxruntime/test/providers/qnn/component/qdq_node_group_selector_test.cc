@@ -426,12 +426,14 @@ TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_Accepts2DqSameType) {
                         {dq1.AsNode(), dq2.AsNode()}, {q.AsNode()}));
 }
 
-// Direct regression test for the scale/zero-point check added to
-// OrtVariadicNodeGroupSelector::Check: one DQ input's scale differs in value from the Q
-// output's scale (both distinctly-named initializers) -- the group must be rejected so
-// QNN does not fuse a Concat whose raw quantized codes would be misinterpreted.
-TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_RejectsMismatchedScale) {
+// One DQ input's per-tensor scale differs from the Q output's scale (both distinctly-named
+// initializers). For Concat the group is still accepted: ConcatOpBuilder bridges the mismatched
+// input to the output encoding with a QNN Convert node. Max/Min (see the Variadic_Max_/Variadic_Min_
+// tests below) and per-channel mismatches are still rejected.
+TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_Concat_AcceptsMismatchedPerTensorScale) {
   QdqNodeGroupSelectorTestContext ctx;
+  // The mismatch branch calls Ort::ConstNode(node).GetOperatorType(), which needs the global API.
+  OrtGlobalApiOverride global_guard(&ctx.api);
   FakeValueInfo dummy{"d", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
 
   FakeValueInfo q_scale_vi{"q_scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
@@ -459,8 +461,8 @@ TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_RejectsMismatchedScale) {
   FakeGraph graph{{}, {}, {}, {&q_scale_vi, &dq1_scale_vi, &dq2_scale_vi}};
 
   OrtVariadicNodeGroupSelector sel;
-  EXPECT_FALSE(sel.Check(graph.AsGraph(), ctx.api, main_node.AsNode(), nullptr,
-                         {dq1.AsNode(), dq2.AsNode()}, {q.AsNode()}));
+  EXPECT_TRUE(sel.Check(graph.AsGraph(), ctx.api, main_node.AsNode(), nullptr,
+                        {dq1.AsNode(), dq2.AsNode()}, {q.AsNode()}));
 }
 
 // Confirms the scale check compares encoding *values*, not initializer identity: two
@@ -506,6 +508,8 @@ TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_AcceptsDifferentScaleInitializer
 static bool CheckVariadicWithZeroPoints(int64_t q_zp, int64_t dq1_zp, int64_t dq2_zp,
                                         bool same_zp_initializer_name = false) {
   QdqNodeGroupSelectorTestContext ctx;
+  // A mismatch (if any) calls Ort::ConstNode(node).GetOperatorType(), which needs the global API.
+  OrtGlobalApiOverride global_guard(&ctx.api);
   FakeValueInfo dummy{"d", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeValueInfo scale_vi{"scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeOrtValue scale_val = FakeOrtValue::MakeFloat(0.5f);
@@ -538,9 +542,10 @@ static bool CheckVariadicWithZeroPoints(int64_t q_zp, int64_t dq1_zp, int64_t dq
                    {dq1.AsNode(), dq2.AsNode()}, {q.AsNode()});
 }
 
-// Same scale but one DQ's zero-point differs from the Q output's -- must be rejected.
-TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_RejectsMismatchedZeroPoint) {
-  EXPECT_FALSE(CheckVariadicWithZeroPoints(/*q_zp=*/128, /*dq1_zp=*/128, /*dq2_zp=*/100));
+// Same scale but one DQ's per-tensor zero-point differs from the Q output's -- Concat still fuses
+// because ConcatOpBuilder bridges the mismatched input with a Convert node.
+TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_Concat_AcceptsMismatchedPerTensorZeroPoint) {
+  EXPECT_TRUE(CheckVariadicWithZeroPoints(/*q_zp=*/128, /*dq1_zp=*/128, /*dq2_zp=*/100));
 }
 
 // Distinct zero-point initializers holding equal values are accepted (value, not identity).
@@ -559,6 +564,8 @@ TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_AcceptsSharedZeroPointInitialize
 static bool CheckVariadicWithVectorZeroPoints(std::vector<uint8_t> q_zp, std::vector<uint8_t> dq1_zp,
                                               std::vector<uint8_t> dq2_zp) {
   QdqNodeGroupSelectorTestContext ctx;
+  // A mismatch (if any) calls Ort::ConstNode(node).GetOperatorType(), which needs the global API.
+  OrtGlobalApiOverride global_guard(&ctx.api);
   FakeValueInfo dummy{"d", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeValueInfo scale_vi{"scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeOrtValue scale_val = FakeOrtValue::MakeFloat(0.5f);
@@ -612,6 +619,8 @@ static bool CheckVariadicWithVectorScales(std::vector<float> q_scale, std::vecto
                                           std::vector<float> dq2_scale, int64_t q_axis = 1,
                                           int64_t dq2_axis = 1) {
   QdqNodeGroupSelectorTestContext ctx;
+  // A mismatch (if any) calls Ort::ConstNode(node).GetOperatorType(), which needs the global API.
+  OrtGlobalApiOverride global_guard(&ctx.api);
   FakeValueInfo dummy{"d", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
 
   FakeOrtValue q_val = FakeOrtValue::MakeFloats(std::move(q_scale));
@@ -677,6 +686,8 @@ TEST(QnnUnit_QdqNodeGroupSelectorTest, Variadic_AcceptsVectorScaleWithEquivalent
 // Q and first DQ use scale 0.5 and the second DQ uses `dq2_scale`, and returns the selector result.
 static bool CheckVariadicOpWithScales(const std::string& op_type, float dq2_scale) {
   QdqNodeGroupSelectorTestContext ctx;
+  // A mismatch (if any) calls Ort::ConstNode(node).GetOperatorType(), which needs the global API.
+  OrtGlobalApiOverride global_guard(&ctx.api);
   FakeValueInfo dummy{"d", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeValueInfo scale_vi{"scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
   FakeOrtValue scale_val = FakeOrtValue::MakeFloat(0.5f);
