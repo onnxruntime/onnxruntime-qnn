@@ -32,7 +32,7 @@ runs:
         path: ${{ github.workspace }}/build/onnxruntime-tests-${{ inputs.build_config != 'Release' && format('{0}-', inputs.build_config) || '' }}${{ inputs.target_os }}-${{ inputs.build_dir_arch }}.${{ inputs.target_os == 'linux' && 'tar.bz2' || 'zip' }}
         if-no-files-found: error
     - name: Clean Linux producer outputs
-      if: ${{ always() && inputs.target_os == 'linux' }}
+      if: ${{ always() && inputs.target_os == 'linux' && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') }}
       continue-on-error: true
       shell: bash
       env:
