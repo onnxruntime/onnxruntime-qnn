@@ -124,6 +124,71 @@ TEST(QnnUnit_BackendManagerTest, BuildContextBinaryConfigs_ContextInitAccelerati
   }
 }
 
+namespace {
+Qnn_BackendHandle_t validation_backend_handle = nullptr;
+size_t validation_backend_calls = 0;
+Qnn_ErrorHandle_t validation_backend_result = QNN_SUCCESS;
+
+Qnn_ErrorHandle_t CaptureBackendValidation(Qnn_BackendHandle_t backend, Qnn_OpConfig_t) {
+  validation_backend_handle = backend;
+  ++validation_backend_calls;
+  return validation_backend_result;
+}
+}  // namespace
+
+TEST(QnnUnit_BackendManagerTest, ValidateOpUsesNativeBackendWithoutGraph) {
+  StubApiEnv env;
+  StubBackendManager backend(env.api_ptrs, env.logger);
+  int native_backend = 0;
+  backend.BackendHandle() = &native_backend;
+  backend.QnnInterface().backendValidateOpConfig = CaptureBackendValidation;
+  validation_backend_handle = nullptr;
+  validation_backend_calls = 0;
+  validation_backend_result = QNN_SUCCESS;
+  Qnn_OpConfig_t op = QNN_OPCONFIG_INIT;
+
+  qnn::IBackendManager& manager = *backend.GetMutable();
+  EXPECT_TRUE(manager.ValidateOp(op).IsOK());
+  EXPECT_EQ(validation_backend_handle, &native_backend);
+  EXPECT_EQ(validation_backend_calls, 1u);
+}
+
+TEST(QnnUnit_BackendManagerTest, ValidateOpUsesSerializerTargetBackend) {
+  StubApiEnv env;
+  StubBackendManager backend(env.api_ptrs, env.logger);
+  int serializer_backend = 0;
+  int target_backend = 0;
+  backend.BackendHandle() = &serializer_backend;
+  backend.ValidatorBackendHandle() = &target_backend;
+  backend.ValidatorInterface().backendValidateOpConfig = CaptureBackendValidation;
+  // The serializer interface has no validator; the target must be selected.
+  validation_backend_handle = nullptr;
+  validation_backend_calls = 0;
+  validation_backend_result = QNN_SUCCESS;
+  Qnn_OpConfig_t op = QNN_OPCONFIG_INIT;
+
+  EXPECT_TRUE(backend.Get()->ValidateOp(op).IsOK());
+  EXPECT_EQ(validation_backend_handle, &target_backend);
+  EXPECT_EQ(validation_backend_calls, 1u);
+}
+
+TEST(QnnUnit_BackendManagerTest, ValidateOpReportsNativeBackendFailure) {
+  StubApiEnv env;
+  StubBackendManager backend(env.api_ptrs, env.logger);
+  int native_backend = 0;
+  backend.BackendHandle() = &native_backend;
+  backend.QnnInterface().backendValidateOpConfig = CaptureBackendValidation;
+  validation_backend_calls = 0;
+  validation_backend_result = static_cast<Qnn_ErrorHandle_t>(1);
+  Qnn_OpConfig_t op = QNN_OPCONFIG_INIT;
+
+  const auto status = backend.Get()->ValidateOp(op);
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_EQ(status.GetErrorCode(), ORT_EP_FAIL);
+  EXPECT_NE(std::string(status.GetErrorMessage()).find("error code 1"), std::string::npos);
+  EXPECT_EQ(validation_backend_calls, 1u);
+}
+
 // ---------------------------------------------------------------------------
 // Group 0: IsBackendHostMode — pure getter, no QNN lib needed
 // ---------------------------------------------------------------------------

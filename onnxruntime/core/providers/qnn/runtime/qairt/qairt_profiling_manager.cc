@@ -1,16 +1,20 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #ifdef USE_QAIRT_API
+
 #include "core/providers/qnn/runtime/qairt/qairt_profiling_manager.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/qnn_ep_profiler.h"
 
 namespace onnxruntime::qnn {
+
 QairtProfilingManager::Scope::~Scope() {
   if (owner) {
     owner->adapter_.Release();
   }
 }
+
 QairtProfilingManager::QairtProfilingManager(std::shared_ptr<QairtBackendManager> backend,
                                              ProfilingLevel level, std::string path, bool framework_trace)
     : adapter_(std::move(backend)), level_(level), path_(std::move(path)), framework_trace_(framework_trace) {}
@@ -19,6 +23,7 @@ Ort::Status QairtProfilingManager::Acquire(const Ort::Logger&) {
   ++consumers_;
   return Ort::Status();
 }
+
 Ort::Status QairtProfilingManager::Release() {
   auto lock = Lock();
   if (consumers_) {
@@ -30,6 +35,7 @@ void QairtProfilingManager::MergeOpTraceLookup(OpTraceLookup&& lookup) {
   auto lock = Lock();
   for (auto& entry : lookup) trace_lookup_[entry.first] = std::move(entry.second);
 }
+
 Ort::Status QairtProfilingManager::Begin(Scope& scope, const std::string& graph,
                                          OrtProfilingOperation operation, QnnEpProfiler* profiler) {
   const bool provider = level_ != ProfilingLevel::OFF && level_ != ProfilingLevel::INVALID;
@@ -48,6 +54,7 @@ Ort::Status QairtProfilingManager::Begin(Scope& scope, const std::string& graph,
   scope.owner = this;
   return Ort::Status();
 }
+
 Ort::Status QairtProfilingManager::AppendEvent(QnnProfile_EventId_t id, const char* level,
                                                uint64_t root_timestamp, profile::Serializer* writer, const profile::ProfilingInfo& info) {
   QnnProfile_ExtendedEventData_t event = QNN_PROFILE_EXTENDED_EVENT_DATA_INIT;
@@ -100,6 +107,7 @@ Ort::Status QairtProfilingManager::AppendEvent(QnnProfile_EventId_t id, const ch
   }
   return Ort::Status();
 }
+
 Ort::Status QairtProfilingManager::Complete(Scope& scope) {
   if (scope.info.graph_name.empty()) {
     return Ort::Status();
@@ -141,4 +149,5 @@ Ort::Status QairtProfilingManager::Complete(Scope& scope) {
   return Ort::Status();
 }
 }  // namespace onnxruntime::qnn
+
 #endif

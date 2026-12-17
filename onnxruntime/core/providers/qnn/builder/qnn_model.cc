@@ -88,7 +88,7 @@ std::vector<std::string> ResolveGraphInputOutputOrder(
 bool QnnModel::GetGraphInfoFromModel(QnnModelWrapper& model_wrapper, const Ort::Logger& /* logger */) {
   bool rt = true;
 
-  const bool is_qnn_runtime = backend_manager_->GetRuntimeKind() == BackendRuntimeKind::Qnn;
+  const bool is_qnn_runtime = GetBackendManager().GetRuntimeKind() == BackendRuntimeKind::Qnn;
   const auto graph = is_qnn_runtime ? QnnGraph().Graph() : nullptr;
   const auto context = is_qnn_runtime ? QnnGraph().Context() : nullptr;
   graph_info_ = std::make_unique<GraphInfo>(graph,
@@ -325,7 +325,7 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
   QnnModelWrapper qnn_model_wrapper = QnnModelWrapper(ort_graph,
                                                       api_ptrs_,
                                                       logger,
-                                                      *backend_manager_,
+                                                      GetBackendManager(),
                                                       graph_inputs_,
                                                       graph_outputs_,
                                                       *context.model_settings,
