@@ -112,6 +112,24 @@ pre-built SDK and an `onnxruntime/test/testdata` directory. Android test APK bui
 require these assets.
 
 ## Running the Tests
+The Linux x86_64 and Windows test runners accept `QNN_UT_RUN_ACCURACY=1` to include
+all registered `QnnAcc_*` cases in the provider-test run. Linux x86_64 and Windows
+ARM64 nightly production tests enable this through the reusable workflow's
+`run_qnn_accuracy` input. The default remains off for other production callers.
+Linux internal-symbol two-pass routing and explicit Snapshot exclusions still
+apply, and individual tests keep their existing runtime skip conditions.
+
+Nightly production callers also enable `publish_test_results`. After a test step
+succeeds or fails, its JUnit XML files, available CTest logs, and `metadata.json`
+are uploaded as a ZIP to CI Artifactory. Metadata records the commit, run URL,
+platform, build configuration, Accuracy setting, and test-step outcome. Missing
+JUnit reports are recorded as an empty list, including when tests fail before
+writing a report. Each platform/configuration/Python version and run attempt has
+a separate artifact name. Existing GitHub test-result artifacts remain available.
+Results are stored under
+`ci/qnn-ep-test-store/nightly-production-results/archive/`, using the existing
+seven-day test-store archive retention policy.
+
 1. QNN supports several backends. You can use the standard Google‑Test syntax for filtering:
     - `onnxruntime_provider_test.exe --gtest_filter=QnnCPUBackendTests.*`
     - `onnxruntime_provider_test.exe --gtest_filter=QnnHTPBackendTests.*`

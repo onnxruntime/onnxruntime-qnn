@@ -132,6 +132,17 @@ if [ "$(uname -m)" == "aarch64" ]; then
 
     grep -q -- '--gtest_filter=-QnnSnapshot_\*' CTestTestfile.cmake ||
         { echo "ERROR: failed to apply Linux ARM64 provider-test filter"; exit 1; }
+elif [ "${QNN_UT_RUN_ACCURACY:-0}" = "1" ] &&
+     [ -z "${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}" ]; then
+    # Production nightly tests include Accuracy; internal-symbol routing keeps
+    # ownership of its separate Snapshot and Accuracy stages.
+    sed --in-place=".bak" \
+        '/onnxruntime_provider_test/s@"--gtest_filter=-QnnAcc_\*"@"--gtest_filter=*"@g' \
+        CTestTestfile.cmake
+
+    grep -Eq 'onnxruntime_provider_test.*"--gtest_filter=\*"' CTestTestfile.cmake ||
+        { echo "ERROR: failed to include QNN Accuracy in provider tests"; exit 1; }
+    log_info "Including QnnAcc_* in provider tests."
 fi
 
 if [[ "$(uname -m)" == "aarch64" ]]; then

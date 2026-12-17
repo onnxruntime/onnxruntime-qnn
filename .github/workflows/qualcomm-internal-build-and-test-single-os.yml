@@ -69,6 +69,14 @@ on:
         description: "If true, also run unit tests"
         default: true
         type: boolean
+      run_qnn_accuracy:
+        description: "Include QnnAcc_* in Linux x86_64 and Windows provider tests without changing the artifact build settings."
+        default: false
+        type: boolean
+      publish_test_results:
+        description: "Publish nightly production test results to Artifactory, including failed runs."
+        default: false
+        type: boolean
       test_wheel:
         description: "If true, also run a smoke test on the wheel."
         default: false
@@ -125,6 +133,7 @@ on:
 
 env:
   ORT_NIGHTLY_BUILD: "${{ inputs.nightly_build == true && '1' || '0' }}"
+  QNN_UT_RUN_ACCURACY: "${{ inputs.run_qnn_accuracy && '1' || '0' }}"
 
   # Cross compilation on Windows adds a folder to the build directory.
   BUILD_CONFIG_DIR: "${{ (inputs.target_os == 'windows' && ((inputs.build_runner_arch == 'X64' && inputs.target_arch != 'x86_64') || (inputs.build_runner_arch == 'ARM64' && inputs.target_arch != 'arm64'))) && format('{0}/{0}', inputs.build_config) || inputs.build_config }}"
@@ -320,6 +329,18 @@ jobs:
             ${{ steps.linux_snapshot_routing.outputs.snapshot_junit_path }}
             ${{ steps.linux_snapshot_routing.outputs.accuracy_junit_path }}
 
+      - name: Upload Nightly Production Test Results to Artifactory
+        if: ${{ always() && inputs.publish_test_results && inputs.nightly_build && !inputs.qnn_internal_test_symbols && inputs.has_code_changes && inputs.run_tests && inputs.build_test_same_runner && env.BUILD_ARTIFACTORY_REPO != '' && github.event.pull_request.head.repo.fork != true && (steps.platform_validation.outcome == 'success' || steps.platform_validation.outcome == 'failure') }}
+        run: >
+          "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
+          qcom/scripts/artifactory/publish_test_results.py
+          --results-dir "build/${{ inputs.target_os }}-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}"
+          --target-os "${{ inputs.target_os }}"
+          --target-arch "${{ inputs.target_arch }}"
+          --build-config "${{ inputs.build_config }}"
+          --target-py-version "${{ inputs.target_py_vsn }}"
+          --test-outcome "${{ steps.platform_validation.outcome }}"
+
       - name: Upload Test Archive to Artifactory
         if: ${{ inputs.has_code_changes && inputs.upload_test_archive && env.BUILD_ARTIFACTORY_REPO != '' }}
         uses: ./.github/actions/upload-ci-artifact
@@ -459,6 +480,7 @@ jobs:
           name: ${{ inputs.testdata_archive_artifact_name }}
 
       - name: Test ${{inputs.target_os}} ${{inputs.target_arch}} py${{ inputs.target_py_vsn != 'None' && inputs.target_py_vsn || 'none'}}
+        id: platform_validation
         if: ${{ inputs.has_code_changes && !(inputs.target_os == 'windows' && inputs.qnn_internal_test_symbols) }}
         run: >
           "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
@@ -499,6 +521,18 @@ jobs:
           retention-days: 7
           path: |
             ${{ github.workspace }}/build/${{inputs.target_os}}-${{env.BUILD_DIR_ARCH}}/${{ env.BUILD_CONFIG_DIR }}/*.results.xml
+
+      - name: Upload Nightly Production Test Results to Artifactory
+        if: ${{ always() && inputs.publish_test_results && inputs.nightly_build && !inputs.qnn_internal_test_symbols && inputs.has_code_changes && env.BUILD_ARTIFACTORY_REPO != '' && github.event.pull_request.head.repo.fork != true && (steps.platform_validation.outcome == 'success' || steps.platform_validation.outcome == 'failure') }}
+        run: >
+          "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
+          qcom/scripts/artifactory/publish_test_results.py
+          --results-dir "build/${{ inputs.target_os }}-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}"
+          --target-os "${{ inputs.target_os }}"
+          --target-arch "${{ inputs.target_arch }}"
+          --build-config "${{ inputs.build_config }}"
+          --target-py-version "${{ inputs.target_py_vsn }}"
+          --test-outcome "${{ steps.platform_validation.outcome }}"
 
       - name: Clean Linux internal-symbol test outputs
         if: ${{ always() && inputs.target_os == 'linux' && inputs.qnn_internal_test_symbols && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') }}
