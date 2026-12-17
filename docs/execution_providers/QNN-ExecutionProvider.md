@@ -302,7 +302,7 @@ For `onnxruntime_perf_test`, to use HTP shared-memory zero-copy, enable `enable_
 
 |`"op_packages"`|Description|
 |---|---|
-|Op package config (string)|Load and register QNN op packages to run user-defined operators (UDOs), such as `udo_domain::MyAdd`. The same option also allows existing ONNX and ORT contrib operators to use custom kernels when the package implements their ONNX signature 1:1. Format: `<OpType>:<PackagePath>:<InterfaceSymbolName>[:<Target>]`. Separate multiple entries with commas. See the [UDO workflow](#udo-workflow) and [existing ONNX operator usage](#use-a-custom-package-for-an-existing-onnx-operator).|
+|Op package config (string)|This option lets users register custom op packages for two use cases: (1) user-defined operators (UDOs), such as `udo_domain::MyAdd`; see the [UDO workflow](#udo-workflow). (2) Existing ONNX and ORT contrib operators using custom HTP kernels whose custom op specification matches the ONNX operator's inputs, outputs, and attributes 1:1; see [existing ONNX operator usage](#use-a-custom-package-for-an-existing-onnx-operator). Format: `<OpType>:<PackagePath>:<InterfaceSymbolName>[:<Target>]`. Separate multiple entries with commas.|
 
 |`"dump_json_qnn_graph"`|Description|
 |---|---|
