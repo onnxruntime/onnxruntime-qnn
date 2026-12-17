@@ -4,15 +4,35 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <cstring>
+#include <type_traits>
 #include "core/providers/qnn/builder/op_builder_factory.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_utils.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_graph_assertions.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
 
 namespace onnxruntime {
 namespace test {
 namespace {
+
+// Direct Snapshot builds a mock node unit; only its CPU reference needs ONNX.
+// Keep this builder local rather than coupling the mock path to session builders.
+GetTestModelFn BuildReduceL2SnapshotReference(const ReduceL2Spec& spec) {
+  return [spec](ModelTestBuilder& builder) {
+    MakeTestInput<float>(builder, "input", MakeReduceL2InputDef(spec));
+    RecordReduceL2Input(builder);
+    std::vector<std::string> inputs{"input"};
+    std::vector<ONNX_NAMESPACE::AttributeProto> attrs{MakeAttribute("keepdims", static_cast<int64_t>(spec.keepdims))};
+    if (ReduceOpHasAxesInput("ReduceL2", spec.opset)) {
+      builder.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
+      inputs.push_back("axes");
+      attrs.push_back(MakeAttribute("noop_with_empty_axes", static_cast<int64_t>(spec.noop_with_empty_axes)));
+    } else {
+      attrs.push_back(MakeAttribute("axes", spec.axes));
+    }
+    builder.MakeOutput("output");
+    builder.AddNode("reduce", "ReduceL2", inputs, {"output"}, "", attrs);
+  };
+}
 
 void RegisterAxes(const ReduceL2Spec& s) {
   if (s.opset < 18) return;
@@ -29,14 +49,14 @@ std::vector<FakeOpAttr> ReduceAttributes(const ReduceL2Spec& s) {
   if (s.opset < 18)
     attrs.push_back(FakeOpAttr::MakeInt64s("axes", s.axes));
   else
-    attrs.push_back(FakeOpAttr::MakeInt64("noop_with_empty_axes", 0));
+    attrs.push_back(FakeOpAttr::MakeInt64("noop_with_empty_axes", s.noop_with_empty_axes ? 1 : 0));
   return attrs;
 }
 
 template <typename QType>
 void RunReduceQDQSnapshot(const ReduceL2Spec& s) {
   // CPU inference must finish before MockNodeUnit overrides the global OrtApi.
-  const auto output_params = GetReduceL2OutputQuantParams<QType>(s);
+  const auto output_params = GetReduceL2OutputQuantParams<QType>(s, BuildReduceL2SnapshotReference(s));
   const auto input_params = GetTestInputQuantParams<QType>(MakeReduceL2InputDef(s));
   g_mock_init_reg.clear();
   RegisterAxes(s);

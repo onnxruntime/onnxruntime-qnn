@@ -3,8 +3,7 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_graph_assertions.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 
 namespace onnxruntime {
@@ -19,13 +18,20 @@ void RunReduceSessionSnapshot(const ReduceL2Spec& s) {
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   options["num_graph_prepare_threads"] = "1";
 #endif
-  const auto output = GetReduceL2OutputQuantParams<QType>(s);
+  const auto output = GetReduceL2OutputQuantParams<QType>(s, BuildReduceL2Float(s));
   const auto input = GetTestInputQuantParams<QType>(MakeReduceL2InputDef(s));
+  std::string graph_output_name;
   const auto check_graph = [&](const nlohmann::json& graph) {
     AssertReduceL2Graph(graph, s, input.scale, input.zero_point,
-                        output[0].scale, output[0].zero_point, true);
+                        output[0].scale, output[0].zero_point, true, graph_output_name);
   };
-  AssertSessionSnapshotJson(BuildReduceL2QDQ<QType>(s, output), options, s.opset, s.name, "", check_graph, __FILE__);
+  const auto build_qdq = BuildReduceL2QDQ<QType>(s);
+  const auto build_model = [build_qdq, output_params = output, &graph_output_name](ModelTestBuilder& builder) mutable {
+    ASSERT_NO_FATAL_FAILURE(build_qdq(builder, output_params));
+    ASSERT_EQ(builder.graph_->output_size(), 1);
+    graph_output_name = builder.graph_->output(0).name();
+  };
+  AssertSessionSnapshotJson(build_model, options, s.opset, s.name, "", check_graph, __FILE__);
 }
 
 }  // namespace
@@ -62,7 +68,8 @@ TEST_F(QnnSnapshot_ReduceL2_Session_SharedAxesTest, SharedAxesInitializer_TwoRed
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   options["num_graph_prepare_threads"] = "1";
 #endif
-  AssertSessionSnapshotJson(BuildReduceL2SharedAxes(), options, 18, "SharedAxesInitializer_TwoReductions",
+  const auto& s = kReduceL2SharedAxesSpec.reduction;
+  AssertSessionSnapshotJson(BuildReduceL2SharedAxes(), options, s.opset, s.name,
                             "", AssertReduceL2SharedAxesGraph, __FILE__);
 }
 

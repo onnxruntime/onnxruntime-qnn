@@ -14,8 +14,7 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_graph_assertions.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -26,7 +25,8 @@ void RejectAxes(const std::vector<int64_t>& shape, bool noop, const char* diagno
   auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
   auto data = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{2, 2});
   auto axes = MakeMockIODef("axes", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, shape);
-  auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{1, 1});
+  auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                              noop ? std::vector<int64_t>{2, 2} : std::vector<int64_t>{1, 1});
   auto unit = MakeMockNodeUnit("ReduceL2", {data, axes}, {output}, "reduce", "", 18, 0,
                                {FakeOpAttr::MakeInt64("noop_with_empty_axes", noop ? 1 : 0)});
   const auto* builder = qnn::GetOpBuilder("ReduceL2");
@@ -106,7 +106,7 @@ TEST_P(QnnUnit_ReduceL2_Component_FloatTest, StandaloneFloatDecomposition) {
   if (s.opset >= 18) {
     inputs.push_back(MakeMockIODef("axes", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
                                    std::vector<int64_t>{static_cast<int64_t>(s.axes.size())}));
-    attrs.push_back(FakeOpAttr::MakeInt64("noop_with_empty_axes", 0));
+    attrs.push_back(FakeOpAttr::MakeInt64("noop_with_empty_axes", s.noop_with_empty_axes ? 1 : 0));
   } else {
     attrs.push_back(FakeOpAttr::MakeInt64s("axes", s.axes));
   }
