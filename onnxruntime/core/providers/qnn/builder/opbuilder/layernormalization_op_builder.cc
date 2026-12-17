@@ -220,7 +220,8 @@ size_t StaticNumElements(const std::vector<uint32_t>& shape) {
 
 }  // namespace
 
-// Reshape helper: reuses the source tensor when already flat, else inserts a Reshape.
+// Reshape helper: reuses the source tensor when already flat. Constant (initializer) inputs are reshaped at
+// compile time into a new STATIC tensor; other inputs get a runtime Reshape node.
 // Reshape preserves values, so quant params carry over unchanged.
 Ort::Status flatten_input(QnnModelWrapper& qnn_model_wrapper,
                           const OrtNodeUnit& node_unit,
@@ -235,6 +236,21 @@ Ort::Status flatten_input(QnnModelWrapper& qnn_model_wrapper,
     return Ort::Status();
   }
   out_name = utils::UniqueNameGenerator().New(node_unit, suffix);
+
+  // Constant input: reshape at compile time by registering a STATIC tensor with the same bytes and the new
+  // shape. This avoids a runtime Reshape, which HTP rejects for 32-bit signed (QDQ bias) tensors.
+  // Per-channel quantization carries an axis tied to the old shape, so it keeps the Reshape path.
+  if (info.is_initializer && info.initializer_tensor != nullptr && info.quant_param.IsPerTensor()) {
+    std::vector<uint8_t> raw_data;
+    RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(info.initializer_tensor, raw_data));
+    QnnTensorWrapper static_tensor(out_name, QNN_TENSOR_TYPE_STATIC, info.qnn_data_type,
+                                   info.quant_param.Copy(), std::vector<uint32_t>(flat_shape),
+                                   std::move(raw_data));
+    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(static_tensor)),
+                  "Failed to add reshaped static input tensor.");
+    return Ort::Status();
+  }
+
   QnnTensorWrapper flat_tensor(out_name, QNN_TENSOR_TYPE_NATIVE, info.qnn_data_type,
                                info.quant_param.Copy(), std::vector<uint32_t>(flat_shape));
   RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(flat_tensor)),
