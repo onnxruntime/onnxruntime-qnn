@@ -1489,7 +1489,8 @@ TEST_F(QnnHTPBackendTests, QnnContextGeneration2InputsOrderIssue) {
 // TODO
 // kOrtSessionOptionEpContextNodeNamePrefix currently does not work for ABI since naming isn't controlled by EP.
 // This test is disabled because the node naming functionality is not implemented in the QNN-ABI EP.
-// The standard QNN EP uses context_node_name_prefix_ in its node name generation (see qnn_execution_provider.cc),
+// The standard QNN EP uses the context_node_name_prefix option in its node name generation
+// (see qnn_execution_provider.cc),
 // but the QNN-ABI EP only reads this value without using it.
 TEST_F(QnnHTPBackendTests, DISABLED_QnnContextGenerationNodeNamePrefix) {
   ProviderOptions provider_options;

@@ -212,7 +212,7 @@ OrtStatus* GenieNodeComputeInfo::CreateStateImpl(OrtNodeComputeInfo* this_ptr,
   GenieLog_Handle_t g_logger = nullptr;
   const GenieLogConfig_Handle_t cfg_handle = nullptr;
   const GenieLog_Callback_t cb = nullptr;
-  const GenieLog_Level_t level = ep.genie_log_level_;
+  const GenieLog_Level_t level = ep.options_.genie_log_level;
 
   if (st->api->Log_create(cfg_handle, cb, level, &g_logger) != 0) {
     return ep.ort_api.CreateStatus(ORT_EP_FAIL, "Failed to create Logger");

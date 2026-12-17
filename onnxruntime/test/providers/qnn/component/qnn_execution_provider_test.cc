@@ -40,6 +40,7 @@
 
 #include "core/providers/qnn/ort_api.h"
 #include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
+#include "core/providers/qnn/ep_options/qnn_ep_run_options.h"
 #include "core/providers/qnn/qnn_execution_provider.h"
 #include "core/providers/qnn/qnn_provider_factory.h"
 #include "core/providers/qnn/shared_context.h"
@@ -244,7 +245,7 @@ class UseGlobalEpStubs {
 static constexpr uintptr_t kFakeToken = 0x1;
 
 // Returns "ep.qnnexecutionprovider." + key — the prefix added by
-// FormatEPConfigKey("QNNExecutionProvider").
+// FormatEPConfigKey("QNNExecutionProvider", key) in ep_options/qnn_ep_options_utils.cc.
 static std::string EPKey(const std::string& key) {
   return "ep.qnnexecutionprovider." + key;
 }
@@ -297,22 +298,33 @@ struct QnnEpPrivateMember {
 };
 
 struct GetPerThreadHtpPowerConfigsTag {
-  using type = void (QnnEp::*)(qnn::PerThreadHtpPowerConfigs_t&, const OrtRunOptions*);
+  using type = void (QnnEp::*)(qnn::PerThreadHtpPowerConfigs_t&, const qnn::QnnEpRunOptions&);
   friend type GetQnnEpPrivateMember(GetPerThreadHtpPowerConfigsTag);
 };
 
 template struct QnnEpPrivateMember<GetPerThreadHtpPowerConfigsTag,
                                    &QnnEp::GetPerThreadHtpPowerConfigs>;
 
-struct GetModelSettingsTag {
-  using type = qnn::ModelSettings QnnEp::*;
-  friend type GetQnnEpPrivateMember(GetModelSettingsTag);
+struct GetOptionsTag {
+  using type = qnn::QnnEpOptions QnnEp::*;
+  friend type GetQnnEpPrivateMember(GetOptionsTag);
 };
 
-template struct QnnEpPrivateMember<GetModelSettingsTag, &QnnEp::model_settings_>;
+template struct QnnEpPrivateMember<GetOptionsTag, &QnnEp::options_>;
+
+const qnn::QnnEpOptions& GetOptionsForTest(const QnnEp& ep) {
+  return ep.*GetQnnEpPrivateMember(GetOptionsTag{});
+}
+
+struct GetLoggerTag {
+  using type = const Ort::Logger QnnEp::*;
+  friend type GetQnnEpPrivateMember(GetLoggerTag);
+};
+
+template struct QnnEpPrivateMember<GetLoggerTag, &QnnEp::logger_>;
 
 const qnn::ModelSettings& GetModelSettingsForTest(const QnnEp& ep) {
-  return ep.*GetQnnEpPrivateMember(GetModelSettingsTag{});
+  return GetOptionsForTest(ep).model_settings;
 }
 
 struct GetHtpPowerConfigIdTag {
@@ -328,32 +340,20 @@ bool GetHtpPowerConfigIdForTest(QnnEp& ep, uint32_t& id) {
 void GetPerThreadHtpPowerConfigsForTest(
     QnnEp& ep, qnn::PerThreadHtpPowerConfigs_t& configs,
     const OrtRunOptions* run_options) {
-  (ep.*GetQnnEpPrivateMember(GetPerThreadHtpPowerConfigsTag{}))(configs, run_options);
+  const qnn::QnnEpRunOptions parsed_run_options =
+      qnn::ParseQnnEpRunOptions(ep.ort_api, run_options, GetOptionsForTest(ep).rpc_control_latency,
+                                ep.*GetQnnEpPrivateMember(GetLoggerTag{}));
+  (ep.*GetQnnEpPrivateMember(GetPerThreadHtpPowerConfigsTag{}))(configs, parsed_run_options);
 }
 
 #if defined(_WIN32) && QNN_ARCH_ARM64
-struct GraphPrepareThreadsTag {
-  using type = uint8_t QnnEp::*;
-  friend type GetQnnEpPrivateMember(GraphPrepareThreadsTag);
-};
-
-template struct QnnEpPrivateMember<GraphPrepareThreadsTag, &QnnEp::num_graph_prepare_threads_>;
-
 uint8_t GetGraphPrepareThreadsForTest(const QnnEp& ep) {
-  return ep.*GetQnnEpPrivateMember(GraphPrepareThreadsTag{});
+  return GetOptionsForTest(ep).num_graph_prepare_threads;
 }
 #endif
 
-struct PerSocHtpGraphConfigsTag {
-  using type = std::vector<qnn::HtpGraphConfigs_t> QnnEp::*;
-  friend type GetQnnEpPrivateMember(PerSocHtpGraphConfigsTag);
-};
-
-template struct QnnEpPrivateMember<PerSocHtpGraphConfigsTag,
-                                   &QnnEp::htp_graph_configs_per_soc_>;
-
 const std::vector<qnn::HtpGraphConfigs_t>& GetPerSocHtpGraphConfigsForTest(const QnnEp& ep) {
-  return ep.*GetQnnEpPrivateMember(PerSocHtpGraphConfigsTag{});
+  return GetOptionsForTest(ep).htp_graph_configs_per_soc;
 }
 
 }  // namespace
@@ -1486,7 +1486,7 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EnableHtpGraphSplitting_Enabled_Succe
 // Verifies the enabled flag is independently translated per session via the
 // VERBOSE log emitted when enable_htp_graph_splitting=1 is parsed.
 // Gated: the VERBOSE log is only compiled in when QNN_HTP_GRAPH_SPLITTING_AVAILABLE
-// (SDK >= 2.49); on older builds enable_htp_graph_splitting_ is silently forced
+// (SDK >= 2.49); on older builds qnn::QnnEpOptions::enable_htp_graph_splitting is silently forced
 // to false and no VERBOSE log is emitted.
 #ifdef QNN_HTP_GRAPH_SPLITTING_AVAILABLE
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EnableHtpGraphSplitting_TwoSessions_EachTranslatesOwnValue) {
@@ -1764,7 +1764,7 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFie
   auto factory = MakeFactory(ctx);
   auto ep = MakeEp(*factory, ctx);
 
-  // Inspect ParsePerSocHtpConfigs output rather than reproducing its initialization.
+  // Inspect the parsed per-SoC configs rather than reproducing its initialization.
   const auto& configs = GetPerSocHtpGraphConfigsForTest(*ep);
   constexpr std::array<int32_t, 2> expected_vtcm = {4, 8};
   ASSERT_EQ(configs.size(), expected_vtcm.size());
@@ -1887,7 +1887,7 @@ TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_PrepareOnly_EarlyReturn)
   const char* keys[] = {"ep.dynamic.workload_type"};
   const char* vals[] = {"Default"};
   OrtStatus* s = ep_ptr->SetDynamicOptions(ep_ptr, keys, vals, 1);
-  // prepare_only_ is true → early return nullptr with a warning log.
+  // options_.prepare_only is true → early return nullptr with a warning log.
   EXPECT_EQ(s, nullptr);
 }
 
