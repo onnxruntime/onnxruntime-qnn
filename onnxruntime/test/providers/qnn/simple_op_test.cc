@@ -2465,6 +2465,9 @@ constexpr float kAcosFp32AbsTol = 1e-2f;
 constexpr float kAcosFp32Atol = 4e-3f;
 constexpr float kAcosFp32Rtol = 2e-3f;
 
+// Within ~2.4e-4 of +/-1 the FP16 input rounds to +/-1, so the error is up to acos(1 - 2.4e-4) = 0.022 plus the chain error.
+constexpr float kAcosFp32NearEndpointAtol = 3e-2f;
+
 // Float Acos on HTP vs CPU EP. The float chain needs enable_htp_fp16_precision (v68 has no FP32). RunOpTest skips Windows
 // v68 in that case; Linux ARM64 v68 is skipped here.
 static void RunAcosFp32OpTest(const std::vector<TestInputDef<float>>& input_defs,
@@ -2740,6 +2743,18 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_EdgeValues) {
                          {1, 10},
                          kAcosFp32Atol,
                          kAcosFp32Rtol);
+
+  // Inputs 1-2e-4 .. 1-1e-4 round to +/-1 in FP16 (spacing below 1 is 2^-11, ~4.9e-4), a gap the sweep and the samples
+  // above do not hit. Asserted against the wider near-endpoint bound; the measured error is recorded.
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunAcosFloatAgainstCpu({-0.9999f, -0.9998f, 0.9998f, 0.9999f},
+                         {1, 4},
+                         kAcosFp32NearEndpointAtol,
+                         0.0f,
+                         &max_abs_err,
+                         &max_rel_err);
+  RecordProperty("acos_fp32_near_endpoint_max_abs_err", std::to_string(max_abs_err));
 }
 
 // T5: out-of-domain inputs. The CPU EP returns NaN for |x| > 1, NaN and +/-Inf, but the HTP float chain does not (see
