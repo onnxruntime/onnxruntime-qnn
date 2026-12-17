@@ -128,7 +128,7 @@ GetTestModelFn BuildDQLayerNormSignFixupTestCase(bool x_signed, bool scale_signe
         const float beta = 0.5f * (static_cast<float>(i) / static_cast<float>(C - 1));
         bias_q_values[static_cast<size_t>(i)] = static_cast<int32_t>(std::lround(beta / (kXScale * kScaleScale)));
       }
-      builder.MakeInitializer<int32_t>("bias_q", {C}, bias_q_values);
+      builder.MakeInitializer<int32_t>("bias_q", scale_bias_shape, bias_q_values);
       builder.AddDequantizeLinearNode<int32_t>("dq_bias", "bias_q", kXScale * kScaleScale, static_cast<int32_t>(0),
                                                "bias_f32");
       layer_norm_inputs.push_back("bias_f32");
