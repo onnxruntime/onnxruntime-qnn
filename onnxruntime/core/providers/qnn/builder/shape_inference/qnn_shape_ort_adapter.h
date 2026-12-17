@@ -42,6 +42,7 @@ class OrtShapeInference {
 // Refines copied metadata with compatible fixed shapes and qualified padding semantics.
 // Original graph declarations and quantization information stay unchanged.
 void RefineCompileShape(OrtNodeUnitIODef& tensor, const shape::InferenceContext& context);
+void RefineNodeUnitShapes(OrtNodeUnit& node_unit, const shape::InferenceContext& context);
 
 // Main-graph scope name. Partition views share it because ORT keeps value names stable between
 // the full graph and the fused subgraph it hands to Compile.

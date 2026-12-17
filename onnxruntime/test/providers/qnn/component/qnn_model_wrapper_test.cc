@@ -10,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 #include "QnnBackend.h"
 #include "QnnInterface.h"
@@ -302,6 +303,36 @@ TEST(QnnUnit_ModelWrapperTest, GetGraphInputTensorWrappers_ElidedInputsPreserveL
   ASSERT_EQ(tensors.size(), 2u);
   EXPECT_EQ(tensors[0].GetName(), "x");
   EXPECT_EQ(tensors[1].GetName(), "z");
+}
+
+TEST(QnnUnit_ModelWrapperTest, GetGraphInputOutputTensorWrappers_MissingTensorLogsCorrectSeverity) {
+  OrtApi logging_api = Ort::GetApi();
+  logging_api.Logger_GetLoggingSeverityLevel = [](const OrtLogger*, OrtLoggingLevel* level) noexcept -> OrtStatus* {
+    *level = ORT_LOGGING_LEVEL_VERBOSE;
+    return nullptr;
+  };
+  logging_api.Logger_LogMessage = [](const OrtLogger* logger, OrtLoggingLevel level, const char*,
+                                     const ORTCHAR_T*, int, const char*) noexcept -> OrtStatus* {
+    auto* levels = reinterpret_cast<std::vector<OrtLoggingLevel>*>(const_cast<OrtLogger*>(logger));
+    levels->push_back(level);
+    return nullptr;
+  };
+  OrtGlobalApiOverride api_override(&logging_api);
+  for (bool is_input : {true, false}) {
+    SCOPED_TRACE(is_input ? "input" : "output");
+    std::vector<OrtLoggingLevel> levels;
+    QnnModelWrapperTestContext ctx;
+    ctx.null_logger_ = Ort::Logger(reinterpret_cast<const OrtLogger*>(&levels));
+    (is_input ? ctx.input_info : ctx.output_info).names = {"missing", "present"};
+    auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+    qnn::QnnTensorWrapper tensor("present", is_input ? QNN_TENSOR_TYPE_APP_WRITE : QNN_TENSOR_TYPE_APP_READ,
+                                 QNN_DATATYPE_FLOAT_32, qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
+    ASSERT_TRUE(wrapper->AddTensorWrapper(std::move(tensor)));
+    const auto tensors = is_input ? wrapper->GetGraphInputTensorWrappers() : wrapper->GetGraphOutputTensorWrappers();
+    ASSERT_EQ(tensors.size(), 1u);
+    EXPECT_EQ(tensors[0].GetName(), "present");
+    EXPECT_EQ(levels, std::vector<OrtLoggingLevel>{is_input ? ORT_LOGGING_LEVEL_VERBOSE : ORT_LOGGING_LEVEL_ERROR});
+  }
 }
 
 // With offload_graph_io_quantization=true and an override in the map,

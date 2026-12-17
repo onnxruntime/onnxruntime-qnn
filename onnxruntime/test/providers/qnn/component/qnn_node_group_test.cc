@@ -14,6 +14,8 @@
 
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_ort_adapter.h"
+#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 #include "test/providers/qnn/infra/qnn_fake_ort_graph.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
@@ -294,6 +296,123 @@ INSTANTIATE_TEST_SUITE_P(
                       FusionValidationCase{false, true, "AffinityRejected"},
                       FusionValidationCase{false, false, "FailedCandidateThenAccepted", true}),
     [](const ::testing::TestParamInfo<FusionValidationCase>& info) { return info.param.name; });
+
+TEST_F(QnnUnit_NodeGroupTest, ShapeInferenceEnablesReshapeTransposeFusion) {
+  using namespace qnn::shape;
+  InferenceGraph inference_graph;
+  inference_graph.scope = "main";
+  inference_graph.input_names = {"x"};
+  inference_graph.output_names = {"y"};
+  TensorFact input;
+  input.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  input.rank_known = true;
+  input.dims = {Dim::Exact(2), Dim::Exact(1), Dim::Exact(3)};
+  inference_graph.declared["x"] = input;
+  TensorFact unknown;
+  unknown.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  inference_graph.declared["r"] = unknown;
+  inference_graph.declared["y"] = unknown;
+  TensorFact target;
+  target.dtype = kDtypeInt64;
+  target.rank_known = true;
+  target.dims = {Dim::Exact(3)};
+  inference_graph.initializers.push_back({"target", target, true, std::vector<int64_t>{2, 3, 1}});
+  InferenceNode reshape;
+  reshape.name = "reshape";
+  reshape.op_type = "Reshape";
+  reshape.since_version = 14;
+  reshape.inputs = {"x", "target"};
+  reshape.outputs = {"r"};
+  InferenceNode transpose;
+  transpose.name = "transpose";
+  transpose.op_type = "Transpose";
+  transpose.since_version = 13;
+  transpose.inputs = {"r"};
+  transpose.outputs = {"y"};
+  transpose.attributes["perm"].ints = std::vector<int64_t>{1, 0, 2};
+  inference_graph.nodes = {reshape, transpose};
+  const RuleRegistry registry;
+  const OrtApi& api = *OrtGetApiBase()->GetApi(ORT_API_VERSION);
+  qnn::OrtShapeInference adapter(api);
+  InferenceContext inference(registry, adapter.CompileInference());
+  {
+    OrtGlobalApiOverride real_api(&api);
+    ASSERT_TRUE(inference.Build(inference_graph));
+    ASSERT_EQ(inference.GetFact("r")->ExactShape(), std::vector<int64_t>({2, 3, 1}));
+    ASSERT_EQ(inference.GetFact("y")->ExactShape(), std::vector<int64_t>({3, 2, 1}));
+  }
+  OrtGlobalApiOverride fake_api(&ctx_.stub_ort_api);
+  ctx_.stub_ort_api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo* value, bool* result) noexcept -> OrtStatus* {
+    *result = reinterpret_cast<const FakeValueInfo*>(value)->name == "target";
+    return nullptr;
+  };
+  ctx_.stub_ort_api.ValueInfo_IsGraphOutput = [](const OrtValueInfo* value, bool* result) noexcept -> OrtStatus* {
+    *result = reinterpret_cast<const FakeValueInfo*>(value)->name == "y";
+    return nullptr;
+  };
+  FakeValueInfo x{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2, 1, 3}};
+  FakeValueInfo r{"r", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {-1, -1, -1}};
+  FakeValueInfo y{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {-1, -1, -1}};
+  FakeValueInfo shape{"target", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {3}};
+  auto perm = FakeOpAttr::MakeInt64s("perm", {1, 0, 2});
+  FakeGraph graph{{{"reshape", "Reshape", "", 14, {&x, &shape}, {&r}},
+                   {"transpose", "Transpose", "", 13, {&r}, {&y}, {{"perm", &perm}}, 1}},
+                  {&x},
+                  {&y},
+                  {&shape}};
+  x.consumers = {&graph.nodes[0]};
+  r.producer = &graph.nodes[0];
+  r.consumers = {&graph.nodes[1]};
+  y.producer = &graph.nodes[1];
+  std::vector<std::unique_ptr<OrtNodeUnit>> units;
+  std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_to_unit;
+  for (const auto& node : graph.nodes) {
+    units.push_back(std::make_unique<OrtNodeUnit>(node.AsNode(), ctx_.stub_ort_api));
+    node_to_unit.emplace(node.AsNode(), units.back().get());
+  }
+  qnn::GraphInputOutputInfo inputs, outputs;
+  inputs.names = {"x"};
+  inputs.indices = {{"x", 0}};
+  outputs.names = {"y"};
+  outputs.indices = {{"y", 0}};
+  backend_->BackendType() = qnn::QnnBackendType::HTP;
+  auto& sdk = backend_->QnnInterface();
+  sdk.backendValidateOpConfig = ValidateFusionOp;
+  sdk.graphCreate = [](Qnn_ContextHandle_t context, const char*, const QnnGraph_Config_t**, Qnn_GraphHandle_t* result) -> Qnn_ErrorHandle_t {
+    *result = context;
+    return QNN_SUCCESS;
+  };
+  sdk.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) -> Qnn_ErrorHandle_t { return QNN_SUCCESS; };
+  sdk.graphAddNode = [](Qnn_GraphHandle_t, Qnn_OpConfig_t op) { return ValidateFusionOp(nullptr, op); };
+  int context = 0;
+  qnn::QnnGraphEmitter emitter(sdk, [](const Qnn_OpConfig_t& op) {
+    RETURN_IF(ValidateFusionOp(nullptr, op) != QNN_SUCCESS, "Stub fusion validation failed.");
+    return Ort::Status();
+  });
+  qnn::ModelSettings settings;
+  qnn::QnnModelWrapper wrapper(*graph.AsGraph(), ctx_.MakeApiPtrs(), logger_, *backend_->Get(), inputs, outputs, settings);
+  ASSERT_TRUE(wrapper.CreateQnnGraph(emitter, &context, "shape_fusion"));
+  std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> groups;
+  fusion_validation_state = {};
+  ASSERT_TRUE(qnn::GetQnnNodeGroups(groups, wrapper, node_to_unit, units.size(), logger_).IsOK());
+  ASSERT_EQ(groups.size(), 2u);
+  EXPECT_EQ(groups[0]->Type(), "OrtNodeUnit");
+  groups.clear();
+  for (auto& unit : units) qnn::RefineNodeUnitShapes(*unit, inference);
+  wrapper.SetShapeInferenceContext(&inference);
+  ASSERT_TRUE(qnn::GetQnnNodeGroups(groups, wrapper, node_to_unit, units.size(), logger_).IsOK());
+  ASSERT_EQ(groups.size(), 1u);
+  EXPECT_EQ(groups[0]->Type(), "ReshapeTransposeFusion");
+  ASSERT_TRUE(groups[0]->AddToModelBuilder(wrapper, logger_).IsOK());
+  fusion_validation_state = {};
+  ASSERT_TRUE(wrapper.ComposeQnnGraph());
+  EXPECT_EQ(fusion_validation_state.op_types, std::vector<std::string>{QNN_OP_TRANSPOSE});
+  EXPECT_EQ(fusion_validation_state.transpose_perm, std::vector<uint32_t>({2, 0, 1}));
+  ASSERT_EQ(fusion_validation_state.transposes.size(), 1u);
+  EXPECT_EQ(fusion_validation_state.transposes[0].output_dims, std::vector<uint32_t>({3, 2, 1}));
+  EXPECT_EQ(r.shape, std::vector<int64_t>({-1, -1, -1}));
+  EXPECT_EQ(y.shape, std::vector<int64_t>({-1, -1, -1}));
+}
 
 }  // namespace
 }  // namespace test

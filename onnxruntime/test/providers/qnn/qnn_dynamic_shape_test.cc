@@ -18,7 +18,6 @@
 #include "gtest/gtest.h"
 #include "nlohmann/json.hpp"
 
-#include "core/providers/qnn/ort_api.h"
 #include "onnxruntime_cxx_api.h"
 #include "onnxruntime_session_options_config_keys.h"
 #include "test/providers/qnn/qnn_test_utils.h"
@@ -319,8 +318,8 @@ ONNX_NAMESPACE::AttributeProto* FindContractAttr(ONNX_NAMESPACE::ModelProto& mod
   return nullptr;
 }
 
-// The unused unknown-rank input forces native shape handling without adding dynamic QNN I/O.
-std::string BuildNativeContractModel(const std::string& model_data = BuildChainModel(2)) {
+// An unrelated unknown-rank input must not force static QNN partitions onto the contract path.
+std::string BuildModelWithUnusedInput(const std::string& model_data = BuildChainModel(2)) {
   ONNX_NAMESPACE::ModelProto model;
   EXPECT_TRUE(model.ParseFromString(model_data));
   auto* input = model.mutable_graph()->add_input();
@@ -331,7 +330,7 @@ std::string BuildNativeContractModel(const std::string& model_data = BuildChainM
   return data;
 }
 
-void ExpectNativeContract(ONNX_NAMESPACE::ModelProto& model) {
+void ExpectExplicitShapeContract(ONNX_NAMESPACE::ModelProto& model) {
   const auto* attr = FindContractAttr(model);
   ASSERT_NE(attr, nullptr);
   ASSERT_FALSE(attr->s().empty());
@@ -339,11 +338,9 @@ void ExpectNativeContract(ONNX_NAMESPACE::ModelProto& model) {
   EXPECT_EQ(contract.at("schema"), "qnn.shape_contract");
   EXPECT_EQ(contract.at("version"), 1);
   EXPECT_EQ(contract.at("backend"), "htp");
-  ASSERT_EQ(contract.at("signature").size(), 2u);
+  ASSERT_FALSE(contract.at("signature").empty());
   EXPECT_EQ(contract.at("signature").at(0).at("name"), "X");
   EXPECT_EQ(contract.at("signature").at(0).at("dims"), nlohmann::json({2, 3, 4}));
-  EXPECT_EQ(contract.at("signature").at(1).at("name"), "unused");
-  EXPECT_EQ(contract.at("signature").at(1).at("rank_known"), false);
   ASSERT_EQ(contract.at("inputs").size(), 1u);
   ASSERT_EQ(contract.at("outputs").size(), 1u);
   ASSERT_EQ(contract.at("physical").size(), 2u);
@@ -380,6 +377,9 @@ void AddExactShapeContract(ONNX_NAMESPACE::ModelProto& model) {
     for (const auto& input : model.graph().input()) {
       const auto shape = dims(input);
       contract["signature"].push_back({{"name", input.name()}, {"dtype", input.type().tensor_type().elem_type()}, {"dims", shape}, {"symbols", std::vector<std::string>(shape.size())}});
+      if (!input.type().tensor_type().has_shape()) {
+        contract["signature"].back()["rank_known"] = false;
+      }
     }
     for (bool is_input : {true, false}) {
       const auto& names = is_input ? node.input() : node.output();
@@ -517,14 +517,16 @@ TEST_F(QnnHTPBackendTests, DynamicShape_Aot_StaticAndContractLoad) {
   std::remove(ctx_path.c_str());
 }
 
-TEST_F(QnnHTPBackendTests, DynamicShape_NativeContract_ExportAndLoad) {
+TEST_F(QnnHTPBackendTests, DynamicShape_UnusedInput_ExplicitContractLoad) {
   for (bool prepare_only : {false, true}) {
     SCOPED_TRACE(prepare_only);
-    const std::string ctx_path = GenerateContextModel(BuildNativeContractModel(),
+    const std::string ctx_path = GenerateContextModel(BuildModelWithUnusedInput(),
                                                       "./qnn_dynamic_shape_native_contract_ctx.onnx", prepare_only);
     auto ctx_model = LoadModel(ctx_path);
     std::remove(ctx_path.c_str());
-    ASSERT_NO_FATAL_FAILURE(ExpectNativeContract(ctx_model));
+    ASSERT_EQ(FindContractAttr(ctx_model), nullptr);
+    ASSERT_NO_FATAL_FAILURE(AddExactShapeContract(ctx_model));
+    ASSERT_NO_FATAL_FAILURE(ExpectExplicitShapeContract(ctx_model));
     // Weak output declarations ensure the restored contract determines the actual allocation.
     auto* shape = ctx_model.mutable_graph()->mutable_output(0)->mutable_type()->mutable_tensor_type()->mutable_shape();
     ASSERT_EQ(shape->dim_size(), 2);
@@ -608,7 +610,7 @@ TEST_F(QnnHTPBackendTests, DynamicShape_Aot_SymbolicOverride) {
 
 // A wrapper whose effective inputs no longer declare compiled shapes fails initialization; Session
 // validation would otherwise accept a different external shape.
-TEST_F(QnnHTPBackendTests, DynamicShape_Aot_WrapperSignatureMismatchFails) {
+TEST_F(QnnHTPBackendTests, DynamicShape_Aot_WrapperSignatureMismatchRejected) {
   const std::string ctx_path = GenerateContextModel(BuildChainModel(2), "./qnn_dynamic_shape_aot_sig_ctx.onnx");
   ONNX_NAMESPACE::ModelProto original = LoadModel(ctx_path);
   ASSERT_NO_FATAL_FAILURE(AddExactShapeContract(original));
@@ -647,7 +649,7 @@ TEST_F(QnnHTPBackendTests, DynamicShape_Aot_WrapperSignatureMismatchFails) {
 
 // Malformed, unknown-version and mismatched contracts fail closed; an absent contract uses the
 // exact-static legacy policy.
-TEST_F(QnnHTPBackendTests, DynamicShape_Aot_InvalidContractsFailInitialization) {
+TEST_F(QnnHTPBackendTests, DynamicShape_Aot_InvalidContractsRejectedDuringInitialization) {
   const std::string ctx_path = GenerateContextModel(BuildChainModel(2), "./qnn_dynamic_shape_aot_bad_ctx.onnx");
   ONNX_NAMESPACE::ModelProto original = LoadModel(ctx_path);
   ASSERT_NO_FATAL_FAILURE(AddExactShapeContract(original));
@@ -698,6 +700,12 @@ TEST_F(QnnHTPBackendTests, DynamicShape_Aot_InvalidContractsFailInitialization) 
                                  s = encoded.dump();
                                }),
                                disable_fallback, "malformed physical dimension");
+    ExpectSessionCreationFails(with_contract([](std::string& s) {
+                                 nlohmann::json encoded = nlohmann::json::parse(s);
+                                 encoded["outputs"][0]["dims"][0]["v"] = uint64_t{1} << 32;
+                                 s = encoded.dump();
+                               }),
+                               disable_fallback, "exceeds the QNN dimension range");
     ExpectSessionCreationFails(with_contract([](std::string& s) {
                                  nlohmann::json encoded = nlohmann::json::parse(s);
                                  auto& dtype = encoded["physical"][0]["qnn_dtype"];
@@ -776,12 +784,12 @@ TEST_F(QnnHTPBackendTests, DynamicShape_PrepareAndLoad_StaticWithoutContract) {
   }
 }
 
-TEST_F(QnnHTPBackendTests, DynamicShape_PrepareAndLoad_NativeContract) {
+TEST_F(QnnHTPBackendTests, DynamicShape_PrepareAndLoad_UnusedInputStaticPath) {
   for (bool persist : {false, true}) {
     SCOPED_TRACE(persist);
     const std::string ctx_path = "./qnn_dynamic_shape_reload_contract_ctx.onnx";
     std::remove(ctx_path.c_str());
-    const std::string model = BuildNativeContractModel();
+    const std::string model = BuildModelWithUnusedInput();
     QnnTestLogCapture capture;
     Ort::SessionOptions so;
     AttachQnnTestLogCapture(so, capture);
@@ -801,7 +809,7 @@ TEST_F(QnnHTPBackendTests, DynamicShape_PrepareAndLoad_NativeContract) {
     ExpectChainRuns(scoped.session(), 2);
     if (persist) {
       auto ctx_model = LoadModel(ctx_path);
-      ASSERT_NO_FATAL_FAILURE(ExpectNativeContract(ctx_model));
+      ASSERT_EQ(FindContractAttr(ctx_model), nullptr);
       std::remove(ctx_path.c_str());
     } else {
       EXPECT_FALSE(std::filesystem::exists(ctx_path));
@@ -809,7 +817,7 @@ TEST_F(QnnHTPBackendTests, DynamicShape_PrepareAndLoad_NativeContract) {
   }
 }
 
-// Graph-I/O quantization offloading preserves name mappings, with and without a native contract.
+// Static offloaded I/O keeps its name mappings through export and in-session reload.
 TEST_F(QnnHTPBackendTests, DynamicShape_OffloadGraphIo_JitAotPrepareAndLoad) {
   ProviderOptions options = HtpOptions();
   options["offload_graph_io_quantization"] = "1";
@@ -824,9 +832,9 @@ TEST_F(QnnHTPBackendTests, DynamicShape_OffloadGraphIo_JitAotPrepareAndLoad) {
   };
 
   const std::string ctx_path = "./qnn_dynamic_shape_offload_ctx.onnx";
-  for (bool native_contract : {false, true}) {
-    SCOPED_TRACE(native_contract);
-    const std::string model = native_contract ? BuildNativeContractModel(BuildQdqTransposeModel(2)) : BuildQdqTransposeModel(2);
+  for (bool with_unused_input : {false, true}) {
+    SCOPED_TRACE(with_unused_input);
+    const std::string model = with_unused_input ? BuildModelWithUnusedInput(BuildQdqTransposeModel(2)) : BuildQdqTransposeModel(2);
     {
       Ort::SessionOptions so;
       run_session(model, so);
@@ -852,33 +860,7 @@ TEST_F(QnnHTPBackendTests, DynamicShape_OffloadGraphIo_JitAotPrepareAndLoad) {
         }
       }
       ASSERT_FALSE(overrides.empty());
-      const auto* attr = FindContractAttr(ctx_model);
-      if (native_contract) {
-        ASSERT_NE(attr, nullptr);
-        const auto contract = nlohmann::json::parse(attr->s());
-        ASSERT_EQ(contract.at("signature").size(), 2u);
-        EXPECT_EQ(contract.at("signature").at(0).at("name"), "X");
-        EXPECT_EQ(contract.at("signature").at(0).at("dims"), nlohmann::json({2, 3, 4}));
-        EXPECT_EQ(contract.at("signature").at(1).at("rank_known"), false);
-        ASSERT_EQ(contract.at("inputs").size(), 1u);
-        ASSERT_EQ(contract.at("outputs").size(), 1u);
-        ASSERT_EQ(contract.at("physical").size(), 2u);
-        size_t renamed_bindings = 0;
-        for (size_t i = 0; i < 2; ++i) {
-          const std::string logical = contract.at(i == 0 ? "inputs" : "outputs").at(0).at("name");
-          const auto& physical = contract.at("physical").at(i);
-          const std::string name = physical.at("name");
-          if (logical != name) {
-            ++renamed_bindings;
-            EXPECT_THAT(";" + overrides, testing::HasSubstr(";" + logical + "=" + name + ";"));
-          }
-          EXPECT_EQ(physical.at("dims"), nlohmann::json(i == 0 ? std::vector<int64_t>{2, 3, 4} : y_shape));
-          EXPECT_EQ(physical.at("qnn_dtype"), static_cast<int32_t>(QNN_DATATYPE_UFIXED_POINT_8));
-        }
-        EXPECT_GT(renamed_bindings, 0u);
-      } else {
-        ASSERT_EQ(attr, nullptr);
-      }
+      ASSERT_EQ(FindContractAttr(ctx_model), nullptr);
       std::remove(ctx_path.c_str());
       Ort::SessionOptions load_so;
       run_session(Serialize(ctx_model), load_so);
@@ -898,10 +880,10 @@ TEST_F(QnnHTPBackendTests, DynamicShape_DefaultPrepareThreads_Jit) {
   EXPECT_THROW(RunChain(scoped.session(), MakeInput(2, 0), {4, 3, 2}), Ort::Exception);
 }
 
-TEST_F(QnnHTPBackendTests, DynamicShape_DefaultPrepareThreads_NativeContract) {
+TEST_F(QnnHTPBackendTests, DynamicShape_DefaultPrepareThreads_UnusedInputStaticPath) {
   QnnScopedTempDir temp_dir;
   const std::string ctx_path = (temp_dir.path() / "native_contract_ctx.onnx").string();
-  const std::string model = BuildNativeContractModel();
+  const std::string model = BuildModelWithUnusedInput();
   for (bool prepare_and_load : {false, true}) {
     SCOPED_TRACE(prepare_and_load);
     std::remove(ctx_path.c_str());
@@ -931,7 +913,7 @@ TEST_F(QnnHTPBackendTests, DynamicShape_DefaultPrepareThreads_NativeContract) {
       ExpectChainRuns(scoped.session(), 2);
     }
     auto ctx_model = LoadModel(ctx_path);
-    ASSERT_NO_FATAL_FAILURE(ExpectNativeContract(ctx_model));
+    ASSERT_EQ(FindContractAttr(ctx_model), nullptr);
     Ort::SessionOptions so;
     so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
     RegisteredEpDeviceUniquePtr ep;
@@ -973,7 +955,7 @@ TEST_F(QnnHTPBackendTests, DynamicShape_MultiSoc_StaticWithoutContract) {
   ASSERT_EQ(FindContractAttr(ctx_model), nullptr);
 }
 
-TEST_F(QnnHTPBackendTests, DynamicShape_MultiSoc_NativeContract) {
+TEST_F(QnnHTPBackendTests, DynamicShape_MultiSoc_UnusedInputStaticPath) {
   ProviderOptions options = HtpOptions();
   options["htp_arch"] = "68,73,81";
 #ifdef _WIN32
@@ -986,7 +968,7 @@ TEST_F(QnnHTPBackendTests, DynamicShape_MultiSoc_NativeContract) {
 #endif
   QnnScopedTempDir temp_dir;
   const std::string ctx_path = (temp_dir.path() / "multi_soc_contract_ctx.onnx").string();
-  const std::string model = BuildNativeContractModel();
+  const std::string model = BuildModelWithUnusedInput();
   {
     Ort::SessionOptions so;
     so.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1");
@@ -998,7 +980,7 @@ TEST_F(QnnHTPBackendTests, DynamicShape_MultiSoc_NativeContract) {
     ScopedOrtSession scoped(std::move(ep), Ort::Session(*ort_env, model.data(), model.size(), so));
   }
   auto ctx_model = LoadModel(ctx_path);
-  ASSERT_NO_FATAL_FAILURE(ExpectNativeContract(ctx_model));
+  ASSERT_EQ(FindContractAttr(ctx_model), nullptr);
 }
 #endif
 
@@ -1168,7 +1150,8 @@ struct LoadOnlyView {
     }
   }
   ~LoadOnlyView() { Ort::GetApi().ReleaseSession(session); }
-  ORT_DISALLOW_COPY_AND_ASSIGNMENT(LoadOnlyView);
+  LoadOnlyView(const LoadOnlyView&) = delete;
+  LoadOnlyView& operator=(const LoadOnlyView&) = delete;
 };
 
 Ort::SessionOptions ProbeOptions() {

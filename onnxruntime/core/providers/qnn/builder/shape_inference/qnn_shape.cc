@@ -38,7 +38,7 @@ bool CanRemoveSingletonDims(gsl::span<const uint32_t> logical, gsl::span<const u
 }
 }  // namespace
 
-bool NeedsShapeHandling(const OrtGraph& graph) {
+bool NeedsShapeHandling(const OrtGraph& graph, const Ort::Logger* logger) {
   try {
     auto is_static = [](const Ort::ConstValueInfo& value) {
       if (static_cast<const OrtValueInfo*>(value) == nullptr) {
@@ -74,30 +74,12 @@ bool NeedsShapeHandling(const OrtGraph& graph) {
           !std::all_of(outputs.begin(), outputs.end(), is_static)) {
         return true;
       }
-      const auto domain = node.GetDomain();
-      if (!domain.empty() && domain != "ai.onnx") {
-        continue;
-      }
-      const auto op = node.GetOperatorType();
-      if (op == "NonZero" || op == "NonMaxSuppression" || op == "Compress") {
-        return true;
-      }
-      // These operators derive extents from tensor contents, not just tensor dimensions.
-      const bool all_controls = op == "Range" || op == "ConstantOfShape";
-      if (all_controls || op == "Reshape" || op == "Expand" || op == "Tile" || op == "TopK" ||
-          op == "Resize" || op == "Slice" || op == "Split" || op == "OneHot" || op == "Pad") {
-        for (size_t i = all_controls ? 0 : 1; i < inputs.size(); ++i) {
-          if ((op == "Resize" && i == 1) || ((op == "OneHot" || op == "Pad") && i == 2)) {
-            continue;  // ROI/fill/value inputs do not determine the output shape.
-          }
-          if (static_cast<const OrtValueInfo*>(inputs[i]) != nullptr && !inputs[i].IsConstantInitializer()) {
-            return true;
-          }
-        }
-      }
     }
     return false;
-  } catch (const Ort::Exception&) {
+  } catch (const Ort::Exception& e) {
+    if (logger != nullptr) {
+      ORT_CXX_LOG((*logger), ORT_LOGGING_LEVEL_VERBOSE, e.what());
+    }
     return true;  // Unreadable metadata cannot establish a static graph.
   }
 }
@@ -218,21 +200,22 @@ Ort::Status RestoreShapeContract(QnnModel& qnn_model, const OrtGraph& graph, con
   return qnn_model.AttachShapeContract(std::move(contract), qnn::QnnModel::PhysicalBindingMode::kVerify, &name_overrides);
 }
 
+void QnnEpShape::ResetCompileState() {
+  capability_context.reset();
+  snapshot.reset();
+  signature = {};
+  standard_inference.reset();
+}
+
 void QnnEpShape::BuildCapabilityShapeContext(const OrtApi& api, const OrtGraph* graph, const Ort::Logger& logger) {
-  requires_shape_handling = NeedsShapeHandling(*graph);
-  if (!requires_shape_handling) {
-    capability_context.reset();
-    snapshot.reset();
-    signature = {};
-    standard_inference.reset();
+  if (!NeedsShapeHandling(*graph, &logger)) {
+    ResetCompileState();
     return;
   }
   auto skip = [this, &logger](const std::string& reason) {
     // Unresolved facts are not an error: the graph is handled exactly as without inference.
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING, ("Shape inference skipped: " + reason).c_str());
-    capability_context.reset();
-    snapshot.reset();
-    signature = {};
+    ResetCompileState();
   };
 
   qnn::shape::InferenceGraph inference_graph;
@@ -249,7 +232,9 @@ void QnnEpShape::BuildCapabilityShapeContext(const OrtApi& api, const OrtGraph* 
                                                                 standard_inference->CompileInference());
   // Each capability view is rebuilt; layout/fusion changes cannot leave cached facts behind.
   if (!context->Build(inference_graph)) {
-    skip(context->ConflictSummary());
+    const auto reason = context->ConflictSummary();
+    context.reset();
+    skip(reason);
     return;
   }
 
@@ -364,12 +349,17 @@ Ort::Status QnnModelShape::AttachShapeContract(shape::ShapeContract incoming, Ph
       const std::string description = std::string(is_input ? "input " : "output ") + io.name;
       RETURN_IF(it == end, ("[shape artifact] no physical binding for logical " + description).c_str());
 
-      // FixedShape uses capacity only for a proven bounded dimension; scalar normalization is shared with builders.
+      // Validate already checked the range; conversion must not throw at the artifact boundary.
       std::vector<uint32_t> expected_dims;
-      RETURN_IF_NOT(QnnModelWrapper::GetOnnxShape(shape::FixedShape(io.dims), expected_dims) &&
-                        (expected_dims == it->dims ||
-                         (is_input && std::all_of(io.dims.begin(), io.dims.end(), [](const shape::Dim& dim) { return dim.IsExact(); }) &&
-                          CanRemoveSingletonDims(expected_dims, it->dims))),
+      for (const shape::Dim& dim : io.dims) {
+        expected_dims.push_back(static_cast<uint32_t>(dim.value));
+      }
+      if (expected_dims.empty()) {
+        expected_dims.push_back(1);  // Same scalar normalization as the builders.
+      }
+      RETURN_IF_NOT((expected_dims == it->dims ||
+                     (is_input && std::all_of(io.dims.begin(), io.dims.end(), [](const shape::Dim& dim) { return dim.IsExact(); }) &&
+                      CanRemoveSingletonDims(expected_dims, it->dims))),
                     ("[shape artifact] logical shape does not match physical " + description).c_str());
       Qnn_DataType_t expected_dtype = QNN_DATATYPE_UNDEFINED;
       const auto& tensor = tensors[static_cast<size_t>(it - begin)];

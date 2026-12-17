@@ -955,28 +955,36 @@ const shape::TensorFact* QnnModelWrapper::GetCompileTensorFact(const std::string
   // Branch definitions shadow main-graph facts. Only genuine captures may use the main context;
   // unreadable scope metadata cannot prove that a same-named value is a capture.
   const OrtApi& api = api_ptrs_.ort_api;
+  auto read_scope = [this, &api](OrtStatus* status) {
+    if (status == nullptr) {
+      return true;
+    }
+    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, api.GetErrorMessage(status));
+    api.ReleaseStatus(status);
+    return false;
+  };
   for (auto it = branch_graph_scope_stack_.rbegin(); it != branch_graph_scope_stack_.rend(); ++it) {
     size_t count = 0;
-    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNumInputs(*it, &count), api);
+    if (!read_scope(api.Graph_GetNumInputs(*it, &count))) return nullptr;
     std::vector<const OrtValueInfo*> definitions(count);
-    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetInputs(*it, definitions.data(), count), api);
+    if (!read_scope(api.Graph_GetInputs(*it, definitions.data(), count))) return nullptr;
 
-    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNumInitializers(*it, &count), api);
+    if (!read_scope(api.Graph_GetNumInitializers(*it, &count))) return nullptr;
     size_t offset = definitions.size();
     definitions.resize(offset + count);
     if (count > 0) {
-      ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetInitializers(*it, definitions.data() + offset, count), api);
+      if (!read_scope(api.Graph_GetInitializers(*it, definitions.data() + offset, count))) return nullptr;
     }
 
-    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNumNodes(*it, &count), api);
+    if (!read_scope(api.Graph_GetNumNodes(*it, &count))) return nullptr;
     std::vector<const OrtNode*> nodes(count);
-    ORT_RETURN_NULLPTR_ON_ERROR(api.Graph_GetNodes(*it, nodes.data(), count), api);
+    if (!read_scope(api.Graph_GetNodes(*it, nodes.data(), count))) return nullptr;
     for (const OrtNode* node : nodes) {
-      ORT_RETURN_NULLPTR_ON_ERROR(api.Node_GetNumOutputs(node, &count), api);
+      if (!read_scope(api.Node_GetNumOutputs(node, &count))) return nullptr;
       offset = definitions.size();
       definitions.resize(offset + count);
       if (count > 0) {
-        ORT_RETURN_NULLPTR_ON_ERROR(api.Node_GetOutputs(node, definitions.data() + offset, count), api);
+        if (!read_scope(api.Node_GetOutputs(node, definitions.data() + offset, count))) return nullptr;
       }
     }
     for (const OrtValueInfo* value : definitions) {
@@ -984,7 +992,7 @@ const shape::TensorFact* QnnModelWrapper::GetCompileTensorFact(const std::string
         continue;
       }
       const char* name = nullptr;
-      ORT_RETURN_NULLPTR_ON_ERROR(api.GetValueInfoName(value, &name), api);
+      if (!read_scope(api.GetValueInfoName(value, &name))) return nullptr;
       if (name != nullptr && tensor_name == name) {
         return nullptr;
       }
@@ -1247,12 +1255,14 @@ Ort::Status QnnModelWrapper::AddStaticBiasTensor(const std::string& bias_name,
 }
 
 void QnnModelWrapper::GetGraphInputOutputTensorWrapper(const std::vector<std::string>& tensor_name_list,
-                                                       std::vector<QnnTensorWrapper>& wrappers_list) {
+                                                       std::vector<QnnTensorWrapper>& wrappers_list, bool is_input) {
   for (const auto& tensor_name : tensor_name_list) {
     auto it = model_tensors_map_.find(tensor_name);
     if (it == model_tensors_map_.end()) {
       // An elided input must not prevent collecting subsequent physical tensors.
-      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, ("No physical tensor for graph I/O: " + tensor_name).c_str());
+      const auto severity = is_input ? ORT_LOGGING_LEVEL_VERBOSE : ORT_LOGGING_LEVEL_ERROR;
+      ORT_CXX_LOG(logger_, severity,
+                  ("No physical tensor for graph I/O: " + tensor_name).c_str());
       continue;
     }
 

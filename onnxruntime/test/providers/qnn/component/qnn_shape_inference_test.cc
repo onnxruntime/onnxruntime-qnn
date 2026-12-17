@@ -537,7 +537,6 @@ TEST(QnnUnit_ShapeInferenceTest, StandardInferenceSpecializesExactChain) {
   const TensorFact* x = ctx.GetFact("X");
   ASSERT_NE(x, nullptr);
   EXPECT_EQ(x->CompileShape(), std::vector<int64_t>({2, 3, 4}));
-  EXPECT_EQ(x->provenance, Provenance::kGraphInput);
 }
 
 TEST(QnnUnit_ShapeInferenceTest, SpecializedInputsInIsolatedContexts) {
@@ -733,7 +732,6 @@ TEST(QnnUnit_ShapeContractTest, InheritedCapacityIsFixedAtRun) {
     ASSERT_TRUE(partition.Build(HandoffFixture::Partition(), &fixture.snapshot));
     const TensorFact* i = partition.GetFact("I");
     ASSERT_NE(i, nullptr);
-    EXPECT_EQ(i->provenance, Provenance::kInherited);
     EXPECT_EQ(i->dims[0], Dim::Capacity(6));
     ContractStatus status = BuildPartitionContract(partition, std::vector<PartitionIo>{{"I", 0}},
                                                    std::vector<PartitionIo>{{"Z", 0}}, contract);
@@ -907,6 +905,8 @@ TEST(QnnUnit_ShapeContractTest, DeserializationRejectsOutOfRangeIntegers) {
 
   // These values used to narrow to an otherwise valid dimension or dtype.
   expect_rejected("/physical/0/dims/0", (uint64_t{1} << 32) + 6);
+  expect_rejected("/inputs/0/dims/0/v", (uint64_t{1} << 32));
+  expect_rejected("/outputs/0/dims/0/v", (uint64_t{1} << 32));
   for (const char* path : {"/signature/0/dtype", "/inputs/0/dtype", "/outputs/0/dtype", "/physical/0/qnn_dtype"}) {
     expect_rejected(path, static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1);
     expect_rejected(path, static_cast<int64_t>(std::numeric_limits<int32_t>::min()) - 1);
@@ -927,16 +927,29 @@ TEST(QnnUnit_ShapeContractTest, DeserializationRejectsOutOfRangeIntegers) {
   // Representable boundary values remain lossless; this tests decoding, not QNN allocation.
   nlohmann::json boundaries = encoded;
   boundaries["signature"][0]["dims"] = {std::numeric_limits<int64_t>::max(), -1};
-  boundaries["inputs"][0]["dims"][0]["v"] = std::numeric_limits<int64_t>::max();
-  boundaries["outputs"][0]["dims"][0]["v"] = std::numeric_limits<int64_t>::max();
+  boundaries["inputs"][0]["dims"][0]["v"] = std::numeric_limits<uint32_t>::max();
+  boundaries["outputs"][0]["dims"][0]["v"] = std::numeric_limits<uint32_t>::max();
   boundaries["inputs"][0]["index"] = std::numeric_limits<uint32_t>::max();
   boundaries["physical"][0]["dims"][0] = std::numeric_limits<uint32_t>::max();
   ASSERT_TRUE(DeserializeContract(boundaries.dump(), restored).IsOK());
   EXPECT_EQ(restored.signature.inputs[0].dims, std::vector<int64_t>({std::numeric_limits<int64_t>::max(), -1}));
-  EXPECT_EQ(restored.inputs[0].dims[0].value, std::numeric_limits<int64_t>::max());
-  EXPECT_EQ(restored.outputs[0].dims[0].value, std::numeric_limits<int64_t>::max());
+  EXPECT_EQ(restored.inputs[0].dims[0].value, std::numeric_limits<uint32_t>::max());
+  EXPECT_EQ(restored.outputs[0].dims[0].value, std::numeric_limits<uint32_t>::max());
   EXPECT_EQ(restored.inputs[0].ort_index, std::numeric_limits<uint32_t>::max());
   EXPECT_EQ(restored.physical[0].dims[0], std::numeric_limits<uint32_t>::max());
+}
+
+TEST(QnnUnit_ShapeContractTest, RejectsElementCountOverflowButPreservesEmptyTensors) {
+  const int64_t max_dim = std::numeric_limits<uint32_t>::max();
+  ShapeContract contract;
+  contract.outputs.push_back({"Y", 0, kFloat, {Dim::Exact(max_dim), Dim::Exact(max_dim)}});
+  const auto status = contract.Validate();
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_NE(status.message.find("element count overflows"), std::string::npos);
+  ShapeContract restored;
+  EXPECT_FALSE(DeserializeContract(SerializeContract(contract), restored).IsOK());
+  contract.outputs[0].dims.push_back(Dim::Exact(0));
+  EXPECT_TRUE(contract.Validate().IsOK());
 }
 
 TEST(QnnUnit_ShapeContractTest, BindToWrapperRebindsIndicesByName) {

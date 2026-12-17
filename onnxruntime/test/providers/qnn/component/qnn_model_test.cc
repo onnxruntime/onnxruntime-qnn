@@ -524,7 +524,8 @@ TEST_F(QnnUnitModelExecutionTest, ShapeContractScalarInputRejectsNonSingletonAnd
         contract.inputs[0].padding = Padding::Fill(-1);
       }
       contract.outputs.push_back({"y", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}});
-      contract.physical = model_->GetPhysicalBindings();
+      contract.physical = qnn::QnnModelShape{}.GetPhysicalBindings(
+          (model_.get()->*GetQnnModelPrivateMember(GraphInfoTag{})).get());
       const auto status = model_->AttachShapeContract(std::move(contract), mode);
       ASSERT_FALSE(status.IsOK());
       EXPECT_NE(status.GetErrorMessage().find("logical shape"), std::string::npos);
@@ -888,6 +889,19 @@ TEST_F(QnnUnitModelExecutionTest, CapacityOutputRestorePublishesAndAllocatesFixe
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   EXPECT_EQ(kernel_.requested_output_shape, std::vector<int64_t>({4}));
   EXPECT_EQ(kernel_.output_allocations, 1u);
+}
+
+TEST_F(QnnUnitModelExecutionTest, ShapeContractRejectsOversizedDimensionsBeforePhysicalConversion) {
+  using namespace qnn::shape;
+  ShapeContract contract;
+  contract.inputs.push_back({"x", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(4)}});
+  contract.outputs.push_back({"y", 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {Dim::Exact(static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) + 1)}});
+  Ort::Status status;
+  EXPECT_NO_THROW(status = model_->AttachShapeContract(std::move(contract),
+                                                       qnn::QnnModel::PhysicalBindingMode::kCapture));
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_NE(status.GetErrorMessage().find("QNN dimension range"), std::string::npos);
+  EXPECT_EQ(model_->GetShapeContract(), nullptr);
 }
 
 TEST_F(QnnUnitModelExecutionTest, ShapeContractRejectsSameByteShapeAndRankBeforeBinding) {

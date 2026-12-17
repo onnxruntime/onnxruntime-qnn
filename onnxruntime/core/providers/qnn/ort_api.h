@@ -65,10 +65,6 @@ typedef OrtStatus*(ORT_API_CALL* OrtReadNamedBufferFunc)(void* state, const char
 
 namespace onnxruntime {
 
-namespace qnn::shape {
-class InferenceContext;
-}
-
 // True for any ARM64 target: native ARM64 (Windows/Linux) AND the ARM64EC half of a
 // Windows arm64x fat binary. ARM64EC must be included because an amd64 process on an
 // arm64 device executes the ARM64EC half of an arm64x module, which defines _M_ARM64EC
@@ -344,8 +340,16 @@ class OrtNodeUnit {
   const std::vector<OrtNodeUnitIODef>& Inputs() const noexcept { return inputs_; }
   const std::vector<OrtNodeUnitIODef>& Outputs() const noexcept { return outputs_; }
 
-  // Updates this copied EP view with qualified compile shapes, never the original OrtGraph.
-  void RefineShapes(const qnn::shape::InferenceContext& context);
+  // Updates copied I/O metadata without modifying the original graph.
+  template <typename Update>
+  void UpdateIODefs(Update&& update) {
+    for (auto& input : inputs_) {
+      update(input);
+    }
+    for (auto& output : outputs_) {
+      update(output);
+    }
+  }
 
   std::string Domain() const noexcept { return Ort::ConstNode(target_node_).GetDomain(); }
   std::string OpType() const noexcept { return Ort::ConstNode(target_node_).GetOperatorType(); }

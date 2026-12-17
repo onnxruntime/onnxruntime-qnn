@@ -20,8 +20,8 @@ namespace qnn {
 class QnnModel;
 class GraphInfo;
 
-// Missing tensor facts or data-dependent shapes retain the inference/contract path.
-bool NeedsShapeHandling(const OrtGraph& graph);
+// Complete static declarations retain the existing path, including existing padded operators.
+bool NeedsShapeHandling(const OrtGraph& graph, const Ort::Logger* logger = nullptr);
 
 // Owns compile-only inference state; models retain their runtime contracts independently.
 struct QnnEpShape {
@@ -29,6 +29,7 @@ struct QnnEpShape {
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(QnnEpShape);
 
   void BuildCapabilityShapeContext(const OrtApi& api, const OrtGraph* graph, const Ort::Logger& logger);
+  void ResetCompileState();
   Ort::Status BuildPartitionShapeContract(const OrtApi& api, const OrtGraph& graph, const OrtNode& fused_node,
                                           shape::InferenceContext& partition_context, shape::ShapeContract& contract,
                                           QnnBackendType backend, const Ort::Logger& logger);
@@ -39,7 +40,6 @@ struct QnnEpShape {
   std::unique_ptr<shape::InferenceContext> capability_context;
   std::optional<shape::InferenceSnapshot> snapshot;
   shape::CompileSignature signature;
-  bool requires_shape_handling = true;
 };
 
 // Model-owned contract and allocation shapes; no graph or backend handles are retained.
@@ -57,7 +57,16 @@ struct QnnModelShape {
                                   const std::unordered_map<std::string, std::string>* name_overrides = nullptr);
 
   const shape::ShapeContract* GetShapeContract() const { return contract ? &*contract : nullptr; }
+  const std::vector<int64_t>* GetOutputShape(size_t ort_index) const {
+    auto it = output_shapes.find(ort_index);
+    return it == output_shapes.end() ? nullptr : &it->second;
+  }
+  void Clear() {
+    contract.reset();
+    output_shapes.clear();
+  }
 
+ private:
   std::optional<shape::ShapeContract> contract;
   std::unordered_map<size_t, std::vector<int64_t>> output_shapes;
 };

@@ -92,13 +92,12 @@ void ReadAttributes(const Ort::ConstNode& node, shape::InferenceNode& out) {
 std::optional<std::vector<int64_t>> ReadSmallIntInitializer(const OrtApi& ort_api, const Ort::ConstGraph& graph,
                                                             const Ort::ConstValueInfo& init,
                                                             const shape::TensorFact& fact) {
-  constexpr int64_t kMaxElements = 64;
   if ((fact.dtype != shape::kDtypeInt64 && fact.dtype != shape::kDtypeInt32) || !fact.rank_known ||
       fact.dims.size() > 1) {
     return std::nullopt;
   }
   const std::optional<int64_t> count = fact.CapacityElementCount();
-  if (!count || *count > kMaxElements) {
+  if (!count || *count > static_cast<int64_t>(shape::kMaxCompileValues)) {
     return std::nullopt;
   }
   const size_t elem_size = fact.dtype == shape::kDtypeInt64 ? sizeof(int64_t) : sizeof(int32_t);
@@ -207,22 +206,24 @@ bool OrtShapeInference::InferCompileShapes(const shape::InferenceNode& node,
   diagnostic = "standard shape inference requires the full-build Model Editor API";
   return false;
 #else
-  const OrtModelEditorApi* editor = api_.GetModelEditorApi != nullptr ? api_.GetModelEditorApi() : nullptr;
-  if (editor == nullptr || (node.domain != "" && node.domain != "ai.onnx") ||
+  const OrtApi& ort_api = api_;
+  constexpr int kMaxModelEditorOpset = 127;  // One positive protobuf varint byte in the bootstrap.
+  const OrtModelEditorApi* model_editor_api = ort_api.GetModelEditorApi != nullptr ? ort_api.GetModelEditorApi() : nullptr;
+  if (model_editor_api == nullptr || (node.domain != "" && node.domain != "ai.onnx") ||
       !node.attributes_complete || node.has_subgraphs || node.since_version <= 0 ||
-      node.since_version > 127 || inputs.size() != node.inputs.size() || output_dtypes.size() != node.outputs.size()) {
+      node.since_version > kMaxModelEditorOpset || inputs.size() != node.inputs.size() || output_dtypes.size() != node.outputs.size()) {
     diagnostic = "standard inference view unavailable for this domain, opset or attributes";
     return false;
   }
   try {
     if (env_ == nullptr) {
-      Ort::ThrowOnError(api_.CreateEnv(ORT_LOGGING_LEVEL_ERROR, "qnn_shape_inference", &env_));
+      Ort::ThrowOnError(ort_api.CreateEnv(ORT_LOGGING_LEVEL_ERROR, "qnn_shape_inference", &env_));
     }
     OrtSessionOptions* options = nullptr;
-    DeferOrtRelease<OrtSessionOptions> release_options(&options, api_.ReleaseSessionOptions);
-    Ort::ThrowOnError(api_.CreateSessionOptions(&options));
-    Ort::ThrowOnError(api_.SetIntraOpNumThreads(options, 1));
-    Ort::ThrowOnError(api_.SetInterOpNumThreads(options, 1));
+    DeferOrtRelease<OrtSessionOptions> release_options(&options, ort_api.ReleaseSessionOptions);
+    Ort::ThrowOnError(ort_api.CreateSessionOptions(&options));
+    Ort::ThrowOnError(ort_api.SetIntraOpNumThreads(options, 1));
+    Ort::ThrowOnError(ort_api.SetInterOpNumThreads(options, 1));
 
     // Fixed, empty ONNX envelope (IR 9, graph name "shape", one ONNX opset import). Only the
     // one-byte opset changes. Actual nodes, attributes and tensors use typed public editor APIs;
@@ -231,25 +232,25 @@ bool OrtShapeInference::InferCompileShapes(const shape::InferenceNode& node,
                            0x42, 0x04, 0x0a, 0x00, 0x10, 0x00};
     bootstrap[sizeof(bootstrap) - 1] = static_cast<uint8_t>(node.since_version);
     OrtSession* session = nullptr;
-    DeferOrtRelease<OrtSession> release_session(&session, api_.ReleaseSession);
-    Ort::ThrowOnError(editor->CreateModelEditorSessionFromArray(env_, bootstrap, sizeof(bootstrap), options, &session));
+    DeferOrtRelease<OrtSession> release_session(&session, ort_api.ReleaseSession);
+    Ort::ThrowOnError(model_editor_api->CreateModelEditorSessionFromArray(env_, bootstrap, sizeof(bootstrap), options, &session));
     OrtGraph* graph = nullptr;
-    DeferOrtRelease<OrtGraph> release_graph(&graph, api_.ReleaseGraph);
-    Ort::ThrowOnError(editor->CreateGraph(&graph));
+    DeferOrtRelease<OrtGraph> release_graph(&graph, ort_api.ReleaseGraph);
+    Ort::ThrowOnError(model_editor_api->CreateGraph(&graph));
 
     std::map<std::string, shape::Dim> symbols;
     std::map<std::string, std::string> symbol_names;
     std::vector<shape::TensorFact> view_inputs;
     std::vector<OrtValueInfo*> graph_inputs;
     graph_inputs.reserve(inputs.size());
-    DeferOrtRelease<OrtValueInfo> release_inputs(nullptr, api_.ReleaseValueInfo);
+    DeferOrtRelease<OrtValueInfo> release_inputs(nullptr, ort_api.ReleaseValueInfo);
     // Reserve keeps the arrays behind the release guards stable until ownership transfers.
     view_inputs.reserve(inputs.size());
     auto add_value = [&](const std::string& name, const shape::TensorFact& fact, std::vector<OrtValueInfo*>& values) {
       OrtTensorTypeAndShapeInfo* tensor = nullptr;
-      DeferOrtRelease<OrtTensorTypeAndShapeInfo> release_tensor(&tensor, api_.ReleaseTensorTypeAndShapeInfo);
-      Ort::ThrowOnError(api_.CreateTensorTypeAndShapeInfo(&tensor));
-      Ort::ThrowOnError(api_.SetTensorElementType(tensor, static_cast<ONNXTensorElementDataType>(fact.dtype)));
+      DeferOrtRelease<OrtTensorTypeAndShapeInfo> release_tensor(&tensor, ort_api.ReleaseTensorTypeAndShapeInfo);
+      Ort::ThrowOnError(ort_api.CreateTensorTypeAndShapeInfo(&tensor));
+      Ort::ThrowOnError(ort_api.SetTensorElementType(tensor, static_cast<ONNXTensorElementDataType>(fact.dtype)));
       if (fact.rank_known) {
         std::vector<int64_t> dims;
         std::vector<std::string> names;
@@ -266,19 +267,19 @@ bool OrtShapeInference::InferCompileShapes(const shape::InferenceNode& node,
           }
           names.push_back(std::move(symbol));
         }
-        Ort::ThrowOnError(api_.SetDimensions(tensor, dims.data(), dims.size()));
+        Ort::ThrowOnError(ort_api.SetDimensions(tensor, dims.data(), dims.size()));
         std::vector<const char*> ptrs;
         for (const std::string& name_value : names) {
           ptrs.push_back(name_value.c_str());
         }
-        Ort::ThrowOnError(api_.SetSymbolicDimensions(tensor, ptrs.data(), ptrs.size()));
+        Ort::ThrowOnError(ort_api.SetSymbolicDimensions(tensor, ptrs.data(), ptrs.size()));
       }
       OrtTypeInfo* type = nullptr;
-      DeferOrtRelease<OrtTypeInfo> release_type(&type, api_.ReleaseTypeInfo);
-      Ort::ThrowOnError(editor->CreateTensorTypeInfo(tensor, &type));
+      DeferOrtRelease<OrtTypeInfo> release_type(&type, ort_api.ReleaseTypeInfo);
+      Ort::ThrowOnError(model_editor_api->CreateTensorTypeInfo(tensor, &type));
       OrtValueInfo* value = nullptr;
-      DeferOrtRelease<OrtValueInfo> release_value(&value, api_.ReleaseValueInfo);
-      Ort::ThrowOnError(editor->CreateValueInfo(name.c_str(), type, &value));
+      DeferOrtRelease<OrtValueInfo> release_value(&value, ort_api.ReleaseValueInfo);
+      Ort::ThrowOnError(model_editor_api->CreateValueInfo(name.c_str(), type, &value));
       values.push_back(value);
       value = nullptr;
     };
@@ -294,7 +295,7 @@ bool OrtShapeInference::InferCompileShapes(const shape::InferenceNode& node,
         throw std::runtime_error("standard inference input type is unresolved");
       }
       shape::TensorFact fact = *inputs[i];
-      const bool immutable_values = fact.compile_values && fact.compile_values->size() <= 64 &&
+      const bool immutable_values = fact.compile_values && fact.compile_values->size() <= shape::kMaxCompileValues &&
                                     (fact.dtype == shape::kDtypeInt64 || fact.dtype == shape::kDtypeInt32) && fact.HasExactShape() &&
                                     fact.CapacityElementCount() == static_cast<int64_t>(fact.compile_values->size()) &&
                                     fact.padding.kind == shape::Padding::Kind::kNone;
@@ -307,14 +308,14 @@ bool OrtShapeInference::InferCompileShapes(const shape::InferenceNode& node,
         continue;
       }
       OrtAllocator* allocator = nullptr;
-      Ort::ThrowOnError(api_.GetAllocatorWithDefaultOptions(&allocator));
+      Ort::ThrowOnError(ort_api.GetAllocatorWithDefaultOptions(&allocator));
       OrtValue* value = nullptr;
-      DeferOrtRelease<OrtValue> release_value(&value, api_.ReleaseValue);
+      DeferOrtRelease<OrtValue> release_value(&value, ort_api.ReleaseValue);
       const std::vector<int64_t> dims = *fact.ExactShape();
-      Ort::ThrowOnError(api_.CreateTensorAsOrtValue(allocator, dims.data(), dims.size(),
-                                                    static_cast<ONNXTensorElementDataType>(fact.dtype), &value));
+      Ort::ThrowOnError(ort_api.CreateTensorAsOrtValue(allocator, dims.data(), dims.size(),
+                                                       static_cast<ONNXTensorElementDataType>(fact.dtype), &value));
       void* data = nullptr;
-      Ort::ThrowOnError(api_.GetTensorMutableData(value, &data));
+      Ort::ThrowOnError(ort_api.GetTensorMutableData(value, &data));
       for (size_t j = 0; j < fact.compile_values->size(); ++j) {
         const int64_t v = (*fact.compile_values)[j];
         if (fact.dtype == shape::kDtypeInt64) {
@@ -326,16 +327,16 @@ bool OrtShapeInference::InferCompileShapes(const shape::InferenceNode& node,
           static_cast<int32_t*>(data)[j] = static_cast<int32_t>(v);
         }
       }
-      Ort::ThrowOnError(editor->AddInitializerToGraph(graph, node.inputs[i].c_str(), value, false));
+      Ort::ThrowOnError(model_editor_api->AddInitializerToGraph(graph, node.inputs[i].c_str(), value, false));
       value = nullptr;
     }
-    Ort::ThrowOnError(editor->SetGraphInputs(graph, graph_inputs.data(), graph_inputs.size()));
+    Ort::ThrowOnError(model_editor_api->SetGraphInputs(graph, graph_inputs.data(), graph_inputs.size()));
     // Older editor implementations transfer ownership without clearing the supplied slots.
     release_inputs.objects_ = nullptr;
 
     std::vector<OrtValueInfo*> graph_outputs;
     graph_outputs.reserve(node.outputs.size());
-    DeferOrtRelease<OrtValueInfo> release_outputs(nullptr, api_.ReleaseValueInfo);
+    DeferOrtRelease<OrtValueInfo> release_outputs(nullptr, ort_api.ReleaseValueInfo);
     std::vector<size_t> output_indices;
     for (size_t i = 0; i < node.outputs.size(); ++i) {
       if (node.outputs[i].empty()) {
@@ -356,11 +357,11 @@ bool OrtShapeInference::InferCompileShapes(const shape::InferenceNode& node,
     if (graph_outputs.empty()) {
       throw std::runtime_error("standard inference view has no outputs");
     }
-    Ort::ThrowOnError(editor->SetGraphOutputs(graph, graph_outputs.data(), graph_outputs.size()));
+    Ort::ThrowOnError(model_editor_api->SetGraphOutputs(graph, graph_outputs.data(), graph_outputs.size()));
     release_outputs.objects_ = nullptr;
 
     std::vector<OrtOpAttr*> attrs(node.attributes.size(), nullptr);
-    DeferOrtRelease<OrtOpAttr> release_attrs(attrs.data(), attrs.size(), api_.ReleaseOpAttr);
+    DeferOrtRelease<OrtOpAttr> release_attrs(attrs.data(), attrs.size(), ort_api.ReleaseOpAttr);
     size_t attr_index = 0;
     for (const auto& [name, attr] : node.attributes) {
       const void* data = nullptr;
@@ -387,7 +388,7 @@ bool OrtShapeInference::InferCompileShapes(const shape::InferenceNode& node,
       } else {
         throw std::runtime_error("standard inference attribute is unresolved");
       }
-      Ort::ThrowOnError(api_.CreateOpAttr(name.c_str(), data, len, type, &attrs[attr_index++]));
+      Ort::ThrowOnError(ort_api.CreateOpAttr(name.c_str(), data, len, type, &attrs[attr_index++]));
     }
     std::vector<const char*> input_names;
     std::vector<const char*> output_names;
@@ -398,26 +399,26 @@ bool OrtShapeInference::InferCompileShapes(const shape::InferenceNode& node,
       output_names.push_back(name.c_str());
     }
     OrtNode* view_node = nullptr;
-    DeferOrtRelease<OrtNode> release_node(&view_node, api_.ReleaseNode);
-    Ort::ThrowOnError(editor->CreateNode(node.op_type.c_str(), "", "inference", input_names.data(), input_names.size(),
-                                         output_names.data(), output_names.size(), attrs.data(), attrs.size(), &view_node));
+    DeferOrtRelease<OrtNode> release_node(&view_node, ort_api.ReleaseNode);
+    Ort::ThrowOnError(model_editor_api->CreateNode(node.op_type.c_str(), "", "inference", input_names.data(), input_names.size(),
+                                                   output_names.data(), output_names.size(), attrs.data(), attrs.size(), &view_node));
     // CreateNode copies and consumes the attributes on supported ORT versions.
     release_attrs.objects_ = nullptr;
-    Ort::ThrowOnError(editor->AddNodeToGraph(graph, view_node));
+    Ort::ThrowOnError(model_editor_api->AddNodeToGraph(graph, view_node));
     view_node = nullptr;
     const char* domain = "";
     OrtModel* model = nullptr;
-    DeferOrtRelease<OrtModel> release_model(&model, api_.ReleaseModel);
-    Ort::ThrowOnError(editor->CreateModel(&domain, &node.since_version, 1, &model));
-    Ort::ThrowOnError(editor->AddGraphToModel(model, graph));
+    DeferOrtRelease<OrtModel> release_model(&model, ort_api.ReleaseModel);
+    Ort::ThrowOnError(model_editor_api->CreateModel(&domain, &node.since_version, 1, &model));
+    Ort::ThrowOnError(model_editor_api->AddGraphToModel(model, graph));
     graph = nullptr;
-    Ort::ThrowOnError(editor->ApplyModelToModelEditorSession(session, model));
+    Ort::ThrowOnError(model_editor_api->ApplyModelToModelEditorSession(session, model));
 
     auto read_fact = [&](size_t index, bool input) {
       OrtTypeInfo* info = nullptr;
-      DeferOrtRelease<OrtTypeInfo> release_info(&info, api_.ReleaseTypeInfo);
-      Ort::ThrowOnError(input ? api_.SessionGetInputTypeInfo(session, index, &info)
-                              : api_.SessionGetOutputTypeInfo(session, index, &info));
+      DeferOrtRelease<OrtTypeInfo> release_info(&info, ort_api.ReleaseTypeInfo);
+      Ort::ThrowOnError(input ? ort_api.SessionGetInputTypeInfo(session, index, &info)
+                              : ort_api.SessionGetOutputTypeInfo(session, index, &info));
       shape::TensorFact fact;
       auto tensor = Ort::ConstTypeInfo(info).GetTensorTypeAndShapeInfo();
       fact.dtype = static_cast<int32_t>(tensor.GetElementType());
@@ -430,7 +431,6 @@ bool OrtShapeInference::InferCompileShapes(const shape::InferenceNode& node,
           fact.dims.push_back(dims[i] >= 0 ? shape::Dim::Exact(dims[i]) : (symbol != symbols.end() ? symbol->second : shape::Dim::Unknown()));
         }
       }
-      fact.provenance = shape::Provenance::kRule;
       return fact;
     };
     // Some editor versions lose non-first-axis symbols. Reject results if the view changed input
@@ -516,6 +516,10 @@ shape::TensorFact ShapeFactFromValueInfo(Ort::ConstValueInfo value_info) {
     fact.dims.back().symbol = symbol;
   }
   return fact;
+}
+
+void RefineNodeUnitShapes(OrtNodeUnit& node_unit, const shape::InferenceContext& context) {
+  node_unit.UpdateIODefs([&context](OrtNodeUnitIODef& tensor) { RefineCompileShape(tensor, context); });
 }
 
 Ort::Status BuildShapeInferenceGraph(const OrtApi& ort_api, const OrtGraph& graph, const std::string& scope,

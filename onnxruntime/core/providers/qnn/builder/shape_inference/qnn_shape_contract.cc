@@ -112,6 +112,19 @@ ContractStatus ValidateIo(const IoContract& io, const char* kind) {
       }
       return ContractError(where + " has no exact value or proven capacity");
     }
+    if (io.dims[a].value > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+      return ContractError(std::string(kind) + " " + io.name + " axis " + std::to_string(a) +
+                           " exceeds the QNN dimension range");
+    }
+  }
+  int64_t elements = 1;
+  const bool empty = std::any_of(io.dims.begin(), io.dims.end(), [](const Dim& dim) { return dim.value == 0; });
+  for (const Dim& dim : io.dims) {
+    const auto product = CheckedMul(empty ? 0 : elements, dim.value);
+    if (!product) {
+      return ContractError(std::string(kind) + " " + io.name + " element count overflows");
+    }
+    elements = *product;
   }
   return ContractStatus::Ok();
 }

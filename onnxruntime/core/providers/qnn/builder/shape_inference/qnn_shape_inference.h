@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -25,6 +26,7 @@ namespace shape {
 constexpr int32_t kDtypeUndefined = 0;
 constexpr int32_t kDtypeInt32 = 6;
 constexpr int32_t kDtypeInt64 = 7;
+constexpr size_t kMaxCompileValues = 64;
 
 std::optional<int64_t> CheckedMul(int64_t a, int64_t b);
 
@@ -52,15 +54,6 @@ struct Dim {
   bool operator==(const Dim& other) const;
   bool operator!=(const Dim& other) const { return !(*this == other); }
   std::string ToString() const;
-};
-
-enum class Provenance : uint8_t {
-  kDeclaration,  // Original ONNX/ORT value info.
-  kGraphInput,   // External graph input used to derive the compiled input signature.
-  kImmutableInitializer,
-  kOverridableInitializer,
-  kRule,       // Produced by a registered inference rule.
-  kInherited,  // Imported from a validated full-graph snapshot during partition handoff.
 };
 
 // Contents of the padded region of a capacity-backed tensor (elements beyond the run-dependent count).
@@ -93,7 +86,6 @@ struct TensorFact {
   std::optional<std::vector<int64_t>> compile_values;
   // Shape inference alone does not establish padding-safe execution.
   Padding padding;
-  Provenance provenance = Provenance::kDeclaration;
 
   bool HasExactShape() const;
   std::optional<std::vector<int64_t>> ExactShape() const;

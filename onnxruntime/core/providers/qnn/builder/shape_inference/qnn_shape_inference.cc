@@ -185,9 +185,6 @@ bool MergeFacts(TensorFact& existing, const TensorFact& incoming, std::string& r
                            : Padding::Unspecified();
   }
 
-  if (existing.provenance == Provenance::kDeclaration) {
-    existing.provenance = incoming.provenance;
-  }
   return true;
 }
 
@@ -294,14 +291,11 @@ namespace {
 void SeedInitializerFact(const InferenceInitializer& init, TensorFact& fact) {
   fact = init.fact;
   if (init.immutable) {
-    fact.provenance = Provenance::kImmutableInitializer;
-    constexpr size_t kMaxFoldedValues = 64;
-    if (init.int64_data && init.int64_data->size() <= kMaxFoldedValues && fact.rank_known && fact.dims.size() <= 1) {
+    if (init.int64_data && init.int64_data->size() <= kMaxCompileValues && fact.rank_known && fact.dims.size() <= 1) {
       fact.compile_values = init.int64_data;
     }
   } else {
     // Overridable initializers are graph inputs: their contents are never folded.
-    fact.provenance = Provenance::kOverridableInitializer;
     fact.compile_values.reset();
   }
 }
@@ -418,7 +412,6 @@ bool InferenceContext::Build(const InferenceGraph& graph, const InferenceSnapsho
     if (decl != graph.declared.end()) {
       fact = decl->second;
     }
-    fact.provenance = Provenance::kGraphInput;
     SetFact({graph.scope, input}, fact, input);
   }
 
@@ -438,9 +431,6 @@ bool InferenceContext::Build(const InferenceGraph& graph, const InferenceSnapsho
       if (!MergeFacts(merged, *parent, reason)) {
         AddDiagnostic(InferenceSeverity::kConflict, input, "inherited fact contradicts partition view: " + reason);
         continue;
-      }
-      if (merged.HasCapacityDims()) {
-        merged.provenance = Provenance::kInherited;
       }
       it->second = std::move(merged);
     }

@@ -187,11 +187,6 @@ class QnnModel {
 
   const std::string& Name() const { return graph_info_->Name(); }
 
-  // Physical QNN I/O descriptors. `name_overrides` (offload_graph_io_quantization) maps compile-time
-  // names to the external names stored in the context binary.
-  std::vector<shape::PhysicalBinding> GetPhysicalBindings(
-      const std::unordered_map<std::string, std::string>* name_overrides = nullptr) const;
-
   // kCapture records a newly compiled graph's bindings;
   // kVerify requires the contract's recorded bindings to match this graph exactly.
   using PhysicalBindingMode = QnnModelShape::PhysicalBindingMode;
@@ -205,8 +200,7 @@ class QnnModel {
   }
 
   void ClearShapeContract() {
-    shape_.contract.reset();
-    shape_.output_shapes.clear();
+    shape_.Clear();
   }
 
   // Store info needed to reload the QNN context from disk after an SSR.
