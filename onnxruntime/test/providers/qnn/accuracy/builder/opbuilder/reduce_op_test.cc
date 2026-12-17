@@ -14,6 +14,54 @@ namespace test {
 
 namespace {
 
+// Accuracy owns its float reference and QDQ model builders.
+inline GetTestModelFn BuildReduceL2Float(const ReduceL2Spec& spec) {
+  return [spec](ModelTestBuilder& builder) {
+    MakeTestInput<float>(builder, "input", MakeReduceL2InputDef(spec));
+    RecordReduceL2Input(builder);
+    std::vector<std::string> inputs{"input"};
+    std::vector<ONNX_NAMESPACE::AttributeProto> attrs{MakeAttribute("keepdims", static_cast<int64_t>(spec.keepdims))};
+    if (ReduceOpHasAxesInput("ReduceL2", spec.opset)) {
+      builder.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
+      inputs.push_back("axes");
+      attrs.push_back(MakeAttribute("noop_with_empty_axes", static_cast<int64_t>(spec.noop_with_empty_axes)));
+    } else {
+      attrs.push_back(MakeAttribute("axes", spec.axes));
+    }
+    builder.MakeOutput("output");
+    builder.AddNode("reduce", "ReduceL2", inputs, {"output"}, "", attrs);
+  };
+}
+
+template <typename QType>
+inline GetTestQDQModelFn<QType> BuildReduceL2QDQ(const ReduceL2Spec& spec) {
+  return [spec](ModelTestBuilder& builder, std::vector<QuantParams<QType>>& output_params) {
+    const auto input_def = MakeReduceL2InputDef(spec);
+    MakeTestInput<float>(builder, "input", input_def);
+    const auto input_params = GetTestInputQuantParams<QType>(input_def);
+    RecordReduceL2Input(builder);
+    ASSERT_EQ(output_params.size(), 1u);
+    ::testing::Test::RecordProperty("reduce_quantization", nlohmann::json{
+                                                               {"input", {{"scale", input_params.scale}, {"zero_point", static_cast<int64_t>(input_params.zero_point)}}},
+                                                               {"output", {{"scale", output_params[0].scale}, {"zero_point", static_cast<int64_t>(output_params[0].zero_point)}}}}
+                                                               .dump());
+    const auto input_qdq = AddQDQNodePair<QType>(builder, "qdq_in", "input", input_params.scale,
+                                                 input_params.zero_point, spec.use_ms_domain_qdq);
+    std::vector<std::string> inputs{input_qdq};
+    std::vector<ONNX_NAMESPACE::AttributeProto> attrs{MakeAttribute("keepdims", static_cast<int64_t>(spec.keepdims))};
+    if (ReduceOpHasAxesInput("ReduceL2", spec.opset)) {
+      builder.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
+      inputs.push_back("axes");
+      attrs.push_back(MakeAttribute("noop_with_empty_axes", static_cast<int64_t>(spec.noop_with_empty_axes)));
+    } else {
+      attrs.push_back(MakeAttribute("axes", spec.axes));
+    }
+    builder.AddNode("reduce", "ReduceL2", inputs, {"reduce_out"}, "", attrs);
+    AddQDQNodePairWithOutputAsGraphOutput<QType>(builder, "qdq_out", "reduce_out", output_params[0].scale,
+                                                 output_params[0].zero_point, spec.use_ms_domain_qdq);
+  };
+}
+
 // Public JSON/Ort assertions also compile in Accuracy builds without internal-symbol access.
 template <typename AssertGraph>
 inline void AssertReduceGraphDump(const std::filesystem::path& dump_dir, AssertGraph assert_graph) {

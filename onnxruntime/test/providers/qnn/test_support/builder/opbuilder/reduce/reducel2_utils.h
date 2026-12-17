@@ -7,9 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <numeric>
-#include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -49,81 +47,6 @@ inline TestInputDef<float> MakeReduceL2InputDef(const ReduceL2Spec& spec) {
   if (spec.random_input) return TestInputDef<float>(spec.input_shape, false, spec.minimum, spec.maximum);
   const auto count = std::accumulate(spec.input_shape.begin(), spec.input_shape.end(), int64_t{1}, std::multiplies<>{});
   return TestInputDef<float>(spec.input_shape, false, GetFloatDataInRange(spec.minimum, spec.maximum, static_cast<size_t>(count)));
-}
-
-// Shared by Session Snapshot and Accuracy; direct Snapshot owns its mock path
-// and its separate CPU-reference builder in snapshot/reduce_op_test.cc.
-inline GetTestModelFn BuildReduceL2Float(const ReduceL2Spec& spec) {
-  return [spec](ModelTestBuilder& builder) {
-    MakeTestInput<float>(builder, "input", MakeReduceL2InputDef(spec));
-    RecordReduceL2Input(builder);
-    std::vector<std::string> inputs{"input"};
-    std::vector<ONNX_NAMESPACE::AttributeProto> attrs{MakeAttribute("keepdims", static_cast<int64_t>(spec.keepdims))};
-    if (ReduceOpHasAxesInput("ReduceL2", spec.opset)) {
-      builder.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
-      inputs.push_back("axes");
-      attrs.push_back(MakeAttribute("noop_with_empty_axes", static_cast<int64_t>(spec.noop_with_empty_axes)));
-    } else {
-      attrs.push_back(MakeAttribute("axes", spec.axes));
-    }
-    builder.MakeOutput("output");
-    builder.AddNode("reduce", "ReduceL2", inputs, {"output"}, "", attrs);
-  };
-}
-
-template <typename QType>
-inline GetTestQDQModelFn<QType> BuildReduceL2QDQ(const ReduceL2Spec& spec) {
-  return [spec](ModelTestBuilder& builder, std::vector<QuantParams<QType>>& output_params) {
-    const auto input_def = MakeReduceL2InputDef(spec);
-    MakeTestInput<float>(builder, "input", input_def);
-    const auto input_params = GetTestInputQuantParams<QType>(input_def);
-    RecordReduceL2Input(builder);
-    ASSERT_EQ(output_params.size(), 1u);
-    ::testing::Test::RecordProperty("reduce_quantization", nlohmann::json{
-                                                               {"input", {{"scale", input_params.scale}, {"zero_point", static_cast<int64_t>(input_params.zero_point)}}},
-                                                               {"output", {{"scale", output_params[0].scale}, {"zero_point", static_cast<int64_t>(output_params[0].zero_point)}}}}
-                                                               .dump());
-    const auto input_qdq = AddQDQNodePair<QType>(builder, "qdq_in", "input", input_params.scale,
-                                                 input_params.zero_point, spec.use_ms_domain_qdq);
-    std::vector<std::string> inputs{input_qdq};
-    std::vector<ONNX_NAMESPACE::AttributeProto> attrs{MakeAttribute("keepdims", static_cast<int64_t>(spec.keepdims))};
-    if (ReduceOpHasAxesInput("ReduceL2", spec.opset)) {
-      builder.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
-      inputs.push_back("axes");
-      attrs.push_back(MakeAttribute("noop_with_empty_axes", static_cast<int64_t>(spec.noop_with_empty_axes)));
-    } else {
-      attrs.push_back(MakeAttribute("axes", spec.axes));
-    }
-    builder.AddNode("reduce", "ReduceL2", inputs, {"reduce_out"}, "", attrs);
-    AddQDQNodePairWithOutputAsGraphOutput<QType>(builder, "qdq_out", "reduce_out", output_params[0].scale,
-                                                 output_params[0].zero_point, spec.use_ms_domain_qdq);
-  };
-}
-
-// All graph/Accuracy tiers derive output QDQ from their actual float reference.
-// The caller supplies its model builder, keeping direct and session paths separate.
-template <typename QType>
-inline std::vector<QuantParams<QType>> GetReduceL2OutputQuantParams(const ReduceL2Spec& spec,
-                                                                    const GetTestModelFn& build_reference) {
-  ModelTestBuilder builder;
-  build_reference(builder);
-  const std::unordered_map<std::string, int> versions{{"", spec.opset}, {kMSDomain, 1}};
-  for (const auto& [domain, version] : versions) {
-    auto* entry = builder.model_.add_opset_import();
-    entry->set_domain(domain);
-    entry->set_version(version);
-  }
-  builder.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-  std::string model_data;
-  if (!builder.model_.SerializeToString(&model_data)) throw std::runtime_error("Cannot serialize ReduceL2 reference");
-  std::vector<Ort::Value> outputs;
-  InferenceModelCPU(model_data, "ReduceL2_reference", builder.feeds_, outputs);
-  if (outputs.size() != 1u) throw std::runtime_error("ReduceL2 reference must have one output");
-  const auto info = outputs[0].GetTensorTypeAndShapeInfo();
-  if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) throw std::runtime_error("ReduceL2 reference must be float32");
-  const float* data = outputs[0].GetTensorData<float>();
-  ::testing::Test::RecordProperty("reduce_float_reference", nlohmann::json(std::vector<float>(data, data + info.GetElementCount())).dump());
-  return {GetDataQuantParams<QType>(gsl::span<const float>(data, info.GetElementCount()))};
 }
 
 inline GetTestModelFn BuildReduceL2SharedAxes() {

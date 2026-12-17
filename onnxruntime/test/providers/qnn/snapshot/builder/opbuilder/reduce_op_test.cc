@@ -4,6 +4,8 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <cstring>
+#include <stdexcept>
+#include <unordered_map>
 #include <type_traits>
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_utils.h"
@@ -32,6 +34,31 @@ GetTestModelFn BuildReduceL2SnapshotReference(const ReduceL2Spec& spec) {
     builder.MakeOutput("output");
     builder.AddNode("reduce", "ReduceL2", inputs, {"output"}, "", attrs);
   };
+}
+
+// Derive direct Snapshot output QDQ from its actual tier-local float CPU reference.
+template <typename QType>
+inline std::vector<QuantParams<QType>> GetReduceL2OutputQuantParams(const ReduceL2Spec& spec,
+                                                                    const GetTestModelFn& build_reference) {
+  ModelTestBuilder builder;
+  build_reference(builder);
+  const std::unordered_map<std::string, int> versions{{"", spec.opset}, {kMSDomain, 1}};
+  for (const auto& [domain, version] : versions) {
+    auto* entry = builder.model_.add_opset_import();
+    entry->set_domain(domain);
+    entry->set_version(version);
+  }
+  builder.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+  std::string model_data;
+  if (!builder.model_.SerializeToString(&model_data)) throw std::runtime_error("Cannot serialize ReduceL2 reference");
+  std::vector<Ort::Value> outputs;
+  InferenceModelCPU(model_data, "ReduceL2_reference", builder.feeds_, outputs);
+  if (outputs.size() != 1u) throw std::runtime_error("ReduceL2 reference must have one output");
+  const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+  if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) throw std::runtime_error("ReduceL2 reference must be float32");
+  const float* data = outputs[0].GetTensorData<float>();
+  ::testing::Test::RecordProperty("reduce_float_reference", nlohmann::json(std::vector<float>(data, data + info.GetElementCount())).dump());
+  return {GetDataQuantParams<QType>(gsl::span<const float>(data, info.GetElementCount()))};
 }
 
 void RegisterAxes(const ReduceL2Spec& s) {
