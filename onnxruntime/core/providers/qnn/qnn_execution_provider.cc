@@ -1093,6 +1093,14 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   }
 #endif
 
+  // HTP advacned activation fusion graph finalize config.
+  htp_graph_configs_.disable_htp_advanced_activation_fusion = ParseBoolOption(
+      ort_api,
+      session_options_,
+      FormatEPConfigKey("disable_htp_advanced_activation_fusion"),
+      false,
+      logger_);
+
   // Option to enable cross device prepare. Requires QAIRT >= 2.51.
   static constexpr const char* ENABLE_HTP_CROSS_DEVICE_PREPARE = "enable_htp_cross_device_prepare";
   auto enable_htp_cross_device_prepare = ParseBoolOption(ort_api,
