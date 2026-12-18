@@ -28,19 +28,19 @@ inline std::vector<TestInputDef<float>> MakeMulInputs(const MulSpec& spec) {
   return inputs;
 }
 
-inline ProviderOptions MulProviderOptions(const MulSpec& spec) {
+inline ProviderOptions MakeMulProviderOptions(const MulSpec& spec) {
   ProviderOptions options{{"backend_type", "htp"}};
   QNN_TEST_UNUSED_PARAMETER(spec);
   options["offload_graph_io_quantization"] = "0";
   return options;
 }
 
-inline GetTestModelFn BuildMulF32(const MulSpec& spec) {
+inline GetTestModelFn BuildMulFp32Model(const MulSpec& spec) {
   return BuildOpTestCase<float>("Mul_node", "Mul", MakeMulInputs(spec), {}, {});
 }
 
 template <typename Input0QType, typename Input1QType, typename OutputQType>
-inline GetTestQDQModelFn<OutputQType> BuildMulMixedQDQ(const MulSpec& spec) {
+inline GetTestQDQModelFn<OutputQType> BuildMulQDQMixedModel(const MulSpec& spec) {
   return [spec](ModelTestBuilder& builder, std::vector<QuantParams<OutputQType>>& output_params) {
     const auto inputs = MakeMulInputs(spec);
     MakeTestInput<float>(builder, "input0", inputs[0]);
@@ -56,19 +56,19 @@ inline GetTestQDQModelFn<OutputQType> BuildMulMixedQDQ(const MulSpec& spec) {
 }
 
 template <typename QType>
-inline GetTestQDQModelFn<QType> BuildMulQDQ(const MulSpec& spec) {
+inline GetTestQDQModelFn<QType> BuildMulQDQModel(const MulSpec& spec) {
   if constexpr (std::is_same_v<QType, uint16_t>) {
-    if (std::string(spec.mode) == "mixed_inputs") return BuildMulMixedQDQ<uint8_t, uint16_t, QType>(spec);
-    if (std::string(spec.mode) == "mixed_output") return BuildMulMixedQDQ<uint8_t, uint8_t, QType>(spec);
+    if (std::string(spec.mode) == "mixed_inputs") return BuildMulQDQMixedModel<uint8_t, uint16_t, QType>(spec);
+    if (std::string(spec.mode) == "mixed_output") return BuildMulQDQMixedModel<uint8_t, uint8_t, QType>(spec);
   }
   return BuildQDQOpTestCase<QType>("Mul_node", "Mul", MakeMulInputs(spec), {}, {},
                                    kOnnxDomain, std::string(spec.mode) == "u16");
 }
 
 template <typename QType>
-inline void CheckMulOutputQuantization(const nlohmann::json& graph, const MulSpec& spec) {
+inline void AssertMulOutputQuantization(const nlohmann::json& graph, const MulSpec& spec) {
   std::unique_ptr<ModelAndBuilder> model;
-  CreateModelInMemory(model, BuildMulF32(spec), spec.opset);
+  CreateModelInMemory(model, BuildMulFp32Model(spec), spec.opset);
   std::vector<Ort::Value> outputs;
   InferenceModelCPU(model->model_data, "quantization_contract_f32", model->builder.feeds_, outputs);
   ASSERT_EQ(outputs.size(), 1u);
@@ -78,7 +78,7 @@ inline void CheckMulOutputQuantization(const nlohmann::json& graph, const MulSpe
   AssertQnnGraphScaleOffset(graph.at("graph").at("tensors").at("qdq_out_q_out"), params.scale, params.zero_point);
 }
 
-inline void CheckMulGraph(const nlohmann::json& graph, const MulSpec& spec) {
+inline void AssertMulGraph(const nlohmann::json& graph, const MulSpec& spec) {
   if (std::string(spec.name) == "BinaryOp_Mul4D") {
     EXPECT_EQ(graph.at("graph").at("nodes").size(), 4u);
     AssertQnnGraphNodeByOutput(graph, "ElementWiseMultiply", {"qdq_in0_q_out", "qdq_in1_q_out"}, {"qdq_out_q_out"});
@@ -154,9 +154,9 @@ inline void CheckMulGraph(const nlohmann::json& graph, const MulSpec& spec) {
   }
   if (mode == "mixed_signed") return;  // The Add and its output QDQ remain on CPU.
   if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
-    CheckMulOutputQuantization<uint16_t>(graph, spec);
+    AssertMulOutputQuantization<uint16_t>(graph, spec);
   } else {
-    CheckMulOutputQuantization<uint8_t>(graph, spec);
+    AssertMulOutputQuantization<uint8_t>(graph, spec);
   }
 }
 

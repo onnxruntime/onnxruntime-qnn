@@ -28,27 +28,27 @@ inline std::vector<TestInputDef<float>> MakeDivInputs(const DivSpec& spec) {
   return inputs;
 }
 
-inline ProviderOptions DivProviderOptions(const DivSpec& spec) {
+inline ProviderOptions MakeDivProviderOptions(const DivSpec& spec) {
   ProviderOptions options{{"backend_type", "htp"}};
   QNN_TEST_UNUSED_PARAMETER(spec);
   options["offload_graph_io_quantization"] = "0";
   return options;
 }
 
-inline GetTestModelFn BuildDivF32(const DivSpec& spec) {
+inline GetTestModelFn BuildDivFp32Model(const DivSpec& spec) {
   return BuildOpTestCase<float>("Div_node", "Div", MakeDivInputs(spec), {}, {});
 }
 
 template <typename QType>
-inline GetTestQDQModelFn<QType> BuildDivQDQ(const DivSpec& spec) {
+inline GetTestQDQModelFn<QType> BuildDivQDQModel(const DivSpec& spec) {
   return BuildQDQOpTestCase<QType>("Div_node", "Div", MakeDivInputs(spec), {}, {},
                                    kOnnxDomain, std::string(spec.mode) == "u16");
 }
 
 template <typename QType>
-inline void CheckDivOutputQuantization(const nlohmann::json& graph, const DivSpec& spec) {
+inline void AssertDivOutputQuantization(const nlohmann::json& graph, const DivSpec& spec) {
   std::unique_ptr<ModelAndBuilder> model;
-  CreateModelInMemory(model, BuildDivF32(spec), spec.opset);
+  CreateModelInMemory(model, BuildDivFp32Model(spec), spec.opset);
   std::vector<Ort::Value> outputs;
   InferenceModelCPU(model->model_data, "quantization_contract_f32", model->builder.feeds_, outputs);
   ASSERT_EQ(outputs.size(), 1u);
@@ -58,7 +58,7 @@ inline void CheckDivOutputQuantization(const nlohmann::json& graph, const DivSpe
   AssertQnnGraphScaleOffset(graph.at("graph").at("tensors").at("qdq_out_q_out"), params.scale, params.zero_point);
 }
 
-inline void CheckDivGraph(const nlohmann::json& graph, const DivSpec& spec) {
+inline void AssertDivGraph(const nlohmann::json& graph, const DivSpec& spec) {
   if (std::string(spec.name) == "BinaryOp_Div4D_SmallInputs") {
     EXPECT_EQ(graph.at("graph").at("nodes").size(), 4u);
     AssertQnnGraphNodeByOutput(graph, "ElementWiseDivide", {"qdq_in0_q_out", "qdq_in1_q_out"}, {"qdq_out_q_out"});
@@ -128,9 +128,9 @@ inline void CheckDivGraph(const nlohmann::json& graph, const DivSpec& spec) {
   }
   if (mode == "mixed_signed") return;  // The Add and its output QDQ remain on CPU.
   if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
-    CheckDivOutputQuantization<uint16_t>(graph, spec);
+    AssertDivOutputQuantization<uint16_t>(graph, spec);
   } else {
-    CheckDivOutputQuantization<uint8_t>(graph, spec);
+    AssertDivOutputQuantization<uint8_t>(graph, spec);
   }
 }
 

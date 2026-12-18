@@ -19,14 +19,14 @@ namespace {
 
 // Accuracy-only execution wrappers preserve effective legacy defaults.
 template <typename DataType>
-static void RunInverseTest(const std::vector<TestInputDef<DataType>>& input_defs,
-                           const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
-                           ExpectedEPNodeAssignment expected_ep_assignment,
-                           float fp32_abs_err = 1e-5,
-                           const std::string& backend_name = "cpu",
-                           int opset = 13,
-                           const std::string& graph_dump_dir = "",
-                           const std::function<void(const Ort::Session&)>* graph_checker = nullptr) {
+static void RunInverseAccuracy(const std::vector<TestInputDef<DataType>>& input_defs,
+                               const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
+                               ExpectedEPNodeAssignment expected_ep_assignment,
+                               float fp32_abs_err = 1e-5,
+                               const std::string& backend_name = "cpu",
+                               int opset = 13,
+                               const std::string& graph_dump_dir = "",
+                               const std::function<void(const Ort::Session&)>* graph_checker = nullptr) {
   ProviderOptions provider_options;
 
   provider_options["backend_type"] = backend_name;
@@ -47,14 +47,14 @@ static void RunInverseTest(const std::vector<TestInputDef<DataType>>& input_defs
 }
 
 template <typename QuantType>
-static void RunQDQInverseOpTest(const TestInputDef<float>& input_defs,
-                                const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
-                                ExpectedEPNodeAssignment expected_ep_assignment,
-                                QDQTolerance tolerance = QDQTolerance(),  // Default 0.4%
-                                int opset = 18,
-                                const std::string& graph_dump_dir = "",
-                                std::function<void(const Ort::Session&)>* graph_checker = nullptr,
-                                std::vector<QuantParams<QuantType>>* observed_output_params = nullptr) {
+static void RunInverseQDQAccuracy(const TestInputDef<float>& input_defs,
+                                  const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
+                                  ExpectedEPNodeAssignment expected_ep_assignment,
+                                  QDQTolerance tolerance = QDQTolerance(),  // Default 0.4%
+                                  int opset = 18,
+                                  const std::string& graph_dump_dir = "",
+                                  std::function<void(const Ort::Session&)>* graph_checker = nullptr,
+                                  std::vector<QuantParams<QuantType>>* observed_output_params = nullptr) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
@@ -65,7 +65,7 @@ static void RunQDQInverseOpTest(const TestInputDef<float>& input_defs,
   }
 
   TestQDQModelAccuracy(BuildOpTestCase<float>("Inverse_node", "Inverse", {input_defs}, {}, attrs, kMSDomain),  // Inverse Op exist in kMSDomain
-                       BuildQDQInverseTestCase<QuantType>({input_defs}, attrs, true, observed_output_params),
+                       BuildInverseQDQModel<QuantType>({input_defs}, attrs, true, observed_output_params),
                        provider_options,
                        opset,
                        expected_ep_assignment,
@@ -74,7 +74,7 @@ static void RunQDQInverseOpTest(const TestInputDef<float>& input_defs,
                        "", {}, std::nullopt, graph_checker);
 }
 
-QDQTolerance InverseQdqTolerance(const InverseSpec& spec) {
+QDQTolerance MakeInverseQDQTolerance(const InverseSpec& spec) {
 #if defined(_M_ARM64) || defined(_M_ARM64EC)
   if (spec.shape.size() > 2) return QDQTolerance(0.008f);
 #else
@@ -133,10 +133,10 @@ TEST_P(QnnAcc_Inverse_AccuracyTest, Case) {
     ASSERT_NO_FATAL_FAILURE(ReadInverseQnnGraphDump(graph_dir, graph));
     if (spec.qdq) {
       ASSERT_EQ(output_params.size(), 1u);
-      ASSERT_NO_FATAL_FAILURE(AssertInverseQdqGraph(graph, spec.shape,
+      ASSERT_NO_FATAL_FAILURE(AssertInverseQDQGraph(graph, spec.shape,
                                                     GetTestInputQuantParams<uint8_t>(input), output_params[0]));
     } else {
-      ASSERT_NO_FATAL_FAILURE(AssertInverseFloatGraph(graph, spec.shape, "input_defs_1_0", "Y"));
+      ASSERT_NO_FATAL_FAILURE(AssertInverseFp32Graph(graph, spec.shape, "input_defs_1_0", "Y"));
       if (!spec.expected.empty()) {
         ASSERT_NO_FATAL_FAILURE(AssertInverseIndependentBatches(session, spec));
       }
@@ -145,11 +145,11 @@ TEST_P(QnnAcc_Inverse_AccuracyTest, Case) {
   if (spec.qdq) {
     // Observe the exact output params produced inside the unchanged three-run
     // legacy verifier; no extra reference inference or fixed qparams are used.
-    RunQDQInverseOpTest<uint8_t>(input, {}, ExpectedEPNodeAssignment::All,
-                                 InverseQdqTolerance(spec), 18, graph_dir.string(), &check, &output_params);
+    RunInverseQDQAccuracy<uint8_t>(input, {}, ExpectedEPNodeAssignment::All,
+                                   MakeInverseQDQTolerance(spec), 18, graph_dir.string(), &check, &output_params);
   } else {
-    RunInverseTest<float>({input}, {}, ExpectedEPNodeAssignment::All,
-                          1e-3f, "htp", 13, graph_dir.string(), &check);
+    RunInverseAccuracy<float>({input}, {}, ExpectedEPNodeAssignment::All,
+                              1e-3f, "htp", 13, graph_dir.string(), &check);
   }
 }
 

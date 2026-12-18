@@ -204,10 +204,10 @@ inline void AssertInverseGraph(const nlohmann::json& graph,
 }
 
 // Both direct Snapshot and numerical fallback retain the same FLOAT boundary.
-inline void AssertInverseFloatGraph(const nlohmann::json& graph,
-                                    const std::vector<int64_t>& shape,
-                                    const std::string& input = "",
-                                    const std::string& output = "") {
+inline void AssertInverseFp32Graph(const nlohmann::json& graph,
+                                   const std::vector<int64_t>& shape,
+                                   const std::string& input = "",
+                                   const std::string& output = "") {
   ASSERT_NO_FATAL_FAILURE(AssertInverseGraph(graph, shape, input, output));
   size_t inputs = 0;
   size_t outputs = 0;
@@ -226,7 +226,7 @@ inline void AssertInverseFloatGraph(const nlohmann::json& graph,
 }
 
 template <typename QuantParamsType>
-inline void AssertInverseQdqGraph(const nlohmann::json& graph,
+inline void AssertInverseQDQGraph(const nlohmann::json& graph,
                                   const std::vector<int64_t>& shape,
                                   const QuantParamsType& input_params,
                                   const QuantParamsType& output_params) {
@@ -336,10 +336,10 @@ inline TestInputDef<float> MakeInverseInput(const InverseSpec& spec) {
 // Shared QDQ model construction preserves contrib dtype/domain and
 // CPU-derived output parameters; observation adds no reference inference.
 template <typename QuantType>
-GetTestQDQModelFn<QuantType> BuildQDQInverseTestCase(const std::vector<TestInputDef<float>>& input_defs,
-                                                     const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
-                                                     bool use_contrib_qdq = false,
-                                                     std::vector<QuantParams<QuantType>>* observed_output_params = nullptr) {
+GetTestQDQModelFn<QuantType> BuildInverseQDQModel(const std::vector<TestInputDef<float>>& input_defs,
+                                                  const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
+                                                  bool use_contrib_qdq = false,
+                                                  std::vector<QuantParams<QuantType>>* observed_output_params = nullptr) {
   return [input_defs, attrs, use_contrib_qdq, observed_output_params](ModelTestBuilder& builder,
                                                                       std::vector<QuantParams<QuantType>>& output_qparams) {
     builder.graph_->set_name("qdq_inverse_graph");

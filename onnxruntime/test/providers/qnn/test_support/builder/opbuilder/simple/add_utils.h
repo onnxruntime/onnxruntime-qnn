@@ -28,7 +28,7 @@ inline std::vector<TestInputDef<float>> MakeAddInputs(const AddSpec& spec) {
   return inputs;
 }
 
-inline ProviderOptions AddProviderOptions(const AddSpec& spec) {
+inline ProviderOptions MakeAddProviderOptions(const AddSpec& spec) {
   ProviderOptions options{{"backend_type", "htp"}};
   if (std::string(spec.mode) == "fp64") {
     options["enable_htp_fp16_precision"] = "1";
@@ -41,7 +41,7 @@ inline ProviderOptions AddProviderOptions(const AddSpec& spec) {
   return options;
 }
 
-inline GetTestModelFn BuildAddF32(const AddSpec& spec) {
+inline GetTestModelFn BuildAddReferenceModel(const AddSpec& spec) {
   if (std::string(spec.mode) == "fp64") {
     return [spec](ModelTestBuilder& builder) {
       MakeTestInput<float>(builder, "input", MakeAddInputs(spec)[0]);
@@ -58,7 +58,7 @@ inline GetTestModelFn BuildAddF32(const AddSpec& spec) {
 }
 
 template <typename Input0QType, typename Input1QType, typename OutputQType>
-inline GetTestQDQModelFn<OutputQType> BuildAddMixedQDQ(const AddSpec& spec) {
+inline GetTestQDQModelFn<OutputQType> BuildAddQDQMixedModel(const AddSpec& spec) {
   return [spec](ModelTestBuilder& builder, std::vector<QuantParams<OutputQType>>& output_params) {
     const auto inputs = MakeAddInputs(spec);
     MakeTestInput<float>(builder, "input0", inputs[0]);
@@ -87,20 +87,20 @@ inline GetTestQDQModelFn<OutputQType> BuildAddMixedQDQ(const AddSpec& spec) {
 }
 
 template <typename QType>
-inline GetTestQDQModelFn<QType> BuildAddQDQ(const AddSpec& spec) {
+inline GetTestQDQModelFn<QType> BuildAddQDQModel(const AddSpec& spec) {
   if constexpr (std::is_same_v<QType, uint16_t>) {
-    if (std::string(spec.mode) == "convert_u16") return BuildAddMixedQDQ<uint8_t, uint16_t, QType>(spec);
+    if (std::string(spec.mode) == "convert_u16") return BuildAddQDQMixedModel<uint8_t, uint16_t, QType>(spec);
   } else {
-    if (std::string(spec.mode) == "mixed_signed") return BuildAddMixedQDQ<uint8_t, int8_t, QType>(spec);
+    if (std::string(spec.mode) == "mixed_signed") return BuildAddQDQMixedModel<uint8_t, int8_t, QType>(spec);
   }
   return BuildQDQOpTestCase<QType>("Add_node", "Add", MakeAddInputs(spec), {}, {},
                                    kOnnxDomain, std::string(spec.mode) == "u16");
 }
 
 template <typename QType>
-inline void CheckAddOutputQuantization(const nlohmann::json& graph, const AddSpec& spec) {
+inline void AssertAddOutputQuantization(const nlohmann::json& graph, const AddSpec& spec) {
   std::unique_ptr<ModelAndBuilder> model;
-  CreateModelInMemory(model, BuildAddF32(spec), spec.opset);
+  CreateModelInMemory(model, BuildAddReferenceModel(spec), spec.opset);
   std::vector<Ort::Value> outputs;
   InferenceModelCPU(model->model_data, "quantization_contract_f32", model->builder.feeds_, outputs);
   ASSERT_EQ(outputs.size(), 1u);
@@ -110,7 +110,7 @@ inline void CheckAddOutputQuantization(const nlohmann::json& graph, const AddSpe
   AssertQnnGraphScaleOffset(graph.at("graph").at("tensors").at("qdq_out_q_out"), params.scale, params.zero_point);
 }
 
-inline void CheckAddGraph(const nlohmann::json& graph, const AddSpec& spec) {
+inline void AssertAddGraph(const nlohmann::json& graph, const AddSpec& spec) {
   if (std::string(spec.name) == "BinaryOp_Add4D") {
     EXPECT_EQ(graph.at("graph").at("nodes").size(), 4u);
     AssertQnnGraphNodeByOutput(graph, "ElementWiseAdd", {"qdq_in0_q_out", "qdq_in1_q_out"}, {"qdq_out_q_out"});
@@ -190,9 +190,9 @@ inline void CheckAddGraph(const nlohmann::json& graph, const AddSpec& spec) {
   }
   if (mode == "mixed_signed") return;  // The Add and its output QDQ remain on CPU.
   if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
-    CheckAddOutputQuantization<uint16_t>(graph, spec);
+    AssertAddOutputQuantization<uint16_t>(graph, spec);
   } else {
-    CheckAddOutputQuantization<uint8_t>(graph, spec);
+    AssertAddOutputQuantization<uint8_t>(graph, spec);
   }
 }
 

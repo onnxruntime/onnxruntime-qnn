@@ -28,31 +28,31 @@ inline std::vector<TestInputDef<float>> MakeReciprocalInputs(const ReciprocalSpe
   return inputs;
 }
 
-inline ProviderOptions ReciprocalProviderOptions(const ReciprocalSpec& spec) {
+inline ProviderOptions MakeReciprocalProviderOptions(const ReciprocalSpec& spec) {
   ProviderOptions options{{"backend_type", "htp"}};
   if (std::string(spec.mode) == "u8") options["offload_graph_io_quantization"] = "0";
   return options;
 }
 
-inline GetTestModelFn BuildReciprocalF32(const ReciprocalSpec& spec) {
+inline GetTestModelFn BuildReciprocalFp32Model(const ReciprocalSpec& spec) {
   return BuildOpTestCase<float>("Reciprocal_node", "Reciprocal", MakeReciprocalInputs(spec), {}, {});
 }
 
 template <typename QType>
-inline GetTestQDQModelFn<QType> BuildReciprocalQDQ(const ReciprocalSpec& spec) {
+inline GetTestQDQModelFn<QType> BuildReciprocalQDQModel(const ReciprocalSpec& spec) {
   return BuildQDQOpTestCase<QType>("Reciprocal_node", "Reciprocal", MakeReciprocalInputs(spec), {}, {},
                                    kOnnxDomain, std::string(spec.mode) == "u16");
 }
 
-inline GetTestModelFn BuildReciprocalFP16(const ReciprocalSpec& spec) {
+inline GetTestModelFn BuildReciprocalFp16Model(const ReciprocalSpec& spec) {
   const auto input = MakeReciprocalInputs(spec)[0];
   return BuildOpTestCase<Ort::Float16_t>("Reciprocal_node", "Reciprocal", {ConvertToFP16InputDef(input)}, {}, {});
 }
 
 template <typename QType>
-inline void CheckReciprocalOutputQuantization(const nlohmann::json& graph, const ReciprocalSpec& spec) {
+inline void AssertReciprocalOutputQuantization(const nlohmann::json& graph, const ReciprocalSpec& spec) {
   std::unique_ptr<ModelAndBuilder> model;
-  CreateModelInMemory(model, BuildReciprocalF32(spec), spec.opset);
+  CreateModelInMemory(model, BuildReciprocalFp32Model(spec), spec.opset);
   std::vector<Ort::Value> outputs;
   InferenceModelCPU(model->model_data, "quantization_contract_f32", model->builder.feeds_, outputs);
   ASSERT_EQ(outputs.size(), 1u);
@@ -62,7 +62,7 @@ inline void CheckReciprocalOutputQuantization(const nlohmann::json& graph, const
   AssertQnnGraphScaleOffset(graph.at("graph").at("tensors").at("qdq_out_q_out"), params.scale, params.zero_point);
 }
 
-inline void CheckReciprocalGraph(const nlohmann::json& graph, const ReciprocalSpec& spec) {
+inline void AssertReciprocalGraph(const nlohmann::json& graph, const ReciprocalSpec& spec) {
   const auto& nodes = graph.at("graph").at("nodes");
   const auto& tensors = graph.at("graph").at("tensors");
   const nlohmann::json* divide = nullptr;
@@ -120,9 +120,9 @@ inline void CheckReciprocalGraph(const nlohmann::json& graph, const ReciprocalSp
     }
     if (mode == "mixed_signed") return;  // The Add and its output QDQ remain on CPU.
     if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
-      CheckReciprocalOutputQuantization<uint16_t>(graph, spec);
+      AssertReciprocalOutputQuantization<uint16_t>(graph, spec);
     } else {
-      CheckReciprocalOutputQuantization<uint8_t>(graph, spec);
+      AssertReciprocalOutputQuantization<uint8_t>(graph, spec);
     }
   }
 }

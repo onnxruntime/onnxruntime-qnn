@@ -16,7 +16,7 @@ namespace {
 
 // Each numerical fallback retains its partner's structural checks.
 template <typename Run, typename Check>
-void RunArithmeticAccuracyWithGraph(ProviderOptions options, Run run, Check check) {
+void RunAccuracyWithQnnGraphAssertions(ProviderOptions options, Run run, Check check) {
   const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
   const auto temp = std::filesystem::temp_directory_path() /
                     ("qnn_accuracy_" + std::string(info->test_suite_name()) + "." + info->name());
@@ -43,20 +43,20 @@ class QnnAcc_Reciprocal_AccuracyTest : public QnnHTPBackendTests, public ::testi
 TEST_P(QnnAcc_Reciprocal_AccuracyTest, Case) {
   const auto& spec = GetParam();
   const std::string mode = spec.mode;
-  auto options = ReciprocalProviderOptions(spec);
+  auto options = MakeReciprocalProviderOptions(spec);
   if (mode == "u8") {
     CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
   } else {
     CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
   }
-  const auto f32 = BuildReciprocalF32(spec);
-  RunArithmeticAccuracyWithGraph(options, [&](const ProviderOptions& qnn_options) {
+  const auto f32 = BuildReciprocalFp32Model(spec);
+  RunAccuracyWithQnnGraphAssertions(options, [&](const ProviderOptions& qnn_options) {
     if (mode == "float32") {
       RunQnnModelTest(f32, qnn_options, spec.opset,
                       EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-5)});
     } else if (mode == "float16") {
-      TestFp16ModelAccuracy(f32, BuildReciprocalFP16(spec), qnn_options, spec.opset, ExpectedEPNodeAssignment::All);
-    } else TestQDQModelAccuracy(f32, BuildReciprocalQDQ<uint8_t>(spec), qnn_options, spec.opset, ExpectedEPNodeAssignment::All); }, [&spec](const nlohmann::json& graph) { CheckReciprocalGraph(graph, spec); });
+      TestFp16ModelAccuracy(f32, BuildReciprocalFp16Model(spec), qnn_options, spec.opset, ExpectedEPNodeAssignment::All);
+    } else TestQDQModelAccuracy(f32, BuildReciprocalQDQModel<uint8_t>(spec), qnn_options, spec.opset, ExpectedEPNodeAssignment::All); }, [&spec](const nlohmann::json& graph) { AssertReciprocalGraph(graph, spec); });
 }
 
 INSTANTIATE_TEST_SUITE_P(

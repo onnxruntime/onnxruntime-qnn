@@ -33,7 +33,7 @@ TEST_P(QnnSnapshot_Inverse_OpBuilderTest, Case) {
   // Direct translation has no numerical feeds. The mixed-determinant ID
   // asserts two independent rows and determinant broadcasting here; its
   // paired Accuracy owns the literal input and inverse-value oracle.
-  ASSERT_NO_FATAL_FAILURE(AssertInverseFloatGraph(wrapper->GetQnnJSONGraph(), spec.shape, "X", "Y"));
+  ASSERT_NO_FATAL_FAILURE(AssertInverseFp32Graph(wrapper->GetQnnJSONGraph(), spec.shape, "X", "Y"));
   AssertSnapshotJson(*wrapper, spec.name);
 }
 

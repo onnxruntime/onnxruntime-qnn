@@ -28,27 +28,27 @@ inline std::vector<TestInputDef<float>> MakeSubInputs(const SubSpec& spec) {
   return inputs;
 }
 
-inline ProviderOptions SubProviderOptions(const SubSpec& spec) {
+inline ProviderOptions MakeSubProviderOptions(const SubSpec& spec) {
   ProviderOptions options{{"backend_type", "htp"}};
   QNN_TEST_UNUSED_PARAMETER(spec);
   options["offload_graph_io_quantization"] = "0";
   return options;
 }
 
-inline GetTestModelFn BuildSubF32(const SubSpec& spec) {
+inline GetTestModelFn BuildSubFp32Model(const SubSpec& spec) {
   return BuildOpTestCase<float>("Sub_node", "Sub", MakeSubInputs(spec), {}, {});
 }
 
 template <typename QType>
-inline GetTestQDQModelFn<QType> BuildSubQDQ(const SubSpec& spec) {
+inline GetTestQDQModelFn<QType> BuildSubQDQModel(const SubSpec& spec) {
   return BuildQDQOpTestCase<QType>("Sub_node", "Sub", MakeSubInputs(spec), {}, {},
                                    kOnnxDomain, std::string(spec.mode) == "u16");
 }
 
 template <typename QType>
-inline void CheckSubOutputQuantization(const nlohmann::json& graph, const SubSpec& spec) {
+inline void AssertSubOutputQuantization(const nlohmann::json& graph, const SubSpec& spec) {
   std::unique_ptr<ModelAndBuilder> model;
-  CreateModelInMemory(model, BuildSubF32(spec), spec.opset);
+  CreateModelInMemory(model, BuildSubFp32Model(spec), spec.opset);
   std::vector<Ort::Value> outputs;
   InferenceModelCPU(model->model_data, "quantization_contract_f32", model->builder.feeds_, outputs);
   ASSERT_EQ(outputs.size(), 1u);
@@ -58,7 +58,7 @@ inline void CheckSubOutputQuantization(const nlohmann::json& graph, const SubSpe
   AssertQnnGraphScaleOffset(graph.at("graph").at("tensors").at("qdq_out_q_out"), params.scale, params.zero_point);
 }
 
-inline void CheckSubGraph(const nlohmann::json& graph, const SubSpec& spec) {
+inline void AssertSubGraph(const nlohmann::json& graph, const SubSpec& spec) {
   if (std::string(spec.name) == "BinaryOp_Sub4D") {
     EXPECT_EQ(graph.at("graph").at("nodes").size(), 4u);
     AssertQnnGraphNodeByOutput(graph, "ElementWiseSubtract", {"qdq_in0_q_out", "qdq_in1_q_out"}, {"qdq_out_q_out"});
@@ -128,9 +128,9 @@ inline void CheckSubGraph(const nlohmann::json& graph, const SubSpec& spec) {
   }
   if (mode == "mixed_signed") return;  // The Add and its output QDQ remain on CPU.
   if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
-    CheckSubOutputQuantization<uint16_t>(graph, spec);
+    AssertSubOutputQuantization<uint16_t>(graph, spec);
   } else {
-    CheckSubOutputQuantization<uint8_t>(graph, spec);
+    AssertSubOutputQuantization<uint8_t>(graph, spec);
   }
 }
 

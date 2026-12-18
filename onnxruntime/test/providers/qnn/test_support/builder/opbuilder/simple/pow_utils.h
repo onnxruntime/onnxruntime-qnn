@@ -28,27 +28,27 @@ inline std::vector<TestInputDef<float>> MakePowInputs(const PowSpec& spec) {
   return inputs;
 }
 
-inline ProviderOptions PowProviderOptions(const PowSpec& spec) {
+inline ProviderOptions MakePowProviderOptions(const PowSpec& spec) {
   ProviderOptions options{{"backend_type", "htp"}};
   QNN_TEST_UNUSED_PARAMETER(spec);
   options["offload_graph_io_quantization"] = "0";
   return options;
 }
 
-inline GetTestModelFn BuildPowF32(const PowSpec& spec) {
+inline GetTestModelFn BuildPowFp32Model(const PowSpec& spec) {
   return BuildOpTestCase<float>("Pow_node", "Pow", MakePowInputs(spec), {}, {});
 }
 
 template <typename QType>
-inline GetTestQDQModelFn<QType> BuildPowQDQ(const PowSpec& spec) {
+inline GetTestQDQModelFn<QType> BuildPowQDQModel(const PowSpec& spec) {
   return BuildQDQOpTestCase<QType>("Pow_node", "Pow", MakePowInputs(spec), {}, {},
                                    kOnnxDomain, std::string(spec.mode) == "u16");
 }
 
 template <typename QType>
-inline void CheckPowOutputQuantization(const nlohmann::json& graph, const PowSpec& spec) {
+inline void AssertPowOutputQuantization(const nlohmann::json& graph, const PowSpec& spec) {
   std::unique_ptr<ModelAndBuilder> model;
-  CreateModelInMemory(model, BuildPowF32(spec), spec.opset);
+  CreateModelInMemory(model, BuildPowFp32Model(spec), spec.opset);
   std::vector<Ort::Value> outputs;
   InferenceModelCPU(model->model_data, "quantization_contract_f32", model->builder.feeds_, outputs);
   ASSERT_EQ(outputs.size(), 1u);
@@ -58,7 +58,7 @@ inline void CheckPowOutputQuantization(const nlohmann::json& graph, const PowSpe
   AssertQnnGraphScaleOffset(graph.at("graph").at("tensors").at("qdq_out_q_out"), params.scale, params.zero_point);
 }
 
-inline void CheckPowGraph(const nlohmann::json& graph, const PowSpec& spec) {
+inline void AssertPowGraph(const nlohmann::json& graph, const PowSpec& spec) {
   if (std::string(spec.name) == "BinaryOp_Pow") {
     EXPECT_EQ(graph.at("graph").at("nodes").size(), 4u);
     for (const auto* name : {"qdq_in0_q_out", "qdq_in1_q_out", "qdq_out_q_out"}) {
@@ -91,9 +91,9 @@ inline void CheckPowGraph(const nlohmann::json& graph, const PowSpec& spec) {
   }
   if (mode == "mixed_signed") return;  // The Add and its output QDQ remain on CPU.
   if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
-    CheckPowOutputQuantization<uint16_t>(graph, spec);
+    AssertPowOutputQuantization<uint16_t>(graph, spec);
   } else {
-    CheckPowOutputQuantization<uint8_t>(graph, spec);
+    AssertPowOutputQuantization<uint8_t>(graph, spec);
   }
 }
 

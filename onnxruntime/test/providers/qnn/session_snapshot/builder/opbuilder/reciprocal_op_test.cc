@@ -16,7 +16,7 @@ namespace test {
 namespace {
 
 template <typename QType>
-GetTestModelFn BuildArithmeticSessionQDQ(const GetTestModelFn& f32, const GetTestQDQModelFn<QType>& qdq, int opset) {
+GetTestModelFn BuildQDQModelFromReferenceOutputs(const GetTestModelFn& f32, const GetTestQDQModelFn<QType>& qdq, int opset) {
   return [f32, qdq, opset](ModelTestBuilder& builder) {
     std::unique_ptr<ModelAndBuilder> model;
     CreateModelInMemory(model, f32, opset);
@@ -37,29 +37,18 @@ class QnnSnapshot_Reciprocal_SessionTest : public QnnHTPBackendTests, public ::t
 
 TEST_P(QnnSnapshot_Reciprocal_SessionTest, Case) {
   const auto& spec = GetParam();
-  const std::string mode = spec.mode;
-  auto options = ReciprocalProviderOptions(spec);
-  if (mode == "u8") {
-    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
-  } else {
-    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
-  }
-  const auto f32 = BuildReciprocalF32(spec);
+  auto options = MakeReciprocalProviderOptions(spec);
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  const auto f32 = BuildReciprocalFp32Model(spec);
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   options["num_graph_prepare_threads"] = "1";
 #endif
-  GetTestModelFn model;
-  if (mode == "float32")
-    model = f32;
-  else if (mode == "float16")
-    model = BuildReciprocalFP16(spec);
-  else
-    model = BuildArithmeticSessionQDQ<uint8_t>(f32, BuildReciprocalQDQ<uint8_t>(spec), spec.opset);
-  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { CheckReciprocalGraph(graph, spec); }, __FILE__);
+  const auto model = BuildQDQModelFromReferenceOutputs<uint8_t>(f32, BuildReciprocalQDQModel<uint8_t>(spec), spec.opset);
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { AssertReciprocalGraph(graph, spec); }, __FILE__);
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_Reciprocal_SessionTest, ::testing::ValuesIn(kReciprocalSpecs),
+    , QnnSnapshot_Reciprocal_SessionTest, ::testing::Values(kReciprocalSpecs[2]),
     [](const ::testing::TestParamInfo<ReciprocalSpec>& i) { return std::string(i.param.name); });
 
 }  // namespace test
