@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: MIT
 
 import ast
+import json
 import re
+import shutil
 import tarfile
 from pathlib import Path
 
 import pytest
 import yaml
 from archive_tests import archive_linux
+from custom_op.prepare_custom_op import prepare
+from qairt_sdk_identity import sdk_identity
 
 REPO = Path(__file__).resolve().parents[4]
 
@@ -169,3 +173,70 @@ def test_linux_archive_carries_configured_version_evidence(tmp_path):
         for item in (version, release / "CMakeCache.txt", release / "qairt-sdk.yaml"):
             assert archive.extractfile(str(item.relative_to(tmp_path))).read() == item.read_bytes()
         assert str((release / "unrelated.txt").relative_to(tmp_path)) not in archive.getnames()
+
+
+@pytest.fixture
+def custom_op_producer(tmp_path):
+    repo = tmp_path / "producer"
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    (sdk / "sdk.yaml").write_text("version: fixture\nbuild_id: producer\n")
+    targets = REPO / "qcom/scripts/all/custom_op/custom_op_targets.json"
+    return repo, sdk, targets
+
+
+def _prepare_custom_op_producer(repo, sdk, targets, config):
+    target = "linux-x86_64_ubuntu_22_04-internal-symbols"
+    build = repo / "build" / target / config
+    packages = build / "custom_op/op_packages/htp"
+    for subdir in ["", *[f"hexagon-v{arch}" for arch in json.loads(targets.read_text())]]:
+        directory = packages / subdir
+        directory.mkdir(parents=True)
+        (directory / "libQnnMyAddOpPackage.so").write_text("built fixture library")
+    (build / "custom_op_policy.txt").write_text("ON\n")
+    stamp = build.parent / f"qairt-sdk-identity-{config}.json"
+    stamp.write_text(json.dumps(sdk_identity(sdk)))
+    prepare(build, targets, sdk)
+    return target, build, stamp
+
+
+@pytest.mark.parametrize("config", ["Release", "Debug", "RelWithDebInfo"])
+@pytest.mark.parametrize("different_sdk", [False, True])
+def test_clean_archive_consumer_prepares_custom_op_and_rejects_sdk_mismatch(
+    custom_op_producer, tmp_path, config, different_sdk
+):
+    repo, sdk, targets = custom_op_producer
+    target, build, stamp = _prepare_custom_op_producer(repo, sdk, targets, config)
+    archive_linux(target, config, repo_root=repo)
+    prefix = "" if config == "Release" else f"{config}-"
+    archive_path = repo / "build" / f"onnxruntime-tests-{prefix}{target}.tar.bz2"
+    consumer = tmp_path / "consumer"
+    consumer.mkdir()
+    relative_build = build.relative_to(repo)
+    relative_stamp = stamp.relative_to(repo)
+    # Remove all original build state before consuming only the retained archive.
+    shutil.rmtree(build.parent)
+    with tarfile.open(archive_path) as archive:
+        archive.extractall(consumer, filter="data")
+    extracted_build = consumer / relative_build
+    assert json.loads((consumer / relative_stamp).read_text()) == sdk_identity(sdk)
+    if different_sdk:
+        (sdk / "sdk.yaml").write_text("version: fixture\nbuild_id: other\n")
+        with pytest.raises(ValueError, match="same QAIRT SDK build identity"):
+            prepare(extracted_build, targets, sdk)
+    else:
+        prepare(extracted_build, targets, sdk)
+        assert json.loads((extracted_build / "custom_op/sdk-identity.json").read_text()) == sdk_identity(sdk)
+        assert (extracted_build / "custom_op/run_custom_op_tests.sh").is_file()
+
+
+@pytest.mark.parametrize("invalid_stamp", ["missing", "mismatch"])
+def test_archive_rejects_uncertified_custom_op_identity(custom_op_producer, invalid_stamp):
+    repo, sdk, targets = custom_op_producer
+    target, _, stamp = _prepare_custom_op_producer(repo, sdk, targets, "Release")
+    if invalid_stamp == "missing":
+        stamp.unlink()
+    else:
+        stamp.write_text("{}")
+    with pytest.raises(ValueError, match="SDK identity"):
+        archive_linux(target, repo_root=repo)
