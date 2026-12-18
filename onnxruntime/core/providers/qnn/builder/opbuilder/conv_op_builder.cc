@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 #include <algorithm>
+#include <cstring>
+#include <string>
+#include <vector>
 
 #include <gsl/gsl>
 
@@ -83,6 +86,25 @@ class ConvOpBuilder : public BaseOpBuilder {
                               bool use_lpbq_path,
                               std::vector<std::string>& input_names) const ORT_MUST_USE_RESULT;
 };
+
+// How a Conv's bias is built on an NPU backend. See DecideConvBiasPlan.
+enum class ConvBiasPlan {
+  kQuantized,  // The (re)quantized int32 bias fits: build the Conv quantized as usual.
+  kFp16,       // The bias would overflow int32: build Dequantize -> FP16 Conv -> Quantize instead.
+  kCpu,        // The bias would overflow int32 and the FP16 Conv cannot be built: leave the node on CPU.
+};
+
+struct ConvBiasDecision {
+  ConvBiasPlan plan = ConvBiasPlan::kQuantized;
+  std::string cpu_reason;  // Set for kCpu.
+};
+
+// Defined below. Called from IsOpSupported (so a kCpu Conv is rejected before layout transform) and from
+// ProcessConv2D3DInputs.
+static Ort::Status DecideConvBiasPlan(QnnModelWrapper& qnn_model_wrapper,
+                                      const OrtNodeUnit& node_unit,
+                                      Qnn_DataType_t declared_output_dtype,
+                                      ConvBiasDecision& decision);
 
 // Conv/ConvTranspose ops are sensitive with data layout, no special validation so far
 // The nodes from 1st call of GetCapability do not get layout transformer applied, it's still NCHW
@@ -194,6 +216,12 @@ Ort::Status ConvOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
                       act_bitwidth != 16 || weight_bitwidth != 16,
                   "QNN EP: Conv a16w16 is not supported on V68 HTP (only a16w8).");
 
+    // Reject a Conv whose int32 bias would overflow once its activation is widened and that cannot run in FP16
+    // instead. Checked here, in the first (NCHW) pass, because rejecting it after layout transform fails the session.
+    ConvBiasDecision bias_decision;
+    RETURN_IF_ERROR(DecideConvBiasPlan(qnn_model_wrapper, node_unit, declared_output_dtype, bias_decision));
+    RETURN_IF(bias_decision.plan == ConvBiasPlan::kCpu, bias_decision.cpu_reason.c_str());
+
     // checking for per-channel quantization
     const auto& input_1 = inputs[1];  // weight
     bool is_per_axis_quant = false;
@@ -226,14 +254,15 @@ Ort::Status ConvOpBuilder::GetInputChannelNumber(QnnModelWrapper& qnn_model_wrap
   return Ort::Status();
 }
 
-// Dequantize INT32 bias to FP16 for BW_FLOAT_BLOCK Conv.
+// Dequantizes an INT32 bias to FP16 for an FP16 Conv: the non-native BQ (BW_FLOAT_BLOCK) Conv and the
+// overflowing-bias FP16 fallback (see ProcessFp16FallbackBias).
 static Ort::Status ProcessBqFp16Bias(QnnModelWrapper& qnn_model_wrapper,
                                      const OrtNodeUnit& node_unit,
                                      const OrtNodeUnitIODef& bias_def,
                                      std::vector<std::string>& input_names) {
   TensorInfo bias_info = {};
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(bias_def, bias_info));
-  RETURN_IF_NOT(bias_info.is_initializer, "QNN EP: BQ Conv bias must be a constant initializer");
+  RETURN_IF_NOT(bias_info.is_initializer, "QNN EP: FP16 Conv bias must be a constant initializer");
 
   std::vector<uint8_t> raw_bias_bytes;
   RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(bias_info.initializer_tensor, raw_bias_bytes));
@@ -244,9 +273,9 @@ static Ort::Status ProcessBqFp16Bias(QnnModelWrapper& qnn_model_wrapper,
   }
 
   const size_t num_elems = bias_info.shape[0];
-  RETURN_IF_NOT(raw_bias_bytes.size() == num_elems * sizeof(int32_t), "BQ bias size mismatch");
+  RETURN_IF_NOT(raw_bias_bytes.size() == num_elems * sizeof(int32_t), "QNN EP: FP16 Conv bias size mismatch");
   RETURN_IF_NOT(bias_scale_vals.size() <= 1 || bias_scale_vals.size() == num_elems,
-                "QNN EP: BQ Conv bias scale count must be 1 (per-tensor) or OC (per-channel)");
+                "QNN EP: FP16 Conv bias scale count must be 1 (per-tensor) or OC (per-channel)");
 
   std::vector<uint8_t> fp16_bias_bytes;
   RETURN_IF_ERROR(utils::DequantizeInt32BiasToFp16(raw_bias_bytes, bias_scale_vals, fp16_bias_bytes));
@@ -291,6 +320,124 @@ Ort::Status ConvOpBuilder::ProcessConvBias(QnnModelWrapper& qnn_model_wrapper,
   return ProcessInput(qnn_model_wrapper, inputs[2], logger, input_names);
 }
 
+// In a mixed precision model, a Conv whose activation is widened to its output's precision (e.g. uint8 -> uint16)
+// gets a finer activation scale, so its bias (quantized at activation_scale * weight_scale) needs proportionally
+// larger int32 values and can overflow int32. Such a bias must never be silently clamped. When it would overflow,
+// the Conv runs in FP16 instead (HTP has an all-FP16 configuration for Conv2d, DepthWiseConv2d, Conv3d,
+// TransposeConv2d and TransposeConv3d), and only stays on CPU when FP16 cannot represent it:
+//  - the weight is not a constant, so it cannot be dequantized when the graph is built, or
+//  - a weight or bias value is outside the finite FP16 range.
+//
+// kQuantized also covers every Conv with no widened, requantized bias at all: no bias input, not an NPU backend,
+// float or matching-precision activation/output, or a block-quantized weight (its bias takes a separate path).
+//
+// The decision reads only the node unit's own definitions, so it is the same in the first (NCHW) GetCapability
+// pass, where no QNN tensor exists yet, in the second (NHWC) pass and in ProcessInputs.
+static Ort::Status DecideConvBiasPlan(QnnModelWrapper& qnn_model_wrapper,
+                                      const OrtNodeUnit& node_unit,
+                                      Qnn_DataType_t declared_output_dtype,
+                                      ConvBiasDecision& decision) {
+  decision = ConvBiasDecision{};
+  const auto& inputs = node_unit.Inputs();
+  // No bias: nothing to overflow. Not an NPU backend: the activation is never widened.
+  if (inputs.size() != 3 || !IsNpuBackend(qnn_model_wrapper.GetQnnBackendType())) {
+    return Ort::Status();
+  }
+
+  // Read from the node unit's own definitions, not from QNN tensors, so the answer is the same in the first
+  // (NCHW) GetCapability pass, where no tensor exists yet, and in ProcessInputs.
+  TensorInfo act_info = {};
+  RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[0], act_info));
+  if (utils::FixedPointBitWidth(act_info.qnn_data_type) == 0 ||
+      utils::FixedPointBitWidth(declared_output_dtype) == 0 || !act_info.quant_param.IsPerTensor()) {
+    return Ort::Status();
+  }
+
+  if (utils::FixedPointBitWidth(act_info.qnn_data_type) == utils::FixedPointBitWidth(declared_output_dtype)) {
+    return Ort::Status();
+  }
+
+  TensorInfo weight_info = {};
+  RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[1], weight_info));
+  // Only per-tensor and per-channel weights reach the bias quantization checked here. Block-quantized weights
+  // (BLOCK, BW_FLOAT_BLOCK, LPBQ) keep their bias on a separate path.
+  if (!weight_info.quant_param.IsPerTensor(/*include_bw*/ true) && !weight_info.quant_param.IsPerChannel()) {
+    return Ort::Status();
+  }
+
+  float post_convert_scale = 0.0f;
+  RETURN_IF_ERROR(utils::GetPostConvertActivationScale(act_info.qnn_data_type, act_info.quant_param,
+                                                       declared_output_dtype, post_convert_scale));
+  bool saturates = false;
+  RETURN_IF_ERROR(utils::BiasRequantizationSaturates(qnn_model_wrapper, inputs[2], weight_info.quant_param,
+                                                     post_convert_scale, saturates));
+  if (!saturates) {
+    return Ort::Status();
+  }
+
+  // From here the bias overflows: build the Conv in FP16 unless FP16 cannot represent it.
+  const auto stay_on_cpu = [&node_unit, &decision](const std::string& reason) {
+    decision.plan = ConvBiasPlan::kCpu;
+    decision.cpu_reason = "QNN EP: " + node_unit.OpType() + " " + node_unit.Name() +
+                          " has a bias that would overflow int32 after the activation is widened, and " + reason +
+                          ", so the node stays on CPU.";
+    return Ort::Status();
+  };
+
+  // The FP16 Conv dequantizes the weight when the graph is built, so the weight must be a constant.
+  if (!weight_info.is_initializer) {
+    return stay_on_cpu("the weight is not a constant, so it cannot be converted to FP16");
+  }
+
+  // The weight and bias become FP16 constants, so every value must be finite in FP16.
+  static const float kFp16MaxFinite = Ort::Float16_t::FromBits(Ort::Float16_t::kMaxValueBits).ToFloat();
+  for (const auto* def : {&inputs[1], &inputs[2]}) {
+    float max_abs = 0.0f;
+    bool is_supported = false;
+    RETURN_IF_ERROR(utils::GetConstantMaxAbs(qnn_model_wrapper, *def, max_abs, is_supported));
+    if (!is_supported) {
+      return stay_on_cpu(def->name + " cannot be read as a constant");
+    }
+    if (!(max_abs <= kFp16MaxFinite)) {
+      return stay_on_cpu(def->name + " has a value outside the FP16 range (|x| = " + std::to_string(max_abs) + ")");
+    }
+  }
+
+  decision.plan = ConvBiasPlan::kFp16;
+  return Ort::Status();
+}
+
+// Adds the FP16 bias of the FP16 Conv fallback: an int32 bias is dequantized with its own scales, a float32 bias
+// is converted directly.
+static Ort::Status ProcessFp16FallbackBias(QnnModelWrapper& qnn_model_wrapper,
+                                           const OrtNodeUnit& node_unit,
+                                           const OrtNodeUnitIODef& bias_def,
+                                           std::vector<std::string>& input_names) {
+  TensorInfo bias_info = {};
+  RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(bias_def, bias_info));
+  if (bias_info.qnn_data_type != QNN_DATATYPE_FLOAT_32) {
+    return ProcessBqFp16Bias(qnn_model_wrapper, node_unit, bias_def, input_names);
+  }
+
+  RETURN_IF_NOT(bias_info.is_initializer, "QNN EP: FP16 Conv fallback bias must be a constant initializer");
+  std::vector<uint8_t> raw_bias_bytes;
+  RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(bias_info.initializer_tensor, raw_bias_bytes));
+  const size_t num_elems = bias_info.shape[0];
+  RETURN_IF_NOT(raw_bias_bytes.size() == num_elems * sizeof(float), "FP16 Conv fallback bias size mismatch");
+
+  std::vector<uint8_t> fp16_bias_bytes(num_elems * sizeof(uint16_t));
+  const auto* f32_ptr = reinterpret_cast<const float*>(raw_bias_bytes.data());
+  auto* u16_ptr = reinterpret_cast<uint16_t*>(fp16_bias_bytes.data());
+  for (size_t i = 0; i < num_elems; ++i) {
+    const Ort::Float16_t fp16_val(f32_ptr[i]);
+    std::memcpy(&u16_ptr[i], &fp16_val.val, sizeof(uint16_t));
+  }
+
+  const std::string fp16_bias_name = utils::NodeUnitBaseName(node_unit) + "_bias_fp16";
+  return qnn_model_wrapper.AddStaticBiasTensor(fp16_bias_name, bias_info.shape, QNN_DATATYPE_FLOAT_16,
+                                               QnnQuantParamsWrapper(), std::move(fp16_bias_bytes), input_names);
+}
+
 Ort::Status ConvOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
                                          const OrtNodeUnit& node_unit,
                                          const Ort::Logger& logger,
@@ -333,17 +480,38 @@ Ort::Status ConvOpBuilder::ProcessConv2D3DInputs(QnnModelWrapper& qnn_model_wrap
   Qnn_DataType_t act_dtype = act_wrapper.GetTensorDataType();
 
   // Convert a mixed-precision activation/output pair before Conv runs.
+  bool use_fp16_fallback = false;
   if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType())) {
     // 1. Read the Conv's own declared (Q-node) output precision.
     const auto& conv_output = node_unit.Outputs()[0];
     Qnn_DataType_t declared_output_dtype = QNN_DATATYPE_FLOAT_32;
     RETURN_IF_ERROR(utils::GetQnnDataType(conv_output.quant_param.has_value(), conv_output.type,
                                           declared_output_dtype));
-    // 2. Convert the activation to the output's precision before Conv consumes it, so Conv computes and emits
-    // natively at declared_output_dtype. A 16-bit activation feeding an 8-bit output is left to
-    // AddOpWithQuantizedOutput, which computes Conv at 16-bit and narrows only the output.
-    RETURN_IF_ERROR(utils::ConvertInputToPrecision(qnn_model_wrapper, node_unit, input_names[0], declared_output_dtype,
-                                                   do_op_validation));
+    ConvBiasDecision bias_decision;
+    RETURN_IF_ERROR(DecideConvBiasPlan(qnn_model_wrapper, node_unit, declared_output_dtype, bias_decision));
+    // IsOpSupported already rejected a kCpu Conv before layout transform, so this only guards against misuse.
+    RETURN_IF(bias_decision.plan == ConvBiasPlan::kCpu, bias_decision.cpu_reason.c_str());
+    use_fp16_fallback = bias_decision.plan == ConvBiasPlan::kFp16;
+    if (use_fp16_fallback) {
+      if (!do_op_validation) {
+        ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                    (node_unit.OpType() + " " + node_unit.Name() +
+                     ": bias would overflow int32 at the widened activation scale, running it in FP16.")
+                        .c_str());
+      }
+      // FP16 Conv: the weight and bias are emitted as FP16 below, and the output is quantized back.
+      const std::string fp16_act_name = utils::UniqueNameGenerator().New(act_name, "_fp16");
+      RETURN_IF_ERROR(qnn_model_wrapper.AddDequantizeNode(act_name, fp16_act_name, QNN_DATATYPE_FLOAT_16,
+                                                          std::vector<uint32_t>(act_wrapper.GetTensorDims()),
+                                                          do_op_validation));
+      input_names[0] = fp16_act_name;
+    } else {
+      // 2. Convert the activation to the output's precision before Conv consumes it, so Conv computes and emits
+      // natively at declared_output_dtype. A 16-bit activation feeding an 8-bit output is left to
+      // AddOpWithQuantizedOutput, which computes Conv at 16-bit and narrows only the output.
+      RETURN_IF_ERROR(utils::ConvertInputToPrecision(qnn_model_wrapper, node_unit, input_names[0],
+                                                     declared_output_dtype, do_op_validation));
+    }
     act_dtype = qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]).GetTensorDataType();
   }
 
@@ -523,6 +691,10 @@ Ort::Status ConvOpBuilder::ProcessConv2D3DInputs(QnnModelWrapper& qnn_model_wrap
     // Input 1: weight. This input must be transposed manually by QNN EP.
     //
     std::string actual_name = input_info.is_initializer ? input1_name : utils::UniqueNameGenerator().New(input1_name, "_transpose");
+    if (use_fp16_fallback) {
+      // The FP16 weight must not share a tensor name with another Conv that reads the same initializer quantized.
+      actual_name = utils::UniqueNameGenerator().New(node_unit, "_weight_fp16");
+    }
     input_names.push_back(actual_name);
 
     std::vector<uint32_t> actual_shape;
@@ -605,11 +777,20 @@ Ort::Status ConvOpBuilder::ProcessConv2D3DInputs(QnnModelWrapper& qnn_model_wrap
       }
     }
 
-    Qnn_TensorType_t tensor_type = qnn_model_wrapper.GetTensorType(actual_name);
-    QnnTensorWrapper input_tensorwrapper(actual_name, tensor_type, input_info.qnn_data_type,
-                                         std::move(input_info.quant_param),
-                                         std::move(actual_shape), std::move(unpacked_tensor));
-    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(input_tensorwrapper)), "Failed to add tensor.");
+    if (use_fp16_fallback) {
+      std::vector<uint8_t> fp16_weight;
+      RETURN_IF_ERROR(utils::DequantizeToFp16(unpacked_tensor, actual_shape, input_info.quant_param,
+                                              input_info.qnn_data_type, fp16_weight));
+      QnnTensorWrapper fp16_tensorwrapper(actual_name, QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_FLOAT_16,
+                                          QnnQuantParamsWrapper(), std::move(actual_shape), std::move(fp16_weight));
+      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(fp16_tensorwrapper)), "Failed to add tensor.");
+    } else {
+      Qnn_TensorType_t tensor_type = qnn_model_wrapper.GetTensorType(actual_name);
+      QnnTensorWrapper input_tensorwrapper(actual_name, tensor_type, input_info.qnn_data_type,
+                                           std::move(input_info.quant_param),
+                                           std::move(actual_shape), std::move(unpacked_tensor));
+      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(input_tensorwrapper)), "Failed to add tensor.");
+    }
 
     // Workaround that inserts a QNN Convert op before input[1] (converts from quantized uint16 to signed symmetric int16)
     // to avoid a QNN validation failure.
@@ -659,8 +840,12 @@ Ort::Status ConvOpBuilder::ProcessConv2D3DInputs(QnnModelWrapper& qnn_model_wrap
   //
   const bool has_bias_input = num_inputs == 3;
   if (has_bias_input) {
-    RETURN_IF_ERROR(ProcessConvBias(qnn_model_wrapper, node_unit, logger,
-                                    inputs, is_bq_weight, use_lpbq_path, input_names));
+    if (use_fp16_fallback) {
+      RETURN_IF_ERROR(ProcessFp16FallbackBias(qnn_model_wrapper, node_unit, inputs[2], input_names));
+    } else {
+      RETURN_IF_ERROR(ProcessConvBias(qnn_model_wrapper, node_unit, logger,
+                                      inputs, is_bq_weight, use_lpbq_path, input_names));
+    }
   }
 
 #if QNN_API_VERSION_MAJOR == 2 && (QNN_API_VERSION_MINOR >= 16 && QNN_API_VERSION_MINOR <= 18)
@@ -1209,9 +1394,15 @@ Ort::Status ConvOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
     const bool is_graph_output = qnn_model_wrapper.IsGraphOutput(output_name);
     Qnn_TensorType_t tensor_type = is_graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
 
-    if (is_bw_float_block && is_quantized_tensor) {
-      // Non-native BQ Conv outputs FP16; downstream QDQ expects INT16.
-      // Emit: Conv (FP16 output) → Quantize (FP16 → INT16 quantized output).
+    // FP16 Conv: the non-native BQ kernel, or the FP16 fallback for an overflowing bias. The fallback is the only
+    // path that emits an FP16 weight under a quantized output, so the weight dtype identifies it.
+    const bool is_fp16_weight_conv =
+        qnn_model_wrapper.IsQnnTensorWrapperExist(input_names[1]) &&
+        qnn_model_wrapper.GetQnnTensorWrapper(input_names[1]).GetTensorDataType() == QNN_DATATYPE_FLOAT_16;
+    if ((is_bw_float_block || is_fp16_weight_conv) && is_quantized_tensor) {
+      // Both FP16 Convs (non-native BQ and the overflowing-bias fallback) output FP16, while downstream QDQ
+      // expects the declared quantized type.
+      // Emit: Conv (FP16 output) → Quantize (FP16 → declared quantized output).
       // Reuse the original QuantizeLinear input name for the FP16 tensor so the QNN graph
       // stays aligned with the ONNX graph naming.
       const std::string conv_fp16_out = Ort::ConstNode(&node_unit.GetNode()).GetOutputs()[0].GetName();
@@ -1219,7 +1410,7 @@ Ort::Status ConvOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
                                         QNN_DATATYPE_FLOAT_16, QnnQuantParamsWrapper(),
                                         std::vector<uint32_t>(output_shape));
       RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(fp16_out_wrapper)),
-                    "Failed to add FP16 Conv BQ output tensor.");
+                    "Failed to add FP16 Conv output tensor.");
       RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(utils::UniqueNameGenerator().New(node_unit),
                                                     QNN_OP_PACKAGE_NAME_QTI_AISW,
                                                     output_node_type,
@@ -1227,7 +1418,7 @@ Ort::Status ConvOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
                                                     {conv_fp16_out},
                                                     std::move(param_tensor_names),
                                                     do_op_validation),
-                    "Failed to add BQ Conv node.");
+                    "Failed to add FP16 Conv node.");
       RETURN_IF_ERROR(bq::AddFp16ToInt16QuantizeOutput(qnn_model_wrapper,
                                                        conv_fp16_out, output_name,
                                                        tensor_type, qnn_data_type,
