@@ -11,6 +11,7 @@ namespace onnxruntime {
 namespace qnn {
 
 OpBuilderRegistrations::OpBuilderRegistrations() {
+  CreateAcosOpBuilder("Acos", *this);
   CreateArgMaxMinOpBuilder("ArgMax", *this);
   CreateArgMaxMinOpBuilder("ArgMin", *this);
   CreateArrayFeatureExtractorOpBuilder("ArrayFeatureExtractor", *this);
