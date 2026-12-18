@@ -117,6 +117,8 @@ Ort::Status QnnModelWrapper::MakeTensorWrapper(const OrtNodeUnitIODef& tensor, Q
 
   TensorInfo tensor_info = {};
   RETURN_IF_ERROR(GetTensorInfo(tensor, tensor_info));
+  std::vector<uint32_t> physical_shape;
+  RETURN_IF_ERROR(GetPhysicalTensorShape(tensor_name, tensor_info, physical_shape));
 
   std::vector<uint8_t> unpacked_tensor;
   if (tensor_info.is_initializer) {
@@ -127,7 +129,7 @@ Ort::Status QnnModelWrapper::MakeTensorWrapper(const OrtNodeUnitIODef& tensor, Q
                                     GetTensorType(tensor_name),
                                     tensor_info.qnn_data_type,
                                     std::move(tensor_info.quant_param),
-                                    std::move(tensor_info.shape),
+                                    std::move(physical_shape),
                                     std::move(unpacked_tensor));
   return Ort::Status();
 }
@@ -135,13 +137,15 @@ Ort::Status QnnModelWrapper::MakeTensorWrapper(const OrtNodeUnitIODef& tensor, Q
 Ort::Status QnnModelWrapper::MakeTensorWrapper(const TensorInfo& tensor_info,
                                                const std::string& tensor_name,
                                                QnnTensorWrapper& tensor_wrapper) const {
+  std::vector<uint32_t> physical_shape;
+  RETURN_IF_ERROR(GetPhysicalTensorShape(tensor_name, tensor_info, physical_shape));
   std::vector<uint8_t> unpacked_tensor;
   if (tensor_info.is_initializer) {
     RETURN_IF_ERROR(UnpackInitializerData(tensor_info.initializer_tensor, unpacked_tensor));
   }
 
   tensor_wrapper = QnnTensorWrapper(tensor_name, GetTensorType(tensor_name), tensor_info.qnn_data_type,
-                                    tensor_info.quant_param.Copy(), std::vector<uint32_t>(tensor_info.shape),
+                                    tensor_info.quant_param.Copy(), std::move(physical_shape),
                                     std::move(unpacked_tensor));
   return Ort::Status();
 }
@@ -186,7 +190,15 @@ bool QnnModelWrapper::AddTensorWrapper(QnnTensorWrapper&& tensor_wrapper) {
     return false;
   }
 
+  if (!IsTensorCompatibleWithRankCompaction(tensor_wrapper)) {
+    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, "QNN tensor conflicts with the rank-compaction plan.");
+    return false;
+  }
   if (IsQnnTensorWrapperExist(tensor_name) == true) {
+    if (!IsTensorCompatibleWithRankCompaction(GetQnnTensorWrapper(tensor_name))) {
+      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, "Existing QNN tensor conflicts with rank compaction.");
+      return false;
+    }
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, ("Tensor exist already: " + tensor_name).c_str());
     return true;
   }

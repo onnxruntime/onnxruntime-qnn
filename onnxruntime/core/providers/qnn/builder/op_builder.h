@@ -3,12 +3,19 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "core/providers/qnn/ort_api.h"
 
 namespace onnxruntime {
 namespace qnn {
 
 class QnnModelWrapper;
+
+enum class RankCompactionPolicy : uint8_t {
+  Disabled,
+  PointwiseUnary,
+};
 
 class IOpBuilder {
  public:

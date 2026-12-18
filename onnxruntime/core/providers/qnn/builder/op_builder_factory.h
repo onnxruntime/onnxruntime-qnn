@@ -29,7 +29,13 @@ class OpBuilderRegistrations {
     return nullptr;
   }
 
-  void AddOpBuilder(const std::string& onnx_op_type, std::unique_ptr<IOpBuilder> builder) {
+  RankCompactionPolicy GetRankCompactionPolicy(const std::string& onnx_op_type) const {
+    const auto it = rank_compaction_policies_.find(onnx_op_type);
+    return it == rank_compaction_policies_.end() ? RankCompactionPolicy::Disabled : it->second;
+  }
+
+  void AddOpBuilder(const std::string& onnx_op_type, std::unique_ptr<IOpBuilder> builder,
+                    RankCompactionPolicy rank_compaction_policy = RankCompactionPolicy::Disabled) {
     if (GetOpBuilderByOnnxOpType(onnx_op_type) != nullptr) {  // already have this Op added
       return;
     }
@@ -45,6 +51,8 @@ class OpBuilderRegistrations {
       op_builder_map_.emplace(onnx_op_type, builders_.back().get());
       builder_type_builder_map_.emplace(builder_type, builders_.back().get());
     }
+    // Policy belongs to the ONNX registration, even when builder instances are shared.
+    rank_compaction_policies_.emplace(onnx_op_type, rank_compaction_policy);
   }
 
  private:
@@ -53,9 +61,11 @@ class OpBuilderRegistrations {
   std::unordered_map<std::string, const IOpBuilder*> op_builder_map_;
   // <Op_builder_type, IOpBuilder*>
   std::unordered_map<std::string, const IOpBuilder*> builder_type_builder_map_;
+  std::unordered_map<std::string, RankCompactionPolicy> rank_compaction_policies_;
 };
 
 const IOpBuilder* GetOpBuilder(const std::string& onnx_op_type);
+RankCompactionPolicy GetRankCompactionPolicy(const std::string& onnx_op_type);
 
 void CreateAcosOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateArgMaxMinOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
@@ -119,7 +129,8 @@ void CreateScatterElementsOpBuilder(const std::string& op_type, OpBuilderRegistr
 void CreateScatterNDOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateSeluOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateShapeOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
-void CreateSimpleOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
+void CreateSimpleOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations,
+                           RankCompactionPolicy rank_compaction_policy = RankCompactionPolicy::Disabled);
 void CreateSliceOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateSoftmaxOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateSplitOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
