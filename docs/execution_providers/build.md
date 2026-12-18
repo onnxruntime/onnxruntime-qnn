@@ -369,7 +369,7 @@ build/
 
 #### ABI EP Plugin Library
 
-* **Windows**: `build/Release/Release/onnxruntime_provider_qnn.dll`
+* **Windows**: `build/Release/Release/onnxruntime_providers_qnn.dll`
 * **Linux**: `build/Release/libonnxruntime_providers_qnn.so`
 
 #### Python Wheels

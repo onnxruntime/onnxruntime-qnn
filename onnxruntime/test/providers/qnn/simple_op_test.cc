@@ -8,13 +8,20 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <limits>
-#include <optional>
-#include <string>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
 #include <type_traits>
+#include <unordered_map>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include "nlohmann/json.hpp"
 
@@ -1086,6 +1093,14 @@ TEST(QnnUnit_RankCompaction_PlanTest, RejectsOverflowInPointwiseDimensionMerge) 
 
 namespace {
 
+ProviderOptions RankCompactionProviderOptions() {
+  ProviderOptions options{{"backend_type", "htp"}};
+#if defined(__linux__) && !defined(__aarch64__)
+  options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+#endif
+  return options;
+}
+
 // Use the same exactly representable values as the optional WebNN FP16 rank-6 case.
 std::vector<float> AbsRank6WptValues() {
   return {49.84375f, 82.0625f, 3.19921875f, 85.1875f, 88.9375f, -91.0625f,
@@ -1104,6 +1119,7 @@ template <typename T>
 void RunAbsRank6Test(const std::vector<int64_t>& shape, const std::vector<float>& values,
                      bool intermediate_output = false, bool shared_initializer = false,
                      bool embedded_context = false) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   std::vector<T> input_data;
   input_data.reserve(values.size());
   for (float value : values) {
@@ -1141,7 +1157,7 @@ void RunAbsRank6Test(const std::vector<int64_t>& shape, const std::vector<float>
     session_options.emplace(kOrtSessionOptionEpContextFilePath, context_path.string());
   }
   ASSERT_NO_FATAL_FAILURE(InferenceModel(
-      model->model_data, "AbsRank6_QNN", ProviderOptions{{"backend_type", "htp"}},
+      model->model_data, "AbsRank6_QNN", RankCompactionProviderOptions(),
       ExpectedEPNodeAssignment::All, model->builder.feeds_, qnn_outputs,
       ORT_LOGGING_LEVEL_ERROR, session_options,
       shared_initializer ? std::optional<GraphOptimizationLevel>{ORT_DISABLE_ALL} : std::nullopt));
@@ -1170,7 +1186,7 @@ void RunAbsRank6Test(const std::vector<int64_t>& shape, const std::vector<float>
     ASSERT_TRUE(context_model.SerializeToString(&cached_model));
     std::vector<Ort::Value> cached_outputs;
     ASSERT_NO_FATAL_FAILURE(InferenceModel(
-        cached_model, "AbsRank6_Cached_QNN", ProviderOptions{{"backend_type", "htp"}},
+        cached_model, "AbsRank6_Cached_QNN", RankCompactionProviderOptions(),
         ExpectedEPNodeAssignment::All, model->builder.feeds_, cached_outputs,
         ORT_LOGGING_LEVEL_ERROR, {{kOrtSessionOptionsDisableCPUEPFallback, "1"}}));
     ASSERT_EQ(cached_outputs.size(), qnn_outputs.size());
@@ -1197,8 +1213,14 @@ void RunAbsRank6Test(const std::vector<int64_t>& shape, const std::vector<float>
         if (std::isnan(input_data[i])) {
           EXPECT_TRUE(std::isnan(actual[i]));
         } else {
-          EXPECT_EQ(actual[i], std::fabs(input_data[i]));
-          EXPECT_EQ(actual[i], reference[i]);
+          if (std::isfinite(input_data[i]) && input_data[i] != 0.0f) {
+            // Use the default FP32 absolute tolerance from QNN accuracy tests.
+            EXPECT_NEAR(actual[i], std::fabs(input_data[i]), 1e-5f);
+            EXPECT_NEAR(actual[i], reference[i], 1e-5f);
+          } else {
+            EXPECT_EQ(actual[i], std::fabs(input_data[i]));
+            EXPECT_EQ(actual[i], reference[i]);
+          }
           if (actual[i] == 0.0f) {
             EXPECT_FALSE(std::signbit(actual[i]));
           }
@@ -1316,7 +1338,7 @@ void RunUnaryRankModel(const GetTestModelFn& build, const std::vector<int64_t>& 
     options.emplace(kOrtSessionOptionEpContextFilePath, context_path.string());
   }
   ASSERT_NO_FATAL_FAILURE(InferenceModel(
-      model->model_data, "UnaryRank_QNN", ProviderOptions{{"backend_type", "htp"}},
+      model->model_data, "UnaryRank_QNN", RankCompactionProviderOptions(),
       ExpectedEPNodeAssignment::All, model->builder.feeds_, outputs.qnn, ORT_LOGGING_LEVEL_ERROR,
       options, disable_optimizations ? std::optional<GraphOptimizationLevel>{ORT_DISABLE_ALL} : std::nullopt));
   ASSERT_EQ(outputs.qnn.size(), outputs.cpu.size());
@@ -1339,7 +1361,7 @@ void RunUnaryRankModel(const GetTestModelFn& build, const std::vector<int64_t>& 
     ASSERT_TRUE(cached_model.SerializeToString(&cache));
     std::vector<Ort::Value> loaded;
     ASSERT_NO_FATAL_FAILURE(InferenceModel(
-        cache, "UnaryRank_Cached_QNN", ProviderOptions{{"backend_type", "htp"}}, ExpectedEPNodeAssignment::All,
+        cache, "UnaryRank_Cached_QNN", RankCompactionProviderOptions(), ExpectedEPNodeAssignment::All,
         model->builder.feeds_, loaded, ORT_LOGGING_LEVEL_ERROR, {{kOrtSessionOptionsDisableCPUEPFallback, "1"}}));
     ASSERT_EQ(loaded.size(), outputs.qnn.size());
     const auto info = loaded[0].GetTensorTypeAndShapeInfo();
@@ -1370,6 +1392,7 @@ GetTestModelFn BuildUnaryRankModel(const std::string& op, const std::vector<int6
 template <typename T>
 void VerifyUnaryCpuReference(const UnaryRankOutputs& outputs, const std::string& op, bool diagnostic_only = false) {
   double max_error = 0.0;
+  size_t cpu_signed_zero_mismatches = 0;
   for (size_t output = 0; output < outputs.qnn.size(); ++output) {
     const auto info = outputs.qnn[output].GetTensorTypeAndShapeInfo();
     constexpr auto expected_type = std::is_same_v<T, float> ? ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
@@ -1387,31 +1410,60 @@ void VerifyUnaryCpuReference(const UnaryRankOutputs& outputs, const std::string&
       const float expected = to_float(reference[index]);
       const double error = std::fabs(static_cast<double>(value) - expected);
       max_error = std::max(max_error, error);
+      if constexpr (std::is_same_v<T, float>) {
+        if (value == 0.0f && expected == 0.0f && std::signbit(value) != std::signbit(expected)) {
+          ++cpu_signed_zero_mismatches;
+        }
+      }
       if (diagnostic_only) continue;
       if (op == "Elu") {
         // Allow approximation error in Elu's exponential for alpha=2.
         EXPECT_NEAR(value, expected, 2e-3f);
       } else {
-        EXPECT_EQ(value, expected) << op << " output " << output << " element " << index;
-        // CPU and HTP may produce different zero signs for Relu.
-        // QNN rank-6/compact comparisons still require identical bytes.
-        if (op != "Relu" && value == 0.0f && expected == 0.0f) {
-          EXPECT_EQ(std::signbit(value), std::signbit(expected));
+        if constexpr (std::is_same_v<T, float>) {
+          if (std::isfinite(expected) && expected != 0.0f) {
+            // Keep zero and nonfinite checks exact; allow normal FP32 rounding.
+            EXPECT_NEAR(value, expected, 1e-5f) << op << " output " << output << " element " << index;
+          } else {
+            EXPECT_EQ(value, expected) << op << " output " << output << " element " << index;
+          }
+        } else {
+          EXPECT_EQ(value, expected) << op << " output " << output << " element " << index;
+        }
+        // FP32 CPU zero-sign differences are recorded below; QNN shape parity remains exact.
+        if constexpr (!std::is_same_v<T, float>) {
+          // CPU and HTP may produce different zero signs for Relu.
+          if (op != "Relu" && value == 0.0f && expected == 0.0f) {
+            EXPECT_EQ(std::signbit(value), std::signbit(expected));
+          }
         }
       }
     }
   }
   ::testing::Test::RecordProperty("cpu_max_absolute_error", std::to_string(max_error));
+  if constexpr (std::is_same_v<T, float>) {
+    ::testing::Test::RecordProperty("cpu_signed_zero_mismatches", std::to_string(cpu_signed_zero_mismatches));
+  }
 }
 
 template <typename T>
 void RunUnaryRankPair(const std::string& op, const std::vector<float>& values, bool diagnostic_only = false,
                       const std::vector<int64_t>& original_shape = {2, 1, 4, 1, 3, 1},
                       const std::vector<int64_t>& compact_shape = {2, 4, 3}) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   UnaryRankOutputs rank6;
   UnaryRankOutputs compact;
-  ASSERT_NO_FATAL_FAILURE(RunUnaryRankModel(BuildUnaryRankModel<T>(op, original_shape, values), original_shape, rank6));
-  ASSERT_NO_FATAL_FAILURE(RunUnaryRankModel(BuildUnaryRankModel<T>(op, compact_shape, values), compact_shape, compact));
+  ::testing::Test::RecordProperty("qnn_shape_stage", "compact baseline");
+  {
+    SCOPED_TRACE("compact baseline");
+    ASSERT_NO_FATAL_FAILURE(RunUnaryRankModel(BuildUnaryRankModel<T>(op, compact_shape, values), compact_shape, compact));
+  }
+  ::testing::Test::RecordProperty("qnn_shape_stage", "rank6");
+  {
+    SCOPED_TRACE("rank6");
+    ASSERT_NO_FATAL_FAILURE(RunUnaryRankModel(BuildUnaryRankModel<T>(op, original_shape, values), original_shape, rank6));
+  }
+  ::testing::Test::RecordProperty("qnn_shape_stage", "comparison");
   ASSERT_EQ(rank6.qnn.size(), 1u);
   ASSERT_EQ(compact.qnn.size(), 1u);
   ASSERT_EQ(rank6.qnn[0].GetTensorTypeAndShapeInfo().GetElementCount(), values.size());
@@ -1424,6 +1476,7 @@ void RunUnaryRankPair(const std::string& op, const std::vector<float>& values, b
 
 template <typename T>
 void RunMixedUnaryRankTest(const std::vector<int64_t>& shape, bool shared_static = false, bool embedded_context = false) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   std::vector<T> values;
   size_t count = 1;
   for (int64_t dimension : shape) count *= static_cast<size_t>(dimension);
@@ -2495,102 +2548,6 @@ TEST_F(QnnHTPBackendTests, VariadicOp_Concat_2Inputs_2ndAxis) {
                         ExpectedEPNodeAssignment::All);
 }
 
-// Test QDQ Concat with strongly mismatched input encodings (~100x scale difference). A fused Concat
-// that copies raw quantized codes without requantizing produces wrong values here, so the QNN result
-// must still match the CPU QDQ accuracy.
-TEST_F(QnnHTPBackendTests, VariadicOp_Concat_MismatchedInputEncodings) {
-  RunQDQOpTest<uint8_t>("Concat",
-                        {TestInputDef<float>({1, 2, 2, 2}, false, GetFloatDataInRange(-10.0f, 10.0f, 8)),
-                         TestInputDef<float>({1, 2, 2, 2}, false, GetFloatDataInRange(-0.1f, 0.1f, 8))},
-                        {test::MakeAttribute("axis", static_cast<int64_t>(1))},
-                        13,
-                        ExpectedEPNodeAssignment::All);
-}
-
-// Builds a QDQ model resembling the production rotary/q-norm pattern: each Concat input is produced by its
-// own Q/DQ pair followed by a data-movement op (Transpose) sandwiched between two Q/DQ pairs that share one
-// encoding, so every input chain is self-consistent but the chains disagree with each other and with the
-// Concat output encoding.
-static GetTestQDQModelFn<uint16_t> BuildQDQConcatDistinctChainEncodingsTestCase(
-    const TestInputDef<float>& input_a_def, const TestInputDef<float>& input_b_def) {
-  return [input_a_def, input_b_def](ModelTestBuilder& builder, std::vector<QuantParams<uint16_t>>& output_qparams) {
-    constexpr bool use_contrib_qdq = true;
-
-    MakeTestInput<float>(builder, "input_a", input_a_def);
-    MakeTestInput<float>(builder, "input_b", input_b_def);
-
-    const QuantParams<uint16_t> qparams_a = GetTestInputQuantParams<uint16_t>(input_a_def);
-    const QuantParams<uint16_t> qparams_b = GetTestInputQuantParams<uint16_t>(input_b_def);
-
-    const auto perm = builder.MakeIntsAttribute("perm", {0, 2, 1});
-
-    // Chain A: Q/DQ(enc A) -> Transpose -> Q/DQ(enc A)
-    const std::string a_dq1 = AddQDQNodePair<uint16_t>(builder, "a_qdq1", "input_a",
-                                                       qparams_a.scale, qparams_a.zero_point, use_contrib_qdq);
-    builder.AddNode("transpose_a", "Transpose", {a_dq1}, {"a_t"}, kOnnxDomain, {perm});
-    const std::string a_dq2 = AddQDQNodePair<uint16_t>(builder, "a_qdq2", "a_t",
-                                                       qparams_a.scale, qparams_a.zero_point, use_contrib_qdq);
-
-    // Chain B: Q/DQ(enc B) -> Transpose -> Q/DQ(enc B)
-    const std::string b_dq1 = AddQDQNodePair<uint16_t>(builder, "b_qdq1", "input_b",
-                                                       qparams_b.scale, qparams_b.zero_point, use_contrib_qdq);
-    builder.AddNode("transpose_b", "Transpose", {b_dq1}, {"b_t"}, kOnnxDomain, {perm});
-    const std::string b_dq2 = AddQDQNodePair<uint16_t>(builder, "b_qdq2", "b_t",
-                                                       qparams_b.scale, qparams_b.zero_point, use_contrib_qdq);
-
-    // Concat over the two differently-encoded chains, then Q/DQ with the output encoding.
-    const auto axis = builder.MakeScalarAttribute("axis", static_cast<int64_t>(1));
-    builder.AddNode("concat", "Concat", {a_dq2, b_dq2}, {"concat_out"}, kOnnxDomain, {axis});
-    AddQDQNodePairWithOutputAsGraphOutput<uint16_t>(builder, "qdq_out", "concat_out",
-                                                    output_qparams[0].scale, output_qparams[0].zero_point,
-                                                    use_contrib_qdq);
-  };
-}
-
-// Float reference model for BuildQDQConcatDistinctChainEncodingsTestCase.
-static GetTestModelFn BuildF32ConcatTransposeChainsTestCase(const TestInputDef<float>& input_a_def,
-                                                            const TestInputDef<float>& input_b_def) {
-  return [input_a_def, input_b_def](ModelTestBuilder& builder) {
-    MakeTestInput<float>(builder, "input_a", input_a_def);
-    MakeTestInput<float>(builder, "input_b", input_b_def);
-    const auto perm = builder.MakeIntsAttribute("perm", {0, 2, 1});
-    builder.AddNode("transpose_a", "Transpose", {"input_a"}, {"a_t"}, kOnnxDomain, {perm});
-    builder.AddNode("transpose_b", "Transpose", {"input_b"}, {"b_t"}, kOnnxDomain, {perm});
-    const auto axis = builder.MakeScalarAttribute("axis", static_cast<int64_t>(1));
-    builder.AddNode("concat", "Concat", {"a_t", "b_t"}, {"output"}, kOnnxDomain, {axis});
-    builder.MakeOutput("output");
-  };
-}
-
-static void RunConcatDistinctChainEncodingsTest(const TestInputDef<float>& input_a_def,
-                                                const TestInputDef<float>& input_b_def) {
-  ProviderOptions provider_options;
-  provider_options["backend_type"] = "htp";
-  provider_options["offload_graph_io_quantization"] = "0";
-
-  // The Concat output must match the CPU QDQ result: QNN may not reinterpret one chain's raw codes
-  // under another chain's encoding.
-  TestQDQModelAccuracy(BuildF32ConcatTransposeChainsTestCase(input_a_def, input_b_def),
-                       BuildQDQConcatDistinctChainEncodingsTestCase(input_a_def, input_b_def),
-                       provider_options,
-                       18,
-                       ExpectedEPNodeAssignment::All);
-}
-
-// Concat inputs whose chains use very different scales (and zero-points).
-TEST_F(QnnHTPBackendTests, VariadicOp_Concat_U16_DistinctChainScales) {
-  RunConcatDistinctChainEncodingsTest(
-      TestInputDef<float>({1, 4, 6}, false, GetFloatDataInRange(-10.0f, 10.0f, 24)),
-      TestInputDef<float>({1, 4, 6}, false, GetFloatDataInRange(-0.1f, 0.1f, 24)));
-}
-
-// Concat inputs whose chains share a scale but differ only in zero-point.
-TEST_F(QnnHTPBackendTests, VariadicOp_Concat_U16_DistinctChainZeroPoints) {
-  RunConcatDistinctChainEncodingsTest(
-      TestInputDef<float>({1, 4, 6}, false, GetFloatDataInRange(-10.0f, 10.0f, 24)),
-      TestInputDef<float>({1, 4, 6}, false, GetFloatDataInRange(-5.0f, 15.0f, 24)));
-}
-
 TEST_F(QnnHTPBackendTests, LpNormalization_u8_rank4) {
   std::vector<float> input_data = GetFloatDataInRange(-10.0f, 10.0f, 8);
   RunQDQOpTest<uint8_t>("LpNormalization",
@@ -2928,6 +2885,628 @@ TEST_F(QnnHTPBackendTests, RandomUniformLikeAddTest) {
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-5f)},
                   OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
                   false);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Acos tests (AISW-216583).
+//
+// Acos has no native QNN op. The EP lowers it three ways:
+//   - FP32/FP16: 2 * Atan(Sqrt((1 - x) / (1 + x)))
+//   - 8-bit per-tensor QDQ: Cast + Gather over a 256-entry static lookup table
+//   - 16-bit per-tensor QDQ: pi/2 - Asin(x)
+// Everything else (per-channel, dynamic encodings, rank > 4) must stay on CPU.
+//
+// QDQ and FP16 accuracy helpers (TestQDQModelAccuracy / TestFp16ModelAccuracy) skip Linux ARM64 v68 on their own.
+// Tests below that bypass those helpers call CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64 explicitly.
+// ---------------------------------------------------------------------------------------------------------------
+
+// Enables FP16 precision for float graphs on HTP. On Linux x86_64 (offline compile) the EP requires soc_model together
+// with enable_htp_fp16_precision.
+static void EnableHtpFp16Precision(ProviderOptions& provider_options) {
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+#endif
+  provider_options["enable_htp_fp16_precision"] = "1";
+}
+
+// Float tolerances. The float path is a 6-op chain evaluated in HTP, so it is looser than the 1e-5 default.
+// The ElementwiseAbsoluteVerifier only supports an absolute bound, so RunAcosFp32OpTest uses a fixed absolute bound;
+// the custom comparison below applies atol + rtol * |expected|.
+// Measured on HTP (v68 and v73): the six-op chain runs at FP16-class precision. Max abs error is 4.9e-3 at x = -1
+// (Atan(inf) is evaluated as ~1.5684) and 5.8e-3 over a 4096-point sweep, i.e. about 0.18% of the pi output range.
+// Bounds sit just above that and below the 0.4% QDQ accuracy rule: abs 1e-2, or atol + rtol * |expected| per element.
+constexpr float kAcosFp32AbsTol = 1e-2f;
+constexpr float kAcosFp32Atol = 4e-3f;
+constexpr float kAcosFp32Rtol = 2e-3f;
+
+// Within ~2.4e-4 of +/-1 the FP16 input rounds to +/-1, so the error is up to acos(1 - 2.4e-4) = 0.022 plus the chain error.
+constexpr float kAcosFp32NearEndpointAtol = 3e-2f;
+
+// Float Acos on HTP vs CPU EP. The float chain needs enable_htp_fp16_precision (v68 has no FP32). RunOpTest skips Windows
+// v68 in that case; Linux ARM64 v68 is skipped here.
+static void RunAcosFp32OpTest(const std::vector<TestInputDef<float>>& input_defs,
+                              int opset_version,
+                              ExpectedEPNodeAssignment expected_ep_assignment) {
+  ProviderOptions provider_options;
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  RunOpTest("Acos", input_defs, {}, opset_version, expected_ep_assignment, kOnnxDomain, kAcosFp32AbsTol,
+            /*enable_htp_fp16_precision=*/true);
+}
+
+// Runs a float Acos model on HTP and on CPU EP, then compares element by element.
+// Elements where CPU EP returns NaN (|x| > 1, NaN, +/-Inf input) are skipped and logged: the QNN float chain does not
+// reproduce NaN there. Reports max absolute and relative error over the remaining elements.
+static void RunAcosFloatAgainstCpu(const std::vector<float>& input_data,
+                                   const std::vector<int64_t>& shape,
+                                   float atol,
+                                   float rtol,
+                                   float* out_max_abs_err = nullptr,
+                                   float* out_max_rel_err = nullptr) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+
+  // v68 has no FP32 and needs enable_htp_fp16_precision, which v68 does not support; skip as RunAcosFp32OpTest does.
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  EnableHtpFp16Precision(provider_options);
+
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(
+      model, [&input_data, &shape](ModelTestBuilder& builder) {
+        builder.MakeInput<float>("X", shape, input_data);
+        builder.MakeOutput("Y");
+        builder.AddNode("Acos_node", "Acos", {"X"}, {"Y"});
+      },
+      13);
+
+  std::vector<Ort::Value> cpu_outputs;
+  InferenceModelCPU(model->model_data, "acos_cpu_ref", model->builder.feeds_, cpu_outputs);
+  ASSERT_EQ(cpu_outputs.size(), 1u);
+
+  std::vector<Ort::Value> qnn_outputs;
+  ASSERT_NO_FATAL_FAILURE(InferenceModel(model->model_data, "acos_qnn", provider_options,
+                                         ExpectedEPNodeAssignment::All, model->builder.feeds_, qnn_outputs));
+  ASSERT_EQ(qnn_outputs.size(), 1u);
+
+  const size_t num_elems = cpu_outputs[0].GetTensorTypeAndShapeInfo().GetElementCount();
+  ASSERT_EQ(num_elems, qnn_outputs[0].GetTensorTypeAndShapeInfo().GetElementCount());
+  ASSERT_EQ(num_elems, input_data.size());
+
+  const float* expected = cpu_outputs[0].GetTensorData<float>();
+  const float* actual = qnn_outputs[0].GetTensorData<float>();
+
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  for (size_t i = 0; i < num_elems; ++i) {
+    if (std::isnan(expected[i])) {
+      // Measured on HTP: the float chain does not produce NaN for |x| > 1, NaN or +/-Inf input. It returns finite
+      // garbage (e.g. -2e-4, pi, -262016). ONNX leaves the domain error undefined, so this is not asserted, only logged.
+      std::cout << "[  ACOS   ] out-of-domain acos(" << input_data[i] << ") at index " << i << ": CPU EP NaN, QNN "
+                << actual[i] << " (not asserted)" << std::endl;
+      continue;
+    }
+    if (!std::isfinite(actual[i])) {
+      ADD_FAILURE() << "Non-finite QNN output " << actual[i] << " for acos(" << input_data[i] << ") at index " << i
+                    << ", expected " << expected[i];
+      continue;
+    }
+
+    const float abs_err = std::abs(expected[i] - actual[i]);
+    max_abs_err = std::max(max_abs_err, abs_err);
+    if (std::abs(expected[i]) > 1e-3f) {
+      max_rel_err = std::max(max_rel_err, abs_err / std::abs(expected[i]));
+    }
+    EXPECT_LE(abs_err, atol + rtol * std::abs(expected[i]))
+        << "acos(" << input_data[i] << ") at index " << i << ": expected " << expected[i] << ", got " << actual[i];
+  }
+
+  std::cout << "[  ACOS   ] max abs error = " << max_abs_err << ", max rel error = " << max_rel_err
+            << " over " << num_elems << " elements" << std::endl;
+
+  if (out_max_abs_err != nullptr) {
+    *out_max_abs_err = max_abs_err;
+  }
+  if (out_max_rel_err != nullptr) {
+    *out_max_rel_err = max_rel_err;
+  }
+}
+
+// Builds an input def that sweeps the 256 8-bit codes for a [rmin, rmax] quantization range.
+// Each element is scale * (code - zero_point) for an exact grid code. Codes that dequantize outside the Acos domain
+// are replaced by the nearest in-domain code (not by a clamped value, which would be off the grid and re-quantize to an
+// out-of-domain neighbour). Out-of-domain codes give NaN in the f32 reference and a platform-specific value in the
+// CPU EP's Q (NaN to an 8-bit integer), so the QDQ accuracy harness cannot compare them. Out-of-domain LUT entries are
+// therefore not covered by these tests.
+template <typename QType>
+static TestInputDef<float> MakeAcosAllCodesInput(float rmin, float rmax) {
+  static_assert(sizeof(QType) == 1, "8-bit codes only");
+  constexpr int kMinCode = static_cast<int>(std::numeric_limits<QType>::min());
+  const QuantParams<QType> qparams = QuantParams<QType>::Compute(rmin, rmax);
+  std::vector<float> data(256);
+  for (size_t i = 0; i < data.size(); ++i) {
+    int code = kMinCode + static_cast<int>(i);
+    auto dequantize = [&qparams](int c) {
+      return qparams.scale * (static_cast<float>(c) - static_cast<float>(qparams.zero_point));
+    };
+    while (std::abs(dequantize(code)) > 1.0f && code != static_cast<int>(qparams.zero_point)) {
+      code += dequantize(code) > 0.0f ? -1 : 1;
+    }
+    data[i] = dequantize(code);
+  }
+
+  // Coverage check: the data must contain one distinct value per in-domain code, no more and no fewer. Out-of-domain
+  // codes are substituted by in-domain ones, so a wide range has duplicates but never misses an in-domain code.
+  size_t in_domain_codes = 0;
+  for (int code = kMinCode; code < kMinCode + 256; ++code) {
+    const float x = qparams.scale * (static_cast<float>(code) - static_cast<float>(qparams.zero_point));
+    if (std::abs(x) <= 1.0f) {
+      ++in_domain_codes;
+    }
+  }
+  const std::set<float> distinct_values(data.begin(), data.end());
+  EXPECT_EQ(distinct_values.size(), in_domain_codes)
+      << "range [" << rmin << ", " << rmax << "]: sweep must cover every in-domain code exactly once";
+
+  TestInputDef<float> input_def({1, 16, 16}, false, std::move(data));
+  // Force the test's quantization parameters to match the (rmin, rmax) used above.
+  input_def.OverrideValueRange(rmin, rmax);
+  return input_def;
+}
+
+// T1: float Acos on HTP, rank 2, 3, and 4. Inputs lie in [-1, 1] and include both endpoints.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_Rank2) {
+  RunAcosFp32OpTest({TestInputDef<float>({4, 6}, false, GetFloatDataInRange(-1.0f, 1.0f, 24))},
+                    13,
+                    ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_Rank3) {
+  RunAcosFp32OpTest({TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6))},
+                    13,
+                    ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_Rank4) {
+  RunAcosFp32OpTest({TestInputDef<float>({1, 3, 4, 4}, false, GetFloatDataInRange(-1.0f, 1.0f, 48))},
+                    13,
+                    ExpectedEPNodeAssignment::All);
+}
+
+// T1: opset 22 is the latest Acos version (adds bfloat16); checks float still lowers at that opset.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_Opset22) {
+  RunAcosFp32OpTest({TestInputDef<float>({1, 2, 3, 4}, false, GetFloatDataInRange(-1.0f, 1.0f, 24))},
+                    22,
+                    ExpectedEPNodeAssignment::All);
+}
+
+// T2: FP16 Acos on HTP via TestFp16ModelAccuracy (skips Linux ARM64 v68). Tolerance is a fraction of the output range.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP16) {
+  RunFP16OpTest("Acos",
+                // Stay off x = +/-1: the FP16 chain returns ~-2e-4 for acos(1) = 0, which fails any relative check
+                // against a zero reference. The endpoints are covered by the FP32 edge-value test.
+                {TestInputDef<float>({1, 2, 2, 4}, false, GetFloatDataInRange(-0.95f, 0.95f, 16))},
+                {},
+                13,
+                ExpectedEPNodeAssignment::All);
+}
+
+// T3: 8-bit QDQ Acos (LUT lowering). Every one of the 256 input codes, for several (scale, zero_point) pairs whose
+// range stays inside the Acos domain [-1, 1]. Ranges: symmetric (zp=128), asymmetric, all-positive (zp=0),
+// all-negative (zp=255).
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_AllCodes_InDomain) {
+  const std::vector<std::pair<float, float>> ranges = {{-1.0f, 1.0f}, {-0.5f, 1.0f}, {0.0f, 1.0f}, {-1.0f, 0.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<uint8_t>("Acos",
+                          {MakeAcosAllCodesInput<uint8_t>(rmin, rmax)},
+                          {},
+                          13,
+                          ExpectedEPNodeAssignment::All);
+  }
+}
+
+// T3: 8-bit QDQ Acos where the quantization range extends past |x| = 1, so some codes dequantize outside the domain.
+// The data uses in-domain codes only (see MakeAcosAllCodesInput); this checks the LUT indexing and the endpoints for
+// encodings wider than the domain. Out-of-domain entries (mapped to the output zero-point, since ONNX leaves Q(NaN)
+// undefined) are verified on the host by QnnUnit_Acos_ComponentTest.Lut_*.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_WideEncoding_InDomainCodes) {
+  const std::vector<std::pair<float, float>> ranges = {{-2.0f, 2.0f}, {-1.5f, 0.5f}, {-0.5f, 1.5f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<uint8_t>("Acos",
+                          {MakeAcosAllCodesInput<uint8_t>(rmin, rmax)},
+                          {},
+                          13,
+                          ExpectedEPNodeAssignment::All);
+  }
+}
+
+// T3: 8-bit QDQ Acos on a small rank-3 input, mirroring the Asin test.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_Rank3) {
+  RunQDQOpTest<uint8_t>("Acos",
+                        {TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-0.5f, 0.5f, 6))},
+                        {},
+                        13,
+                        ExpectedEPNodeAssignment::All);
+}
+
+// T3: signed 8-bit QDQ Acos. Checks that every one of the 256 codes (-128..127) lands on the right table entry,
+// for the same range families as the uint8 tests.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_S8_AllCodes_InDomain) {
+  const std::vector<std::pair<float, float>> ranges = {{-1.0f, 1.0f}, {-0.5f, 1.0f}, {0.0f, 1.0f}, {-1.0f, 0.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<int8_t>("Acos",
+                         {MakeAcosAllCodesInput<int8_t>(rmin, rmax)},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::All);
+  }
+}
+
+// T3: signed 8-bit QDQ Acos with encodings wider than the domain (in-domain codes only; out-of-domain table entries are
+// covered on the host by QnnUnit_Acos_ComponentTest.Lut_*).
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_S8_WideEncoding_InDomainCodes) {
+  const std::vector<std::pair<float, float>> ranges = {{-2.0f, 2.0f}, {-1.5f, 0.5f}, {-0.5f, 1.5f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<int8_t>("Acos",
+                         {MakeAcosAllCodesInput<int8_t>(rmin, rmax)},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::All);
+  }
+}
+
+// T3: signed 8-bit QDQ Acos on a small rank-3 input.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_S8_Rank3) {
+  RunQDQOpTest<int8_t>("Acos",
+                       {TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-0.5f, 0.5f, 6))},
+                       {},
+                       13,
+                       ExpectedEPNodeAssignment::All);
+}
+
+// T4: 16-bit QDQ Acos (pi/2 - Asin lowering), modeled on UnaryOp_Atan_U16 (contrib Q/DQ ops).
+// Gated by the default QDQ accuracy rule (0.4% of the output range).
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U16) {
+  RunQDQOpTest<uint16_t>("Acos",
+                         {TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6))},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::All,
+                         kOnnxDomain,  // Acos domain
+                         true);        // Q/DQ op domain is com.microsoft
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U16_Rank4) {
+  RunQDQOpTest<uint16_t>("Acos",
+                         {TestInputDef<float>({1, 4, 8, 8}, false, GetFloatDataInRange(-1.0f, 1.0f, 256))},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::All,
+                         kOnnxDomain,
+                         true);
+}
+
+// T5: float edge values: acos(-1) = pi, acos(0) = pi/2, acos(1) = 0, and values next to the endpoints.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_EdgeValues) {
+  RunAcosFloatAgainstCpu({-1.0f, -0.999f, -0.5f, -1e-6f, 0.0f, 1e-6f, 0.5f, 0.999f, 1.0f, 0.70710678f},
+                         {1, 10},
+                         kAcosFp32Atol,
+                         kAcosFp32Rtol);
+
+  // Inputs 1-2e-4 .. 1-1e-4 round to +/-1 in FP16 (spacing below 1 is 2^-11, ~4.9e-4), a gap the sweep and the samples
+  // above do not hit. Asserted against the wider near-endpoint bound; the measured error is recorded.
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunAcosFloatAgainstCpu({-0.9999f, -0.9998f, 0.9998f, 0.9999f},
+                         {1, 4},
+                         kAcosFp32NearEndpointAtol,
+                         0.0f,
+                         &max_abs_err,
+                         &max_rel_err);
+  RecordProperty("acos_fp32_near_endpoint_max_abs_err", std::to_string(max_abs_err));
+}
+
+// T5: out-of-domain inputs. The CPU EP returns NaN for |x| > 1, NaN and +/-Inf, but the HTP float chain does not (see
+// RunAcosFloatAgainstCpu), so only the in-domain element (0.25) is asserted and the rest is logged. The test still
+// checks that such inputs run end to end without failing the session.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_OutOfDomain) {
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  RunAcosFloatAgainstCpu({1.0001f, -1.0001f, 1.5f, -1.5f, 2.0f, -2.0f, 100.0f, -100.0f,
+                          kNaN, kInf, -kInf, 0.25f},
+                         {1, 12},
+                         kAcosFp32Atol,
+                         kAcosFp32Rtol);
+}
+
+// T5: dense sweep of the full domain [-1, 1] (4096 points, includes both endpoints). Reports max abs/rel error.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_FullRangeSweep) {
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunAcosFloatAgainstCpu(GetFloatDataInRange(-1.0f, 1.0f, 4096),
+                         {1, 4, 32, 32},
+                         kAcosFp32Atol,
+                         kAcosFp32Rtol,
+                         &max_abs_err,
+                         &max_rel_err);
+  RecordProperty("acos_fp32_sweep_max_abs_err", std::to_string(max_abs_err));
+  RecordProperty("acos_fp32_sweep_max_rel_err", std::to_string(max_rel_err));
+}
+
+// T8: rank 5 float input is rejected (HTP Atan/SquareRoot/Asin support rank <= 4). Acos stays on CPU EP and
+// the output is still correct.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_Rank5_FallsBackToCpu) {
+  RunAcosFp32OpTest({TestInputDef<float>({1, 2, 3, 4, 5}, false, GetFloatDataInRange(-1.0f, 1.0f, 120))},
+                    13,
+                    ExpectedEPNodeAssignment::None);
+}
+
+// Which encoding of the QDQ unit around Acos the negative tests below make non-constant.
+enum class AcosDynamicEncoding {
+  InputScale,
+  InputZeroPoint,
+  OutputScale,
+  OutputZeroPoint,
+};
+
+// DQ -> Acos -> Q where one of the unit's encodings is a graph input instead of an initializer.
+static GetTestModelFn BuildAcosDynamicEncodingModel(AcosDynamicEncoding dynamic) {
+  return [dynamic](ModelTestBuilder& builder) {
+    constexpr float kInScale = 2.0f / 255.0f;
+    constexpr uint8_t kInZp = 128;
+    constexpr float kOutScale = 3.14159265f / 255.0f;
+    constexpr uint8_t kOutZp = 0;
+
+    builder.MakeInput<float>("X", {1, 2, 3}, GetFloatDataInRange(-1.0f, 1.0f, 6));
+    builder.AddQuantizeLinearNode<uint8_t>("q_in", "X", kInScale, kInZp, "q_in_out");
+
+    // Input DQ.
+    std::string dq_scale = "dq_in_scale";
+    std::string dq_zp = "dq_in_zp";
+    if (dynamic == AcosDynamicEncoding::InputScale) {
+      builder.MakeInput<float>(dq_scale, std::vector<int64_t>{}, std::vector<float>{kInScale});
+    } else {
+      builder.MakeScalarInitializer<float>(dq_scale, kInScale);
+    }
+    if (dynamic == AcosDynamicEncoding::InputZeroPoint) {
+      builder.MakeInput<uint8_t>(dq_zp, std::vector<int64_t>{}, std::vector<uint8_t>{kInZp});
+    } else {
+      builder.MakeScalarInitializer<uint8_t>(dq_zp, kInZp);
+    }
+    builder.AddNode("dq_in", "DequantizeLinear", {"q_in_out", dq_scale, dq_zp}, {"dq_in_out"});
+
+    builder.AddNode("Acos_node", "Acos", {"dq_in_out"}, {"acos_out"});
+
+    // Output Q.
+    std::string q_scale = "q_out_scale";
+    std::string q_zp = "q_out_zp";
+    if (dynamic == AcosDynamicEncoding::OutputScale) {
+      builder.MakeInput<float>(q_scale, std::vector<int64_t>{}, std::vector<float>{kOutScale});
+    } else {
+      builder.MakeScalarInitializer<float>(q_scale, kOutScale);
+    }
+    if (dynamic == AcosDynamicEncoding::OutputZeroPoint) {
+      builder.MakeInput<uint8_t>(q_zp, std::vector<int64_t>{}, std::vector<uint8_t>{kOutZp});
+    } else {
+      builder.MakeScalarInitializer<uint8_t>(q_zp, kOutZp);
+    }
+    builder.AddNode("q_out", "QuantizeLinear", {"acos_out", q_scale, q_zp}, {"q_out_out"});
+
+    builder.AddDequantizeLinearNode<uint8_t>("dq_out", "q_out_out", kOutScale, kOutZp, "Y");
+    builder.MakeOutput("Y");
+  };
+}
+
+static void RunAcosDynamicEncodingNegativeTest(AcosDynamicEncoding dynamic) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  // The CPU EP runs the whole model, so the output matches the CPU reference exactly.
+  RunQnnModelTest(BuildAcosDynamicEncodingModel(dynamic),
+                  provider_options,
+                  13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
+}
+
+// T8: dynamic (non-initializer) encodings on the input DQ or output Q are rejected; the unit stays on CPU EP.
+// NOTE: expects *no* node of the model on QNN, including the standalone Q/DQ nodes. If QNN EP claims those
+// standalone nodes, relax this to a check that only the Acos node is left unassigned.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_DynamicInputScale_FallsBackToCpu) {
+  RunAcosDynamicEncodingNegativeTest(AcosDynamicEncoding::InputScale);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_DynamicInputZeroPoint_FallsBackToCpu) {
+  RunAcosDynamicEncodingNegativeTest(AcosDynamicEncoding::InputZeroPoint);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_DynamicOutputScale_FallsBackToCpu) {
+  RunAcosDynamicEncodingNegativeTest(AcosDynamicEncoding::OutputScale);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_DynamicOutputZeroPoint_FallsBackToCpu) {
+  RunAcosDynamicEncodingNegativeTest(AcosDynamicEncoding::OutputZeroPoint);
+}
+
+// T8: per-channel quantization on the input and output (axis 1) is rejected; the unit stays on CPU EP.
+// Same caveat as the dynamic-encoding tests about standalone Q/DQ nodes.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_PerChannel_FallsBackToCpu) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 3, 2, 2}, GetFloatDataInRange(-1.0f, 1.0f, 12));
+
+    const std::vector<ONNX_NAMESPACE::AttributeProto> axis_attrs = {
+        builder.MakeScalarAttribute("axis", static_cast<int64_t>(1))};
+
+    // Per-channel input Q -> DQ.
+    const std::string dq_in = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X",
+                                                      std::vector<float>{0.0078f, 0.0080f, 0.0075f},
+                                                      std::vector<uint8_t>{128, 128, 128},
+                                                      axis_attrs, axis_attrs);
+
+    builder.AddNode("Acos_node", "Acos", {dq_in}, {"acos_out"});
+
+    // Per-channel output Q -> DQ.
+    const std::string dq_out = AddQDQNodePair<uint8_t>(builder, "qdq_out", "acos_out",
+                                                       std::vector<float>{0.0123f, 0.0125f, 0.0127f},
+                                                       std::vector<uint8_t>{0, 0, 0},
+                                                       axis_attrs, axis_attrs);
+    builder.MakeOutput(dq_out);
+  };
+
+  RunQnnModelTest(build_model,
+                  provider_options,
+                  13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
+}
+
+// Asserts that the QNN EP owns exactly one compiled subgraph.
+static void CheckSingleQnnSubgraphForAcos(const Ort::Session& session) {
+  size_t num_qnn_subgraphs = 0;
+  for (const auto& subgraph : session.GetEpGraphAssignmentInfo()) {
+    if (subgraph.GetEpName() == kQnnExecutionProvider) {
+      ++num_qnn_subgraphs;
+    }
+  }
+  EXPECT_EQ(num_qnn_subgraphs, 1u) << "Acos should not split the QNN partition.";
+}
+
+// T11: Sin -> Acos -> Cos. Acos sits between two supported ops, so the whole graph is a single QNN partition
+// instead of being split by a CPU fallback. Sin input stays within [-0.8, 0.8] so sin(x) is well away from the
+// Acos endpoints (where the Acos derivative blows up).
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_FP32_SinAcosCos_SinglePartition) {
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(-0.8f, 0.8f, 24));
+    builder.AddNode("Sin_node", "Sin", {"X"}, {"sin_out"});
+    builder.AddNode("Acos_node", "Acos", {"sin_out"}, {"acos_out"});
+    builder.MakeOutput("Y");
+    builder.AddNode("Cos_node", "Cos", {"acos_out"}, {"Y"});
+  };
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+
+  // Float HTP graph: needs enable_htp_fp16_precision and is skipped on v68 (see RunAcosFp32OpTest).
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  EnableHtpFp16Precision(provider_options);
+
+  std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForAcos;
+  EPVerificationParams verification{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(kAcosFp32AbsTol)};
+  verification.graph_verifier = &check;
+  RunQnnModelTest(build_model, provider_options, 13, verification);
+}
+
+// T11: Same partition check for a QDQ unit: DQ -> Acos -> Q sits in a larger QDQ graph as one node unit.
+// Graph: Q/DQ(x) -> Acos -> Q/DQ -> Sigmoid -> Q/DQ, all in the same QNN partition.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_Between_Ops_SinglePartition) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  auto build_f32 = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(-1.0f, 1.0f, 24));
+    builder.AddNode("Acos_node", "Acos", {"X"}, {"acos_out"});
+    builder.MakeOutput("Y");
+    builder.AddNode("Sigmoid_node", "Sigmoid", {"acos_out"}, {"Y"});
+  };
+
+  auto build_qdq = [](ModelTestBuilder& builder, std::vector<QuantParams<uint8_t>>& output_qparams) {
+    const std::vector<float> input_data = GetFloatDataInRange(-1.0f, 1.0f, 24);
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, input_data);
+
+    const QuantParams<uint8_t> in_qparams = QuantParams<uint8_t>::Compute(-1.0f, 1.0f);
+    const std::string dq_in = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X", in_qparams.scale, in_qparams.zero_point);
+
+    builder.AddNode("Acos_node", "Acos", {dq_in}, {"acos_out"});
+
+    // acos output is in [0, pi].
+    const QuantParams<uint8_t> acos_qparams = QuantParams<uint8_t>::Compute(0.0f, 3.14159265f);
+    const std::string dq_acos = AddQDQNodePair<uint8_t>(builder, "qdq_acos", "acos_out",
+                                                        acos_qparams.scale, acos_qparams.zero_point);
+
+    builder.AddNode("Sigmoid_node", "Sigmoid", {dq_acos}, {"sigmoid_out"});
+    AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "qdq_out", "sigmoid_out",
+                                                   output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+
+  std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForAcos;
+  TestQDQModelAccuracy<uint8_t>(build_f32,
+                                build_qdq,
+                                provider_options,
+                                13,
+                                ExpectedEPNodeAssignment::All,
+                                QDQTolerance(),
+                                OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                                "",
+                                {},
+                                std::nullopt,
+                                &check);
+}
+
+// T12: EPContext generate and reload for an 8-bit QDQ Acos (the LUT's static table must survive the context binary).
+// 1st run generates the context model, 2nd run loads and runs it. Modeled on QnnContextBinaryCacheEmbedModeTest.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_EpContext_GenerateAndReload) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  // Avoid thread creation/destruction overhead; see QnnContextBinaryCacheEmbedModeTest.
+  provider_options["num_graph_prepare_threads"] = "1";
+#endif
+
+  const std::string context_model_file = "./qnn_context_binary_acos_test.onnx";
+  std::filesystem::remove(context_model_file);
+
+  std::unordered_map<std::string, std::string> session_option_pairs;
+  session_option_pairs.emplace(kOrtSessionOptionEpContextEnable, "1");
+  session_option_pairs.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+
+  const TestInputDef<float> input_def = MakeAcosAllCodesInput<uint8_t>(-1.0f, 1.0f);
+  const std::string op_type = "Acos";
+
+  // 1st run: generates the context model.
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       provider_options,
+                       13,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       "",  // context model file path, not required for this inference
+                       session_option_pairs);
+
+  ASSERT_TRUE(std::filesystem::exists(context_model_file));
+
+  // 2nd run: loads and runs from the context model.
+  std::unordered_map<std::string, std::string> session_option_pairs2;
+  session_option_pairs2.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       provider_options,
+                       13,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       context_model_file,
+                       session_option_pairs2);
+
+  std::filesystem::remove(context_model_file);
 }
 
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)

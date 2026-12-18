@@ -32,6 +32,7 @@ from ep_build.task import (
     ListTasksTask,
     NoOpTask,
     RunExecutablesTask,
+    Task,
 )
 from ep_build.tasks.build import (
     AdbTestsTask,
@@ -58,7 +59,7 @@ from ep_build.tasks.python import (
     OrtWheelSmokeTestTask,
     RunLinterTask,
 )
-from ep_build.tools import get_uv_cache_dir
+from ep_build.tools import get_package_bin_dir, get_uv_cache_dir
 from ep_build.typing import BuildConfigT, TargetPyVersionT
 from ep_build.util import (
     DEFAULT_PYTHON,
@@ -69,6 +70,7 @@ from ep_build.util import (
     is_host_mac,
     is_host_windows,
     is_host_x86_64,
+    run_with_venv,
 )
 from scripts.all.ort_build_identity import validate_test_inputs
 
@@ -220,6 +222,30 @@ Environment variables
     if args.target_py_version.lower() == "none":
         args.target_py_version = None
     return args
+
+
+class _SourcePytestsTask(Task):
+    """Runs pytest on the repository source (not the wheel); provisions CMake for Linux-only tests."""
+
+    def __init__(self, venv: Path, include_linux_tests: bool) -> None:
+        super().__init__("Running source pytests")
+        self._venv = venv
+        self._include_linux_tests = include_linux_tests
+
+    def does_work(self) -> bool:
+        return True
+
+    def run_task(self) -> None:
+        env = os.environ.copy()
+        if self._include_linux_tests:
+            cmake_bin = get_package_bin_dir(self._venv, "cmake_linux_x86_64") / "cmake"
+            env["CMAKE_EXECUTABLE"] = str(cmake_bin)
+        run_with_venv(
+            self._venv,
+            ["python", "-m", "pytest", "-q"],
+            env=env,
+            cwd=REPO_ROOT,
+        )
 
 
 def _needs_custom_op_package_builder() -> bool:
@@ -2012,6 +2038,12 @@ class TaskLibrary:
                     qnn_internal_test_symbols=True,
                 )
             )
+
+    @public_task("Run Python unit tests against the repository source (no wheel required)")
+    @depends(["create_venv"])
+    def test_source_pytests(self, plan: Plan) -> str:
+        include_linux_tests = is_host_linux() and is_host_x86_64()
+        return plan.add_step(_SourcePytestsTask(self.__venv_path, include_linux_tests))
 
 
 def get_docker_ccache_root(root_from_args: Path | None) -> Path | None:

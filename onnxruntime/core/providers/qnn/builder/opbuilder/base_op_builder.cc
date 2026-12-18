@@ -3,8 +3,8 @@
 
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
 
-#include <unordered_set>
 #include <memory>
+#include <unordered_set>
 #include <utility>
 
 #include "core/providers/qnn/builder/opbuilder/mixed_precision_convert_utils.h"

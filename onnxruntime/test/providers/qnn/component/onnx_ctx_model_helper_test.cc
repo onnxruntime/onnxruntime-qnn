@@ -15,6 +15,8 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -23,6 +25,7 @@
 #include "test/providers/qnn/infra/qnn_test_windows_compat.h"
 
 #include "HTP/QnnHtpDevice.h"
+#include <gsl/gsl_util>
 
 #include "core/providers/qnn/builder/onnx_ctx_model_helper.h"
 #include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
@@ -59,6 +62,8 @@ using qnn::MAIN_CONTEXT;
 using qnn::MAX_SIZE;
 using qnn::ParseIoNameOverrides;
 using qnn::QnnModelLookupTable;
+using qnn::ResolveEpContextBinaryPath;
+using qnn::ResolveEpContextDlcPath;
 using qnn::SOURCE;
 using qnn::TryGetMaxSpillFillSize;
 
@@ -316,12 +321,10 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextDlcPath_DlcNodeNoPathAttr_Retur
   EXPECT_FALSE(status.IsOK());
 }
 
-TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextDlcPath_DlcNodeWithPath_ReturnsLowercasedPath) {
+TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextDlcPath_DlcNodeWithPath_PreservesPathCase) {
   CtxHelperTestContext ctx;
   FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, "qnn");
   FakeOpAttr ctx_type = FakeOpAttr::MakeString(EP_CONTEXT_TYPE, "dlc");
-  // Mixed-case input pins the source's GetLowercaseString call; an
-  // already-lowercase input could not distinguish it.
   FakeOpAttr dlc_ctx = FakeOpAttr::MakeString(EP_DLC_CONTEXT, "Path/To/Model.DLC");
   FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
   node.attrs[SOURCE] = &source;
@@ -332,8 +335,76 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextDlcPath_DlcNodeWithPath_Returns
   std::string dlc_path;
   auto status = GetEpContextDlcPath(graphs, 1, ctx.api, dlc_path);
   EXPECT_TRUE(status.IsOK());
-  EXPECT_EQ(dlc_path, "path/to/model.dlc");
+  EXPECT_EQ(dlc_path, "Path/To/Model.DLC");
 }
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextDlcPath_PathWithinModelDirectory_ReturnsResolvedPath) {
+  const auto model_directory = std::filesystem::temp_directory_path() / "qnn_ep_context_dlc_path_valid";
+  std::error_code error_code;
+  std::filesystem::create_directories(model_directory, error_code);
+  ASSERT_FALSE(error_code);
+  auto cleanup = gsl::finally([&model_directory]() {
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(model_directory, cleanup_error);
+  });
+
+  std::filesystem::path resolved_dlc_path;
+  const auto status = ResolveEpContextDlcPath(model_directory, "subdirectory/model.dlc", resolved_dlc_path);
+
+  EXPECT_TRUE(status.IsOK());
+  EXPECT_EQ(resolved_dlc_path, std::filesystem::weakly_canonical(model_directory / "subdirectory/model.dlc"));
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextDlcPath_SymlinkOutsideModelDirectory_ReturnsError) {
+  const auto test_directory = std::filesystem::temp_directory_path() / "qnn_ep_context_dlc_path_symlink";
+  const auto model_directory = test_directory / "model";
+  const auto outside_directory = test_directory / "outside";
+  std::error_code error_code;
+  std::filesystem::create_directories(model_directory, error_code);
+  ASSERT_FALSE(error_code);
+  std::filesystem::create_directories(outside_directory, error_code);
+  ASSERT_FALSE(error_code);
+  auto cleanup = gsl::finally([&test_directory]() {
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(test_directory, cleanup_error);
+  });
+
+  std::filesystem::create_directory_symlink(outside_directory, model_directory / "link", error_code);
+  if (error_code) {
+    GTEST_SKIP() << "Unable to create a directory symlink: " << error_code.message();
+  }
+
+  std::filesystem::path resolved_dlc_path;
+  const auto status = ResolveEpContextDlcPath(model_directory, "link/model.dlc", resolved_dlc_path);
+
+  EXPECT_FALSE(status.IsOK());
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextDlcPath_AbsolutePath_ReturnsError) {
+  std::filesystem::path resolved_dlc_path;
+  const auto status = ResolveEpContextDlcPath(std::filesystem::current_path(),
+                                              std::filesystem::current_path() / "outside/model.dlc",
+                                              resolved_dlc_path);
+  EXPECT_FALSE(status.IsOK());
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextDlcPath_ParentTraversal_ReturnsError) {
+  std::filesystem::path resolved_dlc_path;
+  const auto status = ResolveEpContextDlcPath(std::filesystem::current_path(), "../outside/model.dlc",
+                                              resolved_dlc_path);
+  EXPECT_FALSE(status.IsOK());
+}
+
+#ifdef _WIN32
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextDlcPath_WindowsRootedPaths_ReturnError) {
+  for (const std::string& invalid_path : {R"(\\server\share\model.dlc)", R"(C:\model.dlc)",
+                                          R"(C:model.dlc)", R"(\model.dlc)"}) {
+    std::filesystem::path resolved_dlc_path;
+    const auto status = ResolveEpContextDlcPath(std::filesystem::current_path(), invalid_path, resolved_dlc_path);
+    EXPECT_FALSE(status.IsOK()) << invalid_path;
+  }
+}
+#endif
 
 TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextDlcPath_SecondGraphHasDlcNode_ReturnsPath) {
   CtxHelperTestContext ctx;
@@ -700,7 +771,8 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextFromMainNode_NonEmbedAbsolutePa
   // Pin the absolute-path (directory-traversal) guard: removing it lets the
   // path fall through to the "does not exist" check, which this substring
   // assertion would catch.
-  EXPECT_NE(status.GetErrorMessage().find("absolute path"), std::string::npos)
+  EXPECT_EQ(status.GetErrorCode(), ORT_EP_FAIL);
+  EXPECT_NE(status.GetErrorMessage().find("must be relative to the model directory"), std::string::npos)
       << status.GetErrorMessage();
 }
 
@@ -716,11 +788,10 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextFromMainNode_NonEmbedDotDotPath
   auto status = GetEpContextFromMainNode(node.AsNode(), ctx.api, ORT_TSTR("/model.onnx"), nullptr, models, 0,
                                          qnn::EpContextIoDispatch());
   EXPECT_FALSE(status.IsOK());
-  // Pin the ".." guard by both code and message. Removing it lets the path
-  // fall through to the terminal "does not exist" check (also ORT_INVALID_GRAPH),
-  // so the message substring is what actually distinguishes this guard.
-  EXPECT_EQ(status.GetErrorCode(), ORT_INVALID_GRAPH);
-  EXPECT_NE(status.GetErrorMessage().find("'..'"), std::string::npos)
+  // Pin the directory-traversal guard by both code and message so a file-not-found
+  // error cannot hide a missing path-validation check.
+  EXPECT_EQ(status.GetErrorCode(), ORT_EP_FAIL);
+  EXPECT_NE(status.GetErrorMessage().find("must not point outside the model directory"), std::string::npos)
       << status.GetErrorMessage();
 }
 
@@ -739,6 +810,64 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, GetEpContextFromMainNode_NonEmbedFileNotFou
                                          qnn::EpContextIoDispatch());
   EXPECT_FALSE(status.IsOK());
 }
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextBinaryPath_ValidRelativePath_StaysInModelDirectory) {
+  std::filesystem::path resolved_path;
+  auto status = ResolveEpContextBinaryPath(std::filesystem::current_path(),
+                                           std::filesystem::path("contexts") / "model.bin",
+                                           resolved_path);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(resolved_path.parent_path().filename(), "contexts");
+  EXPECT_EQ(resolved_path.filename(), "model.bin");
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextPaths_EmptyModelDirectory_UsesCurrentDirectory) {
+  const std::filesystem::path context_filename = "qnn_ep_context_empty_model_directory.bin";
+  auto cleanup = gsl::finally([&context_filename]() {
+    std::error_code error_code;
+    std::filesystem::remove(context_filename, error_code);
+  });
+  {
+    std::ofstream context_file(context_filename, std::ios::binary);
+    ASSERT_TRUE(context_file.is_open());
+    context_file.put('\0');
+  }
+
+  for (const auto resolve_path : {ResolveEpContextBinaryPath, ResolveEpContextDlcPath}) {
+    std::filesystem::path resolved_path;
+    const auto status = resolve_path({}, context_filename, resolved_path);
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    EXPECT_EQ(resolved_path, std::filesystem::canonical(context_filename));
+  }
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextPaths_EmptyModelDirectory_ParentTraversalReturnsError) {
+  for (const auto resolve_path : {ResolveEpContextBinaryPath, ResolveEpContextDlcPath}) {
+    std::filesystem::path resolved_path;
+    const auto status = resolve_path({}, "../outside.bin", resolved_path);
+    EXPECT_FALSE(status.IsOK());
+  }
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextBinaryPath_ParentTraversal_ReturnsError) {
+  std::filesystem::path resolved_path;
+  auto status = ResolveEpContextBinaryPath(std::filesystem::current_path(), "../outside.bin", resolved_path);
+  EXPECT_FALSE(status.IsOK());
+}
+
+#ifdef _WIN32
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextBinaryPath_RootRelativePath_ReturnsError) {
+  std::filesystem::path resolved_path;
+  auto status = ResolveEpContextBinaryPath(std::filesystem::current_path(), "\\outside.bin", resolved_path);
+  EXPECT_FALSE(status.IsOK());
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, ResolveEpContextBinaryPath_DriveRelativePath_ReturnsError) {
+  std::filesystem::path resolved_path;
+  auto status = ResolveEpContextBinaryPath(std::filesystem::current_path(), "C:outside.bin", resolved_path);
+  EXPECT_FALSE(status.IsOK());
+}
+#endif
 
 // =============================================================================
 // CreateEPContextNodes — IS_MULTI_SOC_EP_CONTEXT attribute

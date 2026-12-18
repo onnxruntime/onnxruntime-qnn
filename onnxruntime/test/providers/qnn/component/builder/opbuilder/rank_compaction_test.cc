@@ -20,6 +20,12 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
+struct RankCompactionInitializer : FakeOrtValue {
+  explicit RankCompactionInitializer(std::vector<float> data) : values(std::move(data)) {}
+
+  std::vector<float> values;
+};
+
 struct ValidatedCompactionOp {
   std::string type;
   std::string input_name;
@@ -119,9 +125,8 @@ struct AbsGraphContext {
       return nullptr;
     };
     ctx.stub_ort_api.GetTensorData = [](const OrtValue* value, const void** data) noexcept -> OrtStatus* {
-      const auto* tensor = reinterpret_cast<const FakeOrtValue*>(value);
-      *data = tensor->float_values.empty() ? static_cast<const void*>(&tensor->float_data)
-                                           : static_cast<const void*>(tensor->float_values.data());
+      const auto* tensor = static_cast<const RankCompactionInitializer*>(reinterpret_cast<const FakeOrtValue*>(value));
+      *data = tensor->values.data();
       return nullptr;
     };
     graph.nodes.reserve(4);
@@ -235,7 +240,7 @@ TEST_F(QnnUnit_AbsRankCompaction_ComponentTest, SharedStaticInputPreservesBytesA
   auto* input = graph.Value("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
   auto* first = graph.Value("first", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
   auto* second = graph.Value("second", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
-  FakeOrtValue initializer = FakeOrtValue::MakeFloats(std::vector<float>(24, -7.5f));
+  RankCompactionInitializer initializer(std::vector<float>(24, -7.5f));
   initializer.shape = kAbsRank6Shape;
   input->initializer_value = &initializer;
   graph.graph.initializers = {input};
@@ -253,9 +258,9 @@ TEST_F(QnnUnit_AbsRankCompaction_ComponentTest, SharedStaticInputPreservesBytesA
   EXPECT_EQ(physical_input.GetTensorDims(), kAbsCompactDims);
   EXPECT_EQ(physical_input.GetTensorType(), QNN_TENSOR_TYPE_STATIC);
   const auto& buffer = qnn::GetQnnTensorClientBuf(physical_input.GetQnnTensor());
-  ASSERT_EQ(buffer.dataSize, initializer.float_values.size() * sizeof(float));
+  ASSERT_EQ(buffer.dataSize, initializer.values.size() * sizeof(float));
   ASSERT_NE(buffer.data, nullptr);
-  EXPECT_EQ(std::memcmp(buffer.data, initializer.float_values.data(), buffer.dataSize), 0);
+  EXPECT_EQ(std::memcmp(buffer.data, initializer.values.data(), buffer.dataSize), 0);
   EXPECT_EQ(input->shape, kAbsRank6Shape);
   EXPECT_EQ(initializer.shape, kAbsRank6Shape);
 }
@@ -353,7 +358,7 @@ TEST_F(QnnUnit_AbsRankCompaction_ComponentTest, InitializerGraphOutputDisablesCo
   AbsGraphContext graph;
   auto* input = graph.Value("initializer", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
   auto* output = graph.Value("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
-  FakeOrtValue initializer = FakeOrtValue::MakeFloats(std::vector<float>(24, -7.5f));
+  RankCompactionInitializer initializer(std::vector<float>(24, -7.5f));
   initializer.shape = kAbsRank6Shape;
   input->initializer_value = &initializer;
   graph.graph.initializers = {input};
@@ -596,7 +601,7 @@ TEST_F(QnnUnit_AbsRankCompaction_ComponentTest, SharedStaticInputWorksAcrossDiff
   auto* input = graph.Value("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
   auto* first = graph.Value("first", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
   auto* second = graph.Value("second", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
-  FakeOrtValue initializer = FakeOrtValue::MakeFloats(std::vector<float>(24, 4.0f));
+  RankCompactionInitializer initializer(std::vector<float>(24, 4.0f));
   initializer.shape = kAbsRank6Shape;
   input->initializer_value = &initializer;
   graph.graph.initializers = {input};
@@ -613,9 +618,9 @@ TEST_F(QnnUnit_AbsRankCompaction_ComponentTest, SharedStaticInputWorksAcrossDiff
   EXPECT_EQ(tensor.GetTensorDims(), kAbsCompactDims);
   EXPECT_EQ(tensor.GetTensorType(), QNN_TENSOR_TYPE_STATIC);
   const auto& buffer = qnn::GetQnnTensorClientBuf(tensor.GetQnnTensor());
-  ASSERT_EQ(buffer.dataSize, initializer.float_values.size() * sizeof(float));
+  ASSERT_EQ(buffer.dataSize, initializer.values.size() * sizeof(float));
   ASSERT_NE(buffer.data, nullptr);
-  EXPECT_EQ(std::memcmp(buffer.data, initializer.float_values.data(), buffer.dataSize), 0);
+  EXPECT_EQ(std::memcmp(buffer.data, initializer.values.data(), buffer.dataSize), 0);
   EXPECT_EQ(input->shape, kAbsRank6Shape);
 }
 
