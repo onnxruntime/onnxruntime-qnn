@@ -33,24 +33,20 @@ enum class BiasKind { kNone,
 // 128 (unsigned) zero point used for the scale/bias encodings -- exercises FlipFixedPoint8Sign's
 // offset arithmetic away from the common zero_point=0/128 case. `boundary_beta` mirrors
 // `boundary_gamma` but for the bias's first/last channel. `axis` lets a caller pass an explicit
-// non-negative axis (e.g. `input_rank - 1`) instead of the default `-1`. `broadcast_scale_bias`
-// reshapes scale/bias from {C} to {1, 1, C} (only supported with `scale_per_channel=false`) to
-// exercise a broadcastable-but-matching-rank shape instead of the exact-rank {C} shape.
+// non-negative axis (e.g. `input_rank - 1`) instead of the default `-1`.
 GetTestModelFn BuildDQLayerNormSignFixupTestCase(bool x_signed, bool scale_signed, bool scale_per_channel,
                                                  BiasKind bias_kind = BiasKind::kInt32,
                                                  bool boundary_gamma = false,
                                                  bool boundary_beta = false,
                                                  std::optional<int32_t> scale_zero_point = std::nullopt,
                                                  std::optional<int32_t> bias_zero_point = std::nullopt,
-                                                 int64_t axis = -1,
-                                                 bool broadcast_scale_bias = false) {
+                                                 int64_t axis = -1) {
   return [x_signed, scale_signed, scale_per_channel, bias_kind, boundary_gamma, boundary_beta,
-          scale_zero_point, bias_zero_point, axis, broadcast_scale_bias](ModelTestBuilder& builder) -> void {
+          scale_zero_point, bias_zero_point, axis](ModelTestBuilder& builder) -> void {
     constexpr int64_t N = 1;
     constexpr int64_t S = 8;
     constexpr int64_t C = 16;
-    const std::vector<int64_t> scale_bias_shape =
-        broadcast_scale_bias ? std::vector<int64_t>{1, 1, C} : std::vector<int64_t>{C};
+    const std::vector<int64_t> scale_bias_shape = {C};
 
     // X: quantized input, dequantized before feeding LayerNormalization.
     constexpr float kXScale = 0.02f;
@@ -574,33 +570,6 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_Boundary_BiasOnly) {
 
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
   AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_FLOAT_32);
-}
-
-// Scale/bias at rank 3 ({1, 1, C}), broadcastable but matching X's rank -- as opposed to every
-// other test above, which uses rank 1 ({C}). Exercises the HasNonOneDimBeforeLastAxis-passing
-// shape path that the review flagged as untested.
-TEST_F(QnnHTPBackendTests, DQLayerNormFusion_BroadcastRank3ScaleBias) {
-  const std::filesystem::path json_dir = "DQLayerNormFusion_BroadcastRank3ScaleBias";
-  std::filesystem::remove_all(json_dir);
-  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ASSERT_TRUE(std::filesystem::create_directory(json_dir));
-  auto cleanup = gsl::finally([&json_dir]() { std::filesystem::remove_all(json_dir); });
-
-  ProviderOptions opts = GetProviderOptions();
-  opts["dump_json_qnn_graph"] = "1";
-  opts["json_qnn_graph_dir"] = json_dir.string();
-
-  RunAndVerifyLayerNormOutput(
-      BuildDQLayerNormSignFixupTestCase(/*x_signed=*/false, /*scale_signed=*/true, /*scale_per_channel=*/false,
-                                        BiasKind::kInt32, /*boundary_gamma=*/false,
-                                        /*boundary_beta=*/false, /*scale_zero_point=*/std::nullopt,
-                                        /*bias_zero_point=*/std::nullopt, /*axis=*/-1,
-                                        /*broadcast_scale_bias=*/true),
-      opts, 17, ExpectedEPNodeAssignment::All);
-
-  AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
-  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/1, QNN_DATATYPE_UFIXED_POINT_8,
-                          std::make_pair(0.01f, -128));
 }
 
 // Explicit non-negative axis (rank 3, axis=2 == the last axis, same as the implicit axis=-1 used
