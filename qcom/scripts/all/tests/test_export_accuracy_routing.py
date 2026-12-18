@@ -439,7 +439,7 @@ raise SystemExit(int({drift!r}) if is_snapshot else {accuracy_exit})
 def test_ci_observation_directory_preparation_and_scoped_cleanup(tmp_path, preparation_fails):
     workflow_path = RUNNER.parents[3] / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml"
     workflow = yaml.safe_load(workflow_path.read_text())
-    steps = workflow["jobs"]["build"]["steps"]
+    steps = workflow["jobs"]["test"]["steps"]
     step = next(item for item in steps if item.get("id") == "linux_observation_directory")
     upload = next(item for item in steps if item.get("name") == "Upload Linux snapshot routing result")
     cleanup = next(item for item in steps if item.get("name") == "Clean up routing output directory")

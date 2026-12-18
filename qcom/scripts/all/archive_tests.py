@@ -39,6 +39,8 @@ _TARGET_PLATFORMS = (
 _TOP_LEVEL_EXT_RE = re.compile(r"\.(dll|exe|cat|so|so\.[0-9.]+)$")
 _TOP_LEVEL_EXACT_NAMES = {
     "CTestTestfile.cmake",
+    "CMakeCache.txt",
+    "qairt-sdk.yaml",
     "run_tests.ps1",
     "run_tests.sh",
     "ctest",
@@ -127,6 +129,8 @@ class PerArchAcceptRules:
         if _QCOM_SCRIPTS_RE.match(s):
             return True
         if _CUSTOM_OP_RE.match(s):
+            return True
+        if s == "_deps/ort_core-src/VERSION_NUMBER":
             return True
         if _QUANTIZATION_RE.match(s):
             return True
@@ -260,10 +264,25 @@ def archive_linux(target_platform: str, config: str = "Release", repo_root: Path
     release_dir = build_root / target_platform / config
     rules = PerArchAcceptRules()
 
+    # Test-only CustomOp preparation checks this parent stamp against the local
+    # SDK. Retain it with the prepared assets so a clean consumer can validate
+    # the same SDK after producer cleanup.
+    sdk_stamp = None
+    custom_op_identity = release_dir / "custom_op/sdk-identity.json"
+    policy = release_dir / "custom_op_policy.txt"
+    if custom_op_identity.is_file() and (not policy.is_file() or policy.read_text().strip() != "OFF"):
+        sdk_stamp = release_dir.parent / f"qairt-sdk-identity-{config}.json"
+        if not sdk_stamp.is_file():
+            raise ValueError(f"Missing CustomOp build SDK identity: {sdk_stamp}")
+        if json.loads(sdk_stamp.read_text()) != json.loads(custom_op_identity.read_text()):
+            raise ValueError("CustomOp assets and build must use the same QAIRT SDK identity")
+
     archive_path.unlink(missing_ok=True)
     logging.info(f"Creating per-arch archive at {archive_path}")
     with tarfile.open(archive_path, "w:bz2") as tf:
         _add_runtime_version(tf, release_dir, config, repo_root)
+        if sdk_stamp is not None:
+            tf.add(sdk_stamp, str(sdk_stamp.relative_to(repo_root)))
         for fs, arc in _select_release_entries(release_dir, rules, repo_root):
             tf.add(fs, str(arc))
         for p in _iter_qcom_scripts(repo_root):
