@@ -832,6 +832,7 @@ Limitations:
 |ai.onnx:ReduceMin||
 |ai.onnx:ReduceProd||
 |ai.onnx:ReduceSum||
+|ai.onnx:ReduceSumSquare|Static axes only; per-channel quantization is not supported.|
 |ai.onnx:Relu||
 |ai.onnx:RMSNormalization||
 |ai.onnx:Reshape||
