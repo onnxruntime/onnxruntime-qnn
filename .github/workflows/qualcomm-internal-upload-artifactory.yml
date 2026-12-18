@@ -199,7 +199,7 @@ jobs:
 
           # Install required packages for package_manager.py
           # Use the Python from the activated virtual environment instead of the system Python.
-          python -m pip install uv
+          python -m pip install "uv>=0.14.0"
           uv pip install pip --upgrade
           uv pip install -r .\qcom\requirements.txt
 

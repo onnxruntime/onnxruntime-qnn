@@ -22,7 +22,7 @@ python -m venv $VenvName
 . "$VenvName/Scripts/Activate.ps1"
 
 # Install dependencies (--system-certs for corporate proxy environments)
-pip install uv
+pip install "uv>=0.14.0"
 uv pip install --system-certs -r "$RepoRoot/qcom/requirements.txt"
 
 # Run release testing, forwarding all arguments
