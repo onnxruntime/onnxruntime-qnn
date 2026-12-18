@@ -220,6 +220,49 @@ size_t StaticNumElements(const std::vector<uint32_t>& shape) {
 
 }  // namespace
 
+// Reshape helper: reuses the source tensor when already flat. Constant (initializer) inputs are reshaped at
+// compile time into a new STATIC tensor; other inputs get a runtime Reshape node.
+// Reshape preserves values, so quant params carry over unchanged.
+Ort::Status flatten_input(QnnModelWrapper& qnn_model_wrapper,
+                          const OrtNodeUnit& node_unit,
+                          const std::string& input_name,
+                          const TensorInfo& info,
+                          const std::vector<uint32_t>& flat_shape,
+                          const std::string& suffix,
+                          bool do_op_validation,
+                          std::string& out_name) {
+  if (info.shape == flat_shape) {
+    out_name = input_name;
+    return Ort::Status();
+  }
+  out_name = utils::UniqueNameGenerator().New(node_unit, suffix);
+
+  // Constant input: reshape at compile time by registering a STATIC tensor with the same bytes and the new
+  // shape. This avoids a runtime Reshape, which HTP rejects for 32-bit signed (QDQ bias) tensors.
+  // Per-channel quantization carries an axis tied to the old shape, so it keeps the Reshape path.
+  if (info.is_initializer && info.initializer_tensor != nullptr && info.quant_param.IsPerTensor()) {
+    std::vector<uint8_t> raw_data;
+    RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(info.initializer_tensor, raw_data));
+    QnnTensorWrapper static_tensor(out_name, QNN_TENSOR_TYPE_STATIC, info.qnn_data_type,
+                                   info.quant_param.Copy(), std::vector<uint32_t>(flat_shape),
+                                   std::move(raw_data));
+    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(static_tensor)),
+                  "Failed to add reshaped static input tensor.");
+    return Ort::Status();
+  }
+
+  QnnTensorWrapper flat_tensor(out_name, QNN_TENSOR_TYPE_NATIVE, info.qnn_data_type,
+                               info.quant_param.Copy(), std::vector<uint32_t>(flat_shape));
+  RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(flat_tensor)),
+                "Failed to add flattened input tensor.");
+  RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(
+                    utils::UniqueNameGenerator().New(node_unit, suffix + "_reshape"),
+                    QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_RESHAPE,
+                    {input_name}, {out_name}, {}, do_op_validation),
+                "Failed to add flatten Reshape node.");
+  return Ort::Status();
+};
+
 Ort::Status LayerNormalizationOpBuilder::GetLoweringPlan(QnnModelWrapper& qnn_model_wrapper,
                                                          const OrtNodeUnit& node_unit,
                                                          LoweringPlan& plan) const {
@@ -383,13 +426,34 @@ Ort::Status LayerNormalizationOpBuilder::ProcessAttributesAndOutputs(QnnModelWra
                                     logger);
   }
 
+  const std::vector<uint32_t> norm_shape(plan.x_shape.begin() + ln_axis, plan.x_shape.end());
+  TensorInfo scale_info{};
+  std::string scale_name;
+  RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[1], scale_info));
+  // Reshape only when the element count matches the normalized shape (leaves broadcastable tensors alone).
+  const size_t norm_elems = StaticNumElements(norm_shape);
+  if (StaticNumElements(scale_info.shape) == norm_elems) {
+    RETURN_IF_ERROR(flatten_input(qnn_model_wrapper, node_unit, input_names[1], scale_info, norm_shape,
+                                  "_ln_scale", do_op_validation, scale_name));
+    input_names[1] = scale_name;
+  }
+  if (inputs.size() > 2 && inputs[2].Exists()) {
+    TensorInfo bias_info{};
+    std::string bias_name;
+    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[2], bias_info));
+    if (StaticNumElements(bias_info.shape) == norm_elems) {
+      RETURN_IF_ERROR(flatten_input(qnn_model_wrapper, node_unit, input_names[2], bias_info, norm_shape,
+                                    "_ln_bias", do_op_validation, bias_name));
+      input_names[2] = bias_name;
+    }
+  }
+
 #if QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 17 && QNN_API_VERSION_MINOR <= 20
   // Bias is implicit. QNN SDK 2.24 to 2.27 (QNN API version 2.17 to 2.20) has a validation bug for
   // implicit bias inputs, so provide an explicit bias of all 0 (quantized int32). Done here (after
   // the decomposition branch) so the synthesized tensor is never orphaned by the decomposed path,
   // which builds its own LN input list and applies the same workaround independently.
   const bool has_bias_input = inputs.size() > 2 && inputs[2].Exists();
-  TensorInfo scale_info{};
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[1], scale_info));
   if (!has_bias_input && IsNpuBackend(qnn_model_wrapper.GetQnnBackendType())) {
     // The bridge may have rebound input_names[0] to a converted activation.
@@ -474,7 +538,15 @@ Ort::Status LayerNormalizationOpBuilder::BuildDecomposedLayerNorm(QnnModelWrappe
 
   std::string ln_scale_name;
   if (!externalize_scale) {
-    ln_scale_name = input_names[1];
+    // Scale is aligned (all leading dims 1) but may still be [1,..,1,C]; QNN LN wants the normalized
+    // shape. Only reshape when the element count matches, so a broadcastable scale is left untouched.
+    const std::vector<uint32_t> param_shape(x_shape.begin() + ln_axis, x_shape.end());
+    if (StaticNumElements(scale_info.shape) == StaticNumElements(param_shape)) {
+      RETURN_IF_ERROR(flatten_input(qnn_model_wrapper, node_unit, input_names[1], scale_info,
+                                    param_shape, "_ln_decomposed_scale", do_op_validation, ln_scale_name));
+    } else {
+      ln_scale_name = input_names[1];
+    }
   } else {
     // Match the synthesized ones tensor to the user-provided scale's dtype + quant params so the
     // LN op sees the type it expects in slot 1. Encoding 1.0 in the user's quant scheme is what
@@ -845,34 +917,15 @@ Ort::Status LayerNormalizationOpBuilder::BuildFlattenedLayerNorm(
                                            SafeInt<uint32_t>(num_norm_elems)};
   const std::vector<uint32_t> flat_param_shape{SafeInt<uint32_t>(num_norm_elems)};
 
-  // Reshape helper: reuses the source tensor when already flat, else inserts a Reshape.
-  // Reshape preserves values, so quant params carry over unchanged.
-  auto flatten_input = [&](size_t input_idx, const TensorInfo& info,
-                           const std::vector<uint32_t>& flat_shape,
-                           const std::string& suffix, std::string& out_name) -> Ort::Status {
-    if (info.shape == flat_shape) {
-      out_name = input_names[input_idx];
-      return Ort::Status();
-    }
-    out_name = utils::UniqueNameGenerator().New(node_unit, suffix);
-    QnnTensorWrapper flat_tensor(out_name, QNN_TENSOR_TYPE_NATIVE, info.qnn_data_type,
-                                 info.quant_param.Copy(), std::vector<uint32_t>(flat_shape));
-    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(flat_tensor)),
-                  "Failed to add flattened input tensor.");
-    RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(
-                      utils::UniqueNameGenerator().New(node_unit, suffix + "_reshape"),
-                      QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_RESHAPE,
-                      {input_names[input_idx]}, {out_name}, {}, do_op_validation),
-                  "Failed to add flatten Reshape node.");
-    return Ort::Status();
-  };
-
   std::string flat_x_name, flat_scale_name, flat_bias_name;
-  RETURN_IF_ERROR(flatten_input(0, x_info, flat_x_shape, "_ln_flat_x", flat_x_name));
-  RETURN_IF_ERROR(flatten_input(1, scale_info, flat_param_shape, "_ln_flat_scale", flat_scale_name));
+  RETURN_IF_ERROR(flatten_input(qnn_model_wrapper, node_unit, input_names[0],
+                                x_info, flat_x_shape, "_ln_flat_x", do_op_validation, flat_x_name));
+  RETURN_IF_ERROR(flatten_input(qnn_model_wrapper, node_unit, input_names[1],
+                                scale_info, flat_param_shape, "_ln_flat_scale", do_op_validation, flat_scale_name));
   if (has_bias_input) {
     RETURN_IF_ERROR(
-        flatten_input(2, bias_info, flat_param_shape, "_ln_flat_bias", flat_bias_name));
+        flatten_input(qnn_model_wrapper, node_unit, input_names[2],
+                      bias_info, flat_param_shape, "_ln_flat_bias", do_op_validation, flat_bias_name));
   }
 
   // Flattened LayerNorm over the single last axis.

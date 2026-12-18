@@ -239,6 +239,16 @@ TEST_F(QnnHTPBackendTests, LayerNorm1DAxis0Flattened) {
                                         ExpectedEPNodeAssignment::All);
 }
 
+// Same as above with a static int32 QDQ bias. In the kFlattened path the bias ([1,2,3] -> [6]) is reshaped at
+// compile time; a runtime Reshape of an int32 tensor is rejected by HTP.
+TEST_F(QnnHTPBackendTests, LayerNorm1DAxis0Flattened_StaticBias) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(TestInputDef<float>({1, 2, 3}, false, 0.0f, 10.0f),
+                                        TestInputDef<float>({1, 2, 3}, true, 0.0f, 10.0f),
+                                        TestInputDef<float>({1, 2, 3}, true, -1.0f, 1.0f),
+                                        {test::MakeAttribute("axis", static_cast<int64_t>(0))},
+                                        ExpectedEPNodeAssignment::All);
+}
+
 // Test accuracy of 8-bit QDQ LayerNorm with a static scale input.
 TEST_F(QnnHTPBackendTests, LayerNorm1D_LastAxis_StaticScale_AU8_WU8) {
   RunLayerNormQDQTest<uint8_t, uint8_t>(TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
@@ -297,7 +307,10 @@ TEST_F(QnnHTPBackendTests, LayerNorm1D_LastAxis_StaticScale_AU16_WU8) {
 // QnnDsp <V> Wake up free backend 1 thread(s)
 // QnnDsp <I> QnnGraph_finalize done. status 0x3ea
 // Failed to finalize QNN graph.
-TEST_F(QnnHTPBackendTests, DISABLED_LayerNorm1D_LastAxis_DynamicScale) {
+//
+// Update: passes on QNN SDK 2.53 (x86 HTP emulator), so the test is re-enabled. The finalize failure above
+// was not reproduced. Not verified on hardware.
+TEST_F(QnnHTPBackendTests, LayerNorm1D_LastAxis_DynamicScale) {
   RunLayerNormQDQTest<uint8_t, uint8_t>(TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
                                         TestInputDef<float>({3}, false, GetFloatDataInRange(0.0f, 1.0f, 3)),  // Dynamic
                                         TestInputDef<float>(),
@@ -452,6 +465,194 @@ TEST_F(QnnHTPBackendTests, LayerNorm_fp_decomposed) {
       TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
       TestInputDef<float>({1, 2, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 6)),
       TestInputDef<float>({1, 2, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 6)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scale/bias with leading 1-dims (legal ONNX: unidirectionally broadcastable to X).
+// Repro from GrootDiT: onnx2onnx fuses LN->Mul->Add and leaves scale/bias as [1,1,C].
+// HasNonOneDimBeforeAxis() treats these as "aligned", so they take the kSingle path and QNN
+// rejects the non-1-D tensor (error 3110). These tests expect the EP to claim the node.
+// ---------------------------------------------------------------------------------------------
+
+// Control: 1-D scale and bias (already works).
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_1D_ScaleBias_Control) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// The exact GrootDiT shape pattern: scale and bias both [1,1,C].
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_Rank3_ScaleAndBias) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Rank-3 scale, no bias.
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_Rank3_ScaleOnly) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>(),  // No bias.
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Rank-2 [1,C] scale and bias (rank smaller than X, still not 1-D).
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_Rank2_ScaleAndBias) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Mixed: 1-D scale with rank-3 bias (only bias is non-1-D).
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_Mixed_Scale1D_BiasRank3) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Mixed: rank-3 scale with 1-D bias (only scale is non-1-D).
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_Mixed_ScaleRank3_Bias1D) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Decomposed-path hole (confirmed, now fixed): scale [1,1,C] is aligned so it is NOT externalized and is
+// handed to LN as-is, while bias [1,2,C] is misaligned and forces the decomposition.
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_Decomposed_ScaleLeadingOnes_BiasMisaligned) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 2, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 6)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// ---------------------------------------------------------------------------------------------
+// QDQ variants of the leading 1-dim scale/bias tests above.
+// ---------------------------------------------------------------------------------------------
+
+// The GrootDiT pattern: scale and bias both [1,1,C].
+TEST_F(QnnHTPBackendTests, LayerNorm_QDQ_LeadingOnes_Rank3_ScaleAndBias_AU8_WU8) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Rank-3 scale, no bias.
+TEST_F(QnnHTPBackendTests, LayerNorm_QDQ_LeadingOnes_Rank3_ScaleOnly_AU8_WU8) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>(),  // No bias.
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Rank-2 [1,C] scale and bias.
+TEST_F(QnnHTPBackendTests, LayerNorm_QDQ_LeadingOnes_Rank2_ScaleAndBias_AU8_WU8) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
+      TestInputDef<float>({1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Mixed: 1-D scale with rank-3 bias.
+TEST_F(QnnHTPBackendTests, LayerNorm_QDQ_LeadingOnes_Mixed_Scale1D_BiasRank3_AU8_WU8) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
+      TestInputDef<float>({3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Mixed: rank-3 scale with 1-D bias.
+TEST_F(QnnHTPBackendTests, LayerNorm_QDQ_LeadingOnes_Mixed_ScaleRank3_Bias1D_AU8_WU8) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// 16-bit activations + 8-bit weights with [1,1,C] scale/bias.
+TEST_F(QnnHTPBackendTests, LayerNorm_QDQ_LeadingOnes_Rank3_ScaleAndBias_AU16_WU8) {
+  RunLayerNormQDQTest<uint16_t, uint8_t>(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All,
+      true);  // Use 'com.microsoft' Q/DQ ops (uint16).
+}
+
+// Decomposed path: scale [1,1,C] is aligned (handed to LN), bias [1,2,C] is misaligned (externalized).
+TEST_F(QnnHTPBackendTests, LayerNorm_QDQ_Decomposed_ScaleLeadingOnes_BiasMisaligned_AU8_WU8) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 2, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 6)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dynamic (non-initializer) scale/bias with leading 1-dims. These keep the runtime Reshape path in
+// flatten_input (only initializers are folded at compile time).
+// ---------------------------------------------------------------------------------------------
+
+// Dynamic scale [1,1,C], static bias.
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_DynamicScale) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, false, GetFloatDataInRange(0.5f, 1.5f, 3)),  // Dynamic
+      TestInputDef<float>({3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// Dynamic bias [1,1,C], static scale.
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_DynamicBias) {
+  RunLayerNormTest(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
+      TestInputDef<float>({3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 1, 3}, false, GetFloatDataInRange(-0.1f, 0.1f, 3)),  // Dynamic
+      {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
+      ExpectedEPNodeAssignment::All);
+}
+
+// QDQ with dynamic scale [1,1,C] (runtime uint8 Reshape).
+TEST_F(QnnHTPBackendTests, LayerNorm_QDQ_LeadingOnes_DynamicScale_AU8_WU8) {
+  RunLayerNormQDQTest<uint8_t, uint8_t>(
+      TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
+      TestInputDef<float>({1, 1, 3}, false, GetFloatDataInRange(0.5f, 1.5f, 3)),  // Dynamic
+      TestInputDef<float>(),
       {test::MakeAttribute("axis", static_cast<int64_t>(-1))},
       ExpectedEPNodeAssignment::All);
 }
