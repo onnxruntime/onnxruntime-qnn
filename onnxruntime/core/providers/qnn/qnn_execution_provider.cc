@@ -68,6 +68,26 @@ static std::string MakeSharedLibraryPath(std::string_view name) {
 #endif
 }
 
+const std::unordered_map<OrtHardwareDeviceType, std::string>& QnnEp::GetDefaultBackends() {
+  // We allow `backend_type` (e.g., `htp`) or `backend_path` in relative path (e.g., `QnnHtp.dll`) for configurations,
+  // and QnnBackendManager will later find the appropriate library and load it relative to the OnnxRuntime library.
+  // But if QNN-EP is distributed separately from the OnnxRuntime library (e.g. EP ABI or WinML), the backend library may
+  // well not be relative to the OnnxRuntime but to the EP library itself instead.
+  // If the EP library is co-located with the OnnxRuntime library, then this is consistent with the existing behavior,
+  // but an EP library that is shipped 'out-of-band' will use a backend relative to itself.
+  static const std::unordered_map<OrtHardwareDeviceType, std::string> kDefaultBackends = {
+#if defined(_WIN32)
+      {OrtHardwareDeviceType_NPU, "QnnHtp.dll"},
+      {OrtHardwareDeviceType_GPU, "QnnGpu.dll"},
+#else
+      {OrtHardwareDeviceType_NPU, "libQnnHtp.so"},
+      {OrtHardwareDeviceType_GPU, "libQnnGpu.so"},
+#endif
+  };
+
+  return kDefaultBackends;
+}
+
 const std::string kDefaultCpuBackendPath = MakeSharedLibraryPath("QnnCpu");
 const std::string kDefaultGenieBackendPath = MakeSharedLibraryPath("Genie");
 const std::string kDefaultGpuBackendPath = MakeSharedLibraryPath("QnnGpu");
@@ -478,6 +498,68 @@ static bool ProbeDumpDirectoryWritable(const std::string& dir,
   return true;
 }
 
+std::string QnnEp::GetDefaultBackendPath(gsl::span<const OrtHardwareDevice* const> devices,
+                                         CreationMode creation_mode) const {
+  // If neither "backend_path" nor "backend_type" has been given in the provider options, then determine the backend based
+  // on the provided devices. As QNN EP does not support partitioning across backends, if multiple devices are provided,
+  // default to HTP (if present) or else to the GPU.
+  const OrtHardwareDevice* device_to_use = nullptr;
+  if (devices.size() == 0) {
+    LOG_AND_THROW_ERROR(logger_, "No devices were provided to QNN EP.");
+  } else if (devices.size() == 1) {
+    device_to_use = devices[0];
+  } else {
+    const auto is_npu = [this](const OrtHardwareDevice* device) {
+      return ort_api.HardwareDevice_Type(device) == OrtHardwareDeviceType_NPU;
+    };
+    const auto is_gpu = [this](const OrtHardwareDevice* device) {
+      return ort_api.HardwareDevice_Type(device) == OrtHardwareDeviceType_GPU;
+    };
+
+    auto device_it = std::find_if(devices.begin(), devices.end(), is_npu);
+    if (device_it != devices.end()) {
+      ORT_CXX_LOG(logger_,
+                  OrtLoggingLevel::ORT_LOGGING_LEVEL_WARNING,
+                  "QNN EP only supports one device. Only the NPU device will be used.");
+      device_to_use = *device_it;
+    } else {
+      device_it = std::find_if(devices.begin(), devices.end(), is_gpu);
+      if (device_it != devices.end()) {
+        ORT_CXX_LOG(logger_,
+                    OrtLoggingLevel::ORT_LOGGING_LEVEL_WARNING,
+                    "QNN EP only supports one device. An NPU device was not provided, so only the GPU device will be used.");
+        device_to_use = *device_it;
+      } else {
+        LOG_AND_THROW_ERROR(logger_, "Multiple devices were provided to QNN EP, but neither an NPU nor a GPU was included.");
+      }
+    }
+  }
+  assert(device_to_use != nullptr);
+
+  // CPU compatibility probes select QnnCpu without advertising it as a default session backend.
+  if (creation_mode == CreationMode::CompatibilityProbe &&
+      ort_api.HardwareDevice_Type(device_to_use) == OrtHardwareDeviceType_CPU) {
+    return kDefaultCpuBackendPath;
+  }
+
+  const auto& default_backends = GetDefaultBackends();
+  auto default_backends_it = default_backends.find(ort_api.HardwareDevice_Type(device_to_use));
+  if (default_backends_it == default_backends.end()) {
+    LOG_AND_THROW_ERROR(logger_, "Could not determine default backend path for device");
+  }
+
+  // Identify the path of the current dynamic library, and expect that the backend library is in the same directory.
+  auto current_path = onnxruntime::GetDynamicLibraryLocationByAddress(
+      reinterpret_cast<const void*>(&onnxruntime::GetDynamicLibraryLocationByAddress));
+
+  std::filesystem::path parent_path;
+  if (!current_path.empty()) {
+    parent_path = std::filesystem::path{std::move(current_path)}.parent_path();
+  }
+
+  return (parent_path / default_backends_it->second).string();
+}
+
 void QnnEp::ParsePerSocHtpConfigs() {
   std::string soc_model_per_soc_str;
   GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey("soc_model"), "", soc_model_per_soc_str);
@@ -670,17 +752,119 @@ std::unique_ptr<qnn::QnnSerializerConfig> QnnEp::InitQnnSerializerConfig() const
   return nullptr;
 }
 
+QnnEp::SessionOptionsUniquePtr QnnEp::GetSessionOptionsWithDeviceDefaults(
+    const OrtSessionOptions& session_options,
+    gsl::span<const OrtHardwareDevice* const> devices,
+    gsl::span<const OrtKeyValuePairs* const> ep_metadata,
+    CreationMode creation_mode) const {
+  SessionOptionsUniquePtr options(nullptr, ort_api.ReleaseSessionOptions);
+#if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
+  if (creation_mode != CreationMode::Session) {
+    return options;
+  }
+
+  // Auto-configure lockdown AOT when a virtual NPU is selected, preserving explicit session options.
+  bool has_virtual_device = false;
+  std::optional<uint32_t> target_soc;
+  for (size_t i = 0; i < devices.size(); ++i) {
+    if (ort_api.HardwareDevice_Type(devices[i]) != OrtHardwareDeviceType_NPU) continue;
+    const auto* metadata = ort_api.HardwareDevice_Metadata(devices[i]);
+    const char* is_virtual = metadata ? ort_api.GetKeyValue(metadata, kOrtHardwareDevice_MetadataKey_IsVirtual)
+                                     : nullptr;
+    if (is_virtual == nullptr || std::strcmp(is_virtual, "1") != 0) continue;
+    has_virtual_device = true;
+    if (!ep_metadata.empty() && ep_metadata[i]) {
+      if (const char* target = ort_api.GetKeyValue(ep_metadata[i], "target_architecture")) {
+        const auto parsed = qnn::soc::ParseSocModelTarget(target);
+        if (!parsed || (target_soc && *target_soc != *parsed)) {
+          ORT_CXX_API_THROW("Invalid or conflicting QNN virtual-device targets.", ORT_INVALID_ARGUMENT);
+        }
+        target_soc = parsed;
+      }
+    }
+  }
+  if (!has_virtual_device) {
+    return options;
+  }
+
+  OrtSessionOptions* cloned = nullptr;
+  Ort::ThrowOnError(ort_api.CloneSessionOptions(&session_options, &cloned));
+  options.reset(cloned);
+  auto inject_default = [&](const char* key, const char* value) {
+    int has_key = 0;
+    Ort::ThrowOnError(ort_api.HasSessionConfigEntry(options.get(), key, &has_key));
+    if (!has_key) {
+      Ort::ThrowOnError(ort_api.AddSessionConfigEntry(options.get(), key, value));
+    }
+  };
+
+  const auto arch_key = FormatEPConfigKey("htp_arch");
+  const auto soc_key = FormatEPConfigKey("soc_model");
+  std::string explicit_arch;
+  std::string explicit_soc;
+  Ort::ThrowOnError(GetSessionConfigEntryOrDefault(ort_api, session_options, arch_key, "", explicit_arch));
+  Ort::ThrowOnError(GetSessionConfigEntryOrDefault(ort_api, session_options, soc_key, "", explicit_soc));
+  if (target_soc) {
+    const uint32_t target_arch = qnn::soc::MapHtpArchFromSocModel(*target_soc);
+    if (target_arch == 0) {
+      ORT_CXX_API_THROW("No HTP architecture mapping for the selected QNN SoC model.", ORT_INVALID_ARGUMENT);
+    }
+    const bool automatic_arch = explicit_arch.empty() || explicit_arch == "0";
+    if (!automatic_arch && explicit_arch != std::to_string(target_arch)) {
+      ORT_CXX_API_THROW("QNN htp_arch conflicts with the selected virtual-device target.", ORT_INVALID_ARGUMENT);
+    }
+    if (!explicit_soc.empty() && explicit_soc != "0") {
+      uint32_t model = qnn::soc::MapSocModelFromSocName(explicit_soc);
+      if (model == 0) {
+        const auto parsed = std::from_chars(explicit_soc.data(), explicit_soc.data() + explicit_soc.size(), model, 10);
+        if (parsed.ec != std::errc{} || parsed.ptr != explicit_soc.data() + explicit_soc.size()) model = 0;
+      }
+      if (model != *target_soc) {
+        ORT_CXX_API_THROW("QNN soc_model is unknown or conflicts with the selected virtual-device target.",
+                          ORT_INVALID_ARGUMENT);
+      }
+    }
+    // An explicitly present empty/zero option also requests automatic
+    // selection; replace it with the transported target instead of leaving
+    // QNN to fall back to its HOST-mode default architecture.
+    Ort::ThrowOnError(ort_api.AddSessionConfigEntry(options.get(), arch_key.c_str(), std::to_string(target_arch).c_str()));
+    Ort::ThrowOnError(ort_api.AddSessionConfigEntry(options.get(), soc_key.c_str(), std::to_string(*target_soc).c_str()));
+  }
+#if defined(_WIN32) && QNN_ARCH_ARM64
+  else if ((explicit_arch.empty() || explicit_arch == "0") &&
+           (explicit_soc.empty() || explicit_soc == "0")) {
+    ORT_CXX_API_THROW("QNN virtual compilation requires target_architecture metadata or an explicit htp_arch/soc_model.",
+                      ORT_INVALID_ARGUMENT);
+  }
+#endif
+
+  inject_default("ep.context_enable", "1");
+  inject_default(FormatEPConfigKey("enable_htp_prepare_only").c_str(), "1");
+  inject_default(FormatEPConfigKey("enable_htp_cross_device_prepare").c_str(), "1");
+#else
+  ORT_UNUSED_PARAMETER(session_options);
+  ORT_UNUSED_PARAMETER(devices);
+  ORT_UNUSED_PARAMETER(ep_metadata);
+  ORT_UNUSED_PARAMETER(creation_mode);
+#endif
+  return options;
+}
+
 QnnEp::QnnEp(const QnnEpFactory& factory,
              const std::string& name,
              const OrtSessionOptions& session_options,
-             const std::vector<const OrtHardwareDevice*>& devices,
+             gsl::span<const OrtHardwareDevice* const> devices,
+             gsl::span<const OrtKeyValuePairs* const> ep_metadata,
+             CreationMode creation_mode,
              const OrtLogger* logger)
     : OrtEp{},
       ApiPtrs{static_cast<const ApiPtrs&>(factory)},
       factory_{factory},
       name_{name},
       logger_{Ort::Logger(logger)},
-      session_options_{session_options} {
+      creation_mode_{creation_mode},
+      owned_session_options_{GetSessionOptionsWithDeviceDefaults(session_options, devices, ep_metadata, creation_mode)},
+      session_options_{owned_session_options_ ? *owned_session_options_ : session_options} {
   ort_version_supported = ORT_API_VERSION;  // set to the ORT version we were compiled with.
   GetName = GetNameImpl;
   GetCapability = GetCapabilityImpl;
@@ -867,6 +1051,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     if (backend_path_from_options.has_value()) {
       backend_path = std::move(*backend_path_from_options);
     } else {
+      backend_path = GetDefaultBackendPath(devices, creation_mode);
       ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, ("Using default backend path: " + backend_path).c_str());
     }
 
@@ -1615,7 +1800,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   // Option to skip QNN API interface version check to use other QNN library other than default.
   static const std::string SKIP_QNN_VERSION_CHECK = "skip_qnn_version_check";
   auto skip_qnn_version_check = ParseBoolOption(ort_api,
-                                                session_options,
+                                                session_options_,
                                                 FormatEPConfigKey(SKIP_QNN_VERSION_CHECK),
                                                 false,
                                                 logger_);
@@ -1625,7 +1810,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   // validation, falling back to the serializer's generic checks. Default false keeps validation on.
   static const std::string SKIP_BACKEND_OP_VALIDATION = "skip_backend_op_validation";
   auto skip_backend_op_validation = ParseBoolOption(ort_api,
-                                                    session_options,
+                                                    session_options_,
                                                     FormatEPConfigKey(SKIP_BACKEND_OP_VALIDATION),
                                                     false,
                                                     logger_);

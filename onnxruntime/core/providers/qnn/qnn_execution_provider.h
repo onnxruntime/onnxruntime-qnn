@@ -50,10 +50,14 @@ class QairtProfilingManager;
 
 class QnnEp : public OrtEp, public ApiPtrs {
  public:
+  enum class CreationMode { Session, CompatibilityProbe };
+
   QnnEp(const QnnEpFactory& factory,
         const std::string& name,
         const OrtSessionOptions& session_options,
-        const std::vector<const OrtHardwareDevice*>& devices,
+        gsl::span<const OrtHardwareDevice* const> devices,
+        gsl::span<const OrtKeyValuePairs* const> ep_metadata,
+        CreationMode creation_mode,
         const OrtLogger* logger);
   ~QnnEp();
 
@@ -193,6 +197,18 @@ class QnnEp : public OrtEp, public ApiPtrs {
     return GetProviderOptionPrefix(name_) + key;
   }
 
+  static const std::unordered_map<OrtHardwareDeviceType, std::string>& GetDefaultBackends();
+
+  using SessionOptionsUniquePtr = std::unique_ptr<OrtSessionOptions, decltype(OrtApi::ReleaseSessionOptions)>;
+  SessionOptionsUniquePtr GetSessionOptionsWithDeviceDefaults(
+      const OrtSessionOptions& session_options,
+      gsl::span<const OrtHardwareDevice* const> devices,
+      gsl::span<const OrtKeyValuePairs* const> ep_metadata,
+      CreationMode creation_mode) const;
+
+  std::string GetDefaultBackendPath(gsl::span<const OrtHardwareDevice* const> devices,
+                                    CreationMode creation_mode) const;
+
   struct QnnNodeComputeInfo : QnnNodeComputeInfoBase {
     explicit QnnNodeComputeInfo(QnnEp& ep);
 
@@ -245,11 +261,13 @@ class QnnEp : public OrtEp, public ApiPtrs {
 
   std::string name_;
   const Ort::Logger logger_;
+  const CreationMode creation_mode_;
   bool context_cache_enabled_ = false;
   bool share_ep_contexts_ = false;
   uint8_t htp_share_resource_optimization_ = 0;
   std::string context_node_name_prefix_ = "";
   std::string context_cache_path_cfg_ = "";
+  SessionOptionsUniquePtr owned_session_options_;
   const OrtSessionOptions& session_options_;
 
   bool disable_cpu_ep_fallback_ = false;  // True if CPU EP fallback has been disabled for this session.
