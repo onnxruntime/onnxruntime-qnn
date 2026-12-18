@@ -1,13 +1,13 @@
 # QNN EP Node-Group Fusion — Developer Guidelines
 
-A checklist for implementing a new **node-group fusion** that collapses a multi-op ONNX subgraph into one (or a few) QNN ops. These live in `onnxruntime/core/providers/qnn/builder/qnn_node_group/`. (For single-op ONNX→QNN translation, see [qnn_op_builder_guidelines.md](qnn_op_builder_guidelines.md) — that's a different mechanism.)
+A checklist for implementing a new **node-group fusion** that represents a multi-op ONNX subgraph as one or more QNN ops. These live in `onnxruntime/core/providers/qnn/builder/qnn_node_group/`. (For ordinary NodeUnit translation, see [qnn_op_builder_guidelines.md](qnn_op_builder_guidelines.md) — that's a different mechanism.)
 
 All file paths are relative to the repo root.
 
 ## 0. Decide Whether You Need a Fusion (do this first)
 
-- A fusion is for **multi-op patterns** that map to a single QNN op (or a small rewrite), e.g. `Erf`-based GELU → `QNN_OP_GELU`, `ReduceMean`-based LayerNorm → `QNN_OP_LAYER_NORM`, `x * HardSigmoid(x)` → HardSwish.
-- If your op is a single ONNX node, it's an **op builder**, not a fusion.
+- Route at the **OrtNodeUnit** level: one unit may already contain a `DQ* -> target -> Q*` group. Raw ONNX node count alone does not distinguish an op builder from a fusion.
+- For ordinary translation of one NodeUnit, start with an **op builder**. Use a fusion when matching/claiming spans NodeUnits or needs specialized group handling. The group may emit one QNN op or a tensor-only decomposition; the number of emitted ops need not be smaller.
 - Before writing new code, check the existing inventory (§7) — your pattern may already be covered or share a starting op with an existing fusion.
 
 ## 1. The `IQnnNodeGroup` Interface / Base Contract
@@ -16,7 +16,7 @@ Defined in [qnn_node_group.h](../onnxruntime/core/providers/qnn/builder/qnn_node
 
 | Method | Contract |
 |---|---|
-| `Ort::Status IsSupported(QnnModelWrapper&, const Ort::Logger&) const` | Return OK iff the fused op can be emitted on this backend. Called during `GetCapability`. |
+| `Ort::Status IsSupported(QnnModelWrapper&, const Ort::Logger&) const` | Return OK iff every operation in the lowering can be emitted on this backend. Called during `GetCapability`. |
 | `Ort::Status AddToModelBuilder(QnnModelWrapper&, const Ort::Logger&) const` | Emit the fused QNN op(s). Called during `Compile`. |
 | `gsl::span<const OrtNodeUnit* const> GetNodeUnits() const` | All NodeUnits this group claims. Order is **not** required to be topological — it's used only to register claimed NodeUnits and enumerate nodes for partitioning. Any `node_units_[0]`/`.back()` dependence is the fusion's own private convention. |
 | `const OrtNodeUnit* GetTargetNodeUnit() const` | The topological anchor — the convergence point of all input paths. Drives the group's slot in the emission sort (§2). |
@@ -33,7 +33,7 @@ Defined in [qnn_node_group.h](../onnxruntime/core/providers/qnn/builder/qnn_node
 
 **Consequences a developer MUST know:**
 - `TryFusion` runs in both phases; `IsSupported`/`AddToModelBuilder` must stay consistent with what it matched. This is why the standard pattern funnels both through one shared `CreateOrValidateOnQnn` helper (§5).
-- `IsSupported` is invoked **only in Phase 1**; Phase 2 calls **only** `AddToModelBuilder` and trusts the partition decision.
+- The outer Compile loop calls `AddToModelBuilder`, but rebuilding groups also re-runs factory support checks. Keep them valid in both phases; see [onnxruntime/core/providers/qnn/builder/qnn_model.cc:QnnModel::ComposeGraph](../onnxruntime/core/providers/qnn/builder/qnn_model.cc).
 - The Phase-1 group object is discarded after `GetCapability`; Phase 2 builds entirely distinct objects against a different graph/`QnnModelWrapper`. **Never cache `OrtNode*` / `OrtNodeUnit*` across the two passes.**
 
 ## 2. Discovery / Registration
@@ -83,7 +83,7 @@ std::unique_ptr<IQnnNodeGroup> TryFusion(
 Canonical structure:
 
 1. **Guard the trigger op first** — the map key is the only enforcement (e.g. [dq_q_fusion.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/dq_q_fusion.cc) re-checks op type + `SingleNode`).
-2. **Walk the graph via NodeUnit helpers** (never raw `OrtNode` edges).
+2. **Walk the graph via the appropriate shared helpers**; sequence edges require the dedicated consumer helper below.
 3. **Verify structural / constant constraints**; return `nullptr` on any mismatch.
 4. **Validate on QNN** before committing (§5).
 5. **Construct and return** the `unique_ptr<IQnnNodeGroup>`.
@@ -107,6 +107,10 @@ Every helper takes both maps and refuses a neighbor already in `qnn_node_group_m
 | `GetParentOfType` / `GetParentOfInput` / `GetParentOfInputByName` | Upstream walks (no single-consumer check). |
 | `GetOnlyChildOfOutput` | Downstream walk keyed on a specific output IODef (no `SingleNode` check). |
 | `GetReduceAxes`, `GetInitializerDataAsInt64` | Read constant attrs/initializers. |
+
+For sequence edges, use [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc:FindUniqueSequenceConsumer](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc). It counts all raw-node consumers before filtering by op type or NodeUnit kind, so an unexpected or QDQ-wrapped consumer cannot disappear from the fan-out check. Separately reject an exposed sequence graph output and check each claimed NodeUnit against the ownership map.
+
+The same sequence utility contains [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc:RegisterSequenceInputs](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc) for preserving existing element wrappers and [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc:GetSequenceOutputTensorType](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc) for APP_READ/NATIVE output-role selection.
 
 ### Representative examples (copy these)
 
@@ -132,23 +136,33 @@ Supporting machinery:
 - **Tensors** from `OrtNodeUnitIODef` via `qmw.MakeTensorWrapper` + `qmw.AddTensorWrapper`. Guard re-adds with `IsQnnTensorWrapperExist` when a tensor may already exist ([gelu_fusion.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/gelu_fusion.cc)).
 - **Params** via `QnnParamWrapper` (scalar) or tensor params + `qmw.AddParamWrapper`, collecting `param_tensor_names` for `CreateQnnNode` (see ChannelShuffle axis/num_groups in [channel_shuffle_fusion.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/channel_shuffle_fusion.cc)).
 - **Node naming**: `utils::UniqueNameGenerator().New(node_unit)`. This generator is **stateful/global** (a process-wide counter, see `UniqueNameGenerator` in [qnn_utils.h](../onnxruntime/core/providers/qnn/builder/qnn_utils.h)). Safe for one-shot node names; but if a *decomposing* fusion mints intermediate **tensor** names that must be referenced later, see the cross-pass footgun in [qnn_op_builder_guidelines.md](qnn_op_builder_guidelines.md) §12.5 — use a deterministic rename, not the global generator, for names that must be stable across the two passes.
-- **Root input / final output**: collapse N NodeUnits into one QNN op by reading the *first* NodeUnit's relevant input and the *last* NodeUnit's output. Quant-heavy fusions instead emit several QNN ops and inject DQ/Transpose for weights (`DQMatMulIntegerFusion` / `DQConvIntegerFusion`).
+- **Group boundaries**: identify every external input and required output from the matched pattern; first/last NodeUnit positions are only class-specific conventions. Set the target to the convergence point of all dependencies, as in [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.cc:SequenceAtFusion::GetTargetNodeUnit](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.cc).
+- **Helper operations** must meet the backend's constraints too. SequenceAt skips Concat when `N == 1`; its Gather output is `NATIVE`, and only the final Reshape output is `APP_READ` when exposed by the graph. See [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.cc:CreateOrValidateOnQnn](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.cc).
 
 ## 5. Validation Pattern (`IsSupported` Dry-Run)
 
-The universal idiom: **one `CreateOrValidateOnQnn` body, two macro entry points**, so support-checking and emission can never diverge ([gelu_fusion.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/gelu_fusion.cc)):
+Prefer one construction body shared by support checking (`validate=true`) and emission (`validate=false`). Macros are optional. Pass the same flag to **every** emitted operation and helper, including each input/output Reshape, Concat, Cast, and arithmetic node:
 
 ```cpp
-#define ValidateOnQnn(...) CreateOrValidateOnQnn((...), /*validate=*/true)
-#define CreateOnQnn(...)   CreateOrValidateOnQnn((...), /*validate=*/false)
+RETURN_IF_NOT(qmw.CreateQnnNode(node_name, QNN_OP_PACKAGE_NAME_QTI_AISW, op_type,
+                                std::move(input_names), std::move(output_names),
+                                std::move(param_names), validate), "...");
 ```
 
-- The `validate` branch calls `qmw.ValidateQnnNode(...)` (constructs the QNN op, asks the backend, discards). The `!validate` branch calls `AddTensorWrapper` + `CreateQnnNode`.
-- Note the difference from op-builders: an op builder threads a single `do_op_validation` flag *into* `CreateQnnNode`, which internally forwards to `ValidateQnnNode` when true ([qnn_model_wrapper.cc](../onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc)). Fusions instead branch explicitly — `ValidateQnnNode` in the validate branch, `CreateQnnNode(..., /*validate=*/false)` in the create branch. Same backend dry-run, two encodings; **don't pass `validate=true` to `CreateQnnNode` from a fusion.**
-- `IsSupported` → `ValidateOnQnn(...)`; `AddToModelBuilder` → `CreateOnQnn(...)`.
-- **`TryFusion` calls `ValidateOnQnn` as its last gate** and returns `nullptr` if it fails ([dq_q_fusion.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/dq_q_fusion.cc)) — this catches backend-specific rejections (dtype, rank) **before** the NodeUnits get claimed.
-- **Graceful failure = return `nullptr` / non-OK `Ort::Status`.** Never throw, never log ERROR — the dispatcher falls through to the next factory or to `QnnNodeUnitWrapper`.
-- Exception precedent: `ChannelShuffleFusion` deliberately skips the validate API (backend inconsistency) and only emits in the `!validate` branch ([channel_shuffle_fusion.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/channel_shuffle_fusion.cc)).
+This is supported for fusions: [onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc:QnnModelWrapper::CreateQnnNode](../onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc) validates without appending an operation when the flag is true. Use [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.cc:CreateOrValidateOnQnn](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_at_fusion.cc) and [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_length_fusion.cc:CreateOrValidateOnQnn](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_length_fusion.cc) as multi-operation examples. SequenceLength validates every reduction and accumulation plus the Reshape, zero multiply, Cast to INT32 and INT32 Add; exposed outputs also validate the final INT32-to-INT64 Cast. N=1 omits accumulation, and real input roles, static values and final output roles are preserved in both paths.
+
+- Validate actual input count, dimensions, dtype, quantization parameters, scalar/tensor parameters, and tensor roles (`STATIC`, `APP_WRITE`, `NATIVE`, `APP_READ`). A supported dtype alone does not establish rank, arity, or layout support.
+- Check effective datatypes and static buffer sizes after [onnxruntime/core/providers/qnn/builder/qnn_def.h:QnnTensorWrapper::QnnTensorWrapper](../onnxruntime/core/providers/qnn/builder/qnn_def.h) conversion: requested INT64 NATIVE tensors and populated INT64 STATIC tensors become INT32, while an INT64 APP_READ output stays INT64. SequenceLength uses INT32 arithmetic and validates an additional INT32-to-INT64 Cast for exposed outputs; constructor arguments alone do not prove matching Add datatypes.
+- Direct calls to [onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc:QnnModelWrapper::ValidateQnnNode](../onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc) remain valid when their configurations match emission, including every helper operation. A separate simplified probe can silently drift from construction.
+- The factory must validate before returning a group and return `nullptr` on rejection. Its support helper returns a non-OK `Ort::Status`; preserve graceful fallback instead of claiming a pattern that will fail during compilation.
+- [onnxruntime/core/providers/qnn/builder/qnn_node_group/qnn_node_group.cc:TryQnnFusions](../onnxruntime/core/providers/qnn/builder/qnn_node_group/qnn_node_group.cc) owns a `FusionValidationGuard` for each candidate and commits after acceptance and affinity checks. **Do not nest another guard inside a fusion.** Rejection removes newly registered tensors/params; it does not restore mutations to preexisting wrappers. See [onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc:QnnModelWrapper::FusionValidationGuard](../onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc).
+- Existing backend workarounds, such as ChannelShuffle's skipped validation API call, are exceptions to investigate, not a reason to omit helper-op validation in new fusions.
+
+### SequenceAt position checks
+
+SequenceAt currently supports constant scalar INT32/INT64 positions in the fused path. Check the original value in INT64 against `[-N, N-1]`, normalize valid negatives, then narrow; also prove the sequence length fits the target index type. See [onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc:GetNormalizedPosition](../onnxruntime/core/providers/qnn/builder/qnn_node_group/sequence_utils.cc).
+
+Initializer presence is insufficient: [onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.h:QnnModelWrapper::IsConstantInput](../onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.h) queries ORT's constant-initializer predicate, excluding overridable defaults. Cast and negative-index normalization do not prove bounds. Without a runtime guard, this fusion declines dynamic/computed positions for CPU checking; it must not clamp them or assume Gather rejects every invalid index. This restriction is specific to SequenceAt, not a blanket policy for other index operators. Document fallback requirements when changing supported cases.
 
 ### Backend awareness (HTP / CPU / GPU)
 
@@ -162,6 +176,16 @@ If your fused QNN op is only available on some backends, gate in **`TryFusion`**
 ### What happens if `AddToModelBuilder` fails in Phase 2
 
 If `AddToModelBuilder` returns non-OK during Compile, the error is logged at ERROR and returned immediately, **aborting the entire graph composition** — there is no fallback at this stage ([qnn_model.cc](../onnxruntime/core/providers/qnn/builder/qnn_model.cc)). This is exactly why `TryFusion` must run `ValidateOnQnn` before claiming: anything that passes Phase-1 `IsSupported` but fails here kills the whole partition's Compile.
+
+### Regression checks for decompositions
+
+- **Validation contract:** inject rejection at each distinct helper stage, including a later repeated operation. Check actual descriptors, rejection propagation, rollback of new tensors/params, preservation of existing registrations, and zero backend tensor creation/node addition during validation. Direct factory tests must supply the guard normally owned by the dispatcher. See [onnxruntime/test/providers/qnn/component/qnn_node_group_test.cc:ValidatesCompleteLoweringAndRollsBackRejection](../onnxruntime/test/providers/qnn/component/qnn_node_group_test.cc).
+- **Validation/emission parity:** compare captured operation descriptors for both paths, including static data, reduction axes and BOOL8 `keep_dims`. Cover single-element and repeated-operation graphs, FP16, and internal versus graph outputs. See [onnxruntime/test/providers/qnn/component/qnn_node_group_test.cc:ValidatesEmittedGraphAndRollsBackRejection](../onnxruntime/test/providers/qnn/component/qnn_node_group_test.cc).
+- **Composition fixture lifecycle:** a backend callback stub is insufficient if the emitter has no graph. Create a nonnull stub graph through the wrapper, and keep the emitter alive until after wrapper destruction; see [onnxruntime/test/providers/qnn/component/qnn_node_group_test.cc:QnnUnit_SequenceAtFusionValidationTest::InitializeFusionModel](../onnxruntime/test/providers/qnn/component/qnn_node_group_test.cc).
+- **Placement and runtime behavior:** retain upstream-producer coverage for the convergence target. For SequenceAt, cover INT32/INT64 boundaries, extremes and narrowing-wrap values, computed positions, and overridable initializers. Keep valid static cases on QNN. For fallback cases, verify CPU placement, successful session creation, and invalid-index errors from `Run`; a reference run or initialization failure does not prove this contract. See [onnxruntime/test/providers/qnn/qnn_node_group/sequence_at_fusion_test.cc:CheckSequenceAtPositions](../onnxruntime/test/providers/qnn/qnn_node_group/sequence_at_fusion_test.cc).
+- **Sequence boundaries:** cover exposed sequence outputs, mixed consumers, symbolic/unknown dimensions or rank in both the first and later elements, and a genuine sequence-valued graph input. Exercise relevant rejection paths with HTP options too. A `SequenceEmpty` node is not a sequence graph input. See [onnxruntime/test/providers/qnn/qnn_node_group/sequence_length_fusion_test.cc:CheckSequenceLengthRejection](../onnxruntime/test/providers/qnn/qnn_node_group/sequence_length_fusion_test.cc).
+- **Results and structure:** for SequenceLength, assert returned scalar INT64 type, shape `{}`, element count and value separately from QNN's `{1}` representation. Check every reduction's axes/`keep_dims`, intermediate shapes and op counts so missing operations cannot pass vacuously. See [onnxruntime/test/providers/qnn/qnn_node_group/sequence_test_utils.h:AssertSequenceLengthValue](../onnxruntime/test/providers/qnn/qnn_node_group/sequence_test_utils.h) and [onnxruntime/test/providers/qnn/qnn_node_group/sequence_length_fusion_test.cc:CheckSequenceLengthGraph](../onnxruntime/test/providers/qnn/qnn_node_group/sequence_length_fusion_test.cc). Finite-data coverage does not establish NaN/Inf correctness.
+- **Executed coverage:** select the build variant that defines `QNN_EP_INTERNAL_SYMBOL_ACCESS`; otherwise component test bodies are omitted ([onnxruntime_unittests.cmake](../cmake/onnxruntime_unittests.cmake)). Confirm nonzero matching tests and report backend skips separately from passes. Test code and an empty filtered run are not execution evidence.
 
 ## 6. Naming, File Layout, CMake
 
@@ -190,18 +214,19 @@ If `AddToModelBuilder` returns non-OK during Compile, the error is logged at ERR
 | `Reshape` | `SpaceToDepthFusion`, then `Rank6ToRank5Fusion` | SpaceToDepth lowering; rank-6 `Reshape→Transpose→Reshape` → rank-5 |
 | `Concat` | `SliceConcatSpaceToDepthFusion` | Strided `Slice` tiling (4 tiles) + `Concat(axis=1)` → `PreT + SpaceToDepth(DCR; two unequal-block stages for Focus order) + PostT + [Gather]` |
 | `Transpose` | `ChannelShuffleFusion`, then `TransposeReshapeTransposeFusion` | ChannelShuffle (5-node); `Transpose→Reshape→Transpose` → Reshape |
+| `SequenceConstruct` | `SequenceAtFusion`, `SequenceLengthFusion` | Tensor-only sequence access/length decompositions; inspect each matcher's constant, shape, dtype and fan-out constraints |
 | *(dynamic)* | `UDOQDQFusion` | `DQ→UDO→Q` → QNN custom op, via `registerUDO` |
 
 ## 8. Common Pitfalls (fusion-specific)
 
-1. **Double-claiming nodes.** Always reach neighbors through the §3 helpers (they check `qnn_node_group_map`); never store raw `OrtNode*` edges you found yourself. For patterns where siblings share an upstream node (N MatMulIntegers sharing one DQL), later siblings must detect the existing claim and skip re-claiming it.
+1. **Double-claiming nodes.** Use the §3 helpers and check ownership for any dedicated sequence traversal. For patterns where siblings share an upstream node (N MatMulIntegers sharing one DQL), later siblings must detect the existing claim and skip re-claiming it.
 2. **Wrong target NodeUnit.** `GetTargetNodeUnit` determines the group's slot in the topological sort — a group is appended to the sorted list when the NodeUnit walk reaches its target ([qnn_node_group.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/qnn_node_group.cc)). (It does **not** control whether/where emission happens — every group is emitted unconditionally.) Picking a target upstream of where inputs actually converge can place the group before a producer it depends on.
 3. **Forgetting the QDQ-start gate.** If your trigger op is normally a QDQ group, add it to the `SingleNode`-exception list in `TryQnnFusions()`, or `TryFusion` is never called.
 4. **Mixed QDQ/float topology.** A pattern partially wrapped in standalone Q/DQ silently changes numerics — copy GELU's `WarnAndFailOnStandaloneQdq` guard and bail. Also handle exporter-duplicated tensor names (`/duplicated`) when comparing the root input.
-5. **Skipping the validate gate in `TryFusion`.** Claiming NodeUnits without running `ValidateOnQnn` before construction can strand a pattern the backend can't compile: marked supported in Phase 1, fails in Phase 2, aborting `Compile`. The gate may live textually in `TryFusion` or in the shared body called from it — but it must run before the group is returned. Conforming examples: `dq_q_fusion`, `channel_shuffle_fusion`.
+5. **Skipping the validate gate in `TryFusion`.** Claiming NodeUnits without running `ValidateOnQnn` before construction can strand a pattern the backend can't compile: marked supported in Phase 1, fails in Phase 2, aborting `Compile`. The gate may live textually in `TryFusion` or in the shared body called from it — but it must run before the group is returned. Use SequenceAt's complete lowering checks as a multi-operation example (§5).
 6. **Ordering among fusions sharing a start op.** More specific patterns must precede general ones — first non-null wins.
 7. **Validation/creation IODef drift.** When the pattern is sandwiched in DQ/Q, validate against the *outer* (quantized) tensors but emit against the *inner* (float) tensors — keep two IODef sets like GELU.
-8. **Graph-output / multi-consumer leaks.** Don't hand-roll edge walks; the helpers reject nodes that produce graph outputs or have >1 consumer. Fusing a node whose intermediate output is consumed elsewhere corrupts the graph.
+8. **Graph-output / multi-consumer leaks.** Check the guarantees of the selected helper; parent walkers and sequence traversal require explicit boundary checks (§3). Fusing a node whose intermediate output is consumed elsewhere corrupts the graph.
 9. **Constructor throwing.** Some constructors `ORT_CXX_API_THROW` on wrong NodeUnit count. `TryFusion` must fail soft (`nullptr`), so only construct with the exact expected count.
 
 ## Files Worth Reading Before You Start
