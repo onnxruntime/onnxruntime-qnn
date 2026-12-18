@@ -228,8 +228,9 @@ static void RunConstBiasDQAddIrTest(const std::string& dump_dir_name,
   check_graph(dump_dir);
 }
 
-// A DequantizeLinear over a constant int32 initializer (e.g. an LSTM bias) is folded to a static float tensor at
-// compile time. HTP's Dequantize has no SFIXED_POINT_32 input, so no Dequantize op may be emitted.
+// A DequantizeLinear over a constant initializer is folded to a static float tensor at compile time, so no
+// Dequantize op is emitted. For int32 inputs (e.g. an LSTM bias) this matters because HTP's Dequantize has no
+// SFIXED_POINT_32 input.
 TEST_F(QnnIRBackendTests, ConstInt32DequantizeIsFolded) {
   RunConstBiasDQAddIrTest(
       "ConstInt32DequantizeIsFolded",
@@ -240,14 +241,26 @@ TEST_F(QnnIRBackendTests, ConstInt32DequantizeIsFolded) {
       });
 }
 
-// A DequantizeLinear over a constant 8-bit initializer is not folded and still lowers to a QNN Dequantize.
-TEST_F(QnnIRBackendTests, ConstInt8DequantizeIsNotFolded) {
+// Constant 8-bit DequantizeLinear is folded too (non-zero zero-point).
+TEST_F(QnnIRBackendTests, ConstInt8DequantizeIsFolded) {
   const std::vector<int8_t> bias_q = {-100, -50, -10, 0, 10, 50, 100, 120};
   RunConstBiasDQAddIrTest(
-      "ConstInt8DequantizeIsNotFolded",
-      BuildConstBiasDQAddModel<int8_t>({8}, bias_q, 0.05f, static_cast<int8_t>(0)),
+      "ConstInt8DequantizeIsFolded",
+      BuildConstBiasDQAddModel<int8_t>({8}, bias_q, 0.05f, static_cast<int8_t>(2)),
       [](const std::filesystem::path& dump_dir) {
-        AssertOpInQnnGraph(dump_dir, "Dequantize", 1);
+        AssertOpInQnnGraph(dump_dir, "Dequantize", 0);
+        AssertOpInQnnGraph(dump_dir, "ElementWiseAdd", 1);
+      });
+}
+
+// Constant 16-bit unsigned DequantizeLinear is folded too.
+TEST_F(QnnIRBackendTests, ConstUInt16DequantizeIsFolded) {
+  const std::vector<uint16_t> bias_q = {0, 100, 1000, 20000, 32768, 40000, 60000, 65535};
+  RunConstBiasDQAddIrTest(
+      "ConstUInt16DequantizeIsFolded",
+      BuildConstBiasDQAddModel<uint16_t>({8}, bias_q, 1e-3f, static_cast<uint16_t>(32768)),
+      [](const std::filesystem::path& dump_dir) {
+        AssertOpInQnnGraph(dump_dir, "Dequantize", 0);
         AssertOpInQnnGraph(dump_dir, "ElementWiseAdd", 1);
       });
 }
@@ -3046,13 +3059,14 @@ static void RunConstBiasDQAddOnHtp(const std::vector<int64_t>& bias_shape,
                                    const std::vector<BiasQType>& bias_q_data,
                                    float scale,
                                    BiasQType zero_point,
-                                   float tolerance = 0.01f) {
+                                   float tolerance = 0.01f,
+                                   int opset_version = 13) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
 
   RunQnnModelTest(BuildConstBiasDQAddModel<BiasQType>(bias_shape, bias_q_data, scale, zero_point),
                   provider_options,
-                  /*opset_version=*/13,
+                  opset_version,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(tolerance)});
 }
 
@@ -3086,10 +3100,19 @@ TEST_F(QnnHTPBackendTests, ConstInt32Dequantize_Rank3) {
   RunConstBiasDQAddOnHtp<int32_t>({2, 3, 4}, MakeInt32Ramp(24, 250), 1e-3f, 3);
 }
 
-// Constant 8-bit DQ is not folded and still runs on HTP via a normal Dequantize.
-TEST_F(QnnHTPBackendTests, ConstInt8Dequantize_NotFolded) {
+// Constant 8-bit DQ is folded at compile time too; result matches CPU EP.
+TEST_F(QnnHTPBackendTests, ConstInt8Dequantize_Folded) {
   const std::vector<int8_t> bias_q = {-100, -50, -10, 0, 10, 50, 100, 120};
   RunConstBiasDQAddOnHtp<int8_t>({8}, bias_q, 0.05f, static_cast<int8_t>(2));
+}
+
+// Constant 16-bit unsigned DQ with a non-zero zero-point is folded at compile time; result matches CPU EP.
+TEST_F(QnnHTPBackendTests, ConstUInt16Dequantize_Folded) {
+  const std::vector<uint16_t> bias_q = {0, 100, 1000, 20000, 32768, 40000, 60000, 65535};
+  // 16-bit DequantizeLinear inputs require opset 21.
+  // Small scale keeps dequantized values within about +/-3.3. With 1e-3 they reach about +/-33, where fp16 spacing
+  // (0.03125) exceeds the tolerance and the HTP fp16 Add rounds differently from the CPU EP.
+  RunConstBiasDQAddOnHtp<uint16_t>({8}, bias_q, 1e-4f, static_cast<uint16_t>(32768), 0.01f, /*opset_version=*/21);
 }
 
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
