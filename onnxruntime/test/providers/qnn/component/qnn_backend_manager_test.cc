@@ -143,6 +143,21 @@ TEST(QnnUnit_BackendManagerTest, IsBackendHostMode_ConfigureHostModeTrue_Returns
   EXPECT_TRUE(manager->IsBackendHostMode());
 }
 
+TEST(QnnUnit_BackendManagerTest, SetPerThreadHtpPowerConfigs_MissingMappingReturnsOkWithoutCreatingMapping) {
+  StubApiEnv env;
+  auto manager = MakeManager("libQnnHtp.so", env.api_ptrs, env.logger);
+  ASSERT_NE(manager, nullptr);
+  const auto thread_id = std::this_thread::get_id();
+
+  ASSERT_TRUE(manager->SetPerThreadHtpPowerConfigs(thread_id, /*pre_run=*/true).IsOK());
+  ASSERT_TRUE(manager->SetPerThreadHtpPowerConfigs(thread_id, /*pre_run=*/false).IsOK());
+
+  // Insertion must still succeed: neither call may create an implicit mapping.
+  qnn::PerThreadHtpPowerConfigs_t configs{};
+  configs.power_config_id = 7;
+  EXPECT_TRUE(manager->AddPerThreadHtpPowerConfigMapping(thread_id, configs).IsOK());
+}
+
 // ---------------------------------------------------------------------------
 // Group 1: QnnSerializerConfig — pure C++, no QNN lib needed
 // ---------------------------------------------------------------------------
