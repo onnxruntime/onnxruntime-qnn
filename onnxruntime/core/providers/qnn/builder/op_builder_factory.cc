@@ -148,6 +148,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateTileOpBuilder("Tile", *this);
   CreateTopKOpBuilder("TopK", *this);
   CreateTransposeOpBuilder("Transpose", *this);
+  CreateTriluOpBuilder("Trilu", *this);
   CreateUpsampleOpBuilder("Upsample", *this);
 }
 
