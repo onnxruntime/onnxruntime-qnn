@@ -393,7 +393,7 @@ else {
                 }
 
                 Use-PyVenv -PyVenv $BuildVEnv {
-                    Assert-Success { python.exe -m pip install "uv>=0.14.0" }
+                    Assert-Success { python.exe -m pip install -r "$RepoRoot\uv-requirements.txt" }
                     Assert-Success { uv.exe pip install -r "$RepoRoot\tools\ci_build\github\windows\python\requirements.txt" --tls-ca-store system }
                     Assert-Success -ErrorMessage "Failed to generate build" {
                         & $BuildBatPath --update $ArchArgs $CommonArgs $QnnArgs $PlatformArgs $VersionSuffixArg

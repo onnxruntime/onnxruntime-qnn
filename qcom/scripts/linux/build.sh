@@ -244,7 +244,7 @@ if [ -n "${target_py_version}" ]; then
     else
       log_info "Neither uv nor python${target_py_version} found; bootstrapping uv into ${build_dir}/_uv_bootstrap."
       uv_bootstrap_dir="${build_dir}/_uv_bootstrap"
-      python3 -m pip install --quiet --target="${uv_bootstrap_dir}" "uv>=0.14.0"
+      python3 -m pip install --quiet --target="${uv_bootstrap_dir}" -r "${REPO_ROOT}/uv-requirements.txt"
       # Prefer the console-script binary; fall back to module form if the wheel didn't ship one.
       if [ -x "${uv_bootstrap_dir}/bin/uv" ]; then
         "${uv_bootstrap_dir}/bin/uv" venv --seed --python "${target_py_version}" "${build_venv}"
@@ -254,7 +254,7 @@ if [ -n "${target_py_version}" ]; then
     fi
   fi
 
-  bash -c ". ${build_venv}/bin/activate && pip install 'uv>=0.14.0'"
+  bash -c ". ${build_venv}/bin/activate && pip install -r ${REPO_ROOT}/uv-requirements.txt"
   bash -c ". ${build_venv}/bin/activate && uv pip install -r ${REPO_ROOT}/tools/ci_build/github/linux/python/requirements.txt"
 
   python_for_build="${build_venv}/bin/python"

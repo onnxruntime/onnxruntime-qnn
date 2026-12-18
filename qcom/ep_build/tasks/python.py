@@ -204,7 +204,7 @@ class CreateVenvTask(CompositeTask):
                                         "pip",
                                         "--upgrade",
                                     ],
-                                    ["python", "-m", "pip", "install", "uv>=0.14.0"],
+                                    ["python", "-m", "pip", "install", "-r", str(REPO_ROOT / "uv-requirements.txt")],
                                 ],
                             ),
                         ],
