@@ -1193,6 +1193,25 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpPredication_ParsesBoolOption) {
   }
 }
 
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_DisableHtpAdvancedActivationFusion_ParsesBoolOption) {
+  for (const std::string value : {"", "0", "1", "maybe"}) {
+    SCOPED_TRACE(value.empty() ? "default" : value);
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    const std::string key = EPKey("disable_htp_advanced_activation_fusion");
+    if (!value.empty()) {
+      ctx.session_config[key] = value;
+    }
+    auto factory = MakeFactory(ctx);
+    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                 "User specified " + key + ": " + (value == "1" ? "1" : "0"));
+    if (value == "maybe") {
+      ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE, "Invalid value for " + key);
+    }
+  }
+}
+
 #if ORT_QNN_HTP_MATMUL_LUT_SUPPORTED
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EnableHtpMatmulLutTrue_Succeeds) {
   EpStubContext ctx;
@@ -1758,6 +1777,7 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFie
   ctx.session_config[EPKey("enable_htp_matmul_lut")] = "0";
   ctx.session_config[EPKey("htp_num_cores")] = "3";
   ctx.session_config[EPKey("enable_htp_predication")] = "1";
+  ctx.session_config[EPKey("disable_htp_advanced_activation_fusion")] = "1";
 #ifdef QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
   ctx.session_config[EPKey("enable_htp_cross_device_prepare")] = "1";
 #endif
@@ -1777,6 +1797,7 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFie
     EXPECT_TRUE(configs[i].enable_htp_fp16_clamp_overflow);
     EXPECT_FALSE(configs[i].enable_htp_matmul_lut);
     EXPECT_EQ(configs[i].htp_num_cores, 3u);
+    EXPECT_TRUE(configs[i].disable_htp_advanced_activation_fusion);
 #ifdef QNN_HTP_PREDICATION_AVAILABLE
     EXPECT_TRUE(configs[i].enable_htp_predication);
 #else
@@ -2156,11 +2177,33 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, NonHtpBackend_SkipsAll) {
   configs.vtcm_size_in_mb = 8;
   configs.enable_htp_fp16_precision = true;
   configs.enable_htp_predication = true;
+  configs.disable_htp_advanced_activation_fusion = true;
   qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
       QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
   qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::CPU, configs, builder);
 
   EXPECT_EQ(builder.GetSize(), 0u);
+}
+
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, AdvancedActivationFusionDisabled_Pushed) {
+  qnn::HtpGraphConfigs_t configs{};
+  configs.disable_htp_advanced_activation_fusion = true;
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, builder);
+
+  auto* found = FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_ADVANCED_ACTIVATION_FUSION);
+  ASSERT_NE(found, nullptr);
+  EXPECT_FALSE(found->advancedActivationFusion);
+}
+
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, AdvancedActivationFusionDefault_NotPushed) {
+  qnn::HtpGraphConfigs_t configs{};
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, builder);
+
+  EXPECT_EQ(FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_ADVANCED_ACTIVATION_FUSION), nullptr);
 }
 
 TEST(QnnUnit_PopulateHtpGraphConfigsTest, VtcmSize_Pushed) {

@@ -246,6 +246,11 @@ Refer to the [QAIRT SDK documentation](https://docs.qualcomm.com/doc/80-63442-10
 
 > **Note:** Starting with QAIRT 2.35, HTP floating-point operations use FP16 math on SoCs with floating-point model support, regardless of this setting. `htp_bf16_enable` configures BF16 separately on supported SoCs.
 
+|`"disable_htp_advanced_activation_fusion"`|Description|
+|---|---|
+|`"0"`|Default. Keep the QNN HTP backend's default behavior, which enables Conv + advanced activation fusions.|
+|`"1"`|Disable advanced activation fusions. This may improve numerical accuracy but may impact inference performance.|
+
 |`"enable_htp_monolithic_lstm"`|Description|
 |---|---|
 |'0'|Default. LSTM is expanded into per-timestep cells at the ORT layer.|
