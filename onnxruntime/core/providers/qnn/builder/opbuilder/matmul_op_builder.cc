@@ -21,13 +21,11 @@ namespace qnn {
 
 namespace {
 bool ShouldUseSymmetricU16ForMatMul(float input1_scale) {
-  constexpr float kMaximumValueQuantError = 0.1f;
   constexpr float kMaximumValueQuantError = 0.15f;
 
   // Re-encoding U16 as U8 increases the value-domain quantization step from
   // input1_scale to input1_scale * 65535 / 255. A value can move
   // by at most half of that U8 step when it is rounded. Keep symmetric U16
-  // when that error exceeds the 10% value-domain budget.
   // when that error exceeds the 15% value-domain budget.
   const float u8_half_step = input1_scale * 65535.0f / 255.0f / 2.0f;
   return u8_half_step > kMaximumValueQuantError;
@@ -458,6 +456,16 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
                                                input_1_shape,
                                                use_symmetric_u16,
                                                do_op_validation));
+        const char* conversion_policy = !supports_symmetric_u16   ? "Symmetric uint16 unavailable on the resolved HTP architecture"
+                                        : symmetric_u16_requested ? "Heuristic overridden"
+                                        : use_symmetric_u16       ? "Satisfied heuristic"
+                                                                  : "Did not satisfy heuristic";
+        ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                    ("MatMul node '" + node_unit.Name() + "', input '" + convert_input_name + "' -> '" +
+                     convert_output_name + "': force_symmetric_uint16_on_matmul=" +
+                     (symmetric_u16_requested ? "1" : "0") + "; " + conversion_policy + ", asymmetric uint16 -> " +
+                     (use_symmetric_u16 ? "symmetric uint16" : "uint8"))
+                        .c_str());
         input_names.push_back(convert_output_name);
       } else {
         input_names.push_back(convert_input_name);
