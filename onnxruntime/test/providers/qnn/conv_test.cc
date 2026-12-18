@@ -3685,6 +3685,43 @@ TEST_F(QnnHTPBackendTests, ConvU8U8S32_LargeInput_Dilations_Pads) {
                                      ExpectedEPNodeAssignment::All);
 }
 
+// This testcase is added for testing the behavior of HTP config QNN_HTP_GRAPH_CONFIG_OPTION_ADVANCED_ACTIVATION_FUSION.
+// The accuracy verifier will fail without disabling advanced activation fusions.
+TEST_F(QnnHTPBackendTests, Conv3x3_Silu_Fp16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["enable_htp_fp16_precision"] = "1";
+  provider_options["disable_htp_advanced_activation_fusion"] = "1";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+#endif
+
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("x", {1, 8, 8, 8}, -1.0f, 1.0f);
+    builder.MakeInitializer<float>("weights", {8, 8, 3, 3}, -0.05f, 0.05f);
+    builder.MakeInitializer<float>("bias", {8}, -5.1f, 2.0f);
+
+    std::vector<ONNX_NAMESPACE::AttributeProto> conv_attrs;
+    conv_attrs.push_back(builder.MakeIntsAttribute("dilations", std::vector<int64_t>{1, 1}));
+    conv_attrs.push_back(builder.MakeScalarAttribute("group", int64_t{1}));
+    conv_attrs.push_back(builder.MakeIntsAttribute("kernel_shape", std::vector<int64_t>{3, 3}));
+    conv_attrs.push_back(builder.MakeIntsAttribute("pads", std::vector<int64_t>{1, 1, 1, 1}));
+    conv_attrs.push_back(builder.MakeIntsAttribute("strides", std::vector<int64_t>{2, 2}));
+
+    builder.AddNode("Conv", "Conv", {"x", "weights", "bias"}, {"y"}, kOnnxDomain, conv_attrs);
+    builder.AddNode("Sigmoid", "Sigmoid", {"y"}, {"s"}, kOnnxDomain);
+    builder.AddNode("Mul", "Mul", {"y", "s"}, {"z"}, kOnnxDomain);
+    builder.MakeOutput<float>("z", std::vector<int64_t>{1, 8, 4, 4});
+  };
+
+  RunQnnModelTest(build_model,
+                  provider_options,
+                  17,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.005f)});
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Block-Quantized Conv (BQ Phase 1)
 //
