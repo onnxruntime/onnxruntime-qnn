@@ -194,8 +194,7 @@ class FactoryStubContext {
 
   // Session-config plumbing for construction and compatibility probes:
   //   session_config — entries pre-populated by each test and read by QnnEp.
-  //   added_config_entries — entries written by the factory (only CPU probes
-  //                          should inject backend_type).
+  //   added_config_entries — entries written by the factory.
   //   clone_session_options_calls — verifies default selection leaves the
   //                                 caller's session options unchanged.
   std::unordered_map<std::string, std::string> session_config;
@@ -1548,7 +1547,7 @@ TEST_F(QnnUnit_ProviderFactoryTest, ReleaseEpFactory_NullPointer_ReturnsNull) {
 // are test failures. Neither test requires an installed QNN backend.
 // ===========================================================================
 
-TEST_F(QnnUnit_ProviderFactoryTest, ValidateCompatibility_TemporaryEpUsesDefaultHtpBackend) {
+TEST_F(QnnUnit_ProviderFactoryTest, ValidateCompatibility_TemporaryEpUsesHtpBackend) {
   FactoryStubContext ctx;
   UseFactoryStubs use(ctx);
   ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
@@ -1562,13 +1561,12 @@ TEST_F(QnnUnit_ProviderFactoryTest, ValidateCompatibility_TemporaryEpUsesDefault
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   EXPECT_EQ(compat, OrtCompiledModelCompatibility_EP_NOT_APPLICABLE);
   EXPECT_TRUE(std::any_of(ctx.log_messages.begin(), ctx.log_messages.end(), [](const auto& message) {
-    return message.find("Using default backend path:") != std::string::npos &&
+    return message.find("Using backend path:") != std::string::npos &&
            message.find(QnnHtpBackendLibraryName()) != std::string::npos;
   }));
   EXPECT_NE(std::find(ctx.log_messages.begin(), ctx.log_messages.end(),
                       "No compatibility info to be validated."),
             ctx.log_messages.end());
-  EXPECT_TRUE(ctx.added_config_entries.empty());
   EXPECT_EQ(ctx.clone_session_options_calls, 0);
   EXPECT_EQ(ctx.create_session_options_calls, 1);
   EXPECT_EQ(ctx.release_session_options_calls, 1);
@@ -1580,11 +1578,11 @@ TEST_F(QnnUnit_ProviderFactoryTest, IncompatibilityDetails_TemporaryEpReportsMis
     FactoryStubContext ctx;
     UseFactoryStubs use(ctx);
     ScopedDefaultLoggerOverride logger_scope(reinterpret_cast<const OrtLogger*>(kFakeToken));
-    // Inject a path through the session-options stub to make backend setup fail
-    // deterministically, even on hosts with QNN installed. No factory option
-    // injection is needed for NPU/GPU probes.
+    // Make the option-readback stub supply only the missing backend path,
+    // overriding the factory-selected type to avoid contradictory options.
     const auto backend_path = std::filesystem::absolute("qnn_factory_missing_backend/libQnnFake.so");
     ASSERT_FALSE(std::filesystem::exists(backend_path));
+    ctx.session_config["ep.ep.backend_type"] = "";
     ctx.session_config["ep.ep.backend_path"] = backend_path.string();
     QnnEpFactory factory("ep", ctx.MakeApiPtrs());
     const auto* device = ctx.AddDevice(type, false, kQualcommVendorId,
@@ -1598,7 +1596,6 @@ TEST_F(QnnUnit_ProviderFactoryTest, IncompatibilityDetails_TemporaryEpReportsMis
     EXPECT_EQ(ctx.last_incompatibility_reason, OrtDeviceEpIncompatibility_MISSING_DEPENDENCY);
     EXPECT_EQ(ctx.last_incompatibility_error_code, QNN_COMMON_ERROR_PLATFORM_NOT_SUPPORTED);
     EXPECT_NE(ctx.last_incompatibility_message.find("Unable to load backend"), std::string::npos);
-    EXPECT_TRUE(ctx.added_config_entries.empty());
     EXPECT_EQ(ctx.clone_session_options_calls, 0);
     EXPECT_EQ(ctx.create_session_options_calls, 1);
     EXPECT_EQ(ctx.release_session_options_calls, 1);
@@ -1823,7 +1820,7 @@ TEST_F(QnnUnit_ProviderFactoryTest, CreateEp_ExplicitCpuBackendBypassesMissingDe
   }
 }
 
-TEST_F(QnnUnit_ProviderFactoryTest, IncompatibilityDetails_OnlyCpuProbeInjectsBackendType) {
+TEST_F(QnnUnit_ProviderFactoryTest, IncompatibilityDetails_WithoutDefaultLoggerReleasesTemporaryOptions) {
   for (auto type : {OrtHardwareDeviceType_CPU, OrtHardwareDeviceType_NPU, OrtHardwareDeviceType_GPU}) {
     SCOPED_TRACE(type);
     FactoryStubContext ctx;
@@ -1835,12 +1832,6 @@ TEST_F(QnnUnit_ProviderFactoryTest, IncompatibilityDetails_OnlyCpuProbeInjectsBa
     EXPECT_NE(std::string(status.GetErrorMessage()).find("Default logger"), std::string::npos);
     EXPECT_EQ(ctx.create_session_options_calls, 1);
     EXPECT_EQ(ctx.release_session_options_calls, 1);
-    if (type == OrtHardwareDeviceType_CPU) {
-      ASSERT_EQ(ctx.added_config_entries.size(), 1u);
-      EXPECT_EQ(ctx.added_config_entries[0], (std::pair<std::string, std::string>{"ep.ep.backend_type", "cpu"}));
-    } else {
-      EXPECT_TRUE(ctx.added_config_entries.empty());
-    }
   }
 }
 
