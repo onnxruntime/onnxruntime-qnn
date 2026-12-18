@@ -1629,6 +1629,29 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                     false,
                                                     logger_);
 
+  // QGT-related provider options.
+  const bool disable_qgt = ParseBoolOption(ort_api, session_options_, FormatEPConfigKey("disable_qgt"), false, logger_);
+
+  std::string disable_qgt_passes_str;
+  GetSessionConfigEntryOrDefault(ort_api,
+                                 session_options_,
+                                 FormatEPConfigKey("disable_qgt_passes"),
+                                 "",
+                                 disable_qgt_passes_str);
+  std::vector<std::string> disabled_qgt_passes;
+  for (std::string_view pass_name : qnn::utils::SplitString(disable_qgt_passes_str, ",")) {
+    disabled_qgt_passes.emplace_back(std::string(pass_name));
+  }
+  ORT_CXX_LOG(logger_,
+              ORT_LOGGING_LEVEL_VERBOSE,
+              ("User specified disable_qgt_passes: " + disable_qgt_passes_str).c_str());
+
+  const bool enable_qgt_dump_dlc = ParseBoolOption(ort_api,
+                                                   session_options_,
+                                                   FormatEPConfigKey("enable_qgt_dump_dlc"),
+                                                   false,
+                                                   logger_);
+
 #ifdef USE_QAIRT_API
   const auto backend_filename = std::filesystem::path(backend_path).filename().string();
   const bool requires_qnn_backend = qnn_serializer_config || backend_filename == kDefaultIrBackendPath ||
@@ -1682,7 +1705,10 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                        skip_backend_op_validation,
                                        reused_io_limit_mb,
                                        enable_htp_cross_device_prepare,
-                                       htp_context_init_acceleration},
+                                       htp_context_init_acceleration,
+                                       disable_qgt,
+                                       std::move(disabled_qgt_passes),
+                                       enable_qgt_dump_dlc},
           static_cast<const ApiPtrs&>(*this), logger_);
     }
     backend_manager_ = qnn_backend_manager_;
