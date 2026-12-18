@@ -1,7 +1,8 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS && \
+    (defined(__linux__) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
 
 #include <chrono>
 #include <filesystem>
@@ -16,7 +17,6 @@
 namespace onnxruntime {
 namespace test {
 
-#if defined(__linux__) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
 class QnnAcc_SimpleOp_Accuracy_SumTest : public QnnHTPBackendTests,
                                          public ::testing::WithParamInterface<SimpleSumSpec> {};
 
@@ -35,7 +35,6 @@ TEST_P(QnnAcc_SimpleOp_Accuracy_SumTest, Case) {
 INSTANTIATE_TEST_SUITE_P(
     , QnnAcc_SimpleOp_Accuracy_SumTest, ::testing::ValuesIn(kSimpleSumSpecs),
     [](const ::testing::TestParamInfo<SimpleSumSpec>& i) { return std::string(i.param.name); });
-#endif
 
 // Reuse legacy HTP setup, including platform discovery before architecture skips.
 class QnnAcc_LeakyRelu_AccuracyTest : public QnnHTPBackendTests,
@@ -80,7 +79,7 @@ TEST_P(QnnAcc_LeakyRelu_AccuracyTest, Case) {
     auto build = BuildQDQOpTestCase<uint8_t>("LeakyRelu_node", "LeakyRelu", {input}, {}, attrs);
     GetTestQDQModelFn<uint8_t> checked_build = [build, &spec](ModelTestBuilder& model, std::vector<QuantParams<uint8_t>>& output_params) {
       ASSERT_EQ(output_params.size(), 1u);
-      const auto expected = GetLeakyReluOutputQparams(spec);
+      const auto expected = MakeLeakyReluOutputQuantParams(spec);
       // Compare derived Snapshot metadata to the real CPU reference range.
       EXPECT_FLOAT_EQ(output_params[0].scale, expected.scale);
       EXPECT_EQ(output_params[0].zero_point, expected.zero_point);

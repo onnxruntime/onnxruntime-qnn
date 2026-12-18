@@ -404,7 +404,7 @@ INSTANTIATE_TEST_SUITE_P(
 namespace {
 
 // Common alpha construction: stub backend, no HTP validation or session.
-void CheckAlpha(const LeakyReluSpec& spec, bool explicit_alpha = true) {
+void AssertLeakyReluAlpha(const LeakyReluSpec& spec, bool explicit_alpha = true) {
   OpBuilderTestContext ctx;
   auto node = MakeLeakyReluNode(spec, explicit_alpha);
   SetupMockInitRegistryStubs(ctx);
@@ -454,17 +454,17 @@ void CheckAlpha(const LeakyReluSpec& spec, bool explicit_alpha = true) {
 }  // namespace
 
 TEST(QnnUnit_LeakyRelu_ComponentTest, QuantizedAlpha) {
-  CheckAlpha(kLeakyReluSpecs[0]);
+  AssertLeakyReluAlpha(kLeakyReluSpecs[0]);
 }
 
 TEST(QnnUnit_LeakyRelu_ComponentTest, FP16Alpha) {
-  CheckAlpha(kLeakyReluSpecs[2]);
+  AssertLeakyReluAlpha(kLeakyReluSpecs[2]);
 }
 
 TEST(QnnUnit_LeakyRelu_ComponentTest, DefaultAlpha) {
   auto spec = kLeakyReluSpecs[2];
   spec.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-  CheckAlpha(spec, false);
+  AssertLeakyReluAlpha(spec, false);
 }
 
 }  // namespace test
