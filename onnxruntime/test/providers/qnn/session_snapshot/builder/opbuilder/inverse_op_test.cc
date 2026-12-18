@@ -16,8 +16,8 @@ namespace test {
 namespace {
 
 // Session Snapshot computes the same CPU-derived output range as Accuracy.
-void GetInverseOutputQuantParams(const TestInputDef<float>& input,
-                                 std::vector<QuantParams<uint8_t>>& params) {
+void MakeInverseOutputQuantParams(const TestInputDef<float>& input,
+                                  std::vector<QuantParams<uint8_t>>& params) {
   std::unique_ptr<ModelAndBuilder> reference;
   CreateModelInMemory(reference, BuildOpTestCase<float>("Inverse_node", "Inverse", {input}, {}, {}, kMSDomain), 18);
   ASSERT_NE(reference, nullptr);
@@ -42,7 +42,7 @@ TEST_P(QnnSnapshot_Inverse_SessionTest, Case) {
   // QDQ default gate. Direct op-builder Snapshots have no numerical gate.
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
   std::vector<QuantParams<uint8_t>> output_params;
-  ASSERT_NO_FATAL_FAILURE(GetInverseOutputQuantParams(input, output_params));
+  ASSERT_NO_FATAL_FAILURE(MakeInverseOutputQuantParams(input, output_params));
   ASSERT_EQ(output_params.size(), 1u);
   const auto input_params = GetTestInputQuantParams<uint8_t>(input);
   RecordProperty("input_data", nlohmann::json(input.GetRawData()).dump());
@@ -50,13 +50,13 @@ TEST_P(QnnSnapshot_Inverse_SessionTest, Case) {
   RecordProperty("input_zero_point", std::to_string(input_params.zero_point));
   RecordProperty("output_scale", nlohmann::json(output_params[0].scale).dump());
   RecordProperty("output_zero_point", std::to_string(output_params[0].zero_point));
-  auto qdq = BuildQDQInverseTestCase<uint8_t>({input}, {}, true);
+  auto qdq = BuildInverseQDQModel<uint8_t>({input}, {}, true);
   GetTestModelFn build = [qdq, output_params](ModelTestBuilder& builder) mutable { qdq(builder, output_params); };
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   options["num_graph_prepare_threads"] = "1";
 #endif
   auto check = [shape = spec.shape, input_params, output_params](const nlohmann::json& graph) {
-    ASSERT_NO_FATAL_FAILURE(AssertInverseQdqGraph(graph, shape, input_params, output_params[0]));
+    ASSERT_NO_FATAL_FAILURE(AssertInverseQDQGraph(graph, shape, input_params, output_params[0]));
   };
   AssertSessionSnapshotJson(build, options, 18, spec.name, "", check, __FILE__);
 }
