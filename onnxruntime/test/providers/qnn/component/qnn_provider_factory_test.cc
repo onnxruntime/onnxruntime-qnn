@@ -194,13 +194,13 @@ class FactoryStubContext {
 
   // Session-config plumbing for construction and compatibility probes:
   //   session_config — entries pre-populated by each test and read by QnnEp.
-  //   added_config_entries — entries written by the factory (only CPU probes
-  //                          should inject backend_type).
+  //   added_config_entries — defaults written to EP-owned cloned options.
   //   clone_session_options_calls — verifies default selection leaves the
   //                                 caller's session options unchanged.
   std::unordered_map<std::string, std::string> session_config;
   std::vector<std::pair<std::string, std::string>> added_config_entries;
   int clone_session_options_calls = 0;
+  std::unordered_map<const OrtSessionOptions*, KeyValues> cloned_session_configs;
 
   FactoryStubContext() {
     // QnnEpFactory owns the real Ort::CustomOpDomain objects it registers in
@@ -334,50 +334,22 @@ class FactoryStubContext {
     };
 
     stub_ort_api.HasSessionConfigEntry =
-        [](const OrtSessionOptions*, const char* key, int* out) noexcept -> OrtStatus* {
+        [](const OrtSessionOptions* options, const char* key, int* out) noexcept -> OrtStatus* {
       auto* self = current_;
-      *out = 0;
-      if (self == nullptr || key == nullptr) return nullptr;
-      if (self->session_config.count(key)) {
-        *out = 1;
-        return nullptr;
-      }
-      for (const auto& kv : self->added_config_entries) {
-        if (kv.first == key) {
-          *out = 1;
-          return nullptr;
-        }
-      }
+      const auto cloned = self->cloned_session_configs.find(options);
+      const auto& config = cloned == self->cloned_session_configs.end() ? self->session_config : cloned->second;
+      *out = config.count(key) ? 1 : 0;
       return nullptr;
     };
-    // Reads back an entry previously added via AddSessionConfigEntry or
-    // pre-populated in session_config. Missing keys report size==1 with an
-    // empty NUL-terminated buffer, mirroring ORT's public API contract.
     stub_ort_api.GetSessionConfigEntry =
-        [](const OrtSessionOptions*, const char* key, char* buf, size_t* sz) noexcept -> OrtStatus* {
+        [](const OrtSessionOptions* options, const char* key, char* buf, size_t* sz) noexcept -> OrtStatus* {
       auto* self = current_;
-      const std::string* val = nullptr;
-      if (self != nullptr && key != nullptr) {
-        auto it = self->session_config.find(key);
-        if (it != self->session_config.end()) {
-          val = &it->second;
-        } else {
-          for (const auto& kv : self->added_config_entries) {
-            if (kv.first == key) {
-              val = &kv.second;
-              break;
-            }
-          }
-        }
-      }
-      if (val != nullptr) {
-        const size_t needed = val->size() + 1;
-        if (buf != nullptr) std::memcpy(buf, val->c_str(), needed);
-        *sz = needed;
-      } else {
-        if (buf != nullptr) buf[0] = '\0';
-        *sz = 1;
-      }
+      const auto cloned = self->cloned_session_configs.find(options);
+      const auto& config = cloned == self->cloned_session_configs.end() ? self->session_config : cloned->second;
+      const auto entry = config.find(key);
+      const char* value = entry == config.end() ? "" : entry->second.c_str();
+      *sz = std::strlen(value) + 1;
+      if (buf) std::memcpy(buf, value, *sz);
       return nullptr;
     };
     stub_ort_api.CreateSessionOptions = [](OrtSessionOptions** out) noexcept -> OrtStatus* {
@@ -386,19 +358,25 @@ class FactoryStubContext {
       return nullptr;
     };
     stub_ort_api.CloneSessionOptions =
-        [](const OrtSessionOptions*, OrtSessionOptions** out) noexcept -> OrtStatus* {
-      if (auto* self = current_) ++self->clone_session_options_calls;
-      *out = reinterpret_cast<OrtSessionOptions*>(kFakeToken);
+        [](const OrtSessionOptions* options, OrtSessionOptions** out) noexcept -> OrtStatus* {
+      auto* self = current_;
+      const auto cloned = self->cloned_session_configs.find(options);
+      const auto& config = cloned == self->cloned_session_configs.end() ? self->session_config : cloned->second;
+      *out = reinterpret_cast<OrtSessionOptions*>(0x2000 + ++self->clone_session_options_calls);
+      self->cloned_session_configs.emplace(*out, config);
       return nullptr;
     };
-    stub_ort_api.ReleaseSessionOptions = [](OrtSessionOptions*) noexcept {
+    stub_ort_api.ReleaseSessionOptions = [](OrtSessionOptions* options) noexcept {
       ++current_->release_session_options_calls;
+      current_->cloned_session_configs.erase(options);
     };
     stub_ort_api.AddSessionConfigEntry =
-        [](OrtSessionOptions*, const char* key, const char* value) noexcept -> OrtStatus* {
-      if (auto* self = current_) {
-        self->added_config_entries.emplace_back(key ? key : "", value ? value : "");
-      }
+        [](OrtSessionOptions* options, const char* key, const char* value) noexcept -> OrtStatus* {
+      auto* self = current_;
+      self->added_config_entries.emplace_back(key, value);
+      const auto cloned = self->cloned_session_configs.find(options);
+      auto& config = cloned == self->cloned_session_configs.end() ? self->session_config : cloned->second;
+      config[key] = value;
       return nullptr;
     };
     stub_ort_api.Logger_LogMessage =
@@ -456,7 +434,7 @@ class FactoryStubContext {
         [](OrtHardwareDeviceType type, uint32_t vendor, uint32_t id, const char*,
            const OrtKeyValuePairs* metadata, OrtHardwareDevice** out) noexcept -> OrtStatus* {
       auto* self = current_;
-      if (self->fail_create_hardware && type == OrtHardwareDeviceType_GPU) {
+      if (self->fail_create_hardware) {
         *out = nullptr;
         return self->stub_ort_api.CreateStatus(ORT_FAIL, "stub CreateHardwareDevice failure");
       }
@@ -996,11 +974,11 @@ TEST_F(QnnUnit_ProviderFactoryTest, CreateEp_VirtualNpuRejectsConflictingSocWith
   const auto npu = MakeFakeHwDevice(125);
   ctx.device_type_map[npu] = OrtHardwareDeviceType_NPU;
   ctx.virtual_devices.insert(npu);
-  ctx.env_config["target_architecture"] = "60";
+  FactoryStubContext::KeyValues target_metadata{{"target_architecture", "60"}};
   // Both SoCs use HTP V73, but the selected SoC must still be preserved.
   ctx.session_config["ep.qnnexecutionprovider.soc_model"] = "43";
   const OrtHardwareDevice* devices[] = {npu};
-  const OrtKeyValuePairs* metadata[] = {reinterpret_cast<const OrtKeyValuePairs*>(kFakeToken)};
+  const OrtKeyValuePairs* metadata[] = {reinterpret_cast<const OrtKeyValuePairs*>(&target_metadata)};
   OrtEp* ep = nullptr;
   OrtStatus* status = factory.CreateEp(
       &factory, devices, metadata, 1, reinterpret_cast<const OrtSessionOptions*>(kFakeToken),
@@ -1009,6 +987,8 @@ TEST_F(QnnUnit_ProviderFactoryTest, CreateEp_VirtualNpuRejectsConflictingSocWith
   EXPECT_EQ(StubStatusCode(ctx, status), ORT_INVALID_ARGUMENT);
   EXPECT_NE(StubStatusMsg(ctx, status).find("soc_model"), std::string::npos);
   EXPECT_EQ(ep, nullptr);
+  EXPECT_EQ(ctx.clone_session_options_calls, 1);
+  EXPECT_EQ(ctx.release_session_options_calls, 1);
   ctx.stub_ort_api.ReleaseStatus(status);
 }
 
@@ -1187,9 +1167,9 @@ TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_CrossCompileHost_Adverti
   const auto* gpu = ctx.synthesized_devices[1];
   EXPECT_EQ(ctx.device_type_map.at(npu), OrtHardwareDeviceType_NPU);
   EXPECT_EQ(ctx.device_type_map.at(gpu), OrtHardwareDeviceType_GPU);
-  EXPECT_EQ(ctx.device_ids.at(npu), 0u);
+  EXPECT_EQ(ctx.device_ids.at(npu), 0x36334630u);
   EXPECT_EQ(ctx.device_ids.at(gpu), 0x36334630u);
-  EXPECT_TRUE(ctx.ep_metadata.at(npu).empty());
+  EXPECT_EQ(ctx.ep_metadata.at(npu).at("target_architecture"), "88");
   EXPECT_TRUE(ctx.ep_options.at(npu).empty());
   EXPECT_EQ(ctx.ep_metadata.at(gpu).at("target_architecture"), "88");
   EXPECT_EQ(ctx.ep_options.at(gpu).at("soc_model"), "88");
@@ -1612,13 +1592,8 @@ TEST_F(QnnUnit_ProviderFactoryTest, IncompatibilityDetails_TemporaryEpReportsMis
 // ===========================================================================
 
 TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_VirtualGpuOptInAndCapacity) {
-#if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
-  constexpr size_t npu_count = 2;
-#else
-  constexpr size_t npu_count = 1;
-#endif
   for (const char* allow : {"", "0", "1", "true"}) {
-    for (size_t capacity : {0u, 1u, 2u, 3u}) {
+    for (size_t capacity : {0u, 1u, 2u}) {
       SCOPED_TRACE(allow);
       SCOPED_TRACE(capacity);
       FactoryStubContext ctx;
@@ -1627,21 +1602,20 @@ TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_VirtualGpuOptInAndCapaci
       // Supplying an NPU makes this independent of host NPU discovery.
       const OrtHardwareDevice* devices[] = {ctx.AddDevice(OrtHardwareDeviceType_NPU)};
       if (*allow) ctx.env_config["allow_virtual_devices"] = allow;
-      OrtEpDevice* output[4] = {};
+      OrtEpDevice* output[3] = {};
       size_t count = 99;
       Ort::Status status(factory.GetSupportedDevices(&factory, devices, 1, output, capacity, &count));
       ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
-      const bool opt_in = std::strcmp(allow, "1") == 0;
-      const size_t expected = std::min(capacity, opt_in ? npu_count + 1 : size_t{1});
+      const size_t expected = capacity == 0 ? 0 : (std::strcmp(allow, "1") == 0 && capacity == 2 ? 2 : 1);
       EXPECT_EQ(count, expected);
       EXPECT_EQ(output[capacity], nullptr);
-      ASSERT_EQ(ctx.synthesized_devices.size(), expected == 0 ? 0 : expected - 1);
-      if (opt_in && capacity > npu_count) {
-        const auto* gpu = ctx.synthesized_devices.back();
+      ASSERT_EQ(ctx.synthesized_devices.size(), expected == 2 ? 1u : 0u);
+      if (expected == 2) {
+        const auto* gpu = ctx.synthesized_devices.front();
         EXPECT_EQ(ctx.device_type_map.at(gpu), OrtHardwareDeviceType_GPU);
         EXPECT_EQ(ctx.device_vendor_map.at(gpu), kQualcommVendorId);
         EXPECT_EQ(ctx.hardware_metadata.at(gpu).at(kOrtHardwareDevice_MetadataKey_IsVirtual), "1");
-        EXPECT_EQ(ctx.add_allocator_info_calls, npu_count);  // NPU only.
+        EXPECT_EQ(ctx.add_allocator_info_calls, 1);  // NPU only.
       }
     }
   }
@@ -1658,14 +1632,8 @@ TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_PhysicalGpuNotDuplicated
   size_t count = 0;
   Ort::Status status(factory.GetSupportedDevices(&factory, devices, 2, output, 4, &count));
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
-#if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
-  EXPECT_EQ(count, 3u);
-  ASSERT_EQ(ctx.synthesized_devices.size(), 1u);
-  EXPECT_EQ(ctx.device_type_map.at(ctx.synthesized_devices.front()), OrtHardwareDeviceType_NPU);
-#else
   EXPECT_EQ(count, 2u);
   EXPECT_TRUE(ctx.synthesized_devices.empty());
-#endif
 }
 
 TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_TargetOverrideDoesNotAlterSuppliedDevices) {
@@ -1704,11 +1672,6 @@ TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_EnvironmentErrorPropagat
 }
 
 TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_SyntheticGpuFailureRollsBackPublishedNpu) {
-#if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
-  constexpr size_t npu_count = 2;
-#else
-  constexpr size_t npu_count = 1;
-#endif
   for (bool fail_hardware : {false, true}) {
     SCOPED_TRACE(fail_hardware);
     FactoryStubContext ctx;
@@ -1717,21 +1680,20 @@ TEST_F(QnnUnit_ProviderFactoryTest, GetSupportedDevices_SyntheticGpuFailureRolls
       QnnEpFactory factory("ep", ctx.MakeApiPtrs());
       ctx.env_config["allow_virtual_devices"] = "1";
       ctx.fail_create_hardware = fail_hardware;
-      ctx.fail_create_ep_device_call = fail_hardware ? 0 : static_cast<int>(npu_count + 1);
+      ctx.fail_create_ep_device_call = fail_hardware ? 0 : 2;
       const OrtHardwareDevice* devices[] = {ctx.AddDevice(OrtHardwareDeviceType_NPU)};
-      OrtEpDevice* output[3] = {};
+      OrtEpDevice* output[2] = {};
       size_t count = 0;
-      Ort::Status status(factory.GetSupportedDevices(&factory, devices, 1, output, 3, &count));
+      Ort::Status status(factory.GetSupportedDevices(&factory, devices, 1, output, 2, &count));
       ASSERT_FALSE(status.IsOK());
       // Failed discovery rolls back all EP outputs and synthesized hardware from this call.
       EXPECT_EQ(count, 0u);
       EXPECT_EQ(output[0], nullptr);
       EXPECT_EQ(output[1], nullptr);
-      EXPECT_EQ(output[2], nullptr);
-      EXPECT_EQ(ctx.release_ep_device_calls, npu_count);
-      EXPECT_EQ(ctx.released_hardware.size(), npu_count - (fail_hardware ? 1 : 0));
+      EXPECT_EQ(ctx.release_ep_device_calls, 1);
+      EXPECT_EQ(ctx.released_hardware.size(), fail_hardware ? 0u : 1u);
     }
-    EXPECT_EQ(ctx.released_hardware.size(), npu_count - (fail_hardware ? 1 : 0));
+    EXPECT_EQ(ctx.released_hardware.size(), fail_hardware ? 0u : 1u);
   }
 }
 
@@ -1790,10 +1752,8 @@ TEST_F(QnnUnit_ProviderFactoryTest, CreateEp_DefaultBackendSelectionPreservesSes
       return message.find("Using backend path:") != std::string::npos &&
              message.find(expected_backend) != std::string::npos;
     }));
-    EXPECT_EQ(ctx.clone_session_options_calls, 1);
-    ASSERT_EQ(ctx.added_config_entries.size(), 1u);
-    EXPECT_EQ(ctx.added_config_entries[0].first, "ep.ep.backend_path");
-    EXPECT_EQ(std::filesystem::path(ctx.added_config_entries[0].second).filename().string(), expected_backend);
+    EXPECT_EQ(ctx.clone_session_options_calls, 0);
+    EXPECT_TRUE(ctx.added_config_entries.empty());
   }
 }
 
@@ -1823,7 +1783,7 @@ TEST_F(QnnUnit_ProviderFactoryTest, CreateEp_ExplicitCpuBackendBypassesMissingDe
   }
 }
 
-TEST_F(QnnUnit_ProviderFactoryTest, IncompatibilityDetails_OnlyCpuProbeInjectsBackendType) {
+TEST_F(QnnUnit_ProviderFactoryTest, IncompatibilityDetails_NoProbeInjectsBackendType) {
   for (auto type : {OrtHardwareDeviceType_CPU, OrtHardwareDeviceType_NPU, OrtHardwareDeviceType_GPU}) {
     SCOPED_TRACE(type);
     FactoryStubContext ctx;
@@ -1835,78 +1795,181 @@ TEST_F(QnnUnit_ProviderFactoryTest, IncompatibilityDetails_OnlyCpuProbeInjectsBa
     EXPECT_NE(std::string(status.GetErrorMessage()).find("Default logger"), std::string::npos);
     EXPECT_EQ(ctx.create_session_options_calls, 1);
     EXPECT_EQ(ctx.release_session_options_calls, 1);
-    if (type == OrtHardwareDeviceType_CPU) {
-      ASSERT_EQ(ctx.added_config_entries.size(), 1u);
-      EXPECT_EQ(ctx.added_config_entries[0], (std::pair<std::string, std::string>{"ep.ep.backend_type", "cpu"}));
-    } else {
-      EXPECT_TRUE(ctx.added_config_entries.empty());
-    }
+    EXPECT_TRUE(ctx.added_config_entries.empty());
   }
 }
 
-TEST_F(QnnUnit_ProviderFactoryTest, IncompatibilityDetails_CpuConfigFailureReleasesTemporaryOptions) {
+TEST_F(QnnUnit_ProviderFactoryTest, CompatibilityProbe_SelectsCpuWithoutSessionDefaults) {
   FactoryStubContext ctx;
   UseFactoryStubs use(ctx);
-  ctx.stub_ort_api.AddSessionConfigEntry = [](OrtSessionOptions*, const char*, const char*) noexcept -> OrtStatus* {
-    return FactoryStubContext::current_->stub_ort_api.CreateStatus(ORT_FAIL, "CPU config failure");
-  };
+  ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
   QnnEpFactory factory("ep", ctx.MakeApiPtrs());
-  Ort::Status status(factory.GetHardwareDeviceIncompatibilityDetails(
-      &factory, ctx.AddDevice(OrtHardwareDeviceType_CPU), reinterpret_cast<OrtDeviceEpIncompatibilityDetails*>(kFakeToken)));
-  ASSERT_FALSE(status.IsOK());
-  EXPECT_EQ(status.GetErrorMessage(), "CPU config failure");
-  EXPECT_EQ(ctx.create_session_options_calls, 1);
-  EXPECT_EQ(ctx.release_session_options_calls, 1);
+  const OrtHardwareDevice* devices[] = {ctx.AddDevice(OrtHardwareDeviceType_CPU)};
+  auto ep = std::make_unique<QnnEp>(
+      factory, "ep", *reinterpret_cast<const OrtSessionOptions*>(kFakeToken), devices,
+      gsl::span<const OrtKeyValuePairs* const>{}, QnnEp::CreationMode::CompatibilityProbe,
+      reinterpret_cast<const OrtLogger*>(kFakeToken));
+  EXPECT_TRUE(std::any_of(ctx.log_messages.begin(), ctx.log_messages.end(), [](const auto& message) {
+    return message.find("Using backend path:") != std::string::npos && message.find("QnnCpu") != std::string::npos;
+  }));
+  EXPECT_TRUE(ctx.added_config_entries.empty());
+  EXPECT_EQ(ctx.clone_session_options_calls, 0);
 }
 
-#if defined(_WIN32) && QNN_ARCH_ARM64 && \
-    (QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 40))
+TEST_F(QnnUnit_ProviderFactoryTest, CompatibilityProbe_VirtualNpuDoesNotRequireSessionTarget) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+  const OrtHardwareDevice* devices[] = {ctx.AddDevice(OrtHardwareDeviceType_NPU, true)};
+  auto ep = std::make_unique<QnnEp>(
+      factory, "ep", *reinterpret_cast<const OrtSessionOptions*>(kFakeToken), devices,
+      gsl::span<const OrtKeyValuePairs* const>{}, QnnEp::CreationMode::CompatibilityProbe,
+      reinterpret_cast<const OrtLogger*>(kFakeToken));
+  EXPECT_TRUE(std::any_of(ctx.log_messages.begin(), ctx.log_messages.end(), [](const auto& message) {
+    return message.find("Context cache enable: 0") != std::string::npos;
+  }));
+  EXPECT_TRUE(ctx.added_config_entries.empty());
+  EXPECT_EQ(ctx.clone_session_options_calls, 0);
+}
+
+#if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
 
 TEST_F(QnnUnit_ProviderFactoryTest,
        CreateEp_VirtualNpu_InjectsLockdownAotDefaultsAndTarget) {
-  FactoryStubContext ctx;
-  UseFactoryStubs use(ctx);
-  QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
-
-  OrtHardwareDevice* virtual_npu = MakeFakeHwDevice(25);
-  ctx.device_type_map[virtual_npu] = OrtHardwareDeviceType_NPU;
-  ctx.device_vendor_map[virtual_npu] = kQualcommVendorId;
-  ctx.virtual_devices.insert(virtual_npu);
-  FactoryStubContext::KeyValues metadata_values{{"target_architecture", "60"}};
-
-  auto* fake_session_opts = reinterpret_cast<OrtSessionOptions*>(kFakeToken);
-  auto* fake_logger = reinterpret_cast<OrtLogger*>(kFakeToken);
-  auto* fake_metadata = reinterpret_cast<const OrtKeyValuePairs*>(&metadata_values);
-  OrtEp* ep = nullptr;
-  const OrtHardwareDevice* devices[] = {virtual_npu};
-  const OrtKeyValuePairs* metadata[] = {fake_metadata};
-
-  OrtStatus* status = factory.CreateEp(&factory, devices, metadata, 1,
-                                       fake_session_opts, fake_logger, &ep);
-
-  const auto has_entry = [&ctx](std::string_view suffix, std::string_view value) {
-    return std::any_of(ctx.added_config_entries.begin(), ctx.added_config_entries.end(),
-                       [suffix, value](const auto& entry) {
-                         const std::string_view key = entry.first;
-                         return key.size() >= suffix.size() &&
-                                key.substr(key.size() - suffix.size()) == suffix && entry.second == value;
-                       });
-  };
-  EXPECT_TRUE(has_entry("htp_arch", "73"));
-  EXPECT_TRUE(has_entry("soc_model", "60"));
-  EXPECT_TRUE(has_entry("ep.context_enable", "1"));
-  EXPECT_TRUE(has_entry("enable_htp_prepare_only", "1"));
-  EXPECT_TRUE(has_entry("enable_htp_cross_device_prepare", "1"));
-
-  if (status == nullptr) {
-    EXPECT_NE(ep, nullptr);
-    factory.ReleaseEp(&factory, ep);
-  } else {
-    ctx.stub_ort_api.ReleaseStatus(status);
+  for (const char* automatic : {static_cast<const char*>(nullptr), "", "0"}) {
+    SCOPED_TRACE(automatic ? automatic : "missing");
+    FactoryStubContext ctx;
+    UseFactoryStubs use(ctx);
+    QnnEpFactory factory("QNNExecutionProvider", ctx.MakeApiPtrs());
+    if (automatic) {
+      ctx.session_config["ep.qnnexecutionprovider.htp_arch"] = automatic;
+      ctx.session_config["ep.qnnexecutionprovider.soc_model"] = automatic;
+    }
+    const auto original_config = ctx.session_config;
+    FactoryStubContext::KeyValues target_metadata{{"target_architecture", "60"}};
+    const OrtHardwareDevice* devices[] = {ctx.AddDevice(OrtHardwareDeviceType_NPU, true)};
+    const OrtKeyValuePairs* metadata[] = {reinterpret_cast<const OrtKeyValuePairs*>(&target_metadata)};
+    OrtEp* ep = nullptr;
+    Ort::Status status(factory.CreateEp(&factory, devices, metadata, 1,
+                                        reinterpret_cast<const OrtSessionOptions*>(kFakeToken),
+                                        reinterpret_cast<const OrtLogger*>(kFakeToken), &ep));
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    std::unique_ptr<QnnEp> owned_ep(static_cast<QnnEp*>(ep));
+    ASSERT_NE(owned_ep, nullptr);
+    ASSERT_EQ(ctx.cloned_session_configs.size(), 1u);
+    const auto& config = ctx.cloned_session_configs.begin()->second;
+    EXPECT_EQ(config.at("ep.qnnexecutionprovider.htp_arch"), "73");
+    EXPECT_EQ(config.at("ep.qnnexecutionprovider.soc_model"), "60");
+    EXPECT_EQ(config.at("ep.context_enable"), "1");
+    EXPECT_EQ(config.at("ep.qnnexecutionprovider.enable_htp_prepare_only"), "1");
+    EXPECT_EQ(config.at("ep.qnnexecutionprovider.enable_htp_cross_device_prepare"), "1");
+    EXPECT_EQ(ctx.session_config, original_config);
+    EXPECT_EQ(ctx.clone_session_options_calls, 1);
+    EXPECT_EQ(ctx.release_session_options_calls, 0);
+    owned_ep.reset();
+    EXPECT_EQ(ctx.release_session_options_calls, 1);
+    EXPECT_TRUE(ctx.cloned_session_configs.empty());
   }
 }
 
-#endif  // defined(_WIN32) && QNN_ARCH_ARM64 && QNN API >= 2.40
+TEST_F(QnnUnit_ProviderFactoryTest, CreateEp_VirtualNpuPreservesExplicitSessionDefaults) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+  ctx.session_config = {{"ep.context_enable", "0"},
+                        {"ep.ep.enable_htp_prepare_only", "0"},
+                        {"ep.ep.enable_htp_cross_device_prepare", "0"}};
+  const auto original_config = ctx.session_config;
+  FactoryStubContext::KeyValues target_metadata{{"target_architecture", "60"}};
+  const OrtHardwareDevice* devices[] = {ctx.AddDevice(OrtHardwareDeviceType_NPU, true)};
+  const OrtKeyValuePairs* metadata[] = {reinterpret_cast<const OrtKeyValuePairs*>(&target_metadata)};
+  OrtEp* ep = nullptr;
+  Ort::Status status(factory.CreateEp(&factory, devices, metadata, 1,
+                                      reinterpret_cast<const OrtSessionOptions*>(kFakeToken),
+                                      reinterpret_cast<const OrtLogger*>(kFakeToken), &ep));
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  std::unique_ptr<QnnEp> owned_ep(static_cast<QnnEp*>(ep));
+  ASSERT_EQ(ctx.cloned_session_configs.size(), 1u);
+  const auto& config = ctx.cloned_session_configs.begin()->second;
+  for (const auto& [key, value] : original_config) EXPECT_EQ(config.at(key), value);
+  EXPECT_EQ(ctx.session_config, original_config);
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, CreateEp_VirtualNpuRejectsInvalidOrConflictingTargets) {
+  const std::vector<std::pair<std::string, std::string>> targets = {
+      {"", ""}, {"0", ""}, {"60junk", ""}, {"4294967296", ""}, {"1", ""}, {"60", "43"}};
+  for (const auto& [first, second] : targets) {
+    SCOPED_TRACE(first);
+    SCOPED_TRACE(second);
+    FactoryStubContext ctx;
+    UseFactoryStubs use(ctx);
+    QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+    FactoryStubContext::KeyValues first_metadata{{"target_architecture", first}};
+    FactoryStubContext::KeyValues second_metadata{{"target_architecture", second}};
+    const OrtHardwareDevice* devices[] = {ctx.AddDevice(OrtHardwareDeviceType_NPU, true),
+                                          ctx.AddDevice(OrtHardwareDeviceType_NPU, true)};
+    const OrtKeyValuePairs* metadata[] = {reinterpret_cast<const OrtKeyValuePairs*>(&first_metadata),
+                                         reinterpret_cast<const OrtKeyValuePairs*>(&second_metadata)};
+    OrtEp* ep = nullptr;
+    Ort::Status status(factory.CreateEp(&factory, devices, metadata, second.empty() ? 1 : 2,
+                                        reinterpret_cast<const OrtSessionOptions*>(kFakeToken),
+                                        reinterpret_cast<const OrtLogger*>(kFakeToken), &ep));
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_EQ(status.GetErrorCode(), ORT_INVALID_ARGUMENT);
+    EXPECT_EQ(ep, nullptr);
+    EXPECT_EQ(ctx.release_session_options_calls, ctx.clone_session_options_calls);
+  }
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, CreateEp_VirtualNpuRejectsConflictingExplicitTargets) {
+  for (const auto& option : {std::pair<std::string, std::string>{"htp_arch", "75"},
+                             {"soc_model", "SM8550"}, {"soc_model", "unknown"}}) {
+    SCOPED_TRACE(option.first);
+    SCOPED_TRACE(option.second);
+    FactoryStubContext ctx;
+    UseFactoryStubs use(ctx);
+    QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+    ctx.session_config["ep.ep." + option.first] = option.second;
+    FactoryStubContext::KeyValues target_metadata{{"target_architecture", "60"}};
+    const OrtHardwareDevice* devices[] = {ctx.AddDevice(OrtHardwareDeviceType_NPU, true)};
+    const OrtKeyValuePairs* metadata[] = {reinterpret_cast<const OrtKeyValuePairs*>(&target_metadata)};
+    OrtEp* ep = nullptr;
+    Ort::Status status(factory.CreateEp(&factory, devices, metadata, 1,
+                                        reinterpret_cast<const OrtSessionOptions*>(kFakeToken),
+                                        reinterpret_cast<const OrtLogger*>(kFakeToken), &ep));
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_EQ(status.GetErrorCode(), ORT_INVALID_ARGUMENT);
+    EXPECT_NE(std::string(status.GetErrorMessage()).find(option.first), std::string::npos);
+    EXPECT_EQ(ep, nullptr);
+    EXPECT_EQ(ctx.clone_session_options_calls, 1);
+    EXPECT_EQ(ctx.release_session_options_calls, 1);
+  }
+}
+
+TEST_F(QnnUnit_ProviderFactoryTest, CreateEp_VirtualNpuDefaultFailureReleasesClonedOptions) {
+  FactoryStubContext ctx;
+  UseFactoryStubs use(ctx);
+  ctx.stub_ort_api.AddSessionConfigEntry = [](OrtSessionOptions*, const char*, const char*) noexcept -> OrtStatus* {
+    return FactoryStubContext::current_->stub_ort_api.CreateStatus(ORT_INVALID_ARGUMENT, "option write failure");
+  };
+  QnnEpFactory factory("ep", ctx.MakeApiPtrs());
+  FactoryStubContext::KeyValues target_metadata{{"target_architecture", "60"}};
+  const OrtHardwareDevice* devices[] = {ctx.AddDevice(OrtHardwareDeviceType_NPU, true)};
+  const OrtKeyValuePairs* metadata[] = {reinterpret_cast<const OrtKeyValuePairs*>(&target_metadata)};
+  OrtEp* ep = nullptr;
+  Ort::Status status(factory.CreateEp(&factory, devices, metadata, 1,
+                                      reinterpret_cast<const OrtSessionOptions*>(kFakeToken),
+                                      reinterpret_cast<const OrtLogger*>(kFakeToken), &ep));
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_EQ(status.GetErrorCode(), ORT_INVALID_ARGUMENT);
+  EXPECT_STREQ(status.GetErrorMessage(), "option write failure");
+  EXPECT_EQ(ep, nullptr);
+  EXPECT_EQ(ctx.clone_session_options_calls, 1);
+  EXPECT_EQ(ctx.release_session_options_calls, 1);
+}
+
+#endif  // defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
 
 }  // namespace test
 }  // namespace onnxruntime
