@@ -995,11 +995,11 @@ TEST_F(QnnUnit_ProviderFactoryTest, CreateEp_VirtualNpuRejectsConflictingSocWith
   const auto npu = MakeFakeHwDevice(125);
   ctx.device_type_map[npu] = OrtHardwareDeviceType_NPU;
   ctx.virtual_devices.insert(npu);
-  ctx.env_config["target_architecture"] = "60";
+  const FactoryStubContext::KeyValues target_metadata{{"target_architecture", "60"}};
   // Both SoCs use HTP V73, but the selected SoC must still be preserved.
   ctx.session_config["ep.qnnexecutionprovider.soc_model"] = "43";
   const OrtHardwareDevice* devices[] = {npu};
-  const OrtKeyValuePairs* metadata[] = {reinterpret_cast<const OrtKeyValuePairs*>(kFakeToken)};
+  const OrtKeyValuePairs* metadata[] = {reinterpret_cast<const OrtKeyValuePairs*>(&target_metadata)};
   OrtEp* ep = nullptr;
   OrtStatus* status = factory.CreateEp(
       &factory, devices, metadata, 1, reinterpret_cast<const OrtSessionOptions*>(kFakeToken),
