@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #pragma once
+
 #ifdef USE_QAIRT_API
 
 #include <functional>
@@ -25,4 +26,5 @@ struct QairtBackendConfiguration {
 };
 
 }  // namespace onnxruntime::qnn
+
 #endif

@@ -8,6 +8,7 @@
 #include <memory>
 #include <ostream>
 #include "core/providers/qnn/runtime/interfaces/graph_emitter_interface.h"
+#include "core/providers/qnn/runtime/interfaces/backend_manager_interface.h"
 
 #include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
@@ -704,10 +705,10 @@ bool CreateTensorInQnnGraph(IGraphEmitter& emitter,
   return true;
 }
 
-// IGraphEmitter overload: routes op validation through the abstract emitter.
-bool QnnOpConfigWrapper::QnnGraphOpValidation(IGraphEmitter& emitter,
+// Backend-manager overload: validation does not require an initialized graph.
+bool QnnOpConfigWrapper::QnnGraphOpValidation(IBackendManager& backend_manager,
                                               std::string& error_msg) {
-  Ort::Status s = emitter.ValidateOp(op_config_);
+  Ort::Status s = backend_manager.ValidateOp(op_config_);
   if (!s.IsOK()) {
     std::ostringstream oss;
     oss << "QNN.backendValidateOpConfig() failed for node `" << name_ << "` of type `"

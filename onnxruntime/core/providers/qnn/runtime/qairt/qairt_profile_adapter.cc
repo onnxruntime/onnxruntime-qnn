@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: MIT
 
 #ifdef USE_QAIRT_API
+
 #include "core/providers/qnn/runtime/qairt/qairt_profile_adapter.h"
 
 #include "QairtCpp/System/QairtSystemProfile.hpp"
 #include <filesystem>
 #include <functional>
+
 namespace onnxruntime::qnn {
+
 Ort::Status QairtProfileAdapter::WriteLog(const std::string& path, const std::string& graph,
                                           uint64_t start, uint64_t stop, OrtProfilingOperation operation) {
   try {
@@ -242,4 +245,5 @@ Qnn_ErrorHandle_t QairtProfileAdapter::GetEventData(QnnProfile_EventId_t id, Qnn
 }
 
 }  // namespace onnxruntime::qnn
+
 #endif
