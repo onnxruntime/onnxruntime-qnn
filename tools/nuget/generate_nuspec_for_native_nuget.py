@@ -359,6 +359,15 @@ def generate_files(line_list, args):
 
     if is_qnn_package:
         files_list.append("<file src=" + '"' + os.path.join(args.native_build_path, "QnnHtp.dll") + runtimes + " />")
+        if is_windows_build:
+            optional_gpu_files = {
+                "arm64": ("qcclarm64xcompiler.dll", "qcclarm64xcompilercore.dll"),
+                "x64": ("qclccompiler.dll", "qclccompilercore.dll", "QnnGpu.dll"),
+            }
+            for filename in optional_gpu_files.get(args.target_architecture, ()):
+                source = Path(args.native_build_path) / filename
+                if source.is_file():
+                    files_list.append(f'<file src="{source}{runtimes} />')
         if args.target_architecture != "x64":
             files_list.append("<file src=" + '"' + os.path.join(args.native_build_path, "Genie.dll") + runtimes + " />")
             files_list.append(
