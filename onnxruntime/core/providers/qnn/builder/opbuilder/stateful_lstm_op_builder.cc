@@ -35,6 +35,7 @@ class StatefulLstmOpBuilder : public LstmBaseOpBuilder {
  protected:
   const char* OpDisplayName() const override { return "StatefulLstm"; }
   size_t MaxOnnxInputCount() const override { return 9; }
+  std::optional<size_t> OnnxResetInputIndex() const override;
 
   Ort::Status ValidateAdditionalSupport(QnnModelWrapper& qnn_model_wrapper,
                                         const OrtNodeUnit& node_unit,
@@ -64,12 +65,13 @@ Ort::Status StatefulLstmOpBuilder::ValidateAdditionalSupport(QnnModelWrapper& qn
 
   if (node_unit.Inputs().size() > kQtiAiswStatefulLstmResetInputIndex &&
       node_unit.Inputs()[kQtiAiswStatefulLstmResetInputIndex].Exists()) {
+    const OrtNodeUnitIODef& reset_input = node_unit.Inputs()[kQtiAiswStatefulLstmResetInputIndex];
+    RETURN_IF_NOT(reset_input.shape.has_value() && reset_input.shape->empty(),
+                  "QNN EP: StatefulLstm reset input must be a scalar (rank 0).");
     TensorInfo reset_info = {};
-    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(node_unit.Inputs()[kQtiAiswStatefulLstmResetInputIndex], reset_info));
+    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(reset_input, reset_info));
     RETURN_IF_NOT(reset_info.qnn_data_type == QNN_DATATYPE_BOOL_8,
                   "QNN EP: StatefulLstm reset input must have QNN BOOL_8 data type.");
-    RETURN_IF_NOT(reset_info.shape == std::vector<uint32_t>{1},
-                  "QNN EP: StatefulLstm reset input must be a scalar.");
   }
 
   // No direction restriction for fp Lstm: HtpOpDefSupplement places no direction constraint on
@@ -77,6 +79,10 @@ Ort::Status StatefulLstmOpBuilder::ValidateAdditionalSupport(QnnModelWrapper& qn
   // joined by Concat in LstmBaseOpBuilder). Quantized StatefulLstm is not selected as a native QDQ
   // group today.
   return Ort::Status();
+}
+
+std::optional<size_t> StatefulLstmOpBuilder::OnnxResetInputIndex() const {
+  return kQtiAiswStatefulLstmResetInputIndex;
 }
 
 rnn_utils::ResetInput StatefulLstmOpBuilder::GetResetInput(const OrtNodeUnit& node_unit,
