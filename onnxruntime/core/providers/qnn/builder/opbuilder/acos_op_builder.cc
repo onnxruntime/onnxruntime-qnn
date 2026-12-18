@@ -13,6 +13,7 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
 #include "core/providers/qnn/builder/opbuilder/unary_lut.h"
+#include "core/providers/qnn/builder/opbuilder/unary_lut_lowering.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 
@@ -49,19 +50,10 @@ bool SelectPath(Qnn_DataType_t qnn_data_type, AcosPath& path) {
   }
 }
 
-// Builds the raw bytes of a single float-typed scalar (FP32 or FP16).
-Ort::Status MakeFloatScalarBytes(Qnn_DataType_t qnn_data_type, float value, std::vector<uint8_t>& bytes) {
-  if (qnn_data_type == QNN_DATATYPE_FLOAT_16) {
-    Ort::Float16_t half(value);
-    bytes.resize(sizeof(Ort::Float16_t));
-    std::memcpy(bytes.data(), &half.val, sizeof(Ort::Float16_t));
-    return Ort::Status();
-  }
-  RETURN_IF_NOT(qnn_data_type == QNN_DATATYPE_FLOAT_32, "Acos: unexpected float data type.");
-  bytes.resize(sizeof(float));
-  std::memcpy(bytes.data(), &value, sizeof(float));
-  return Ort::Status();
-}
+using unary_lowering::AddNativeTensor;
+using unary_lowering::AddOutputTensor;
+using unary_lowering::AddStaticTensor;
+using unary_lowering::MakeFloatScalarBytes;
 
 class AcosOpBuilder : public BaseOpBuilder {
  public:
@@ -83,49 +75,10 @@ class AcosOpBuilder : public BaseOpBuilder {
   Ort::Status ProcessFloat(QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit,
                            const std::string& input_name, const TensorInfo& input_info,
                            TensorInfo& output_info, bool do_op_validation) const ORT_MUST_USE_RESULT;
-  Ort::Status ProcessLut8Bit(QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit,
-                             const std::string& input_name, const TensorInfo& input_info,
-                             TensorInfo& output_info, bool do_op_validation) const ORT_MUST_USE_RESULT;
   Ort::Status ProcessAsin16(QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit,
                             const std::string& input_name, const TensorInfo& input_info,
                             TensorInfo& output_info, bool do_op_validation) const ORT_MUST_USE_RESULT;
-
-  static Ort::Status AddStaticTensor(QnnModelWrapper& qnn_model_wrapper, const std::string& name,
-                                     Qnn_DataType_t data_type, QnnQuantParamsWrapper&& quant_params,
-                                     std::vector<uint32_t>&& shape, std::vector<uint8_t>&& data) ORT_MUST_USE_RESULT;
-  static Ort::Status AddNativeTensor(QnnModelWrapper& qnn_model_wrapper, const std::string& name,
-                                     Qnn_DataType_t data_type, QnnQuantParamsWrapper&& quant_params,
-                                     std::vector<uint32_t>&& shape) ORT_MUST_USE_RESULT;
-  static Ort::Status AddOutputTensor(QnnModelWrapper& qnn_model_wrapper, const std::string& output_name,
-                                     TensorInfo& output_info) ORT_MUST_USE_RESULT;
 };
-
-Ort::Status AcosOpBuilder::AddStaticTensor(QnnModelWrapper& qnn_model_wrapper, const std::string& name,
-                                           Qnn_DataType_t data_type, QnnQuantParamsWrapper&& quant_params,
-                                           std::vector<uint32_t>&& shape, std::vector<uint8_t>&& data) {
-  QnnTensorWrapper wrapper(name, QNN_TENSOR_TYPE_STATIC, data_type, std::move(quant_params),
-                           std::move(shape), std::move(data));
-  RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(wrapper)), "Acos: failed to add static tensor.");
-  return Ort::Status();
-}
-
-Ort::Status AcosOpBuilder::AddNativeTensor(QnnModelWrapper& qnn_model_wrapper, const std::string& name,
-                                           Qnn_DataType_t data_type, QnnQuantParamsWrapper&& quant_params,
-                                           std::vector<uint32_t>&& shape) {
-  QnnTensorWrapper wrapper(name, QNN_TENSOR_TYPE_NATIVE, data_type, std::move(quant_params), std::move(shape));
-  RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(wrapper)), "Acos: failed to add native tensor.");
-  return Ort::Status();
-}
-
-Ort::Status AcosOpBuilder::AddOutputTensor(QnnModelWrapper& qnn_model_wrapper, const std::string& output_name,
-                                           TensorInfo& output_info) {
-  const bool is_graph_output = qnn_model_wrapper.IsGraphOutput(output_name);
-  const Qnn_TensorType_t tensor_type = is_graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
-  QnnTensorWrapper wrapper(output_name, tensor_type, output_info.qnn_data_type, output_info.quant_param.Copy(),
-                           std::vector<uint32_t>(output_info.shape));
-  RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(wrapper)), "Acos: failed to add output tensor.");
-  return Ort::Status();
-}
 
 Ort::Status AcosOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
                                          const OrtNodeUnit& node_unit,
@@ -229,52 +182,6 @@ Ort::Status AcosOpBuilder::ProcessFloat(QnnModelWrapper& qnn_model_wrapper, cons
   return Ort::Status();
 }
 
-// 8-bit LUT: Cast(input -> INT_32) -> Gather(static 256-entry table, indices).
-Ort::Status AcosOpBuilder::ProcessLut8Bit(QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit,
-                                          const std::string& input_name, const TensorInfo& input_info,
-                                          TensorInfo& output_info, bool do_op_validation) const {
-  const bool is_signed = input_info.qnn_data_type == QNN_DATATYPE_SFIXED_POINT_8;
-
-  float in_scale = 0.0f;
-  int32_t in_offset = 0;
-  RETURN_IF_ERROR(input_info.quant_param.GetPerTensorScaleOffset(in_scale, in_offset));
-  float out_scale = 0.0f;
-  int32_t out_offset = 0;
-  RETURN_IF_ERROR(output_info.quant_param.GetPerTensorScaleOffset(out_scale, out_offset));
-  RETURN_IF_NOT(out_scale > 0.0f && in_scale > 0.0f, "Acos: quantization scales must be positive.");
-
-  // Out-of-domain (|x| > 1) entries quantize to the output zero-point: ONNX leaves Q(NaN) undefined (see
-  // QuantizeClamped in unary_lut.h).
-  std::vector<uint8_t> table_bytes = BuildUnaryLut8Bit([](double x) { return std::acos(x); },
-                                                       in_scale, in_offset, out_scale, out_offset, is_signed);
-
-  const std::string table_name = utils::NodeUnitBaseName(node_unit) + "_lut";
-  RETURN_IF_ERROR(AddStaticTensor(qnn_model_wrapper, table_name, output_info.qnn_data_type,
-                                  output_info.quant_param.Copy(),
-                                  std::vector<uint32_t>{static_cast<uint32_t>(kUnaryLut8BitSize)}, std::move(table_bytes)));
-
-  // The HTP Cast returns the stored 0..255 value for both u8 and s8 (s8 is stored biased by +128 in [0, 255]), so it
-  // indexes the table directly; no shift is needed. Guarded on device by UnaryOp_Acos_U8_* and UnaryOp_Acos_S8_*.
-  const std::string indices_name = utils::NodeUnitBaseName(node_unit) + "_idx_cast";
-  RETURN_IF_ERROR(qnn_model_wrapper.AddCastNode(utils::UniqueNameGenerator().New(node_unit, "_Cast"),
-                                                input_name, indices_name, QNN_TENSOR_TYPE_NATIVE,
-                                                QNN_DATATYPE_INT_32, QnnQuantParamsWrapper(),
-                                                std::vector<uint32_t>(input_info.shape), do_op_validation));
-
-  const std::string& output_name = node_unit.Outputs()[0].name;
-  RETURN_IF_ERROR(AddOutputTensor(qnn_model_wrapper, output_name, output_info));
-
-  std::vector<std::string> gather_params;
-  RETURN_IF_ERROR(AddQnnScalar<int32_t>(qnn_model_wrapper, node_unit.Index(), node_unit.Name(), 0,
-                                        QNN_OP_GATHER_PARAM_AXIS, gather_params));
-  RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(utils::UniqueNameGenerator().New(node_unit, "_Gather"),
-                                                QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_GATHER,
-                                                {table_name, indices_name}, {output_name},
-                                                std::move(gather_params), do_op_validation),
-                "Acos: failed to create Gather node.");
-  return Ort::Status();
-}
-
 // A16: acos(x) = pi/2 - asin(x). asin output uses a fixed analytic encoding over [-pi/2, pi/2].
 Ort::Status AcosOpBuilder::ProcessAsin16(QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit,
                                          const std::string& input_name, const TensorInfo& input_info,
@@ -337,8 +244,9 @@ Ort::Status AcosOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mode
     case AcosPath::kFloat:
       return ProcessFloat(qnn_model_wrapper, node_unit, input_names[0], input_info, output_info, do_op_validation);
     case AcosPath::kLut8Bit:
-      return ProcessLut8Bit(qnn_model_wrapper, node_unit, input_names[0], input_info, output_info,
-                            do_op_validation);
+      return unary_lowering::AddLut8BitLowering(
+          qnn_model_wrapper, node_unit, input_names[0], input_info, output_info,
+          [](double x) { return std::acos(x); }, "Acos", do_op_validation);
     case AcosPath::kAsin16:
       return ProcessAsin16(qnn_model_wrapper, node_unit, input_names[0], input_info, output_info,
                            do_op_validation);
