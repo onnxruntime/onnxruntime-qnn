@@ -56,11 +56,11 @@ struct QnnModelContext {
 
 class QnnModel {
  public:
-  QnnModel(QnnBackendManager* qnn_backend_manager,
+  QnnModel(std::shared_ptr<QnnBackendManager> qnn_backend_manager,
            const ApiPtrs& api_ptrs)
-      : qnn_backend_manager_(qnn_backend_manager),
-        backend_manager_(qnn_backend_manager),
-        graph_emitter_(qnn_backend_manager->CreateGraphEmitter()),
+      : qnn_backend_manager_(std::move(qnn_backend_manager)),
+        backend_manager_(qnn_backend_manager_.get()),
+        graph_emitter_(qnn_backend_manager_->CreateGraphEmitter()),
         api_ptrs_(api_ptrs) {
     qnn_backend_type_ = backend_manager_->GetBackendType();
   }
@@ -206,9 +206,11 @@ class QnnModel {
   // Returns QNN_COMMON_ERROR_SYSTEM_COMMUNICATION if an NPU crash is detected,
   // QNN_GRAPH_NO_ERROR on success, or another error code on other failures.
   Ort::Status BindGraphInputOutput(OrtKernelContext* context, const Ort::Logger& logger,
+                                   const QnnBackendManager::ContextHandleLease& context_handle_lease,
                                    std::vector<Qnn_Tensor_t>& inputs, std::vector<Qnn_Tensor_t>& outputs);
   Ort::Status BindAndExecuteGraph(OrtKernelContext* context,
                                   const Ort::Logger& logger,
+                                  const QnnBackendManager::ContextHandleLease& context_handle_lease,
                                   Qnn_ErrorHandle_t& execute_status,
                                   QnnEpProfiler* ort_profiler);
 
@@ -216,7 +218,7 @@ class QnnModel {
                                                   const OrtMemoryInfo* ort_value_memory_info,
                                                   void* ort_value_data,
                                                   uint32_t ort_value_data_size,
-                                                  Qnn_ContextHandle_t qnn_context,
+                                                  const QnnBackendManager::ContextHandleLease& context_handle_lease,
                                                   Qnn_Tensor_t& qnn_tensor);
 
   Ort::Status SetupTensors(std::vector<QnnTensorInfo>& tensors, const std::vector<QnnTensorWrapper>& tensor_wrappers,
@@ -244,7 +246,7 @@ class QnnModel {
 #endif
 
   std::unique_ptr<GraphInfo> graph_info_;
-  QnnBackendManager* qnn_backend_manager_ = nullptr;
+  std::shared_ptr<QnnBackendManager> qnn_backend_manager_;
   GraphInputOutputInfo graph_inputs_;
   std::vector<UnconsumedGraphInput> unbound_graph_inputs_;
   GraphInputOutputInfo graph_outputs_;
