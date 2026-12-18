@@ -1957,6 +1957,7 @@ void OrtSelectorManager::CreateSelectors() {
   // Register unary ops
   OrtOpVersionsAndSelector::OpVersionsMap unary_ops = {
       {"Abs", {}},
+      {"Acos", {}},
       {"Asin", {}},
       {"Atan", {}},
       {"AveragePool", {}},
@@ -1986,6 +1987,7 @@ void OrtSelectorManager::CreateSelectors() {
       {"ReduceMin", {}},
       {"ReduceProd", {}},
       {"ReduceSum", {}},
+      {"ReduceSumSquare", {}},
       {"Relu", {}},
       {"Round", {}},
       {"Sigmoid", {}},
