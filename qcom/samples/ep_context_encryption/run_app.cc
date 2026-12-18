@@ -5,12 +5,13 @@
 // Requires ORT API v28+ and compatible ORT/QNN libraries (Windows ARM64).
 // XOR is a demo; replace Decode and prepare_app's WriteCb with your cipher.
 //
-// Usage (put --source-mode last):
+// Usage (optional flags follow positional args, in the order shown):
 //   run_app <ctx_model.onnx> <cipher.bin> [xor_key_hex] [input.raw answer.raw]
-//           [--source-mode read|map|map-overlap]
+//           [--init-only] [--source-mode read|map|map-overlap] [--preload EPContext_resource_name]
 // read (default): read into the ORT buffer and decrypt in place.
 // map: MapViewOfFile exposes encrypted file bytes as a read-only memory view.
-// Decode reads that view into an independent ORT-allocated plaintext buffer.
+// Both mapped modes prepare source/output pages before Decode; read/fallback
+// keeps the existing in-place path. Decode uses an independent plaintext buffer.
 // Unmap runs on the callback thread before returning; QNN then loads plaintext.
 //
 // map-overlap: use the same mapped source and finish decoding first.
@@ -23,9 +24,38 @@
 //   run_app ctx.onnx cipher.bin 5a input.raw answer.raw --source-mode map-overlap
 //   python encryption_test.py compare answer_prepare.raw answer.raw
 //
+// --preload starts the complete existing ReadCb on a worker before Session
+// construction, overlapping application read/decrypt with ORT/QNN setup.
+// Supply the EPContext resource name requested by ORT, not the cipher pathname.
+// If the result is not ready, the ORT callback waits for complete plaintext.
+// Source mapping and unmap remain application-owned; cleanup finishes before inference.
+// This single-resource example uses QNN's default ORT allocator and checks it
+// at handoff. Crypto/key state must be safe on the worker; finish authentication
+// inside ReadCb. Omitting --preload keeps the original synchronous callback.
+// All source optimizations together: mapping + page preparation + background
+// unmap + callback preload (replace model_qnn.bin with the actual resource name):
+//   run_app ctx.onnx cipher.bin 5a input.raw answer.raw --source-mode map-overlap --preload model_qnn.bin
+//
+// Earlier standalone run_init experiment (not this run_app binary):
+// Internal encrypted EPContext fixture; V73 X1E80100, QNN 2.54 + PR1074.
+// Every mapped case included page preparation and unmap overlap.
+// Init medians: original 2191.677 ms; preload OFF 2200.351 ms;
+// preload ON 1739.676 ms (452.001 ms / 20.62% below the original).
+// Each case: one excluded warmup + ten fresh-process measurements, warm file
+// cache, alternating forward/reverse case order, same runtime and scalar Decode.
+// ORT threads=1, spinning OFF, HTP sustained_high_performance, sharing and
+// htp_context_init_acceleration OFF; ep.stop_share_ep_contexts=1.
+// --init-only selects these fixed benchmark settings and stops before inference.
+// Use it for the same initialization experiment; normal run defaults stay intact.
+//   run_app ctx.onnx cipher.bin 5a --init-only --source-mode map-overlap --preload model_qnn.bin
+// The init timer below includes worker launch, mapping, allocation, page
+// preparation, decoding, Session construction and unmap completion. It ends
+// before inference and Session destruction; preprocessing is not outside init.
+//
 // Omit input/answer to run zeroed inputs. The default XOR key is 5a.
 // Build the existing prepare_app/run_app targets with C++17.
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -158,6 +188,26 @@ struct ReadState {
   ~ReadState() { WaitForCleanup(); }
 };
 
+#if defined(_WIN32)
+// Touch mapped source pages and fresh output pages before the decoder loop.
+// Keep source/output lengths independent for ciphers with different lengths.
+// The decoder must still write all returned plaintext and finish authentication.
+void PrepareMappedPages(const uint8_t* source, size_t source_size,
+                        uint8_t* output, size_t output_size) {
+  SYSTEM_INFO info;
+  GetSystemInfo(&info);
+  const size_t page_size = info.dwPageSize;
+  const volatile uint8_t* encrypted = source;
+  for (size_t i = 0; i < source_size; i += page_size) {
+    const uint8_t byte = encrypted[i];
+    (void)byte;
+  }
+  volatile uint8_t* plaintext = output;
+  for (size_t i = 0; i < output_size; i += page_size) plaintext[i] = 0;
+  if (output_size != 0) plaintext[output_size - 1] = 0;
+}
+#endif  // _WIN32
+
 // Replace this decoder with the cipher matching prepare_app's WriteCb. Finish
 // all source reads, output writes and authentication checks before returning.
 // XOR has equal input/output sizes and also supports the read path's in-place
@@ -231,6 +281,11 @@ OrtStatus* ORT_API_CALL ReadCb(void* state, const char* file_name, OrtAllocator*
       if (!in) return c_api.CreateStatus(ORT_FAIL, "run_app: cipher read failed");
       source = static_cast<const uint8_t*>(output.get());
     }
+#if defined(_WIN32)
+    else {
+      PrepareMappedPages(source, source_size, static_cast<uint8_t*>(output.get()), output_size);
+    }
+#endif
     Decode(source, source_size, static_cast<uint8_t*>(output.get()), s.key);
 
     s.bytes_returned = output_size;
@@ -261,6 +316,56 @@ OrtStatus* ORT_API_CALL ReadCb(void* state, const char* file_name, OrtAllocator*
     return c_api.CreateStatus(ORT_FAIL, e.what());
   } catch (...) {
     return c_api.CreateStatus(ORT_FAIL, "run_app: unknown read callback exception");
+  }
+}
+
+// This wrapper schedules the existing application callback, not an EP API.
+// It owns an unused/error result and preserves the callback's original status.
+struct PreparedRead {
+  OrtAllocator* allocator;
+  void* buffer = nullptr;
+  size_t size = 0;
+  OrtStatus* status = nullptr;
+  explicit PreparedRead(OrtAllocator* a) : allocator(a) {}
+  PreparedRead(PreparedRead&& other) noexcept
+      : allocator(other.allocator), buffer(std::exchange(other.buffer, nullptr)), size(other.size), status(std::exchange(other.status, nullptr)) {}
+  PreparedRead(const PreparedRead&) = delete;
+  ~PreparedRead() {
+    if (buffer) allocator->Free(allocator, buffer);
+    if (status) Ort::GetApi().ReleaseStatus(status);
+  }
+};
+struct PendingRead {
+  std::string name;
+  void* read_state = nullptr;
+  OrtReadNamedBufferFunc read_func = nullptr;
+  // Declare this owner after ReadState; it joins the producer before state dies.
+  std::future<PreparedRead> result;
+};
+OrtStatus* ORT_API_CALL ReadPending(void* opaque, const char* name,
+                                    OrtAllocator* allocator, void** buffer, size_t* size) noexcept {
+  const auto& api = Ort::GetApi();
+  if (buffer) *buffer = nullptr;
+  if (size) *size = 0;
+  try {
+    if (!opaque || !name || !allocator || !buffer || !size)
+      return api.CreateStatus(ORT_INVALID_ARGUMENT, "invalid pending read arguments");
+    auto& pending = *static_cast<PendingRead*>(opaque);
+    if (pending.name != name || !pending.result.valid())
+      return api.CreateStatus(ORT_FAIL, "unexpected pending resource or repeated callback");
+    PreparedRead prepared = pending.result.get();
+    if (prepared.status) return std::exchange(prepared.status, nullptr);
+    // Current QNN EP uses this same default ORT allocator for read callbacks.
+    // Verify it before transferring ownership; never free with another allocator.
+    if (prepared.allocator != allocator || !prepared.buffer || !prepared.size)
+      return api.CreateStatus(ORT_FAIL, "pending read allocator or output mismatch");
+    *size = prepared.size;
+    *buffer = std::exchange(prepared.buffer, nullptr);
+    return nullptr;
+  } catch (const std::exception& e) {
+    return api.CreateStatus(ORT_FAIL, e.what());
+  } catch (...) {
+    return api.CreateStatus(ORT_FAIL, "pending read worker failed");
   }
 }
 
@@ -321,6 +426,19 @@ size_t ElemSize(ONNXTensorElementDataType t) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  const char* preload_name = nullptr;
+  if (argc >= 2 && std::strcmp(argv[argc - 1], "--preload") == 0) {
+    std::fprintf(stderr, "[error] --preload requires an EPContext resource name.\n");
+    return 2;
+  }
+  if (argc >= 3 && std::strcmp(argv[argc - 2], "--preload") == 0) {
+    preload_name = argv[argc - 1];
+    if (*preload_name == '\0') {
+      std::fprintf(stderr, "[error] --preload resource name must not be empty.\n");
+      return 2;
+    }
+    argc -= 2;
+  }
   SourceMode source_mode = SourceMode::Read;
   // The optional mode flag follows all positional arguments.
   if (argc >= 2 && std::strcmp(argv[argc - 1], "--source-mode") == 0) {
@@ -341,10 +459,12 @@ int main(int argc, char** argv) {
     }
     argc -= 2;
   }
+  const bool init_only = argc >= 2 && std::strcmp(argv[argc - 1], "--init-only") == 0;
+  if (init_only) --argc;
   if (argc < 3) {
     std::fprintf(stderr,
                  "usage: %s <ctx_model.onnx> <cipher.bin> [xor_key_hex] [input.raw answer_run.raw] "
-                 "[--source-mode read|map|map-overlap]\n",
+                 "[--init-only] [--source-mode read|map|map-overlap] [--preload EPContext_resource_name]\n",
                  argv[0]);
     return 2;
   }
@@ -383,9 +503,27 @@ int main(int argc, char** argv) {
       rs.key = key;
       rs.cipher_path = cipher_path;
       rs.source_mode = source_mode;
+      PendingRead pending;  // Joins the producer before rs or the QNN library dies.
+      if (preload_name != nullptr) {
+        pending.name = preload_name;
+        pending.read_state = &rs;
+        pending.read_func = ReadCb;  // The full callback, including the application decoder.
+      }
       Ort::SessionOptions session_options;
       std::unordered_map<std::string, std::string> ep_options;
       ep_options["backend_type"] = "htp";
+      if (init_only) {
+        // Match the historical fresh-process benchmark; include all read work in init.
+        session_options.AddConfigEntry("ep.stop_share_ep_contexts", "1");
+        session_options.SetIntraOpNumThreads(1);
+        session_options.SetInterOpNumThreads(1);
+        session_options.AddConfigEntry("session.intra_op.allow_spinning", "0");
+        session_options.AddConfigEntry("session.inter_op.allow_spinning", "0");
+        ep_options["disable_file_mapped_weights"] = "0";
+        ep_options["htp_performance_mode"] = "sustained_high_performance";
+        ep_options["htp_context_init_acceleration"] = "0";
+        std::fprintf(stderr, "[config] init-only threads=1 spinning=0 sharing=0 htp_context_init_acceleration=0\n");
+      }
       const bool has_htp = encapp::AppendQnnEp(env, session_options, ep_options);
 
       // Fail fast if there's no real HTP device — run_app only works on ARM64.
@@ -405,19 +543,43 @@ int main(int argc, char** argv) {
                      "ORT runtime is older than 1.28.\n");
         return 1;
       }
-      if (auto* st = set_fn(session_options, ReadCb, &rs)) {
+      const OrtReadNamedBufferFunc read_func = preload_name ? ReadPending : ReadCb;
+      void* read_state = preload_name ? static_cast<void*>(&pending) : static_cast<void*>(&rs);
+      if (auto* st = set_fn(session_options, read_func, read_state)) {
         Ort::ThrowOnError(st);
       }
 
+      using Clock = std::chrono::steady_clock;
+      const auto init_begin = Clock::now();
+      if (preload_name != nullptr) {
+        OrtAllocator* allocator = nullptr;
+        Ort::ThrowOnError(c_api.GetAllocatorWithDefaultOptions(&allocator));
+        pending.result = std::async(std::launch::async, [&pending, allocator] {
+          PreparedRead prepared(allocator);
+          prepared.status = pending.read_func(pending.read_state, pending.name.c_str(),
+                                              allocator, &prepared.buffer, &prepared.size);
+          return prepared;
+        });
+      }
       Ort::Session session(env, ctx_model.c_str(), session_options);
       // Include cleanup in initialization timing; wait before starting inference.
       rs.WaitForCleanup();
+      const double init_ms = std::chrono::duration<double, std::milli>(Clock::now() - init_begin).count();
+      std::printf("[init] source_mode=%s preload=%s init_ms=%.3f callbacks=%d bytes=%zu\n",
+                  SourceModeName(source_mode), preload_name ? "on" : "off", init_ms,
+                  rs.call_count, rs.bytes_returned);
 
       if (rs.call_count == 0) {
         std::fprintf(stderr,
                      "[error] read callback never fired — the model may not have an "
                      "external _qnn.bin, or file mapping bypassed the callback.\n");
         return 1;
+      }
+
+      if (init_only) {
+        if (session.GetOutputCount() == 0) throw std::runtime_error("session has no outputs");
+        std::printf("[run] init-only complete; inference was not requested\n");
+        return 0;  // Session, pending work and plugin still unwind in their normal order.
       }
 
       // With input.raw/answer_run.raw: run on that input and dump the output
