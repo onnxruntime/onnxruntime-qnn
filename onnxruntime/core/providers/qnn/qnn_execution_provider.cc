@@ -394,6 +394,23 @@ static void MatchSocModelAndHtpArch(const uint32_t soc_model,
   }
 }
 
+// A missing key uses its default, but a failed ORT lookup must abort EP creation.
+// Use the supplied API table to release the status even if building the exception fails.
+static void GetConfigEntryOrDefaultOrThrow(const OrtApi& ort_api,
+                                           const OrtSessionOptions& session_options,
+                                           const std::string& config_key,
+                                           const std::string& default_value,
+                                           std::string& config_value) {
+  std::unique_ptr<OrtStatus, decltype(ort_api.ReleaseStatus)> status(
+      GetSessionConfigEntryOrDefault(ort_api, session_options, config_key, default_value, config_value),
+      ort_api.ReleaseStatus);
+  if (status) {
+    throw Ort::Exception("Failed to read session configuration '" + config_key +
+                             "': " + ort_api.GetErrorMessage(status.get()),
+                         ort_api.GetErrorCode(status.get()));
+  }
+}
+
 static bool ParseBoolOption(const OrtApi& ort_api,
                             const OrtSessionOptions& session_options,
                             const std::string& key,
@@ -401,7 +418,7 @@ static bool ParseBoolOption(const OrtApi& ort_api,
                             const Ort::Logger& logger) {
   bool result = default_value;
   std::string value_str;
-  GetSessionConfigEntryOrDefault(ort_api, session_options, key, default_value ? "1" : "0", value_str);
+  GetConfigEntryOrDefaultOrThrow(ort_api, session_options, key, default_value ? "1" : "0", value_str);
 
   if ("1" == value_str) {
     result = true;
@@ -428,7 +445,7 @@ static void ParseIntegerOption(const OrtApi& ort_api,
                                const Ort::Logger& logger) {
   out = default_value;
   std::string value_str;
-  GetSessionConfigEntryOrDefault(ort_api, session_options, key, std::to_string(default_value), value_str);
+  GetConfigEntryOrDefaultOrThrow(ort_api, session_options, key, std::to_string(default_value), value_str);
   // An explicitly provided option may have an empty value. Treat it as default.
   if (value_str.empty()) {
     return;
@@ -480,10 +497,10 @@ static bool ProbeDumpDirectoryWritable(const std::string& dir,
 
 void QnnEp::ParsePerSocHtpConfigs() {
   std::string soc_model_per_soc_str;
-  GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey("soc_model"), "", soc_model_per_soc_str);
+  GetConfigEntryOrDefaultOrThrow(ort_api, session_options_, FormatEPConfigKey("soc_model"), "", soc_model_per_soc_str);
 
   std::string htp_arch_per_soc_str;
-  GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey("htp_arch"), "", htp_arch_per_soc_str);
+  GetConfigEntryOrDefaultOrThrow(ort_api, session_options_, FormatEPConfigKey("htp_arch"), "", htp_arch_per_soc_str);
 
   if (soc_model_per_soc_str.find(',') == std::string::npos && htp_arch_per_soc_str.find(',') == std::string::npos) {
     // Not multi-SoC configs.
@@ -535,7 +552,7 @@ void QnnEp::ParsePerSocHtpConfigs() {
 
   auto parse_per_soc_option = [&](const std::string& option_name, auto default_value, auto parse_element) {
     std::string option_str;
-    GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey(option_name), "", option_str);
+    GetConfigEntryOrDefaultOrThrow(ort_api, session_options_, FormatEPConfigKey(option_name), "", option_str);
     ORT_CXX_LOG(logger_,
                 ORT_LOGGING_LEVEL_VERBOSE,
                 ("User specified " + option_name + ": " + option_str).c_str());
@@ -611,7 +628,7 @@ std::unique_ptr<qnn::QnnSerializerConfig> QnnEp::InitQnnSerializerConfig() const
   // Enable use of QNN Saver if the user provides a path the QNN Saver backend library.
   static const std::string QNN_SAVER_PATH_KEY = "qnn_saver_path";
   std::string qnn_saver_path;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey(QNN_SAVER_PATH_KEY),
                                  "",
@@ -630,7 +647,7 @@ std::unique_ptr<qnn::QnnSerializerConfig> QnnEp::InitQnnSerializerConfig() const
 
   static const std::string DUMP_QNN_IR_DLC_DIR = "dump_qnn_ir_dlc_dir";
   std::string qnn_ir_dlc_dir;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey(DUMP_QNN_IR_DLC_DIR),
                                  "",
@@ -647,7 +664,7 @@ std::unique_ptr<qnn::QnnSerializerConfig> QnnEp::InitQnnSerializerConfig() const
 
   static const std::string QNN_IR_BACKEND_PATH = "qnn_ir_backend_path";
   std::string qnn_ir_backend_path = kDefaultIrBackendPath;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey(QNN_IR_BACKEND_PATH),
                                  kDefaultIrBackendPath,
@@ -700,7 +717,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   {
     // Get disable_cpu_ep_fallback setting from session options
     std::string disable_cpu_ep_fallback_str;
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    kOrtSessionOptionsDisableCPUEPFallback,
                                    "0",
@@ -709,7 +726,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 
     // Get context cache settings
     std::string context_cache_enabled_str;
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    kOrtSessionOptionEpContextEnable,
                                    "0",
@@ -718,7 +735,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, ("Context cache enable: " + context_cache_enabled_str).c_str());
 
     std::string embed_mode;
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    kOrtSessionOptionEpContextEmbedMode,
                                    "0",
@@ -736,7 +753,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                 ORT_LOGGING_LEVEL_VERBOSE,
                 ("User specified context cache embed mode " + embed_mode).c_str());
 
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    kOrtSessionOptionEpContextFilePath,
                                    "",
@@ -746,7 +763,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                 ("User specified context cache path: " + context_cache_path_cfg_).c_str());
 
     std::string genie_log_level;
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    FormatEPConfigKey("genie_log_level"),
                                    "",
@@ -760,7 +777,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     // generate the QNN context model separately.
     // It could happen that the generated EPContext node in separate graph has same node name.
     // User can set this context_node_name_prefix for each split pieces to avoid that happens.
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    kOrtSessionOptionEpContextNodeNamePrefix,
                                    "",
@@ -770,7 +787,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                 ("User specified QNN context node name prefix: " + context_node_name_prefix_).c_str());
 
     std::string share_ep_contexts_str;
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    kOrtSessionOptionShareEpContexts,
                                    "0",
@@ -781,7 +798,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                 ("User specified option - share EP contexts across sessions: " + share_ep_contexts_str).c_str());
 
     std::string stop_share_ep_contexts_str;
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    kOrtSessionOptionStopShareEpContexts,
                                    "0",
@@ -792,7 +809,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                 ("User specified option - stop share EP contexts across sessions: " + stop_share_ep_contexts_str).c_str());
 
     std::string prepare_only_str;
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    FormatEPConfigKey("enable_htp_prepare_only"),
                                    "0",
@@ -809,7 +826,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     }
 
     std::string prepare_and_load_str;
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    FormatEPConfigKey("enable_htp_prepare_and_load"),
                                    "0",
@@ -841,8 +858,8 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     std::string backend_type;
     std::string backend_path_option;
 
-    GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey("backend_type"), "", backend_type);
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api, session_options_, FormatEPConfigKey("backend_type"), "", backend_type);
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    FormatEPConfigKey("backend_path"),
                                    "",
@@ -896,14 +913,14 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 
   // Get profiling settings from session options
   std::string profiling_level_str;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey(PROFILING_LEVEL),
                                  "off",
                                  profiling_level_str);
   ParseProfilingLevel(profiling_level_str, profiling_level, logger_);
 
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey("profiling_file_path"),
                                  "",
@@ -917,7 +934,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   // default_htp_performance_mode from QNN EP option.
   // set it once only for each thread as default so user don't need to set it for every session run
   std::string htp_performance_mode_str;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey("htp_performance_mode"),
                                  "",
@@ -933,7 +950,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   // QNN context priority
   qnn::ContextPriority context_priority = qnn::ContextPriority::NORMAL;
   std::string context_priority_str;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey("qnn_context_priority"),
                                  "",
@@ -945,14 +962,14 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   // HTP shared resource optimization levels: 0 disables sharing, 1 shares
   // sequential graphs without VA optimization, and 2 also optimizes VA usage.
   std::string htp_share_resource_optimization_str;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey("htp_share_resource_optimization"),
                                  "",
                                  htp_share_resource_optimization_str);
 
   std::string enable_vtcm_backup_buffer_sharing_str;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey("enable_vtcm_backup_buffer_sharing"),
                                  "",
@@ -986,7 +1003,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 #endif
 
   std::string disable_file_mapped_weights_str;
-  GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey("disable_file_mapped_weights"), "0", disable_file_mapped_weights_str);
+  GetConfigEntryOrDefaultOrThrow(ort_api, session_options_, FormatEPConfigKey("disable_file_mapped_weights"), "0", disable_file_mapped_weights_str);
   if (disable_file_mapped_weights_str == "1") {
     enable_file_mapped_weights_ = false;
     ORT_CXX_LOG(logger_,
@@ -1011,14 +1028,14 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   // Op packages
   std::string op_packages_str;
   std::vector<onnxruntime::qnn::OpPackage> op_packages;
-  GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey("op_packages"), "", op_packages_str);
+  GetConfigEntryOrDefaultOrThrow(ort_api, session_options_, FormatEPConfigKey("op_packages"), "", op_packages_str);
   if (!op_packages_str.empty()) {
     ParseOpPackages(op_packages_str, op_packages, logger_);
   }
 
   // HTP graph finalization optimization mode
   std::string htp_graph_finalization_opt_mode_str;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey("htp_graph_finalization_optimization_mode"),
                                  "",
@@ -1147,7 +1164,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   } else {
     // HTP architecture
     std::string htp_arch_str;
-    GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey("htp_arch"), "", htp_arch_str);
+    GetConfigEntryOrDefaultOrThrow(ort_api, session_options_, FormatEPConfigKey("htp_arch"), "", htp_arch_str);
     if (!htp_arch_str.empty()) {
       ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, ("User specified htp_arch: " + htp_arch_str).c_str());
       ParseHtpArchitecture(htp_arch_str, htp_arch, logger_);
@@ -1155,7 +1172,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 
     // SoC model
     std::string soc_model_str;
-    GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey("soc_model"), "0", soc_model_str);
+    GetConfigEntryOrDefaultOrThrow(ort_api, session_options_, FormatEPConfigKey("soc_model"), "0", soc_model_str);
     if (!soc_model_str.empty()) {
       ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, ("User specified soc_model: " + soc_model_str).c_str());
       ParseSocModel(soc_model_str, soc_model, logger_);
@@ -1164,7 +1181,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 
     // VTCM MB
     std::string vtcm_mb_str;
-    GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey("vtcm_mb"), "0", vtcm_mb_str);
+    GetConfigEntryOrDefaultOrThrow(ort_api, session_options_, FormatEPConfigKey("vtcm_mb"), "0", vtcm_mb_str);
     if (!vtcm_mb_str.empty() && vtcm_mb_str != "0") {
       ParseVtcmSize(vtcm_mb_str, htp_graph_configs_.vtcm_size_in_mb, logger_);
     }
@@ -1172,7 +1189,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 
   // Parallel graph prepare.
   std::string num_graph_prepare_threads_str;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey("num_graph_prepare_threads"),
                                  "",
@@ -1271,7 +1288,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 
   // HTP spill fill buffer
   std::string enable_htp_spill_fill_buffer_str;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey("enable_htp_spill_fill_buffer"),
                                  "0",
@@ -1292,7 +1309,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 
   // op_affinity: path to a JSON config gating which backend claims specific op types
   std::string op_affinity_path;
-  GetSessionConfigEntryOrDefault(ort_api, session_options_,
+  GetConfigEntryOrDefaultOrThrow(ort_api, session_options_,
                                  FormatEPConfigKey(kQnnOpAffinityKey), "", op_affinity_path);
   if (!op_affinity_path.empty()) {
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE,
@@ -1410,7 +1427,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
 
   static const std::string QNN_GRAPH_DUMP_DIR = "json_qnn_graph_dir";
   std::string json_graph_dir_str;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey(QNN_GRAPH_DUMP_DIR),
                                  "",
@@ -1442,7 +1459,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                logger_);
 
   std::string trace_dir_str;
-  GetSessionConfigEntryOrDefault(ort_api,
+  GetConfigEntryOrDefaultOrThrow(ort_api,
                                  session_options_,
                                  FormatEPConfigKey(kFrameworkOpTraceDir),
                                  "",
@@ -1491,7 +1508,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     // back to the current working directory so the option is usable without
     // a separate path config.
     std::string ep_input_graph_dir_str;
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    FormatEPConfigKey(kDumpQnnEpInputGraphDir),
                                    "",
@@ -1574,7 +1591,7 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   // Only meaningful when enable_htp_graph_splitting=1.
   {
     std::string num_threads_str;
-    GetSessionConfigEntryOrDefault(ort_api,
+    GetConfigEntryOrDefaultOrThrow(ort_api,
                                    session_options_,
                                    FormatEPConfigKey("htp_graph_splitting_num_prepare_threads"),
                                    "",
