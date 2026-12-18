@@ -90,7 +90,8 @@ void CheckTranslation(const UpsampleSpec& spec) {
   const auto& graph = wrapper->GetQnnJSONGraph().at("graph");
   const auto& nodes = graph.at("nodes");
   ASSERT_EQ(nodes.size(), 1u);
-  const auto& emitted = nodes.begin().value();
+  const auto node_it = nodes.begin();
+  const auto& emitted = node_it.value();
   AssertQnnGraphNode(emitted, spec.expected_qnn_type, {"input"}, {"output"});
   const auto& tensors = graph.at("tensors");
   ASSERT_EQ(tensors.size(), 2u);
