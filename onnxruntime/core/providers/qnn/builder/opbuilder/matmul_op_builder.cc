@@ -20,6 +20,19 @@ namespace onnxruntime {
 namespace qnn {
 
 namespace {
+bool ShouldUseSymmetricU16ForMatMul(float input1_scale) {
+  constexpr float kMaximumValueQuantError = 0.1f;
+  constexpr float kMaximumValueQuantError = 0.15f;
+
+  // Re-encoding U16 as U8 increases the value-domain quantization step from
+  // input1_scale to input1_scale * 65535 / 255. A value can move
+  // by at most half of that U8 step when it is rounded. Keep symmetric U16
+  // when that error exceeds the 10% value-domain budget.
+  // when that error exceeds the 15% value-domain budget.
+  const float u8_half_step = input1_scale * 65535.0f / 255.0f / 2.0f;
+  return u8_half_step > kMaximumValueQuantError;
+}
+
 // Detects a block-quantized MatMul weight (ONNX MatMul input[1]).
 // Accepts weight rank 2–4: shape [..., K, N] where any leading dims beyond K/N must equal 1
 // (i.e. reshapeable to [1, 1, K, N]). Per ONNX opset 21 the scale has the same rank as the
@@ -384,12 +397,12 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
   //                         |
   //     input_1_uint16 -----+
   //
-  // Dynamic asymmetric U16 input[1] is converted to U8 by default, or to symmetric U16 when
-  // force_symmetric_uint16_on_matmul is enabled on HTP v73 or newer:
+  // Dynamic asymmetric U16 input[1] uses the error heuristic unless the option forces symmetric U16.
   //     input_0_uint16 ----------------------------------> MatMul ---> output_uint16
   //                                                        ^
   //                                                        |
-  //     input_1_uint16 (default) --> Convert(uint8_asym) -+
+  //     input_1_uint16 (default, low error) --> Convert(uint8_asym) -+
+  //     input_1_uint16 (default, high error, requires v73+) --> Convert(uint16_sym) -+
   //     input_1_uint16 (option on, requires v73+) --> Convert(uint16_sym) -+
   //
   // For static weights, QNN graph that passes validation:
@@ -431,7 +444,9 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
                        convert_input_name + "'.")
                           .c_str());
         }
-        const bool use_symmetric_u16 = symmetric_u16_requested && supports_symmetric_u16;
+        const bool use_symmetric_u16 =
+            supports_symmetric_u16 &&
+            (symmetric_u16_requested || ShouldUseSymmetricU16ForMatMul(quant_param.scaleOffsetEncoding.scale));
         RETURN_IF_ERROR(utils::InsertConvertOp(qnn_model_wrapper,
                                                convert_input_name,
                                                convert_output_name,
