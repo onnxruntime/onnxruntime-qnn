@@ -673,6 +673,7 @@ std::unique_ptr<qnn::QnnSerializerConfig> QnnEp::InitQnnSerializerConfig() const
 QnnEp::QnnEp(const QnnEpFactory& factory,
              const std::string& name,
              const OrtSessionOptions& session_options,
+             const std::vector<const OrtHardwareDevice*>& devices,
              const OrtLogger* logger)
     : OrtEp{},
       ApiPtrs{static_cast<const ApiPtrs&>(factory)},
@@ -1666,7 +1667,8 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
       qnn_backend_manager_ = shared_qnn_backend_manager;
     } else {
       qnn_backend_manager_ = qnn::QnnBackendManager::Create(
-          qnn::QnnBackendManagerConfig{backend_path,
+          qnn::QnnBackendManagerConfig{devices,
+                                       backend_path,
                                        profiling_level_etw,
                                        profiling_level,
                                        profiling_file_path,
@@ -1688,11 +1690,27 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     backend_manager_ = qnn_backend_manager_;
 
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
-    retain_compiler_backend_ = prepare_only_ && enable_htp_cross_device_prepare &&
-                               !enable_multi_soc_ep_context_ && !share_ep_contexts_ &&
-                               !htp_share_resource_optimization_;
+    retain_htp_compiler_backend_ = prepare_only_ && enable_htp_cross_device_prepare &&
+                                   !enable_multi_soc_ep_context_ && !share_ep_contexts_ &&
+                                   !htp_share_resource_optimization_;
     if (enable_htp_cross_device_prepare && !reusing_shared_backend_manager) {
-      qnn_backend_manager_->SetHostBackendAnchor(factory_.GetCompilerBackend());
+      qnn_backend_manager_->SetHtpCompilerBackendAnchor(factory_.GetHtpCompilerBackend());
+    }
+#endif
+#if defined(_WIN32) && QNN_ARCH_ARM64
+    retain_gpu_compiler_backend_ = context_cache_enabled_ && !share_ep_contexts_ &&
+                                   !htp_share_resource_optimization_ &&
+                                   std::any_of(devices.begin(), devices.end(), [this](const OrtHardwareDevice* device) {
+                                     if (ort_api.HardwareDevice_Type(device) != OrtHardwareDeviceType_GPU) {
+                                       return false;
+                                     }
+                                     const auto* metadata = ort_api.HardwareDevice_Metadata(device);
+                                     const char* is_virtual = metadata ? ort_api.GetKeyValue(metadata, kOrtHardwareDevice_MetadataKey_IsVirtual)
+                                                                       : nullptr;
+                                     return is_virtual != nullptr && std::strcmp(is_virtual, "1") == 0;
+                                   });
+    if (retain_gpu_compiler_backend_ && !reusing_shared_backend_manager) {
+      qnn_backend_manager_->SetGpuCompilerBackendAnchor(factory_.GetGpuCompilerBackend());
     }
 #endif
 
@@ -1875,6 +1893,13 @@ QnnEp::~QnnEp() {
   // Explicitly clear the QNN models map to ensure proper cleanup
   if (!qnn_models_.empty()) {
     qnn_models_.clear();
+  }
+
+  if (retain_gpu_compiler_backend_ && qnn_backend_manager_) {
+    const auto status = qnn_backend_manager_->ReleaseContext();
+    if (!status.IsOK()) {
+      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, status.GetErrorMessage().c_str());
+    }
   }
 
 #if defined(_WIN32)
@@ -2150,7 +2175,9 @@ static bool EpSharedContextsHasAllGraphs(const OrtGraph* graph, const OrtApi& or
     OrtNodeAttrHelper node_helper(*node);
     std::string cache_source = qnn::utils::GetLowercaseString(node_helper.Get(qnn::SOURCE, ""));
 
-    if (op_type == qnn::EPCONTEXT_OP && (cache_source == "qnnexecutionprovider" || cache_source == "qnn")) {
+    if (op_type == qnn::EPCONTEXT_OP &&
+        (cache_source == "qnnexecutionprovider" || cache_source == "qnnexecutionprovider.virtual" ||
+         cache_source == "qnn" || cache_source == "qnn.virtual")) {
       const char* node_name = nullptr;
       if (ort_api.Node_GetName(node, &node_name) != nullptr) {
         return false;
@@ -2199,7 +2226,8 @@ static void GetMainEPCtxNodes(const OrtGraph* graph,
 
     if (is_main_context &&
         op_type == qnn::EPCONTEXT_OP &&
-        (cache_source == "qnnexecutionprovider" || cache_source == "qnn")) {
+        (cache_source == "qnnexecutionprovider" || cache_source == "qnnexecutionprovider.virtual" ||
+         cache_source == "qnn" || cache_source == "qnn.virtual")) {
       const char* node_name = nullptr;
       auto node_status = ort_api.Node_GetName(node, &node_name);
       if (node_status != nullptr) {
@@ -2246,7 +2274,9 @@ void QnnEp::PartitionCtxModel(const OrtGraph* graph, OrtEpGraphSupportInfo* grap
     OrtNodeAttrHelper node_helper(*node);
     std::string cache_source = qnn::utils::GetLowercaseString(node_helper.Get(qnn::SOURCE, ""));
 
-    if (op_type == qnn::EPCONTEXT_OP && (cache_source == "qnnexecutionprovider" || cache_source == "qnn")) {
+    if (op_type == qnn::EPCONTEXT_OP &&
+        (cache_source == "qnnexecutionprovider" || cache_source == "qnnexecutionprovider.virtual" ||
+         cache_source == "qnn" || cache_source == "qnn.virtual")) {
       const char* node_name = nullptr;
       auto partition_status = ort_api.Node_GetName(node, &node_name);
       if (partition_status != nullptr) {
@@ -3546,6 +3576,12 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
   // onnx_graph_io_ is deferred to here because ReloadCompiledContext needs it.
   ep->onnx_graph_io_.reset();
 
+  if (ep->retain_gpu_compiler_backend_ &&
+      ep->qnn_backend_manager_->GetQnnBackendType() == qnn::QnnBackendType::GPU &&
+      ep->qnn_backend_manager_->GetQnnSerializerConfig() == nullptr) {
+    ep->factory_.RetainGpuCompilerBackend(ep->qnn_backend_manager_);
+  }
+
   if (ep->prepare_only_) {
     ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_INFO,
                 "prepare_only mode: context saved. Releasing QNN device resources.");
@@ -3557,13 +3593,19 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
     }
 #endif
     ep->qnn_models_.clear();
-    if (ep->retain_compiler_backend_ &&
+    if (ep->retain_gpu_compiler_backend_ &&
+        ep->qnn_backend_manager_->GetQnnBackendType() == qnn::QnnBackendType::GPU &&
+        ep->qnn_backend_manager_->GetQnnSerializerConfig() == nullptr) {
+      // Release graphs before dropping the EP's references to the retained GPU backend.
+      RETURN_IF_NOT_OK(ep->qnn_backend_manager_->ReleaseContext());
+    }
+    if (ep->retain_htp_compiler_backend_ &&
         ep->qnn_backend_manager_->GetQnnBackendType() == qnn::QnnBackendType::HTP &&
         ep->qnn_backend_manager_->GetQnnSerializerConfig() == nullptr) {
       // Drop model resources, but preserve HTP's warmed-up Prepare state across
       // sessions so subsequent compilations do not reload a DLL after lockdown.
       RETURN_IF_NOT_OK(ep->qnn_backend_manager_->ReleaseContext());
-      ep->factory_.RetainCompilerBackend(ep->qnn_backend_manager_);
+      ep->factory_.RetainHtpCompilerBackend(ep->qnn_backend_manager_);
       ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_INFO,
                   "prepare_only mode: compiler backend retained until EP unregistration.");
     }
