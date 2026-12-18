@@ -19,7 +19,7 @@ python3 -m venv "${VENV_NAME}"
 source "${VENV_NAME}/bin/activate"
 
 # Install dependencies
-pip install uv
+pip install -r "${REPO_ROOT}/uv-requirements.txt"
 uv pip install --system-certs -r "${REPO_ROOT}/qcom/requirements.txt"
 
 # Run release testing, forwarding all arguments
