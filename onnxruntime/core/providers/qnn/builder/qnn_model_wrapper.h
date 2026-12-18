@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "HTP/QnnHtpDeviceConfigShared.h"
@@ -397,6 +398,8 @@ class QnnModelWrapper {
 
   const OrtGraph& GetOrtGraph() const { return ort_graph_; }
 
+  bool IsTensorNameInUse(const std::string& name);
+
   const Ort::Logger& GetLogger() const { return logger_; }
 
   const std::unordered_map<std::string, QnnTensorWrapper>& GetModelTensorsMap() const {
@@ -600,6 +603,8 @@ class QnnModelWrapper {
   std::unordered_map<std::string, QnnParamWrapper> model_params_map_;
   std::vector<QnnOpProperty> qnn_op_property_list_;
   std::unordered_set<std::string> qnn_node_names_;
+  // Lazily collected ONNX value names for this wrapper's graph.
+  std::optional<std::unordered_set<std::string>> onnx_tensor_names_;
   // <tensor_name, qnn_tensor_id> -- stores the QNN-assigned ID once the tensor is created
   // it includes normal qnn_tensors and qnn_tensors inside param_tensors
   std::unordered_map<std::string, uint32_t> qnn_tensor_id_map_;

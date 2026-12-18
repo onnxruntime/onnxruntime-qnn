@@ -92,6 +92,30 @@ bool QnnModelWrapper::IsQnnTensorWrapperExist(const std::string& name) const {
   return model_tensors_map_.find(name) != model_tensors_map_.end();
 }
 
+bool QnnModelWrapper::IsTensorNameInUse(const std::string& name) {
+  if (IsQnnTensorWrapperExist(name) || IsGraphInput(name) || IsGraphOutput(name)) {
+    return true;
+  }
+  if (!onnx_tensor_names_.has_value()) {
+    std::unordered_set<std::string> names;
+    const auto collect_names = [&](const auto& values) {
+      for (const auto& value : values) {
+        if (value != nullptr) {
+          names.insert(value.GetName());
+        }
+      }
+    };
+    const Ort::ConstGraph graph(&ort_graph_);
+    collect_names(graph.GetInitializers());
+    for (const auto& node : graph.GetNodes()) {
+      collect_names(node.GetInputs());
+      collect_names(node.GetOutputs());
+    }
+    onnx_tensor_names_ = std::move(names);
+  }
+  return onnx_tensor_names_->find(name) != onnx_tensor_names_->end();
+}
+
 bool QnnModelWrapper::QnnParamExists(const std::string& param_tensor_name) const {
   return model_params_map_.find(param_tensor_name) != model_params_map_.end();
 }
