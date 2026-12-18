@@ -17,11 +17,11 @@
 namespace onnxruntime::test {
 
 // Use the same range-derived quantization as the legacy numerical helpers.
-inline QnnTestQparams GetLeakyReluInputQparams(const LeakyReluSpec& spec) {
+inline QnnTestQparams MakeLeakyReluInputQuantParams(const LeakyReluSpec& spec) {
   return ComputeTestQparams(spec.input_data, QnnTestQuantType::UInt8);
 }
 
-inline QnnTestQparams GetLeakyReluOutputQparams(const LeakyReluSpec& spec) {
+inline QnnTestQparams MakeLeakyReluOutputQuantParams(const LeakyReluSpec& spec) {
   auto output = spec.input_data;
   for (auto& value : output) {
     if (value < 0.0f) value *= spec.alpha;
@@ -40,8 +40,8 @@ inline MockNodeUnit MakeLeakyReluNode(const LeakyReluSpec& spec, bool explicit_a
   if (explicit_alpha) attrs.push_back(FakeOpAttr::MakeFloat("alpha", spec.alpha));
   g_mock_init_reg.clear();
   if (spec.dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) {
-    const auto input_params = GetLeakyReluInputQparams(spec);
-    const auto output_params = GetLeakyReluOutputQparams(spec);
+    const auto input_params = MakeLeakyReluInputQuantParams(spec);
+    const auto output_params = MakeLeakyReluOutputQuantParams(spec);
     auto input_scale = g_mock_init_reg.AddScalarFloat("input_scale", input_params.scale);
     auto input_zp = g_mock_init_reg.AddScalarUint8("input_zp", static_cast<uint8_t>(input_params.zero_point));
     auto output_scale = g_mock_init_reg.AddScalarFloat("output_scale", output_params.scale);
@@ -67,12 +67,12 @@ inline void AssertLeakyReluGraph(const nlohmann::json& json, const LeakyReluSpec
   const bool quantized = spec.dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
   const bool wrapped = full_session && quantized;
   ASSERT_EQ(nodes.size(), wrapped ? 3u : 1u);
-  const auto find_node = [&](const char* type) {
+  const auto GetNodeByType = [&](const char* type) {
     return std::find_if(nodes.cbegin(), nodes.cend(), [&](const auto& node) {
       return node.at("type") == type;
     });
   };
-  const auto node_it = find_node("Prelu");
+  const auto node_it = GetNodeByType("Prelu");
   ASSERT_NE(node_it, nodes.cend());
   const auto& node = node_it.value();
   ASSERT_EQ(node.at("input_names").size(), 2u);
@@ -92,8 +92,8 @@ inline void AssertLeakyReluGraph(const nlohmann::json& json, const LeakyReluSpec
   EXPECT_EQ(output.at("type"), wrapped ? QNN_TENSOR_TYPE_NATIVE : QNN_TENSOR_TYPE_APP_READ);
   EXPECT_EQ(alpha.at("type"), QNN_TENSOR_TYPE_STATIC);
   if (wrapped) {
-    const auto quant = find_node("Quantize");
-    const auto dequant = find_node("Dequantize");
+    const auto quant = GetNodeByType("Quantize");
+    const auto dequant = GetNodeByType("Dequantize");
     ASSERT_NE(quant, nodes.cend());
     ASSERT_NE(dequant, nodes.cend());
     AssertQnnGraphNode(quant.value(), "Quantize", {"quant_input_defs_0"}, {input_name});
@@ -110,15 +110,15 @@ inline void AssertLeakyReluGraph(const nlohmann::json& json, const LeakyReluSpec
   AssertQnnGraphTensor(output, spec.shape, dtype);
   AssertQnnGraphTensor(alpha, {1}, dtype);
   if (quantized) {
-    const auto check_quant = [](const nlohmann::json& tensor, const QnnTestQparams& expected) {
+    const auto AssertTensorQuantization = [](const nlohmann::json& tensor, const QnnTestQparams& expected) {
       const auto& params = tensor.at("quant_params");
       EXPECT_EQ(params.at("encoding"), QNN_QUANTIZATION_ENCODING_SCALE_OFFSET);
       EXPECT_FLOAT_EQ(params.at("scale_offset").at("scale").get<float>(), expected.scale);
       EXPECT_EQ(params.at("scale_offset").at("offset"), -static_cast<int32_t>(expected.zero_point));
     };
-    check_quant(input, GetLeakyReluInputQparams(spec));
-    check_quant(output, GetLeakyReluOutputQparams(spec));
-    check_quant(alpha, {spec.alpha / 255.0f, 0});
+    AssertTensorQuantization(input, MakeLeakyReluInputQuantParams(spec));
+    AssertTensorQuantization(output, MakeLeakyReluOutputQuantParams(spec));
+    AssertTensorQuantization(alpha, {spec.alpha / 255.0f, 0});
   } else {
     EXPECT_EQ(alpha.at("quant_params").at("definition"), QNN_DEFINITION_UNDEFINED);
   }
