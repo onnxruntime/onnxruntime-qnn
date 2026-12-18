@@ -53,6 +53,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
   QnnEp(const QnnEpFactory& factory,
         const std::string& name,
         const OrtSessionOptions& session_options,
+        const std::vector<const OrtHardwareDevice*>& devices,
         const OrtLogger* logger);
   ~QnnEp();
 
@@ -255,7 +256,8 @@ class QnnEp : public OrtEp, public ApiPtrs {
   bool qnn_context_embed_mode_ = true;
   bool stop_share_ep_contexts_ = false;
   bool prepare_only_ = false;
-  bool retain_compiler_backend_ = false;
+  bool retain_htp_compiler_backend_ = false;
+  bool retain_gpu_compiler_backend_ = false;
   bool prepare_and_load_ = false;
   bool enable_spill_fill_buffer_ = false;
   bool enable_file_mapped_weights_ = true;
