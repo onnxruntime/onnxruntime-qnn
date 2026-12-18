@@ -128,7 +128,8 @@ inline void AssertInverseGraph(const nlohmann::json& graph,
     ASSERT_EQ(slice->at("output_names").size(), 1u);
     const auto& ranges = slice->at("tensor_params").at(QNN_OP_STRIDED_SLICE_PARAM_RANGES);
     ASSERT_EQ(ranges.size(), 1u);
-    const auto& range = ranges.begin().value();
+    const auto range_it = ranges.begin();
+    const auto& range = range_it.value();
     EXPECT_EQ(range.at("dims"), (Json{2, 3}));
     const auto& data = range.at("data");
     ASSERT_EQ(data.size(), 2u);
