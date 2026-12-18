@@ -60,7 +60,26 @@ Ort::Status BaseOpBuilder::ProcessDataTypes(QnnModelWrapper& qnn_model_wrapper,
   std::vector<Qnn_DataType_t> output_qnn_dtypes;
   const auto& inputs = node_unit.Inputs();
   const auto& outputs = node_unit.Outputs();
-  for (auto input : inputs) {
+
+  const bool check_v68 = qnn_model_wrapper.IsV68FloatCheckRequired(node_unit.OpType());
+
+  // Belt-and-suspenders v68 check: the primary gate is in QnnNodeUnitWrapper::IsSupported (via
+  // RejectV68IncompatibleFloatTensors), which runs for every op builder — including those that
+  // override IsOpSupported without calling BaseOpBuilder::IsOpSupported. This secondary check
+  // catches the same condition for builders that DO go through the base.
+  //
+  // Determine whether the primary data input (index 0) is floating point.
+  // The IOpBuilder::IsValidV68FloatInput exemption is only applied when the primary data input
+  // is non-float (integer-quantized path).
+  bool primary_data_is_float = false;
+  if (check_v68 && !inputs.empty() && !IsOptionalOrtNodeUnitIODef(inputs[0])) {
+    TensorInfo primary_info = {};
+    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[0], primary_info));
+    primary_data_is_float = primary_info.qnn_data_type == QNN_DATATYPE_FLOAT_32;
+  }
+
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto& input = inputs[i];
     if (IsOptionalOrtNodeUnitIODef(input)) {
       continue;
     }
@@ -68,6 +87,12 @@ Ort::Status BaseOpBuilder::ProcessDataTypes(QnnModelWrapper& qnn_model_wrapper,
     RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(input, tensor_info));
     Qnn_DataType_t qnn_data_type = tensor_info.qnn_data_type;
     input_qnn_dtypes.push_back(qnn_data_type);
+    if (check_v68 && qnn_data_type == QNN_DATATYPE_FLOAT_32) {
+      // Exempt only the specific initializer inputs the builder converts internally (shared policy).
+      if (i > 0 && tensor_info.is_initializer && !primary_data_is_float &&
+          IsValidV68FloatInput(i)) continue;
+      return MAKE_EP_FAIL("QNN EP does not support FP32 tensors on HTP v68 or earlier.");
+    }
   }
   for (auto output : outputs) {
     if (IsOptionalOrtNodeUnitIODef(output)) {
@@ -77,6 +102,9 @@ Ort::Status BaseOpBuilder::ProcessDataTypes(QnnModelWrapper& qnn_model_wrapper,
     RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(output, tensor_info));
     Qnn_DataType_t qnn_data_type = tensor_info.qnn_data_type;
     output_qnn_dtypes.push_back(qnn_data_type);
+    if (check_v68 && qnn_data_type == QNN_DATATYPE_FLOAT_32) {
+      return MAKE_EP_FAIL("QNN EP does not support FP32 tensors on HTP v68 or earlier.");
+    }
   }
   if (IsCpuBackend(qnn_model_wrapper.GetQnnBackendType())) {
     return CheckCpuDataTypes(input_qnn_dtypes, output_qnn_dtypes);

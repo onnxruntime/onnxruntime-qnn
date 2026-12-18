@@ -15,6 +15,10 @@ class ClipOpBuilder : public BaseOpBuilder {
   ClipOpBuilder() : BaseOpBuilder("ClipOpBuilder") {}
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(ClipOpBuilder);
 
+  // FP32 min (index 1) and max (index 2) are scalar threshold initializers consumed as
+  // QNN op parameters; they are never registered as floating QNN tensors.
+  bool IsValidV68FloatInput(size_t idx) const override { return idx == 1 || idx == 2; }
+
  protected:
   Ort::Status ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
                             const OrtNodeUnit& node_unit,
