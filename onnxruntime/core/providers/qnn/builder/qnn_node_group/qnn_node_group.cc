@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_node_group/cast_lone_q_fusion.h"
@@ -99,25 +100,25 @@ using FusionFunc = std::function<std::unique_ptr<IQnnNodeGroup>(QnnModelWrapper&
 
 // Maps a starting operator type to the fusion function.
 static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
-    {"DequantizeLinear", {DQQFusion::TryFusion}},
-    {"DynamicQuantizeLinear", {DqlDqFusion::TryFusion}},
-    {"MatMulInteger", {DQMatMulIntegerFusion::TryFusion}},
-    {"ConvInteger", {DQConvIntegerFusion::TryFusion}},
-    {"Gather", {GatherTransposeReshapeFusion::TryFusion}},
-    {"HardSigmoid", {HardSigmoidMulFusion::TryFusion}},
-    {"MatMul", {LowPowerBlockQuantizedMatMulFusion::TryFusion}},
-    {"Gemm", {LowPowerBlockQuantizedGemmFusion::TryFusion, ReshapeGemmFusionGroup::TryFusion4, ReshapeGemmFusionGroup::TryFusion3, ReshapeGemmFusionGroup::TryFusion2}},
-    {"Mul", {ScaleSoftmaxFusion::TryFusion}},
-    {"Cast", {CastLoneQFusion::TryFusion}},
-    {"Erf", {GeluFusion::TryFusion}},
-    {"Tanh", {TanhGeluFusion::TryFusion}},
-    {"ReduceMean", {LayerNormFusion::TryFusionFull, LayerNormFusion::TryFusionGammaOnly, LayerNormFusion::TryFusionCoreOnly}},
-    {"ReduceL2", {L2NormFusion::TryFusion}},
-    {"Einsum", {ReshapeEinsumReshapeNodeGroup::TryFusion}},
-    {"Reshape", {SpaceToDepthFusion::TryFusion, ChannelShuffleFusion::TryFusionFromReshape, Rank6ToRank5Fusion::TryFusion, ReshapeTransposeFusion::TryFusion, Rank5ToRank4Fusion::TryFusion}},
-    {"Concat", {SliceConcatSpaceToDepthFusion::TryFusion}},
-    {"SequenceConstruct", {SequenceAtFusion::TryFusion, SequenceLengthFusion::TryFusion}},
-    {"Transpose", {ChannelShuffleFusion::TryFusion, TransposeReshapeTransposeFusion::TryFusion}}};
+    {kOpDequantizeLinear, {DQQFusion::TryFusion}},
+    {kOpDynamicQuantizeLinear, {DqlDqFusion::TryFusion}},
+    {kOpMatMulInteger, {DQMatMulIntegerFusion::TryFusion}},
+    {kOpConvInteger, {DQConvIntegerFusion::TryFusion}},
+    {kOpGather, {GatherTransposeReshapeFusion::TryFusion}},
+    {kOpHardSigmoid, {HardSigmoidMulFusion::TryFusion}},
+    {kOpMatMul, {LowPowerBlockQuantizedMatMulFusion::TryFusion}},
+    {kOpGemm, {LowPowerBlockQuantizedGemmFusion::TryFusion, ReshapeGemmFusionGroup::TryFusion4, ReshapeGemmFusionGroup::TryFusion3, ReshapeGemmFusionGroup::TryFusion2}},
+    {kOpMul, {ScaleSoftmaxFusion::TryFusion}},
+    {kOpCast, {CastLoneQFusion::TryFusion}},
+    {kOpErf, {GeluFusion::TryFusion}},
+    {kOpTanh, {TanhGeluFusion::TryFusion}},
+    {kOpReduceMean, {LayerNormFusion::TryFusionFull, LayerNormFusion::TryFusionGammaOnly, LayerNormFusion::TryFusionCoreOnly}},
+    {kOpReduceL2, {L2NormFusion::TryFusion}},
+    {kOpEinsum, {ReshapeEinsumReshapeNodeGroup::TryFusion}},
+    {kOpReshape, {SpaceToDepthFusion::TryFusion, ChannelShuffleFusion::TryFusionFromReshape, Rank6ToRank5Fusion::TryFusion, ReshapeTransposeFusion::TryFusion, Rank5ToRank4Fusion::TryFusion}},
+    {kOpConcat, {SliceConcatSpaceToDepthFusion::TryFusion}},
+    {kOpSequenceConstruct, {SequenceAtFusion::TryFusion, SequenceLengthFusion::TryFusion}},
+    {kOpTranspose, {ChannelShuffleFusion::TryFusion, TransposeReshapeTransposeFusion::TryFusion}}};
 
 void registerUDO(const std::string& node_type, const std::string& op_package) {
   std::function<std::unique_ptr<IQnnNodeGroup>(QnnModelWrapper & qnn_model_wrapper,
@@ -155,13 +156,13 @@ static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
   // For now, all fusions involve standalone node units (i.e., no wrapping DQ/Q nodes) except
   // MatMul/Gemm w/ LPBQ encodings, Erf, Tanh, Reshape, Concat, and a few others.
   if (starting_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode &&
-      starting_node_unit.OpType() != "Gather" &&
-      starting_node_unit.OpType() != "MatMul" &&
-      starting_node_unit.OpType() != "Gemm" &&
-      starting_node_unit.OpType() != "Erf" &&
-      starting_node_unit.OpType() != "Tanh" &&
-      starting_node_unit.OpType() != "Reshape" &&
-      starting_node_unit.OpType() != "Concat") {
+      starting_node_unit.OpType() != kOpGather &&
+      starting_node_unit.OpType() != kOpMatMul &&
+      starting_node_unit.OpType() != kOpGemm &&
+      starting_node_unit.OpType() != kOpErf &&
+      starting_node_unit.OpType() != kOpTanh &&
+      starting_node_unit.OpType() != kOpReshape &&
+      starting_node_unit.OpType() != kOpConcat) {
     return nullptr;
   }
 

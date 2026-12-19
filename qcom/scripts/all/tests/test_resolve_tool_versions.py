@@ -212,3 +212,24 @@ def test_unknown_arg_is_usage_error(tmp_path):
 def test_help_exits_zero():
     r = run(["--help"])
     assert r.returncode == 0
+
+
+@pytest.mark.parametrize("config_subdir", ["", "Release"])
+def test_container_sdk_uses_configured_metadata(tmp_path, config_subdir):
+    build_root = tmp_path / "build"
+    write_cmake_cache(build_root, onnxruntime_QNN_HOME="/unavailable/container/qairt")
+    (build_root / "qairt-sdk.yaml").write_text("version: 2.53.0\n")
+    bin_dir = build_root / config_subdir
+    bin_dir.mkdir(exist_ok=True)
+    result = run([f"--bin-dir={bin_dir}", "qairt"])
+    assert result.returncode == 0
+    assert result.stdout == "2.53.0\n"
+
+
+def test_available_sdk_metadata_does_not_use_stale_copy(tmp_path):
+    sdk = write_sdk_yaml(tmp_path / "sdk", "version: 2.54.0\n")
+    build = write_cmake_cache(tmp_path / "build", onnxruntime_QNN_HOME=str(sdk))
+    (build / "qairt-sdk.yaml").write_text("version: 2.53.0\n")
+    result = run([f"--bin-dir={build}", "qairt"])
+    assert result.returncode == 0
+    assert result.stdout == "2.54.0\n"

@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
@@ -22,19 +23,35 @@ namespace qnn {
 namespace {
 
 constexpr char kAttrTransposePerm[] = "perm";
-constexpr char kOpTranspose[] = "Transpose";
-constexpr char kOpReshape[] = "Reshape";
 
 using MapNodeToNodeUnit = std::unordered_map<const OrtNode*, const OrtNodeUnit*>;
 using MapNodeUnitToGroup = std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>;
 
-/// @brief Get transpose permutation attribute
-std::optional<std::vector<int64_t>> GetTransposePerm(const OrtNodeUnit& transpose) {
-  if (transpose.OpType() != kOpTranspose) {
+/// @brief Get and validate a transpose permutation, applying the ONNX default when absent.
+std::optional<std::vector<int64_t>> GetTransposePerm(const OrtNodeUnit& transpose,
+                                                     size_t input_rank, size_t output_rank) {
+  if (transpose.OpType() != kOpTranspose || input_rank != output_rank) {
     return std::nullopt;
   }
+
   OrtNodeAttrHelper helper(transpose);
-  return helper.Get(kAttrTransposePerm, std::vector<int64_t>());
+  // Shape inference computes this default without adding a perm attribute to the node.
+  if (!helper.HasAttr(kAttrTransposePerm)) {
+    std::vector<int64_t> default_perm(input_rank);
+    for (size_t i = 0; i < input_rank; ++i) {
+      default_perm[i] = static_cast<int64_t>(input_rank - 1 - i);
+    }
+    return default_perm;
+  }
+
+  // Axis values are already validated by ONNX shape inference. A short or explicitly
+  // empty permutation must not be interpreted as the default.
+  auto perm = helper.GetInt64s(kAttrTransposePerm);
+  if (!perm.has_value() || perm->size() != input_rank) {
+    return std::nullopt;
+  }
+
+  return perm;
 }
 
 // Match pattern: Transpose -> Reshape -> Transpose
@@ -288,8 +305,8 @@ std::unique_ptr<IQnnNodeGroup> TransposeReshapeTransposeFusion::TryFusion(
   }
 
   // Get permutations
-  auto perm1 = GetTransposePerm(*transpose1);
-  auto perm2 = GetTransposePerm(*transpose2);
+  auto perm1 = GetTransposePerm(*transpose1, input_shape->size(), intermediate_shape->size());
+  auto perm2 = GetTransposePerm(*transpose2, reshape_shape->size(), output_shape->size());
 
   if (!perm1.has_value() || !perm2.has_value()) {
     return nullptr;

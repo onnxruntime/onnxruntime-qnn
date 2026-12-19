@@ -1,6 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/tanh_gelu_fusion.h"
 
 #include <memory>
@@ -109,7 +110,7 @@ CubicSubtreeMatch TryMatchCubicSubtree(
   // Step 1: add_inner.inputs[branch_idx] must come from Mul(kGeluCubicCoeff, x³).
   const OrtNodeUnit* mul_cubic_coeff = GetParentOfInput(qmw, add_inner, add_inner_inputs[branch_idx],
                                                         node_to_node_unit, node_unit_to_qnn_node_group);
-  if (!IsSingleNode(mul_cubic_coeff, "Mul") || !HasSingleOutputConsumer(*mul_cubic_coeff)) return {};
+  if (!IsSingleNode(mul_cubic_coeff, kOpMul) || !HasSingleOutputConsumer(*mul_cubic_coeff)) return {};
 
   // Step 2: identify which input of mul_cubic_coeff is the constant and which feeds x³.
   const OrtNodeUnitIODef* x3_def = NonConstInput(qmw, mul_cubic_coeff->Inputs(), kGeluCubicCoeff);
@@ -118,7 +119,7 @@ CubicSubtreeMatch TryMatchCubicSubtree(
   // Step 3: x³ must come from Mul(x², x) — either input ordering.
   const OrtNodeUnit* mul_x3 = GetParentOfInputByName(qmw, *mul_cubic_coeff, x3_def->name,
                                                      node_to_node_unit, node_unit_to_qnn_node_group);
-  if (!IsSingleNode(mul_x3, "Mul") || !HasSingleOutputConsumer(*mul_x3)) return {};
+  if (!IsSingleNode(mul_x3, kOpMul) || !HasSingleOutputConsumer(*mul_x3)) return {};
   const auto& x3_inputs = mul_x3->Inputs();
   if (x3_inputs.size() < 2) return {};
 
@@ -131,7 +132,7 @@ CubicSubtreeMatch TryMatchCubicSubtree(
     // The other input of mul_x3 must come from Mul(root_candidate, root_candidate) = x².
     const OrtNodeUnit* mul_x2 = GetParentOfInputByName(qmw, *mul_x3, x3_inputs[1 - j].name,
                                                        node_to_node_unit, node_unit_to_qnn_node_group);
-    if (!IsSingleNode(mul_x2, "Mul") || !HasSingleOutputConsumer(*mul_x2)) continue;
+    if (!IsSingleNode(mul_x2, kOpMul) || !HasSingleOutputConsumer(*mul_x2)) continue;
     if (!BothInputsAreNamed(mul_x2->Inputs(), root_candidate)) continue;
 
     // Step 5: the straight-through input of add_inner (the non-cubic arm) must also be root x.
@@ -150,7 +151,7 @@ std::unique_ptr<IQnnNodeGroup> TanhGeluFusion::TryFusion(
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& /*logger*/) {
-  if (tanh_node_unit.OpType() != "Tanh" ||
+  if (tanh_node_unit.OpType() != kOpTanh ||
       tanh_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
     return nullptr;
   }
@@ -175,7 +176,7 @@ std::unique_ptr<IQnnNodeGroup> TanhGeluFusion::TryFusion(
   // tanh_inputs[0] must come from Mul(sqrt(2/pi), Add_inner).
   const OrtNodeUnit* mul_coeff = GetParentOfInput(qmw, tanh_node_unit, tanh_inputs[0],
                                                   node_to_node_unit, node_unit_to_qnn_node_group);
-  if (!IsSingleNode(mul_coeff, "Mul") || !HasSingleOutputConsumer(*mul_coeff)) return nullptr;
+  if (!IsSingleNode(mul_coeff, kOpMul) || !HasSingleOutputConsumer(*mul_coeff)) return nullptr;
 
   // One input of mul_coeff is the sqrt(2/pi) scalar; the other feeds from add_inner.
   const OrtNodeUnitIODef* add_inner_out = NonConstInput(qmw, mul_coeff->Inputs(), kGeluSqrt2OverPi);
@@ -183,7 +184,7 @@ std::unique_ptr<IQnnNodeGroup> TanhGeluFusion::TryFusion(
 
   const OrtNodeUnit* add_inner = GetParentOfInputByName(qmw, *mul_coeff, add_inner_out->name,
                                                         node_to_node_unit, node_unit_to_qnn_node_group);
-  if (!IsSingleNode(add_inner, "Add") || !HasSingleOutputConsumer(*add_inner)) return nullptr;
+  if (!IsSingleNode(add_inner, kOpAdd) || !HasSingleOutputConsumer(*add_inner)) return nullptr;
   if (add_inner->Inputs().size() < 2) return nullptr;
 
   // Try add_inner with the cubic arm in slot 0 (i=0) then slot 1 (i=1).
@@ -201,7 +202,7 @@ std::unique_ptr<IQnnNodeGroup> TanhGeluFusion::TryFusion(
   // tanh_out → Add(1) — shifts the Tanh range from [-1,1] to [0,2].
   const OrtNodeUnit* add_one = GetOnlyChildOfOutput(qmw, tanh_node_unit, tanh_outputs[0],
                                                     node_to_node_unit, node_unit_to_qnn_node_group);
-  if (!IsSingleNode(add_one, "Add")) return nullptr;
+  if (!IsSingleNode(add_one, kOpAdd)) return nullptr;
   const auto& add_one_inputs = add_one->Inputs();
   if (add_one_inputs.size() < 2) return nullptr;
   if (!IsScalarConstantApprox(qmw, add_one_inputs[0].name, kGeluOne) &&
@@ -215,7 +216,7 @@ std::unique_ptr<IQnnNodeGroup> TanhGeluFusion::TryFusion(
   // Confirms the same x flows into the tail as the one identified in the cubic sub-tree.
   const OrtNodeUnit* mul_x = GetOnlyChildOfOutput(qmw, *add_one, add_one_outputs[0],
                                                   node_to_node_unit, node_unit_to_qnn_node_group);
-  if (!IsSingleNode(mul_x, "Mul")) return nullptr;
+  if (!IsSingleNode(mul_x, kOpMul)) return nullptr;
   const auto& mul_x_inputs = mul_x->Inputs();
   if (mul_x_inputs.size() < 2) return nullptr;
   if (mul_x_inputs[0].name != cubic.root_name && mul_x_inputs[1].name != cubic.root_name) {
@@ -227,7 +228,7 @@ std::unique_ptr<IQnnNodeGroup> TanhGeluFusion::TryFusion(
   // mul_x_out → Mul(0.5) — applies the final ½ factor.
   const OrtNodeUnit* mul_half = GetOnlyChildOfOutput(qmw, *mul_x, mul_x_outputs[0],
                                                      node_to_node_unit, node_unit_to_qnn_node_group);
-  if (!IsSingleNode(mul_half, "Mul")) return nullptr;
+  if (!IsSingleNode(mul_half, kOpMul)) return nullptr;
   const auto& mul_half_inputs = mul_half->Inputs();
   if (mul_half_inputs.size() < 2) return nullptr;
   if (!IsScalarConstantApprox(qmw, mul_half_inputs[0].name, kGeluHalf) &&

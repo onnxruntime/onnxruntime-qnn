@@ -354,7 +354,15 @@ TEST(QnnUnit_QuantParamsWrapperTest, CopyAssign_BwFloatBlock_DeepCopies) {
 TEST(QnnUnit_QuantParamsWrapperTest, CopyAssign_SelfAssignment_LeavesUnchanged) {
   QnnQuantParamsWrapper q = MakePerChannelNonInt4();
   const auto* original_scaleoffset_ptr = q.Get().axisScaleOffsetEncoding.scaleOffset;
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wself-assign-overloaded"
+#endif
+  // Self-assignment is intentional — testing the early-out path.
   q = q;  // NOLINT(clang-diagnostic-self-assign-overloaded)
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
   EXPECT_EQ(q.Get().quantizationEncoding, QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET);
   EXPECT_EQ(q.Get().axisScaleOffsetEncoding.numScaleOffsets, 3u);
   // Pointer should be unchanged (self-assign early-out).

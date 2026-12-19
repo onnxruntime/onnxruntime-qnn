@@ -2,6 +2,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: MIT
 
+import json
 import logging
 import os
 import tarfile
@@ -10,11 +11,14 @@ from pathlib import Path
 
 import pytest
 from archive_tests import (
+    _TARGET_PLATFORMS,
     PerArchAcceptRules,
     _iter_msvc_redist,
+    archive_android,
     archive_linux,
     archive_windows,
 )
+from ort_build_identity import RUNTIME_VERSION_FILE, build_identity
 
 
 def _touch(p: Path, content: str = "") -> None:
@@ -25,6 +29,57 @@ def _touch(p: Path, content: str = "") -> None:
 @pytest.fixture
 def per_arch_rules() -> PerArchAcceptRules:
     return PerArchAcceptRules()
+
+
+@pytest.mark.parametrize("config", ("Release", "Debug", "RelWithDebInfo"))
+@pytest.mark.parametrize("platform", ("linux-x86_64", "windows-arm64", "windows-multi", "android-aarch64"))
+def test_archive_carries_successful_build_version_without_local_paths(tmp_path, platform, config):
+    sdk = tmp_path / "sdk"
+    _touch(sdk / "VERSION_NUMBER", "1.25.0")
+    target = "windows-arm64" if platform == "windows-multi" else platform
+    build = tmp_path / "build" / target
+    release = build / config
+    binaries = release / config if platform == "windows-multi" else release
+    _touch(binaries / "onnxruntime.dll", "runtime")
+    _touch(build / f"ort-build-identity-{config}.txt", build_identity(str(sdk), ""))
+    # Version comes from the successful snapshot, even if SDK contents subsequently change.
+    _touch(sdk / "VERSION_NUMBER", "1.26.0")
+    if platform.startswith("windows"):
+        archive_windows(target, config, repo_root=tmp_path)
+    elif platform.startswith("android"):
+        archive_android(target, config, tmp_path / "qairt", repo_root=tmp_path)
+    else:
+        archive_linux(target, config, repo_root=tmp_path)
+    suffix = "tar.bz2" if platform.startswith("linux") else "zip"
+    config_suffix = "" if config == "Release" or platform.startswith("android") else f"{config}-"
+    path = tmp_path / "build" / f"onnxruntime-tests-{config_suffix}{target}.{suffix}"
+    name = f"build/{target}/{config}/{RUNTIME_VERSION_FILE}"
+    if suffix == "zip":
+        with zipfile.ZipFile(path) as archive:
+            assert archive.read(name) == b"1.25.0"
+    else:
+        with tarfile.open(path, "r:bz2") as archive:
+            assert archive.extractfile(name).read() == b"1.25.0"
+
+
+def test_source_build_archive_omits_prebuilt_version(tmp_path):
+    release = tmp_path / "build/windows-arm64/Release"
+    _touch(release / "onnxruntime.dll", "source runtime")
+    _touch(release.parent / "ort-build-identity-Release.txt", json.dumps({"sdk": None, "assets": None}))
+    archive_windows("windows-arm64", repo_root=tmp_path)
+    with zipfile.ZipFile(tmp_path / "build/onnxruntime-tests-windows-arm64.zip") as archive:
+        assert not any(name.endswith(RUNTIME_VERSION_FILE) for name in archive.namelist())
+
+
+@pytest.mark.parametrize(
+    "target_platform",
+    [
+        "linux-x86_64_ubuntu_22_04-internal-symbols",
+        "linux-aarch64_manylinux_2_34-internal-symbols",
+    ],
+)
+def test_internal_symbol_linux_target_platform_is_supported(target_platform: str) -> None:
+    assert target_platform in _TARGET_PLATFORMS
 
 
 # --- accept-list rule unit tests ---
@@ -71,12 +126,27 @@ def test_accepts_linux_top_level_executables_no_extension(per_arch_rules, tmp_pa
         "ctest",
         "ctest.exe",
         "python_test_files.txt",
+        "custom_op_policy.txt",
         "onnxruntime_test_python.py",
         "onnxruntime_test_python_compile_api.py",
     ],
 )
 def test_accepts_top_level_test_drivers(per_arch_rules, name):
     assert per_arch_rules.accept_top_level(name)
+
+
+def test_linux_off_archive_excludes_stale_custom_op_tree(tmp_path):
+    build = tmp_path / "build/linux-x86_64/Release"
+    _touch(build / "custom_op_policy.txt", "OFF\n")
+    _touch(build / "custom_op/op_packages/htp/hexagon-v73/libQnnMyAddOpPackage.so", "stale package")
+    _touch(build / "custom_op/contexts/73/model.bin", "stale context")
+    _touch(build / "libQnnHtp.so", "ordinary runtime")
+    archive_linux("linux-x86_64", repo_root=tmp_path)
+    with tarfile.open(tmp_path / "build/onnxruntime-tests-linux-x86_64.tar.bz2") as archive:
+        names = archive.getnames()
+        assert not any("/custom_op/" in name for name in names)
+        assert "build/linux-x86_64/Release/custom_op_policy.txt" in names
+        assert "build/linux-x86_64/Release/libQnnHtp.so" in names
 
 
 @pytest.mark.parametrize(
@@ -168,6 +238,8 @@ def test_archive_linux_excludes_testdata(tmp_path):
     rel = build_root / plat / "Release"
     _touch(rel / "libonnxruntime.so", "B")
     _touch(rel / "libQnnHtp.so", "B")
+    _touch(rel / "custom_op/op_packages/htp/libQnnMyAddOpPackage.so", "host")
+    _touch(rel / "custom_op/op_packages/htp/hexagon-v81/libQnnMyAddOpPackage.so", "dsp")
     _touch(rel / "onnxruntime_provider_test", "B")
     (rel / "onnxruntime_provider_test").chmod(0o755)
     _touch(rel / "CTestTestfile.cmake", "ctest")
@@ -198,6 +270,12 @@ def test_archive_linux_excludes_testdata(tmp_path):
     assert any(n.endswith("Release/onnxruntime_provider_test") for n in names)
     assert any(n.endswith("subdir/libonnxruntime_providers_qnn.so") for n in names)
     assert any(n.endswith("qcom/scripts/all/foo.py") for n in names)
+
+    for fixture in [
+        "op_packages/htp/libQnnMyAddOpPackage.so",
+        "op_packages/htp/hexagon-v81/libQnnMyAddOpPackage.so",
+    ]:
+        assert any(n.endswith("Release/custom_op/" + fixture) for n in names)
 
     # CRUCIAL: testdata is NOT inside the archive
     assert not any("testdata/" in n for n in names), [n for n in names if "testdata" in n]
@@ -392,3 +470,8 @@ def test_archive_windows_dedupes_multiple_crt_versions(tmp_path):
     # Each redist DLL must appear exactly once despite three CRT folders existing.
     for name in ("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
         assert names.count(f"build/{plat}/Release/{name}") == 1, names
+
+
+def test_generated_custom_op_contexts_are_not_build_assets(per_arch_rules):
+    assert not per_arch_rules.accept_repo_relative(Path("custom_op_contexts/73/myadd_ctx.onnx"))
+    assert not per_arch_rules.accept_repo_relative(Path("custom_op_contexts/73/myadd.bin"))

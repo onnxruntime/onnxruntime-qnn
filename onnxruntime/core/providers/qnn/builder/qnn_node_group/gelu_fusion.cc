@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/gelu_fusion.h"
 
 #include <gsl/gsl>
@@ -103,7 +104,7 @@ bool HasInputWithEquivalentName(const OrtNodeUnit& node_unit, std::string_view i
 bool IsStandaloneQdqNodeUnit(const OrtNodeUnit* node_unit) {
   return node_unit != nullptr &&
          node_unit->UnitType() == OrtNodeUnit::Type::SingleNode &&
-         (node_unit->OpType() == QUANTIZE_LINEAR || node_unit->OpType() == DEQUANTIZE_LINEAR);
+         (node_unit->OpType() == kOpQuantizeLinear || node_unit->OpType() == kOpDequantizeLinear);
 }
 
 bool WarnAndFailOnStandaloneQdq(const OrtNodeUnit* node_unit,
@@ -152,7 +153,7 @@ bool TryMatchErfAddPattern1(
       return false;
     }
 
-    if (producer == nullptr || producer->OpType() != "Mul") {
+    if (producer == nullptr || producer->OpType() != kOpMul) {
       continue;
     }
 
@@ -202,7 +203,7 @@ bool TryMatchErfAddPattern2(
     return false;
   }
 
-  if (final_mul_node_unit == nullptr || final_mul_node_unit->OpType() != "Mul") {
+  if (final_mul_node_unit == nullptr || final_mul_node_unit->OpType() != kOpMul) {
     return false;
   }
 
@@ -237,7 +238,7 @@ bool TryMatchErfMulPattern(
     return false;
   }
 
-  if (mul_after_erf_node_unit == nullptr || mul_after_erf_node_unit->OpType() != "Mul") {
+  if (mul_after_erf_node_unit == nullptr || mul_after_erf_node_unit->OpType() != kOpMul) {
     return false;
   }
 
@@ -259,7 +260,7 @@ bool TryMatchErfMulPattern(
     return false;
   }
 
-  if (add_node_unit == nullptr || add_node_unit->OpType() != "Add") {
+  if (add_node_unit == nullptr || add_node_unit->OpType() != kOpAdd) {
     return false;
   }
 
@@ -277,7 +278,7 @@ bool TryMatchErfMulPattern(
     return false;
   }
 
-  if (final_mul_node_unit == nullptr || final_mul_node_unit->OpType() != "Mul") {
+  if (final_mul_node_unit == nullptr || final_mul_node_unit->OpType() != kOpMul) {
     return false;
   }
 
@@ -326,7 +327,7 @@ bool TryMatchErfAddPattern4(
     return false;
   }
 
-  if (final_mul_node_unit == nullptr || final_mul_node_unit->OpType() != "Mul") {
+  if (final_mul_node_unit == nullptr || final_mul_node_unit->OpType() != kOpMul) {
     return false;
   }
 
@@ -374,7 +375,7 @@ std::unique_ptr<IQnnNodeGroup> GeluFusion::TryFusion(
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
   // Looking for an Erf node (can be SingleNode or QDQGroup).
-  if (erf_node_unit.OpType() != "Erf") {
+  if (erf_node_unit.OpType() != kOpErf) {
     return nullptr;
   }
 
@@ -398,7 +399,7 @@ std::unique_ptr<IQnnNodeGroup> GeluFusion::TryFusion(
   }
 
   // optimizer may replace Div with Mul.
-  if (div_node_unit == nullptr || (div_node_unit->OpType() != "Div" && div_node_unit->OpType() != "Mul")) {
+  if (div_node_unit == nullptr || (div_node_unit->OpType() != kOpDiv && div_node_unit->OpType() != kOpMul)) {
     return nullptr;
   }
 
@@ -431,12 +432,12 @@ std::unique_ptr<IQnnNodeGroup> GeluFusion::TryFusion(
     return nullptr;
   }
 
-  if (erf_child_node_unit->OpType() == "Mul") {
+  if (erf_child_node_unit->OpType() == kOpMul) {
     is_match = TryMatchErfMulPattern(div_node_unit,
                                      erf_node_unit,
                                      match_ctx,
                                      pattern_match);
-  } else if (erf_child_node_unit->OpType() == "Add") {
+  } else if (erf_child_node_unit->OpType() == kOpAdd) {
     const OrtNodeUnit* add_node_unit = erf_child_node_unit;
     const auto& add_outputs = add_node_unit->Outputs();
     if (add_outputs.empty()) {
@@ -452,7 +453,7 @@ std::unique_ptr<IQnnNodeGroup> GeluFusion::TryFusion(
       return nullptr;
     }
 
-    if (mul_node_unit == nullptr || mul_node_unit->OpType() != "Mul") {
+    if (mul_node_unit == nullptr || mul_node_unit->OpType() != kOpMul) {
       return nullptr;
     }
 
@@ -483,7 +484,7 @@ std::unique_ptr<IQnnNodeGroup> GeluFusion::TryFusion(
                                                           node_to_node_unit,
                                                           node_unit_to_qnn_node_group);
   if (root_input_parent != nullptr &&
-      root_input_parent->OpType() == DEQUANTIZE_LINEAR) {
+      root_input_parent->OpType() == kOpDequantizeLinear) {
     const auto& parent_inputs = root_input_parent->Inputs();
     if (parent_inputs.empty()) {
       return nullptr;
@@ -509,7 +510,7 @@ std::unique_ptr<IQnnNodeGroup> GeluFusion::TryFusion(
                                                                node_to_node_unit,
                                                                node_unit_to_qnn_node_group);
   if (final_output_child != nullptr &&
-      final_output_child->OpType() == QUANTIZE_LINEAR) {
+      final_output_child->OpType() == kOpQuantizeLinear) {
     const auto& child_outputs = final_output_child->Outputs();
     if (child_outputs.empty()) {
       return nullptr;
