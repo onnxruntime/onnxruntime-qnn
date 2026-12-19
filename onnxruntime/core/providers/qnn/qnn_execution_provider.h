@@ -246,6 +246,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
   const Ort::Logger logger_;
   bool context_cache_enabled_ = false;
   bool share_ep_contexts_ = false;
+  bool context_load_used_graphs_only_ = false;
   uint8_t htp_share_resource_optimization_ = 0;
   std::string context_node_name_prefix_ = "";
   std::string context_cache_path_cfg_ = "";
