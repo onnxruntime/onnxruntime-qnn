@@ -198,6 +198,18 @@ def build_archive_asset(
 
         # Get list of files to include
         asset_files = get_qnn_asset_file_list()
+        if is_windows():
+            # Stage GPU compiler DLLs if available
+            asset_files.extend(
+                filename
+                for filename in (
+                    "qcclarm64xcompiler.dll",
+                    "qcclarm64xcompilercore.dll",
+                    "qclccompiler.dll",
+                    "qclccompilercore.dll",
+                )
+                if os.path.isfile(os.path.join(cwd, filename))
+            )
         asset_files.extend(
             [
                 "LICENSE",
