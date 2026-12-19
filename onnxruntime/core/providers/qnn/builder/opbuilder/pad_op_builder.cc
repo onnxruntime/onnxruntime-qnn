@@ -1,10 +1,12 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <cstring>
 #include <limits>
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
+#include "core/providers/qnn/builder/opbuilder/pad_op_utils.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/common/qnn_graph_utils.h"
@@ -37,8 +39,7 @@ Ort::Status PadOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
                                         std::vector<std::string>& input_names,
                                         bool do_op_validation) const {
   const auto& inputs = node_unit.Inputs();
-  // QNN Pad only has 1 input, the pads input & constant_value input need to be initializer (opset >= 11) and set as Qnn node
-  // parameter, axes input is not supported.
+  // QNN Pad only has one data input. Constant pads, value, and optional axes become QNN parameters.
   if (do_op_validation) {
     const int opset_version = node_unit.SinceVersion();
     const std::string domain = node_unit.Domain();
@@ -48,8 +49,7 @@ Ort::Status PadOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
       RETURN_IF(inputs.size() < 2, "QNN Pad requires the pads input.");
     } else {
       // Pad in the ONNX domain accepts only 1 input (data) before opset 11.
-      // For opset 11 and after, it accepts 2-4 inputs (data, pads, constant_value, axes), although QNN pad
-      // does not support the axes input.
+      // Opset 11 adds pads and constant_value inputs; opset 18 adds optional axes.
 
       // Reject Pad opset 1, which differs slightly from Pad for 2 <= opset < 11.
       // We could support it, but nodes below opset 7 should be rejected earlier by ORT, anyway.
@@ -57,7 +57,8 @@ Ort::Status PadOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
 
       RETURN_IF(opset_version < 11 && inputs.size() > 1,
                 "Pads should be specified in an attribute for opset < 11");
-      RETURN_IF(opset_version >= 11 && inputs.size() > 3, "QNN Pad doesn't support axes.");
+      RETURN_IF(opset_version >= 11 && inputs.size() > (opset_version >= 18 ? 4u : 3u),
+                "QNN Pad: unsupported optional inputs for this opset.");
       RETURN_IF(opset_version >= 11 && inputs.size() < 2, "QNN Pad requires the pads input.");
     }
 
@@ -73,6 +74,10 @@ Ort::Status PadOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
         auto& constant_value_input_name = inputs[2].name;
         RETURN_IF_NOT(qnn_model_wrapper.IsConstantInput(constant_value_input_name),
                       "Qnn doesn't support dynamic constant_value input");
+      }
+      if (inputs.size() > 3 && inputs[3].Exists()) {
+        RETURN_IF_NOT(qnn_model_wrapper.IsConstantInput(inputs[3].name),
+                      "QNN Pad doesn't support dynamic axes input.");
       }
     }
   }
@@ -235,10 +240,49 @@ Ort::Status PadOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_model
     size = tensor_byte_size / sizeof(int64_t);
   }
 
-  bool has_negative = std::any_of(tensor_data, tensor_data + size, [](int64_t item) { return item < 0; });
-  bool has_positive = std::any_of(tensor_data, tensor_data + size, [](int64_t item) { return item >= 0; });
+  std::vector<uint32_t> input_shape;
+  RETURN_IF_NOT(qnn_model_wrapper.GetOnnxShape(inputs[0].shape, input_shape), "Cannot get shape of input 0.");
 
-  // Onnx Pads are int64, Qnn uses uint32
+  // Expand selected axes before both Pad and StridedSlice consume the pads.
+  std::vector<int64_t> expanded_pads;
+  if (inputs.size() > 3 && inputs[3].Exists()) {
+    const auto& axes_input = inputs[3];
+    RETURN_IF(!axes_input.shape.has_value() || axes_input.shape->size() != 1,
+              "QNN Pad: axes input must be one-dimensional.");
+    // The ONNX schema allows int32 axes, but ORT shape inference currently rejects them before QNN sees the
+    // node, so only the int64 path is covered by integration tests.
+    const bool axes_are_int32 = axes_input.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+    RETURN_IF(!axes_are_int32 && axes_input.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+              "QNN Pad: axes input must use int32 or int64.");
+
+    std::vector<uint8_t> axes_bytes;
+    RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(
+        qnn_model_wrapper.GetConstantTensor(axes_input.name), axes_bytes));
+    const size_t element_size = axes_are_int32 ? sizeof(int32_t) : sizeof(int64_t);
+    RETURN_IF(axes_bytes.size() % element_size != 0, "QNN Pad: invalid axes initializer size.");
+    std::vector<int64_t> axes(axes_bytes.size() / element_size);
+    for (size_t i = 0; i < axes.size(); ++i) {
+      if (axes_are_int32) {
+        int32_t axis;
+        std::memcpy(&axis, axes_bytes.data() + i * element_size, element_size);
+        axes[i] = axis;
+      } else {
+        std::memcpy(&axes[i], axes_bytes.data() + i * element_size, element_size);
+      }
+    }
+    RETURN_IF_NOT(utils::ExpandPadAxes(input_shape.size(), gsl::make_span(tensor_data, size), axes, expanded_pads),
+                  "QNN Pad: axes must be unique, in range, and match the pads length.");
+    tensor_data = expanded_pads.data();
+    size = expanded_pads.size();
+  }
+
+  bool has_negative = std::any_of(tensor_data, tensor_data + size, [](int64_t item) { return item < 0; });
+  bool has_positive = std::any_of(tensor_data, tensor_data + size, [](int64_t item) { return item > 0; });
+
+  // Onnx Pads are int64, Qnn uses uint32. Reject values SafeInt cannot narrow instead of throwing.
+  RETURN_IF(std::any_of(tensor_data, tensor_data + size,
+                        [](int64_t item) { return item > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()); }),
+            "QNN Pad: pad amount exceeds uint32 range.");
   std::vector<uint32_t> pad_amount;
   std::transform(tensor_data, tensor_data + size, std::back_inserter(pad_amount),
                  [](int64_t item) { return item < 0 ? SafeInt<uint32_t>(0) : SafeInt<uint32_t>(item); });
@@ -246,8 +290,6 @@ Ort::Status PadOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_model
   // Qnn format is begin_0, end_0, begin_1, end_1, ...
   ReArrangePads(pad_amount);
 
-  std::vector<uint32_t> input_shape;
-  RETURN_IF_NOT(qnn_model_wrapper.GetOnnxShape(inputs[0].shape, input_shape), "Cannot get shape of input 0.");
   RETURN_IF(pad_amount.size() != input_shape.size() * 2,
             "QNN Pad: pads length must be twice the rank of input 0.");
 
