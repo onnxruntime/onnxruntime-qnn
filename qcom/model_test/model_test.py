@@ -6,7 +6,7 @@ import argparse
 import logging
 import numbers
 from collections import defaultdict
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, cast, get_args
 
@@ -26,6 +26,26 @@ DEFAULT_COSINE_SIMILARITY: float | None = None
 BackendT = Literal["cpu", "gpu", "htp"]
 
 _ep_plugin_loaded = False
+
+
+def check_cosine_threshold(threshold: float, source: str) -> float:
+    """
+    Return threshold if it is a usable cosine-similarity threshold, in (0, 1].
+
+    Zero and negative thresholds would accept NaN, all-zero and uncorrelated outputs,
+    because the similarity of such outputs is reported as 0.0.
+    """
+    threshold = float(threshold)
+    if not 0.0 < threshold <= 1.0:
+        raise ValueError(f"{source} must be greater than 0 and at most 1, got {threshold}.")
+    return threshold
+
+
+def _cosine_threshold_arg(text: str) -> float:
+    try:
+        return check_cosine_threshold(float(text), "--cosine-similarity")
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from e
 
 
 class ModelTestDef(NamedTuple):
@@ -142,7 +162,10 @@ class ModelTestCase:
                         raise ValueError(f"Output {name} not found in actual.")
                     atol = self.__atol[name]
                     rtol = self.__rtol[name]
-                    cosine_similarity = self.__cosine_similarity.get(name, None)
+                    try:
+                        cosine_similarity = self.__cosine_similarity[name]
+                    except KeyError:
+                        cosine_similarity = None
                     logging.info(f"Comparing actual outputs for {name} to reference.")
                     if cosine_similarity is not None:
                         am.assert_cosine_similar(actual[name], expected[ds_idx][name], cosine_similarity)
@@ -172,67 +195,72 @@ class ModelTestSuite:
     ) -> None:
         self.__suite_root = suite_root
         self.__backend_type: BackendT = backend_type
-        config = self.__parse_config()
+        config = self.__load_config()
         self.__enable_context = enable_context
         self.__enable_cpu_fallback = enable_cpu_fallback
-        self.__default_rtol = defaultdict(
-            lambda: rtol if rtol else cast(float, config.get("rtol_default", DEFAULT_RTOL))
-        )
-        self.__default_atol = defaultdict(
-            lambda: atol if atol else cast(float, config.get("atol_default", DEFAULT_ATOL))
-        )
-        self.__default_cosine_similarity = (
-            defaultdict(
-                lambda: cosine_similarity
-                if cosine_similarity
-                else cast(float, config.get("cosine_similarity", DEFAULT_COSINE_SIMILARITY))
+
+        # Explicit options replace the configured suite defaults. Per-model overrides still take
+        # precedence, and outputs they do not list fall back to these effective defaults.
+        rtol_default = float(rtol if rtol is not None else cast(float, config.get("rtol_default", DEFAULT_RTOL)))
+        atol_default = float(atol if atol is not None else cast(float, config.get("atol_default", DEFAULT_ATOL)))
+        cosine_default = (
+            cosine_similarity
+            if cosine_similarity is not None
+            else cast(
+                float | None,
+                config.get("cosine_similarity_default", config.get("cosine_similarity", DEFAULT_COSINE_SIMILARITY)),
             )
-            if DEFAULT_COSINE_SIMILARITY
-            else {}
         )
-        self.__rtol_overrides = cast(dict[str, Mapping[str, float]], config.get("rtol_overrides", {}))
-        self.__atol_overrides = cast(dict[str, Mapping[str, float]], config.get("atol_overrides", {}))
-        self.__cosine_similarity_overrides = cast(
-            dict[str, Mapping[str, float]], config.get("cosine_similarity_overrides", {})
+        if cosine_default is not None:
+            cosine_default = check_cosine_threshold(cosine_default, "cosine similarity default")
+
+        self.__default_rtol = defaultdict(lambda: rtol_default)
+        self.__default_atol = defaultdict(lambda: atol_default)
+        self.__default_cosine_similarity: Mapping[str, float] = (
+            defaultdict(lambda: cast(float, cosine_default)) if cosine_default is not None else {}
+        )
+        self.__rtol_overrides = self.__parse_overrides(config.get("rtol_overrides", {}), rtol_default)
+        self.__atol_overrides = self.__parse_overrides(config.get("atol_overrides", {}), atol_default)
+        self.__cosine_similarity_overrides = self.__parse_overrides(
+            config.get("cosine_similarity_overrides", {}), cosine_default, check_cosine_threshold
         )
 
-    def __parse_config(self) -> dict[str, float | dict[str, float]]:
-        def parse_overrides(
-            overrides: dict[str, numbers.Real | dict[str, numbers.Real]],
-            default_tolerance: float | None,
-        ) -> dict[str, dict[str, float]]:
-            parsed = {}
-            for model, tolerance in overrides.items():
-                if isinstance(tolerance, numbers.Real):
-                    # Why we bind tolerance to t: https://docs.astral.sh/ruff/rules/function-uses-loop-variable/
-                    parsed[model] = defaultdict(lambda t=float(tolerance): t)
-                elif isinstance(tolerance, dict):
-                    default_tol = tolerance.get("*", default_tolerance)
-                    if default_tol is None:
-                        d = {}
-                    else:
-                        assert isinstance(default_tol, numbers.Real)
-                        d = defaultdict(lambda t=default_tol: float(t))
-                    d.update({k: v for k, v in tolerance.items() if k != "*"})
-                    parsed[model] = d
+    @staticmethod
+    def __parse_overrides(
+        overrides: dict[str, numbers.Real | dict[str, numbers.Real]],
+        default_tolerance: float | None,
+        check: Callable[[float, str], float] | None = None,
+    ) -> dict[str, Mapping[str, float]]:
+        def to_tolerance(value: object, source: str) -> float:
+            if not isinstance(value, numbers.Real):
+                raise ValueError(f"{source} has unexpected value type.")
+            return check(float(value), source) if check else float(value)
+
+        parsed: dict[str, Mapping[str, float]] = {}
+        for model, tolerance in overrides.items():
+            if isinstance(tolerance, dict):
+                default_tol = tolerance.get("*", default_tolerance)
+                d: dict[str, float]
+                if default_tol is None:
+                    d = {}
                 else:
-                    raise ValueError(f"{model} has unexpected value type.")
-            return parsed
+                    wildcard = to_tolerance(default_tol, f"{model}[*]")
+                    # Why we bind the tolerance to t: https://docs.astral.sh/ruff/rules/function-uses-loop-variable/
+                    d = defaultdict(lambda t=wildcard: t)
+                d.update({k: to_tolerance(v, f"{model}[{k}]") for k, v in tolerance.items() if k != "*"})
+                parsed[model] = d
+            else:
+                scalar = to_tolerance(tolerance, model)
+                parsed[model] = defaultdict(lambda t=scalar: t)
+        return parsed
 
+    def __load_config(self) -> dict:
         # I don't love that this file sits in the directory above the test suite, but
         # that's that the ORT tests do so we're sticking with it.
         config_path = self.__suite_root.parent / "onnx_backend_test_series_overrides.jsonc"
         if not config_path.exists():
             return {}
-        config = jsonc.load(config_path.open("rt"))
-
-        for metric in ["atol", "rtol", "cosine_similarity"]:
-            override_key = f"{metric}_overrides"
-            default_key = f"{metric}_default"
-            if override_key in config:
-                config[override_key] = parse_overrides(config[override_key], config.get(default_key, None))
-
-        return config
+        return jsonc.load(config_path.open("rt"))
 
     @property
     def tests(self) -> Generator[ModelTestDef, None, None]:
@@ -308,16 +336,21 @@ def initialize_logging(log_name: str) -> None:
     logging.basicConfig(level=logging.DEBUG, format=log_format, force=True)
 
 
-if __name__ == "__main__":
+def main() -> None:
     parser = argparse.ArgumentParser()
 
     parser.add_argument("--backend", default="htp", choices=get_args(BackendT), help="QNN backend to use.")
-    parser.add_argument("--rtol", type=float, help="Relative tolerance")
-    parser.add_argument("--atol", type=float, help="Absolute tolerance")
+    suite_precedence = (
+        " With --suite, this replaces the suite's configured default; per-model overrides in the"
+        " suite config still take precedence."
+    )
+    parser.add_argument("--rtol", type=float, help="Relative tolerance." + suite_precedence)
+    parser.add_argument("--atol", type=float, help="Absolute tolerance." + suite_precedence)
     parser.add_argument(
         "--cosine-similarity",
-        type=float,
-        help="Compare using cosine similarity with this tolerance instead of abs/rel tolerance.",
+        type=_cosine_threshold_arg,
+        help="Compare using cosine similarity with this threshold, in (0, 1], instead of abs/rel tolerance."
+        + suite_precedence,
     )
     parser.add_argument("--enable-context", action="store_true", help="[HTP only] Create a context cache.")
     parser.add_argument("--enable-cpu-fallback", action="store_true", help="Allow execution to fall back to CPU.")
@@ -331,9 +364,9 @@ if __name__ == "__main__":
     initialize_logging("model_test.py")
 
     if args.model:
-        rtol = args.rtol if args.rtol else DEFAULT_RTOL
-        atol = args.atol if args.atol else DEFAULT_ATOL
-        cosine_similarity = args.cosine_similarity if args.cosine_similarity else DEFAULT_COSINE_SIMILARITY
+        rtol = args.rtol if args.rtol is not None else DEFAULT_RTOL
+        atol = args.atol if args.atol is not None else DEFAULT_ATOL
+        cosine_similarity = args.cosine_similarity if args.cosine_similarity is not None else DEFAULT_COSINE_SIMILARITY
 
         ModelTestCase(
             ModelTestDef(
@@ -358,3 +391,7 @@ if __name__ == "__main__":
         ).run()
     else:
         raise RuntimeError("Unknown test mode")
+
+
+if __name__ == "__main__":
+    main()
