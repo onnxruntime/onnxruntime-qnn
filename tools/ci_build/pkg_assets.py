@@ -127,6 +127,8 @@ def _compute_archive_name(
     platform_name = "win" if sys_name == "windows" else sys_name
     arch = (target_arch or platform.machine()).lower()
     arch = {"amd64": "x64", "x86_64": "x64"}.get(arch, arch)
+    if sys_name == "linux" and arch == "arm64":
+        arch = "aarch64"
 
     version = parse_version_number(source_dir)
 
@@ -151,6 +153,19 @@ def _resolve_config_cwd(build_dir, config, use_ninja):
     return config_build_dir
 
 
+def _resolve_archive_target_arch(build_dir, config, target_arch):
+    if target_arch:
+        return target_arch
+    try:
+        target = (Path(build_dir) / config / "onnxruntime_target_platform.txt").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        # shortcut: legacy build trees lack target metadata; reconfigure cross-builds before repackaging.
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_+-]+", target):
+        raise ValueError(f"Invalid archive target architecture: {target!r}")
+    return target
+
+
 def build_archive_asset(
     source_dir,
     build_dir,
@@ -170,9 +185,8 @@ def build_archive_asset(
         archive_name_suffix: Optional suffix for archive filename
         version_suffix: Optional version suffix for archive filename
         use_ninja: Whether Ninja generator was used
-        target_arch: Override for platform.machine() in the archive filename.
-            Required for cross-compile builds (e.g. arm64ec on x64) where the
-            build host arch differs from the target arch.
+        target_arch: Explicit archive architecture, overriding the configured CMake target.
+            Legacy build trees without target metadata fall back to platform.machine().
 
     Returns:
         list[Path]: List of created archive file paths
@@ -192,7 +206,12 @@ def build_archive_asset(
 
         archive_ext = ".zip" if is_windows() else ".tgz"
         archive_name = _compute_archive_name(
-            source_dir, version_suffix, archive_name_suffix, archive_ext, target_arch=target_arch, config=config
+            source_dir,
+            version_suffix,
+            archive_name_suffix,
+            archive_ext,
+            target_arch=_resolve_archive_target_arch(build_dir, config, target_arch),
+            config=config,
         )
         archive_path = Path(dist_dir) / archive_name
 
@@ -301,9 +320,8 @@ def build_pdb_archive_asset(
         configs: List of build configurations (e.g., ['RelWithDebInfo'])
         version_suffix: Optional version suffix for archive filename
         use_ninja: Whether Ninja generator was used
-        target_arch: Override for platform.machine() in the archive filename.
-            Required for cross-compile builds (e.g. arm64ec on x64) where the
-            build host arch differs from the target arch.
+        target_arch: Explicit archive architecture, overriding the configured CMake target.
+            Legacy build trees without target metadata fall back to platform.machine().
 
     Returns:
         list[Path]: List of created archive file paths (empty on non-Windows).
@@ -325,7 +343,14 @@ def build_pdb_archive_asset(
         dist_dir = os.path.join(cwd, "dist")
         os.makedirs(dist_dir, exist_ok=True)
 
-        base_name = _compute_archive_name(source_dir, version_suffix, None, "", target_arch=target_arch, config=config)
+        base_name = _compute_archive_name(
+            source_dir,
+            version_suffix,
+            None,
+            "",
+            target_arch=_resolve_archive_target_arch(build_dir, config, target_arch),
+            config=config,
+        )
         archive_path = Path(dist_dir) / f"{base_name}-pdb.zip"
 
         found_files = []

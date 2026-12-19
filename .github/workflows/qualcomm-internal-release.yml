@@ -445,6 +445,9 @@ jobs:
             echo "QA_TAG=${{ inputs.qa_tag }}" >> ${GITHUB_ENV}
           fi
 
+      - name: Record QNN EP binary sizes
+        run: python3 qcom/scripts/all/report_qnn_ep_sizes.py --qa-tag "$QA_TAG"
+
       - name: Collect Test Archives
         # cp (not mv): archives must remain in build/ so the Upload Artifacts to QA Artifactory
         # step below also publishes them individually alongside the combined test_package.zip.
