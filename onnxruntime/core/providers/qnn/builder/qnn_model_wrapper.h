@@ -16,6 +16,7 @@
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_quant_params_wrapper.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_inference.h"
 #include "core/providers/qnn/op_affinity/qnn_op_affinity_map.h"
 #include "core/providers/qnn/ort_api.h"
 
@@ -137,12 +138,12 @@ class QnnModelWrapper {
   std::string GetQnnGraphName() const { return graph_name_; }
 
   std::vector<QnnTensorWrapper>&& GetGraphInputTensorWrappers() {
-    GetGraphInputOutputTensorWrapper(graph_inputs_.names, model_input_tensor_wrappers_);
+    GetGraphInputOutputTensorWrapper(graph_inputs_.names, model_input_tensor_wrappers_, /*is_input=*/true);
     return std::move(model_input_tensor_wrappers_);
   }
 
   std::vector<QnnTensorWrapper>&& GetGraphOutputTensorWrappers() {
-    GetGraphInputOutputTensorWrapper(graph_outputs_.names, model_output_tensor_wrappers_);
+    GetGraphInputOutputTensorWrapper(graph_outputs_.names, model_output_tensor_wrappers_, /*is_input=*/false);
     return std::move(model_output_tensor_wrappers_);
   }
 
@@ -220,6 +221,12 @@ class QnnModelWrapper {
 
     return is_constant_initializer;
   }
+
+  // Shares the graph's inference results with builders/fusions; not owned, may be null.
+  void SetShapeInferenceContext(const shape::InferenceContext* context) { shape_inference_context_ = context; }
+
+  // Effective compile facts, including explicit capacity and padding markers.
+  const shape::TensorFact* GetCompileTensorFact(const std::string& tensor_name) const;
 
   // static bool GetOnnxShape(const NodeArg& node_arg, std::vector<uint32_t>& shape);
   static bool GetOnnxShape(const std::optional<std::vector<int64_t>>& onnx_shape, std::vector<uint32_t>& shape);
@@ -542,7 +549,7 @@ class QnnModelWrapper {
                              bool do_op_validation = false);
 
   void GetGraphInputOutputTensorWrapper(const std::vector<std::string>& names,
-                                        std::vector<QnnTensorWrapper>& wrappers_list);
+                                        std::vector<QnnTensorWrapper>& wrappers_list, bool is_input);
 
   // Register graph inputs and outputs in ONNX declaration order. Must be called before
   // processing ops, as tensorCreateGraphTensor() order determines tensor IDs in DLC.
@@ -624,6 +631,7 @@ class QnnModelWrapper {
 
   // A flag for model wrapper users (e.g., op builders, node group fusions) to know whether pre- or post-layout transform.
   bool is_post_layout_transform_ = false;
+  const shape::InferenceContext* shape_inference_context_ = nullptr;
 
   // Non-owning. Non-null only while a fusion candidate is being evaluated.
   FusionValidationGuard* active_fusion_validation_guard_ = nullptr;

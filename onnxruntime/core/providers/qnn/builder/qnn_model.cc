@@ -16,15 +16,16 @@
 #include "nlohmann/json.hpp"
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
+#include "core/providers/qnn/builder/qdq_node_group_selector.h"
 #include "core/providers/qnn/builder/qnn_configs_helper.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
-#include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
 #include "core/providers/qnn/builder/qnn_profile_serializer.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_ort_adapter.h"
 #include "core/providers/qnn/ort_api.h"
 #include "core/providers/qnn/qnn_allocator.h"
 #include "core/providers/qnn/qnn_ep_profiler.h"
-#include "core/providers/qnn/builder/qdq_node_group_selector.h"
 #include "core/providers/qnn/shared_context.h"
 #ifdef _WIN32
 #include "core/providers/qnn/qnn_external_resource_importer.h"
@@ -160,6 +161,16 @@ Ort::Status QnnModel::SetGraphInputOutputInfo(const QnnModelContext& context) {
     ONNXTensorElementDataType elem_type = shape_info.GetElementType();
     std::vector<int64_t> shape = shape_info.GetShape();
 
+    bool rank_known = shape_info.HasShape();
+    if (context.shape_context != nullptr) {
+      const shape::TensorFact* fact = context.shape_context->GetFact(name);
+      if (fact != nullptr && fact->HasExactShape()) {
+        shape = *fact->ExactShape();
+        rank_known = true;
+      }
+    }
+    RETURN_IF_NOT(rank_known, ("Input rank is unresolved: " + name).c_str());
+
     for (const auto& s : shape) {
       RETURN_IF(s < 0, ("Dynamic shape is not supported yet, for input: " + name).c_str());
     }
@@ -199,6 +210,22 @@ Ort::Status QnnModel::SetGraphInputOutputInfo(const QnnModelContext& context) {
     ONNXTensorElementDataType elem_type = shape_info.GetElementType();
     std::vector<int64_t> shape = shape_info.GetShape();
 
+    const bool declared_static = shape_info.HasShape() &&
+                                 std::all_of(shape.begin(), shape.end(), [](int64_t s) { return s >= 0; });
+    // Compile passes its partition contract; context loads use the contract restored onto the model.
+    const shape::ShapeContract* contract =
+        context.shape_contract != nullptr ? context.shape_contract : GetShapeContract();
+    if (!declared_static && contract != nullptr) {
+      // A capacity-backed output publishes its compiled capacity, not the declared dynamic shape.
+      auto it = std::find_if(contract->outputs.begin(), contract->outputs.end(),
+                             [&name](const shape::IoContract& io) { return io.name == name; });
+      if (it != contract->outputs.end()) {
+        shape = shape::FixedShape(it->dims);
+        if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED) {
+          elem_type = static_cast<ONNXTensorElementDataType>(it->dtype);
+        }
+      }
+    }
     for (const auto& s : shape) {
       RETURN_IF(s < 0, ("Dynamic shape is not supported yet, for output: " + name).c_str());
     }
@@ -310,6 +337,11 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
   std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_unit_map;
   // GetQDQNodeUnits
   std::tie(node_unit_holder, node_unit_map) = GetAllOrtNodeUnits(api_ptrs_.ort_api, &ort_graph, logger);
+  if (context.shape_context != nullptr) {
+    for (auto& node_unit : node_unit_holder) {
+      RefineNodeUnitShapes(*node_unit, *context.shape_context);
+    }
+  }
 
   // This name must be same with the EPContext node name
   const auto& graph_name = Ort::ConstNode(&fused_node).GetName();
@@ -332,6 +364,7 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
                                                       context.tensor_name_overrides,
                                                       trace_collector.get(),
                                                       /*is_post_layout_transform=*/true);
+  qnn_model_wrapper.SetShapeInferenceContext(context.shape_context);
 
   for (const auto& unbound : unbound_graph_inputs_) {
     const std::string& unconsumed = unbound.name;
@@ -462,6 +495,12 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
   RETURN_IF_NOT(GetGraphInfoFromModel(qnn_model_wrapper, logger), "GetGraphInfoFromModel failed.");
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, "GetGraphInfoFromModel completed.");
   return Ort::Status();
+}
+
+Ort::Status QnnModel::AttachShapeContract(shape::ShapeContract contract, PhysicalBindingMode mode,
+                                          const std::unordered_map<std::string, std::string>* name_overrides) {
+  return shape_.AttachShapeContract(std::move(contract), mode, graph_info_.get(),
+                                    backend_manager_->GetBackendType(), name_overrides);
 }
 
 Ort::Status QnnModel::FinalizeGraphs(const Ort::Logger& logger) {
@@ -744,6 +783,36 @@ Ort::Status QnnModel::BindGraphInputOutput(OrtKernelContext* context, const Ort:
     return element_size * length;
   };
 
+  // Actual logical type and shape of an ORT value, for partition-contract validation.
+  auto TensorTypeAndShape = [&ort_api = api_ptrs_.ort_api](const OrtValue* ort_tensor, int32_t& dtype,
+                                                           std::vector<int64_t>& shape) -> Ort::Status {
+    OrtTensorTypeAndShapeInfo* info = nullptr;
+    ORT_CXX_RETURN_ON_API_FAIL(ort_api.GetTensorTypeAndShape(ort_tensor, &info));
+    auto release = gsl::finally([&]() { ort_api.ReleaseTensorTypeAndShapeInfo(info); });
+    ONNXTensorElementDataType element_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+    ORT_CXX_RETURN_ON_API_FAIL(ort_api.GetTensorElementType(info, &element_type));
+    size_t rank = 0;
+    ORT_CXX_RETURN_ON_API_FAIL(ort_api.GetDimensionsCount(info, &rank));
+    shape.resize(rank);
+    ORT_CXX_RETURN_ON_API_FAIL(ort_api.GetDimensions(info, shape.data(), rank));
+    dtype = static_cast<int32_t>(element_type);
+    return Ort::Status();
+  };
+
+  if (const auto* contract = shape_.GetShapeContract()) {
+    // Validate all partition inputs before any physical binding (binding may register mem handles).
+    for (const auto& input : contract->inputs) {
+      const OrtValue* ort_input_tensor = nullptr;
+      ORT_CXX_RETURN_ON_API_FAIL(
+          api_ptrs_.ort_api.KernelContext_GetInput(context, input.ort_index, &ort_input_tensor));
+      int32_t dtype = 0;
+      std::vector<int64_t> input_shape;
+      RETURN_IF_ERROR(TensorTypeAndShape(ort_input_tensor, dtype, input_shape));
+      RETURN_IF_ERROR(
+          ToOrtStatus(shape::ValidateRunInput(*contract, input.ort_index, dtype, input_shape)));
+    }
+  }
+
   qnn_inputs.reserve(qnn_input_infos_.size());
 
   for (const auto& qnn_input_info : qnn_input_infos_) {
@@ -789,7 +858,11 @@ Ort::Status QnnModel::BindGraphInputOutput(OrtKernelContext* context, const Ort:
                  " index = " + std::to_string(qnn_output_info.ort_index))
                     .c_str());
     const auto& ort_output_info = GetOutputInfo(model_output_name);
-    const std::vector<int64_t>& output_shape = ort_output_info->shape_;
+    const auto* contract_shape = shape_.GetOutputShape(qnn_output_info.ort_index);
+    RETURN_IF(shape_.GetShapeContract() && contract_shape == nullptr,
+              ("Shape contract has no entry for output: " + model_output_name).c_str());
+    const std::vector<int64_t>& output_shape =
+        shape_.GetShapeContract() ? *contract_shape : ort_output_info->shape_;
     OrtValue* ort_output_tensor = nullptr;
     ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.KernelContext_GetOutput(context,
                                                                          qnn_output_info.ort_index,

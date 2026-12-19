@@ -563,6 +563,18 @@ Ort::Status CreateEPContextNodes(const OrtNode** fused_nodes,
       attributes.push_back(attr);
     }
 
+    // Persist the frozen I/O contract and compile signature for AOT loading without native inference.
+    if (const shape::ShapeContract* contract = qnn_model->GetShapeContract()) {
+      const std::string encoded = shape::SerializeContract(*contract);
+      attr = nullptr;
+      ORT_CXX_RETURN_ON_API_FAIL(ort_api.CreateOpAttr(SHAPE_CONTRACT.c_str(),
+                                                      encoded.c_str(),
+                                                      static_cast<int>(encoded.length()),
+                                                      ORT_OP_ATTR_STRING,
+                                                      &attr));
+      attributes.push_back(attr);
+    }
+
     ORT_CXX_RETURN_ON_API_FAIL(model_editor_api.CreateNode(EPCONTEXT_OP.c_str(),
                                                            kMSDomain,
                                                            graph_name.c_str(),

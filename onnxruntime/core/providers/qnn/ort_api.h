@@ -340,6 +340,17 @@ class OrtNodeUnit {
   const std::vector<OrtNodeUnitIODef>& Inputs() const noexcept { return inputs_; }
   const std::vector<OrtNodeUnitIODef>& Outputs() const noexcept { return outputs_; }
 
+  // Updates copied I/O metadata without modifying the original graph.
+  template <typename Update>
+  void UpdateIODefs(Update&& update) {
+    for (auto& input : inputs_) {
+      update(input);
+    }
+    for (auto& output : outputs_) {
+      update(output);
+    }
+  }
+
   std::string Domain() const noexcept { return Ort::ConstNode(target_node_).GetDomain(); }
   std::string OpType() const noexcept { return Ort::ConstNode(target_node_).GetOperatorType(); }
   std::string Name() const noexcept { return Ort::ConstNode(target_node_).GetName(); }
