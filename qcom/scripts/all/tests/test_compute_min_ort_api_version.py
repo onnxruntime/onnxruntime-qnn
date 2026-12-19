@@ -183,23 +183,43 @@ void f(const OrtNode* n) {
     assert "GetValueInfoName" in names
 
 
-def test_scan_ep_source_resolves_direct_ort_api_calls(tmp_path: Path) -> None:
+def test_scan_ep_source_resolves_direct_ort_api_calls_without_wrappers(tmp_path: Path) -> None:
     src = tmp_path / "ep"
     src.mkdir()
     (src / "use.cc").write_text(
         """
-void f(const OrtNode* n, const OrtLogger* logger) {
-  Ort::ConstNode(n).GetDomain();
+void f(const OrtLogger* logger) {
   Ort::GetApi().Logger_LogMessage(logger, ORT_LOGGING_LEVEL_ERROR, "message", ORT_FILE, 0, __FUNCTION__);
   OrtStatus* status = Ort::GetApi().CreateStatus(ORT_FAIL, "message");
   Ort::GetApi().ReleaseStatus(status);
 }
 """
     )
-    names = scan_ep_source(src)
-    assert "CreateStatus" in names
-    assert "Logger_LogMessage" in names
-    assert "ReleaseStatus" in names
+    assert scan_ep_source(src) == {"CreateStatus", "Logger_LogMessage", "ReleaseStatus"}
+
+
+def test_scan_ep_source_resolves_direct_calls_with_wrappers_and_ignores_lookalikes(tmp_path: Path) -> None:
+    src = tmp_path / "ep"
+    src.mkdir()
+    (src / "use.cc").write_text(
+        """
+struct Other {
+  void CreateStatus(int, const char*);
+  void Logger_LogMessage();
+  void ReleaseStatus();
+};
+void f(const OrtNode* n, const OrtLogger* logger, Other& other) {
+  Ort::ConstNode(n).GetDomain();
+  Ort::GetApi().Logger_LogMessage(logger, ORT_LOGGING_LEVEL_ERROR, "message", ORT_FILE, 0, __FUNCTION__);
+  OrtStatus* status = Ort::GetApi().CreateStatus(ORT_FAIL, "message");
+  Ort::GetApi().ReleaseStatus(status);
+  other.CreateStatus(ORT_FAIL, "message");
+  other.Logger_LogMessage();
+  other.ReleaseStatus();
+}
+"""
+    )
+    assert scan_ep_source(src) == {"CreateStatus", "Logger_LogMessage", "Node_GetDomain", "ReleaseStatus"}
 
 
 def test_scan_ep_source_tripwire_on_unknown_wrapper_method(tmp_path: Path) -> None:

@@ -60,6 +60,7 @@ void ORT_API_CALL QnnExternalMemoryHandle::ReleaseCallback(
       QnnExternalResourceImporterImpl::mem_handle_registry_.erase(derived);
     }
   }
+  std::unique_ptr<QnnExternalMemoryHandle> owned_handle{derived};
 
   // Deregister the QNN mem handles before the backing memory is unmapped. If a context is deregistering one at the
   // same time, Deregister() returns once that has finished; one already dropped by its context has expired.
@@ -84,7 +85,6 @@ void ORT_API_CALL QnnExternalMemoryHandle::ReleaseCallback(
     }
   }
 
-  delete derived;
   QNN_EP_API_IMPL_END_VOID
 }
 

@@ -268,16 +268,16 @@ inline void LogApiBoundaryException(const char* message,
 }
 
 #define QNN_EP_API_IMPL_BEGIN try {
-#define QNN_EP_API_IMPL_END                                             \
-  }                                                                     \
-  catch (const Ort::Exception& ex) {                                    \
-    return Ort::GetApi().CreateStatus(ex.GetOrtErrorCode(), ex.what()); \
-  }                                                                     \
-  catch (const std::exception& ex) {                                    \
-    return Ort::GetApi().CreateStatus(ORT_FAIL, ex.what());             \
-  }                                                                     \
-  catch (...) {                                                         \
-    return Ort::GetApi().CreateStatus(ORT_FAIL, "Unknown exception");   \
+#define QNN_EP_API_IMPL_END                                              \
+  }                                                                      \
+  catch (const Ort::Exception& ex) {                                     \
+    return Ort::GetApi().CreateStatus(ex.GetOrtErrorCode(), ex.what());  \
+  }                                                                      \
+  catch (const std::exception& ex) {                                     \
+    return Ort::GetApi().CreateStatus(ORT_EP_FAIL, ex.what());           \
+  }                                                                      \
+  catch (...) {                                                          \
+    return Ort::GetApi().CreateStatus(ORT_EP_FAIL, "Unknown exception"); \
   }
 
 #define QNN_EP_API_IMPL_END_RETURN(fallback)                                             \
@@ -396,9 +396,9 @@ class OrtNodeUnit {
   std::string Domain() const { return Ort::ConstNode(target_node_).GetDomain(); }
   std::string OpType() const { return Ort::ConstNode(target_node_).GetOperatorType(); }
   std::string Name() const { return Ort::ConstNode(target_node_).GetName(); }
-  int SinceVersion() const noexcept { return Ort::ConstNode(target_node_).GetSinceVersion(); }
+  int SinceVersion() const { return Ort::ConstNode(target_node_).GetSinceVersion(); }
   // Align NodeUnit to name as Index although returning Id since index is inaccessible.
-  size_t Index() const noexcept { return Ort::ConstNode(target_node_).GetId(); }
+  size_t Index() const { return Ort::ConstNode(target_node_).GetId(); }
 
   const OrtNode& GetNode() const noexcept { return *target_node_; }
   const OrtNode* GetRedundantClipNode() const noexcept { return redundant_clip_node_; }

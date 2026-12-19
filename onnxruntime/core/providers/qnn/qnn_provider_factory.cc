@@ -808,7 +808,17 @@ OrtStatus* ORT_API_CALL QnnEpFactory::ValidateCompiledModelCompatibilityInfoImpl
   }
   const OrtLogger* logger = OrtLoggingManager::GetDefaultLoggerPtr();
 
-  auto temp_qnn_ep = std::make_unique<QnnEp>(*factory, factory->ep_name_, *session_options.get(), logger);
+  std::unique_ptr<QnnEp> temp_qnn_ep;
+  try {
+    temp_qnn_ep = std::make_unique<QnnEp>(*factory, factory->ep_name_, *session_options.get(), logger);
+  } catch (const Ort::Exception& ex) {
+    return factory->ort_api.CreateStatus(ORT_EP_FAIL, ex.what());
+  } catch (const std::exception& ex) {
+    return factory->ort_api.CreateStatus(ORT_EP_FAIL, ex.what());
+  } catch (...) {
+    return factory->ort_api.CreateStatus(ORT_EP_FAIL,
+                                         "Unknown exception while creating temporary QNN EP.");
+  }
 
   return temp_qnn_ep->ValidateCompiledModelCompatibilityInfo(devices,
                                                              num_devices,
