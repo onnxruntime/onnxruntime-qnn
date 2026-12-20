@@ -349,6 +349,11 @@ For more information, see the [Parallel Graph Preparation](#parallel-graph-prepa
 |'0'|Default. Disabled.|
 |'1'|Enable BFloat16 precision on the HTP backend. Requires `soc_model` to be set to a value >= 88 (e.g., SM8750). An error is raised at session creation if `soc_model` is unset or below 88.|
 
+|`"enable_htp_persistent_buffer"`|Description|
+|---|---|
+|'0'|Default. Use ordinary host KV inputs/outputs.|
+|'1'|Experimental: mark GQA past K/V as persistent type 14 and keep present K/V native to HTP. Retain ONNX KV I/O for shape inference and explicit transfers. Select write/update/read with the persistent KV [run options](#run-options). Requires a matching engineering backend; this tensor type is not available in the standard SDK headers used by this experiment.|
+
 |`"enable_htp_prepare_only"`|Description|
 |---|---|
 |'0'|Default. Disabled.|
@@ -576,9 +581,16 @@ Run options can be set dynamically at runtime using the ORT Run API. These optio
 |`"qnn.perf_mode"`|HTP performance mode for this inference run. Valid values: 'burst', 'balanced', 'default', 'high_performance', 'high_power_saver', 'low_balanced', 'low_power_saver', 'power_saver', 'extreme_power_saver', 'sustained_high_performance'. Overrides the EP provider option `htp_performance_mode` for this run.|
 |`"qnn.rpc_control_latency"`|RPC control latency in microseconds for this inference run. Overrides the EP provider option `rpc_control_latency` for this run.|
 |`"qnn.lora_config"`|LoRAv2 / LoRAv3 config file path. Format: `<graph name>;<adapter binary section path>`. See the **LoRA support** section for details.|
-|`"qnn.persistent_kv_write"`|Experimental persistent-GQA initialization request: `'1'` requests a host KV write; `'0'` or omission requests internal cache use. Requires `enable_htp_persistent_buffer=1` to request a write. The backend initialization recipe is not implemented, so persistent inference currently returns `ORT_NOT_IMPLEMENTED` for both paths. Other values are rejected. This option does not provide KV readback.|
+|`"qnn.persistent_kv_mode"`|Experimental persistent-GQA execution with `enable_htp_persistent_buffer=1`: `'write'` appends past K/V input buffers to `QnnGraph_execute`; `'update'` (default) sends only main graph I/O; `'read'` appends K/V readback buffers to the main graph outputs; `'read_write'` appends both in the same execute call to initialize host KV and read back the updated cache. All modes execute the main graph. Requires retained rank-4 FP16 past/present KV I/O and an engineering backend supporting the execute suffix contract. Other values are rejected.|
+|`"qnn.persistent_kv_write"`|Compatibility option: `'1'` selects write; `'0'` or omission selects update. Conflicting settings with `qnn.persistent_kv_mode` are rejected.|
 |`"kvcache_rewind"`|Genie KV-cache reset. Set to `"0"` to reset the KV cache before the next inference (useful at the start of a new conversation). Set to `"1"` (default) to skip the reset. Only applies when using the [Genie LLM inference pathway](#running-an-llm-model-with-qnn-eps-genie-backend).|
 |`"ep.dynamic.workload_type"`|EP workload type. `'Default'` resets to the default context priority. `'Efficient'` sets context priority to `low`, reducing resource usage at the cost of throughput. HTP backend only. Set via the `SetDynamicOptions` API.|
+
+Persistent KV inference must begin with a successful write or read_write run. For write/update runs, request only the main outputs; present K/V outputs are not produced. Request present K/V in read or read_write mode to return backend cache contents. Update runs do not bind or transfer host KV buffers. Concurrent runs on the same persistent session are rejected. After an NPU subsystem restart, create a new session and explicitly write the cache again; automatic replay cannot restore persistent state.
+
+Newly compiled EPContext models store the persistent tensor IDs and past/present mappings in `persistent_kv_caches`. Regenerate older persistent context models to include this metadata. This feature remains experimental; backend acceptance and cache correctness require validation with the matching engineering build.
+
+This experiment temporarily enables extended 14-input GQA with QNN API 2.41 engineering headers. Use a matching engineering backend for attention bias and sliding-window configurations.
 
 **Example usage (Python):**
 ```python

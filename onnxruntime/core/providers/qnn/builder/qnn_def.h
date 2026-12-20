@@ -65,10 +65,10 @@ namespace qnn {
 #define QNN_GROUP_QUERY_ATTENTION_AVAILABLE
 #endif
 
-// The extended GroupQueryAttention op spec supports 14 inputs from QNN API 2.42
-// (QAIRT 2.53). Backend validation determines support for the resulting configuration.
+// shortcut: enable extended GQA for the API 2.41 engineering SDK; restore the release gate before upstreaming.
+// Backend validation determines support for the resulting 14-input configuration.
 #if QNN_API_VERSION_MAJOR > 2 || \
-    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 42)
+    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 41)
 #define QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 #endif
 

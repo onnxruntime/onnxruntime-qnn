@@ -547,6 +547,14 @@ Ort::Status CreateEPContextNodes(const OrtNode** fused_nodes,
       attributes.push_back(attr);
     }
 
+    const std::string persistent_metadata = qnn_model->SerializePersistentKvCaches();
+    if (!persistent_metadata.empty()) {
+      attr = nullptr;
+      ORT_CXX_RETURN_ON_API_FAIL(ort_api.CreateOpAttr(PERSISTENT_KV_CACHES.c_str(), persistent_metadata.c_str(),
+                                                      static_cast<int>(persistent_metadata.size()), ORT_OP_ATTR_STRING, &attr));
+      attributes.push_back(attr);
+    }
+
     ORT_CXX_RETURN_ON_API_FAIL(model_editor_api.CreateNode(EPCONTEXT_OP.c_str(),
                                                            kMSDomain,
                                                            graph_name.c_str(),

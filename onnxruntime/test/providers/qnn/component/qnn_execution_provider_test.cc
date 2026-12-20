@@ -302,6 +302,12 @@ struct GetPerThreadHtpPowerConfigsTag {
 template struct QnnEpPrivateMember<GetPerThreadHtpPowerConfigsTag,
                                    &QnnEp::GetPerThreadHtpPowerConfigs>;
 
+struct PersistentRunModeTag {
+  using type = qnn::PersistentKvMode QnnEp::*;
+  friend type GetQnnEpPrivateMember(PersistentRunModeTag);
+};
+template struct QnnEpPrivateMember<PersistentRunModeTag, &QnnEp::persistent_run_mode_>;
+
 void GetPerThreadHtpPowerConfigsForTest(
     QnnEp& ep, qnn::PerThreadHtpPowerConfigs_t& configs,
     const OrtRunOptions* run_options) {
@@ -358,7 +364,7 @@ TEST_F(QnnUnit_ExecutionProviderTest, PersistentKvRunOptions_WriteRequiresPersis
   UseGlobalEpStubs use(ctx);
   Ort::Status status(ep->OnRunStart(ep.get(), reinterpret_cast<OrtRunOptions*>(kFakeToken)));
   EXPECT_EQ(status.GetErrorCode(), ORT_INVALID_ARGUMENT);
-  EXPECT_NE(status.GetErrorMessage().find("requires enable_htp_persistent_buffer=1"), std::string::npos);
+  EXPECT_NE(status.GetErrorMessage().find("require enable_htp_persistent_buffer=1"), std::string::npos);
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, PersistentKvRunOptions_NoWriteKeepsOrdinaryMode) {
@@ -375,7 +381,7 @@ TEST_F(QnnUnit_ExecutionProviderTest, PersistentKvRunOptions_NoWriteKeepsOrdinar
   }
 }
 
-TEST_F(QnnUnit_ExecutionProviderTest, PersistentKvRunOptions_FailClosedUntilBackendInitializationIsWired) {
+TEST_F(QnnUnit_ExecutionProviderTest, PersistentKvRunOptions_AllowExecutionAndRejectConcurrentRuns) {
   for (const char* value : std::array<const char*, 3>{nullptr, "0", "1"}) {
     SCOPED_TRACE(value ? value : "omitted");
     EpStubContext ctx;
@@ -387,8 +393,46 @@ TEST_F(QnnUnit_ExecutionProviderTest, PersistentKvRunOptions_FailClosedUntilBack
     auto ep = MakeEp(*factory, ctx);
     UseGlobalEpStubs use(ctx);
     Ort::Status status(ep->OnRunStart(ep.get(), reinterpret_cast<OrtRunOptions*>(kFakeToken)));
-    EXPECT_EQ(status.GetErrorCode(), ORT_NOT_IMPLEMENTED);
-    EXPECT_NE(status.GetErrorMessage().find("not implemented"), std::string::npos);
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    EXPECT_EQ(ep.get()->*GetQnnEpPrivateMember(PersistentRunModeTag{}),
+              value && std::strcmp(value, "1") == 0 ? qnn::PersistentKvMode::Write : qnn::PersistentKvMode::Update);
+    Ort::Status concurrent(ep->OnRunStart(ep.get(), reinterpret_cast<OrtRunOptions*>(kFakeToken)));
+    EXPECT_EQ(concurrent.GetErrorCode(), ORT_INVALID_ARGUMENT);
+    EXPECT_NE(concurrent.GetErrorMessage().find("Concurrent runs"), std::string::npos);
+    ASSERT_EQ(ep->OnRunEnd(ep.get(), reinterpret_cast<OrtRunOptions*>(kFakeToken), false), nullptr);
+    EXPECT_EQ(ep->OnRunStart(ep.get(), reinterpret_cast<OrtRunOptions*>(kFakeToken)), nullptr);
+    EXPECT_EQ(ep->OnRunEnd(ep.get(), reinterpret_cast<OrtRunOptions*>(kFakeToken), false), nullptr);
+  }
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, PersistentKvRunOptions_FourModesAndConflicts) {
+  for (const char* mode : {"update", "write", "read", "read_write", "", "READ"}) {
+    EpStubContext ctx;
+    ctx.session_config[EPKey("enable_htp_persistent_buffer")] = "1";
+    ctx.run_config["qnn.persistent_kv_mode"] = mode;
+    auto factory = MakeFactory(ctx);
+    auto ep = MakeEp(*factory, ctx);
+    UseGlobalEpStubs use(ctx);
+    Ort::Status status(ep->OnRunStart(ep.get(), reinterpret_cast<OrtRunOptions*>(kFakeToken)));
+    const bool valid = std::strlen(mode) > 0 && std::strcmp(mode, "READ") != 0;
+    EXPECT_EQ(status.IsOK(), valid);
+    if (valid) {
+      EXPECT_EQ(ep.get()->*GetQnnEpPrivateMember(PersistentRunModeTag{}),
+                std::strcmp(mode, "read_write") == 0 ? qnn::PersistentKvMode::ReadWrite : std::strcmp(mode, "write") == 0 ? qnn::PersistentKvMode::Write
+                                                                                      : std::strcmp(mode, "read") == 0    ? qnn::PersistentKvMode::Read
+                                                                                                                          : qnn::PersistentKvMode::Update);
+      EXPECT_EQ(ep->OnRunEnd(ep.get(), reinterpret_cast<OrtRunOptions*>(kFakeToken), false), nullptr);
+    }
+    const bool writes = std::strcmp(mode, "write") == 0 || std::strcmp(mode, "read_write") == 0;
+    if (valid) {
+      ctx.run_config["qnn.persistent_kv_write"] = writes ? "1" : "0";
+      Ort::Status compatible(ep->OnRunStart(ep.get(), reinterpret_cast<OrtRunOptions*>(kFakeToken)));
+      ASSERT_TRUE(compatible.IsOK()) << compatible.GetErrorMessage();
+      EXPECT_EQ(ep->OnRunEnd(ep.get(), reinterpret_cast<OrtRunOptions*>(kFakeToken), false), nullptr);
+    }
+    ctx.run_config["qnn.persistent_kv_write"] = writes ? "0" : "1";
+    Ort::Status conflict(ep->OnRunStart(ep.get(), reinterpret_cast<OrtRunOptions*>(kFakeToken)));
+    EXPECT_EQ(conflict.GetErrorCode(), ORT_INVALID_ARGUMENT);
   }
 }
 

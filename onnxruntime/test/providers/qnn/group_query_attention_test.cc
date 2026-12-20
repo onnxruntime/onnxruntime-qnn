@@ -26,7 +26,7 @@
 
 // QNN_GROUP_QUERY_ATTENTION_AVAILABLE is available from QNN API 2.37 (QAIRT 2.48).
 // QNN_HTP_GROUP_QUERY_ATTENTION_AVAILABLE is available from QNN API 2.38 (QAIRT 2.49).
-// QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE is available from QNN API 2.42 (QAIRT 2.53).
+// Match the experimental extended-GQA gate for the API 2.41 engineering SDK.
 // Defined here (duplicated from core/providers/qnn/builder/qnn_def.h) so this test file does not
 // need to include that EP-private header.
 #if QNN_API_VERSION_MAJOR > 2 || \
@@ -40,7 +40,7 @@
 #endif
 
 #if QNN_API_VERSION_MAJOR > 2 || \
-    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 42)
+    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 41)
 #define QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 #endif
 

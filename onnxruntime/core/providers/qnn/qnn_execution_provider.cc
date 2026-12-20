@@ -2823,6 +2823,7 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
   std::vector<std::pair<std::string, std::string>> names;
   names.reserve(count);
   std::vector<std::unordered_map<std::string, std::string>> io_name_overrides_per_graph(count);
+  std::vector<const OrtNode*> ep_context_nodes(count);
 
   for (size_t graph_idx = 0; graph_idx < count; ++graph_idx) {
     const char* graph_name = nullptr;
@@ -2847,6 +2848,7 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
     }
 
     const OrtNode* ep_context_node = graph_nodes[0];
+    ep_context_nodes[graph_idx] = ep_context_node;
     const char* ep_context_node_name = nullptr;
     compile_status = ort_api.Node_GetName(ep_context_node, &ep_context_node_name);
     if (compile_status != nullptr) {
@@ -2887,12 +2889,13 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
             /*logger=*/logger_,
             /*onnx_input_names=*/nullptr,
             /*onnx_output_names=*/nullptr,
-            /*model_settings=*/nullptr,
+            /*model_settings=*/&model_settings_,
             /*graph_configs=*/nullptr,
             /*tensor_name_overrides=*/io_name_overrides_per_graph[graph_idx].empty()
                 ? nullptr
                 : &io_name_overrides_per_graph[graph_idx],
             /*json_qnn_graph_path=*/{}};
+        context.ep_context_node = ep_context_nodes[graph_idx];
         RETURN_IF_NOT_OK(qnn_model_shared->SetGraphInputOutputInfo(context));
         RETURN_IF_NOT_OK(qnn_model_shared->SetupQnnInputOutput(logger_));
         RETURN_IF_NOT_OK(qnn_model_shared->ApplyRuntimeGraphConfigs(htp_graph_configs_, logger_));
@@ -2991,12 +2994,13 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
         /*logger=*/logger_,
         /*onnx_input_names=*/nullptr,
         /*onnx_output_names=*/nullptr,
-        /*model_settings=*/nullptr,
+        /*model_settings=*/&model_settings_,
         /*graph_configs=*/nullptr,
         /*tensor_name_overrides=*/io_name_overrides_per_graph[graph_idx].empty()
             ? nullptr
             : &io_name_overrides_per_graph[graph_idx],
         /*json_qnn_graph_path=*/{}};
+    context.ep_context_node = ep_context_nodes[graph_idx];
     RETURN_IF_NOT_OK(qnn_model->SetGraphInputOutputInfo(context));
     RETURN_IF_NOT_OK(qnn_model->SetupQnnInputOutput(logger_));
     RETURN_IF_NOT_OK(qnn_model->ApplyRuntimeGraphConfigs(htp_graph_configs_, logger_));
@@ -3351,6 +3355,7 @@ OrtStatus* QnnEp::ReloadCompiledContext(const OrtGraph** graphs,
   // 2. Collect fused node names before clearing models.
   InlinedVector<std::string> fused_node_names;
   fused_node_names.reserve(count);
+  std::vector<std::string> persistent_metadata(count);
   for (size_t i = 0; i < count; ++i) {
     const char* node_name = nullptr;
     auto st = ort_api.Node_GetName(fused_nodes[i], &node_name);
@@ -3359,6 +3364,8 @@ OrtStatus* QnnEp::ReloadCompiledContext(const OrtGraph** graphs,
       return ort_api.CreateStatus(ORT_EP_FAIL, "prepare_and_load: Failed to get fused node name.");
     }
     fused_node_names.emplace_back(node_name);
+    auto model = qnn_models_.find(node_name);
+    if (model != qnn_models_.end()) persistent_metadata[i] = model->second->SerializePersistentKvCaches();
   }
 
   // 3. Clear compile-time QNN models (drops compile-time graph handles).
@@ -3418,6 +3425,9 @@ OrtStatus* QnnEp::ReloadCompiledContext(const OrtGraph** graphs,
         qnn::QnnModelContext{*graphs[graph_idx], *fused_nodes[graph_idx], logger_,
                              &onnx_input_names, &onnx_output_names,
                              nullptr, nullptr, nullptr, std::string{}}));
+    if (!persistent_metadata[graph_idx].empty()) {
+      RETURN_IF_NOT_OK(qnn_model->DeserializePersistentKvCaches(persistent_metadata[graph_idx]));
+    }
     RETURN_IF_NOT_OK(qnn_model->SetupQnnInputOutput(logger_));
 
     qnn_models_.emplace(fused_node_name, std::move(qnn_model));
@@ -3562,30 +3572,40 @@ void QnnEp::GetPerThreadHtpPowerConfigs(qnn::PerThreadHtpPowerConfigs_t& per_thr
   }
 }
 
-OrtStatus* QnnEp::ValidatePersistentKvRunOptions(const ::OrtRunOptions* run_options) const {
+OrtStatus* QnnEp::ValidatePersistentKvRunOptions(const ::OrtRunOptions* run_options,
+                                                 qnn::PersistentKvMode& mode, bool& persistent) const {
   const char* value = run_options ? ort_api.GetRunConfigEntry(run_options, "qnn.persistent_kv_write") : nullptr;
   if (value != nullptr && std::strcmp(value, "0") != 0 && std::strcmp(value, "1") != 0) {
     return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, "qnn.persistent_kv_write must be '0' or '1'.");
   }
 
   const bool write = value != nullptr && std::strcmp(value, "1") == 0;
-  const bool persistent = model_settings_.enable_htp_persistent_buffer ||
-                          std::any_of(qnn_models_.begin(), qnn_models_.end(), [](const auto& entry) {
-                            return entry.second->UsesHtpPersistentBuffer();
-                          });
-  if (write && !persistent) {
+  const char* mode_value = run_options ? ort_api.GetRunConfigEntry(run_options, "qnn.persistent_kv_mode") : nullptr;
+  mode = write ? qnn::PersistentKvMode::Write : qnn::PersistentKvMode::Update;
+  if (mode_value) {
+    if (std::strcmp(mode_value, "update") == 0)
+      mode = qnn::PersistentKvMode::Update;
+    else if (std::strcmp(mode_value, "write") == 0)
+      mode = qnn::PersistentKvMode::Write;
+    else if (std::strcmp(mode_value, "read") == 0)
+      mode = qnn::PersistentKvMode::Read;
+    else if (std::strcmp(mode_value, "read_write") == 0)
+      mode = qnn::PersistentKvMode::ReadWrite;
+    else
+      return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, "qnn.persistent_kv_mode must be 'update', 'write', 'read', or 'read_write'.");
+    if (value && write != (mode == qnn::PersistentKvMode::Write || mode == qnn::PersistentKvMode::ReadWrite)) {
+      return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, "Conflicting qnn.persistent_kv_mode and qnn.persistent_kv_write options.");
+    }
+  }
+  persistent = model_settings_.enable_htp_persistent_buffer ||
+               std::any_of(qnn_models_.begin(), qnn_models_.end(), [](const auto& entry) {
+                 return entry.second->UsesHtpPersistentBuffer();
+               });
+  if ((write || mode_value) && !persistent) {
     return ort_api.CreateStatus(ORT_INVALID_ARGUMENT,
-                                "qnn.persistent_kv_write=1 requires enable_htp_persistent_buffer=1.");
+                                "Persistent KV run options require enable_htp_persistent_buffer=1.");
   }
-  if (!persistent) {
-    return nullptr;
-  }
-
-  // shortcut: fail closed until the engineering backend's write/initialization recipe is confirmed.
-  return ort_api.CreateStatus(
-      ORT_NOT_IMPLEMENTED,
-      write ? "Persistent KV write is not implemented: the backend initialization recipe is not wired."
-            : "Persistent KV execution is not implemented: the cache cannot be used before initialization.");
+  return nullptr;
 }
 
 OrtStatus* ORT_API_CALL QnnEp::OnRunStartImpl(_In_ OrtEp* this_ptr, _In_ const ::OrtRunOptions* run_options) noexcept {
@@ -3597,10 +3617,28 @@ OrtStatus* ORT_API_CALL QnnEp::OnRunStartImpl(_In_ OrtEp* this_ptr, _In_ const :
     return nullptr;
   }
 
-  RETURN_IF_NOT_NULL(ep->ValidatePersistentKvRunOptions(run_options));
+  qnn::PersistentKvMode mode;
+  bool persistent = false;
+  RETURN_IF_NOT_NULL(ep->ValidatePersistentKvRunOptions(run_options, mode, persistent));
+  if (persistent) {
+    std::lock_guard<std::mutex> lock(ep->persistent_run_mutex_);
+    if (ep->persistent_run_active_) {
+      return ep->ort_api.CreateStatus(ORT_INVALID_ARGUMENT, "Concurrent runs of a persistent KV session are not supported.");
+    }
+    ep->persistent_run_active_ = true;
+    ep->persistent_run_mode_ = mode;
+  }
+  bool run_started = false;
+  auto reset_on_failure = gsl::finally([&]() {
+    if (persistent && !run_started) {
+      std::lock_guard<std::mutex> lock(ep->persistent_run_mutex_);
+      ep->persistent_run_active_ = false;
+    }
+  });
 
   auto backend_type = ep->qnn_backend_manager_->GetQnnBackendType();
   if (qnn::QnnBackendType::HTP != backend_type && qnn::QnnBackendType::DSP != backend_type) {
+    run_started = true;
     return nullptr;
   }
 
@@ -3621,6 +3659,7 @@ OrtStatus* ORT_API_CALL QnnEp::OnRunStartImpl(_In_ OrtEp* this_ptr, _In_ const :
     RETURN_IF_NOT_OK(ep->qnn_backend_manager_->ParseLoraConfig(lora_config));
   }
 
+  run_started = true;
   return nullptr;
 }
 
@@ -3633,6 +3672,12 @@ OrtStatus* ORT_API_CALL QnnEp::OnRunEndImpl(_In_ OrtEp* this_ptr,
     ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_VERBOSE,
                 "Skipping OnRunEnd in enable_htp_prepare_only mode.");
     return nullptr;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(ep->persistent_run_mutex_);
+    ep->persistent_run_active_ = false;
+    ep->persistent_run_mode_ = qnn::PersistentKvMode::Update;
   }
 
   auto backend_type = ep->qnn_backend_manager_->GetQnnBackendType();
@@ -4040,11 +4085,16 @@ OrtStatus* QnnEp::QnnNodeComputeInfo::ComputeImpl(OrtNodeComputeInfo* this_ptr,
   }
 
   qnn::QnnModel* model = reinterpret_cast<qnn::QnnModel*>(compute_state);
+  qnn::PersistentKvMode mode = qnn::PersistentKvMode::Update;
+  if (model->UsesHtpPersistentBuffer()) {
+    std::lock_guard<std::mutex> lock(ep.persistent_run_mutex_);
+    mode = ep.persistent_run_mode_;
+  }
 #if QNN_ORT_EP_PROFILING_API_ENABLED
   qnn::QnnEpProfiler* ort_profiler = qnn::QnnEpProfiler::Current();
-  RETURN_IF_NOT_OK(model->ExecuteGraph(kernel_context, ep.logger_, *ep.io_dispatch_, ort_profiler));
+  RETURN_IF_NOT_OK(model->ExecuteGraph(kernel_context, ep.logger_, *ep.io_dispatch_, ort_profiler, mode));
 #else
-  RETURN_IF_NOT_OK(model->ExecuteGraph(kernel_context, ep.logger_, *ep.io_dispatch_));
+  RETURN_IF_NOT_OK(model->ExecuteGraph(kernel_context, ep.logger_, *ep.io_dispatch_, nullptr, mode));
 #endif
 
   return nullptr;

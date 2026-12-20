@@ -26,6 +26,16 @@ struct QnnTensorInfo {
   size_t ort_index = 0;
 };
 
+enum class PersistentKvMode { Update,
+                              Write,
+                              Read,
+                              ReadWrite };
+
+struct PersistentKvCache {
+  QnnTensorWrapper tensor;
+  std::string output_name;
+};
+
 // Configuration for QnnModel::ComposeGraph and QnnModel::SetGraphInputOutputInfo.
 struct QnnModelContext {
   const OrtGraph& ort_graph;
@@ -45,6 +55,8 @@ struct QnnModelContext {
 
   // Non-null when tracing is enabled; ComposeGraph writes one OpTraceInfo here.
   OpTraceInfo* op_trace_output = nullptr;
+  // Attributes belong to the original EPContext node, not ORT's newly fused node.
+  const OrtNode* ep_context_node = nullptr;
 };
 
 class QnnModel {
@@ -75,7 +87,8 @@ class QnnModel {
   Ort::Status ExecuteGraph(OrtKernelContext* context,
                            const Ort::Logger& logger,
                            const qnn::EpContextIoDispatch& io_dispatch,
-                           QnnEpProfiler* ort_profiler = nullptr);
+                           QnnEpProfiler* ort_profiler = nullptr,
+                           PersistentKvMode persistent_mode = PersistentKvMode::Update);
 
   const OnnxTensorInfo* GetOutputInfo(const std::string& name) const {
     auto it = graph_outputs_.tensors.find(name);
@@ -88,6 +101,9 @@ class QnnModel {
   Ort::Status SetGraphInputOutputInfo(const QnnModelContext& context);
 
   bool UsesHtpPersistentBuffer() const { return enable_htp_persistent_buffer_; }
+
+  std::string SerializePersistentKvCaches() const;
+  Ort::Status DeserializePersistentKvCaches(const std::string& metadata);
 
   // Input index within ORT graph (includes initializers in count)
   size_t GetOrtInputIndex(const std::string& name) const {
@@ -190,7 +206,8 @@ class QnnModel {
   Ort::Status BindAndExecuteGraph(OrtKernelContext* context,
                                   const Ort::Logger& logger,
                                   Qnn_ErrorHandle_t& execute_status,
-                                  QnnEpProfiler* ort_profiler);
+                                  QnnEpProfiler* ort_profiler,
+                                  PersistentKvMode persistent_mode);
 
   Ort::Status BindQnnTensorMemoryToOrtValueMemory(const Ort::Logger& logger,
                                                   const OrtMemoryInfo* ort_value_memory_info,
@@ -220,6 +237,7 @@ class QnnModel {
  private:
   std::unique_ptr<GraphInfo> graph_info_;
   bool enable_htp_persistent_buffer_ = false;
+  std::vector<PersistentKvCache> persistent_kv_caches_;
   QnnBackendManager* qnn_backend_manager_ = nullptr;
   std::unique_ptr<QnnGraphEmitter> qnn_graph_emitter_;
   GraphInputOutputInfo graph_inputs_;

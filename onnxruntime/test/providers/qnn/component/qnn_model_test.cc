@@ -44,6 +44,13 @@ struct SetupTensorsTag {
 
 template struct QnnModelPrivateMember<SetupTensorsTag, &qnn::QnnModel::SetupTensors>;
 
+struct BindAndExecuteTag {
+  using type = Ort::Status (qnn::QnnModel::*)(OrtKernelContext*, const Ort::Logger&,
+                                              Qnn_ErrorHandle_t&, qnn::QnnEpProfiler*, qnn::PersistentKvMode);
+  friend type GetQnnModelPrivateMember(BindAndExecuteTag);
+};
+template struct QnnModelPrivateMember<BindAndExecuteTag, &qnn::QnnModel::BindAndExecuteGraph>;
+
 struct BindQnnTensorMemoryTag {
   using type = Ort::Status (qnn::QnnModel::*)(const Ort::Logger&,
                                               const OrtMemoryInfo*,
@@ -450,9 +457,179 @@ TEST(QnnUnit_ModelTest, SetGraphInputOutputInfo_Basic_PopulatesInputsOutputs) {
   settings.enable_htp_persistent_buffer = true;
   ASSERT_TRUE(ctx.model->SetGraphInputOutputInfo(mc).IsOK());
   EXPECT_TRUE(ctx.model->UsesHtpPersistentBuffer());
-  qnn::EpContextIoDispatch io_dispatch;
-  auto execute_status = ctx.model->ExecuteGraph(nullptr, ctx.logger, io_dispatch);
-  EXPECT_EQ(execute_status.GetErrorCode(), ORT_NOT_IMPLEMENTED);
+  EXPECT_TRUE(ctx.model->SerializePersistentKvCaches().empty());
+}
+
+TEST(QnnUnit_ModelTest, PersistentKvMetadataPreservesSeparateIdsAndRejectsMalformedMappings) {
+  StubApiEnv env;
+  env.stub_ort_api = *OrtGetApiBase()->GetApi(ORT_API_VERSION);
+  StubBackendManager backend(env.api_ptrs, env.logger);
+  qnn::QnnModel model(backend.GetMutable(), env.api_ptrs);
+  InstallFakeGraphApiStubs(env.stub_ort_api);
+  OrtGlobalApiOverride api_override(&env.stub_ort_api);
+  FakeValueInfo k{"past_k", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {1, 2, 16, 8}};
+  FakeValueInfo v{"past_v", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {1, 2, 16, 8}};
+  FakeValueInfo ko{"present_k", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {1, 2, 16, 8}};
+  FakeValueInfo vo{"present_v", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {1, 2, 16, 8}};
+  FakeGraph graph{{}, {&k, &v}, {&ko, &vo}, {}};
+  FakeNode fused{"fused", "QnnPartition_0", "", 13, {&k, &v}, {&ko, &vo}};
+  qnn::ModelSettings settings{};
+  ASSERT_TRUE(model.SetGraphInputOutputInfo({*graph.AsGraph(), *fused.AsNode(), env.logger,
+                                             nullptr, nullptr, &settings})
+                  .IsOK());
+  const std::string metadata = R"([{"input":"past_k","output":"present_k","id":8},{"input":"past_v","output":"present_v","id":9}])";
+  ASSERT_TRUE(model.DeserializePersistentKvCaches(metadata).IsOK());
+  EXPECT_TRUE(model.UsesHtpPersistentBuffer());
+  const auto encoded = model.SerializePersistentKvCaches();
+  const auto entries = nlohmann::json::parse(encoded);
+  EXPECT_EQ(entries[0]["id"], 8);
+  EXPECT_EQ(entries[1]["id"], 9);
+  FakeNode ep_context{"cached", "EPContext", "com.microsoft", 1, {&k, &v}, {&ko, &vo}};
+  auto cache_attr = FakeOpAttr::MakeString("persistent_kv_caches", encoded);
+  ep_context.attrs["persistent_kv_caches"] = &cache_attr;
+  qnn::QnnModelContext cached_context{*graph.AsGraph(), *fused.AsNode(), env.logger};
+  cached_context.ep_context_node = ep_context.AsNode();
+  ASSERT_TRUE(model.SetGraphInputOutputInfo(cached_context).IsOK());
+  EXPECT_EQ(model.SerializePersistentKvCaches(), encoded);
+  EXPECT_TRUE(model.UsesHtpPersistentBuffer());
+  for (const char* invalid : {"not json", "[]", R"([{"input":"past_k","output":"present_k","id":8}])",
+                              R"([{"input":"past_k","output":"present_k","id":8},{"input":"past_v","output":"present_v","id":8}])",
+                              R"([{"input":"missing","output":"present_k","id":8},{"input":"past_v","output":"present_v","id":9}])"}) {
+    EXPECT_FALSE(model.DeserializePersistentKvCaches(invalid).IsOK());
+    EXPECT_EQ(model.SerializePersistentKvCaches(), encoded);
+  }
+  ko.shape[2] = 8;
+  ASSERT_TRUE(model.SetGraphInputOutputInfo({*graph.AsGraph(), *fused.AsNode(), env.logger,
+                                             nullptr, nullptr, &settings})
+                  .IsOK());
+  EXPECT_FALSE(model.DeserializePersistentKvCaches(metadata).IsOK());
+}
+
+TEST(QnnUnit_ModelTest, PersistentKvExecuteRoutesWriteReadReadWriteAndNoUpdateSuffix) {
+  StubApiEnv env;
+  env.stub_ort_api = *OrtGetApiBase()->GetApi(ORT_API_VERSION);
+  StubBackendManager backend(env.api_ptrs, env.logger);
+  InstallModelGraphStubs(backend.QnnInterface());
+  qnn::QnnModel model(backend.GetMutable(), env.api_ptrs);
+  InstallFakeGraphApiStubs(env.stub_ort_api);
+  OrtGlobalApiOverride api_override(&env.stub_ort_api);
+  FakeValueInfo x{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+  FakeValueInfo y{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4}};
+  FakeValueInfo k{"past_k", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {1, 1, 2, 2}};
+  FakeValueInfo v{"past_v", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {1, 1, 2, 2}};
+  FakeValueInfo ko{"present_k", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {1, 1, 2, 2}};
+  FakeValueInfo vo{"present_v", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, {1, 1, 2, 2}};
+  FakeGraph graph{{}, {&x, &k, &v}, {&y, &ko, &vo}, {}};
+  FakeNode fused{"fused", "QnnPartition_0", "", 13, {&x, &k, &v}, {&y, &ko, &vo}};
+  qnn::ModelSettings settings{};
+  ASSERT_TRUE(model.SetGraphInputOutputInfo({*graph.AsGraph(), *fused.AsNode(), env.logger,
+                                             nullptr, nullptr, &settings})
+                  .IsOK());
+  ASSERT_TRUE(model.DeserializePersistentKvCaches(
+                       R"([{"input":"past_k","output":"present_k","id":8},{"input":"past_v","output":"present_v","id":9}])")
+                  .IsOK());
+  struct Kernel {
+    std::vector<Ort::Value> inputs, outputs;
+    uint32_t num_inputs = 0, num_outputs = 0;
+    std::vector<uint32_t> suffix_ids;
+    std::vector<Qnn_TensorType_t> suffix_types;
+    size_t cache_inputs_bound = 0, cache_outputs_bound = 0;
+    Qnn_ErrorHandle_t result = QNN_SUCCESS;
+  } kernel;
+  ModelGraphContextStub context{&kernel};
+  ASSERT_TRUE(DeserializeStubGraph(model, context).IsOK());
+  ASSERT_TRUE(model.SetupQnnInputOutput(env.logger).IsOK());
+  const OrtApi& real = *OrtGetApiBase()->GetApi(ORT_API_VERSION);
+  env.stub_ort_api.GetTensorTypeAndShape = real.GetTensorTypeAndShape;
+  env.stub_ort_api.GetTensorShapeElementCount = real.GetTensorShapeElementCount;
+  env.stub_ort_api.GetTensorElementType = real.GetTensorElementType;
+  env.stub_ort_api.ReleaseTensorTypeAndShapeInfo = real.ReleaseTensorTypeAndShapeInfo;
+  env.stub_ort_api.GetTensorData = real.GetTensorData;
+  env.stub_ort_api.GetTensorMutableData = real.GetTensorMutableData;
+  env.stub_ort_api.GetTensorMemoryInfo = real.GetTensorMemoryInfo;
+  Ort::AllocatorWithDefaultOptions allocator;
+  const int64_t main_dims[]{4}, cache_dims[]{1, 1, 2, 2};
+  for (size_t i = 0; i < 3; ++i) {
+    const auto* dims = i == 0 ? main_dims : cache_dims;
+    const size_t rank = i == 0 ? 1 : 4;
+    const auto type = i == 0 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+    kernel.inputs.push_back(Ort::Value::CreateTensor(allocator, dims, rank, type));
+    kernel.outputs.push_back(Ort::Value::CreateTensor(allocator, dims, rank, type));
+    if (i > 0) std::memset(kernel.inputs.back().GetTensorMutableData<void>(), 0xa5, 8);
+  }
+  env.stub_ort_api.KernelContext_GetInput = [](const OrtKernelContext* ctx, size_t i, const OrtValue** value) noexcept -> OrtStatus* {
+    auto& state = *reinterpret_cast<Kernel*>(const_cast<OrtKernelContext*>(ctx));
+    if (i > 0) ++state.cache_inputs_bound;
+    *value = state.inputs.at(i);
+    return nullptr;
+  };
+  env.stub_ort_api.KernelContext_GetOutput = [](OrtKernelContext* ctx, size_t i, const int64_t*, size_t, OrtValue** value) noexcept -> OrtStatus* {
+    auto& state = *reinterpret_cast<Kernel*>(ctx);
+    if (i > 0) ++state.cache_outputs_bound;
+    *value = state.outputs.at(i);
+    return nullptr;
+  };
+  backend.QnnInterface().graphExecute = [](Qnn_GraphHandle_t handle, const Qnn_Tensor_t* inputs, uint32_t ni,
+                                           Qnn_Tensor_t* outputs, uint32_t no, Qnn_ProfileHandle_t, Qnn_SignalHandle_t) -> Qnn_ErrorHandle_t {
+    auto& state = *static_cast<Kernel*>(handle);
+    state.num_inputs = ni;
+    state.num_outputs = no;
+    state.suffix_ids.clear();
+    state.suffix_types.clear();
+    for (uint32_t i = 1; i < ni; ++i) {
+      state.suffix_ids.push_back(qnn::GetQnnTensorID(inputs[i]));
+      state.suffix_types.push_back(qnn::GetQnnTensorType(inputs[i]));
+      EXPECT_EQ(qnn::GetQnnTensorClientBuf(inputs[i]).data, state.inputs[i].GetTensorData<void>());
+    }
+    for (uint32_t i = 1; i < no; ++i) {
+      state.suffix_ids.push_back(qnn::GetQnnTensorID(outputs[i]));
+      state.suffix_types.push_back(qnn::GetQnnTensorType(outputs[i]));
+      auto buffer = qnn::GetQnnTensorClientBuf(outputs[i]);
+      EXPECT_EQ(buffer.data, state.outputs[i].GetTensorMutableData<void>());
+      std::memset(buffer.data, static_cast<int>(i), buffer.dataSize);
+    }
+    return state.result;
+  };
+  for (auto mode : {qnn::PersistentKvMode::Write, qnn::PersistentKvMode::Update, qnn::PersistentKvMode::Read,
+                    qnn::PersistentKvMode::ReadWrite}) {
+    kernel.cache_inputs_bound = kernel.cache_outputs_bound = 0;
+    Qnn_ErrorHandle_t execute_status = QNN_SUCCESS;
+    auto status = (model.*GetQnnModelPrivateMember(BindAndExecuteTag{}))(
+        reinterpret_cast<OrtKernelContext*>(&kernel), env.logger, execute_status, nullptr, mode);
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+    ASSERT_EQ(execute_status, QNN_SUCCESS);
+    const bool write = mode == qnn::PersistentKvMode::Write || mode == qnn::PersistentKvMode::ReadWrite;
+    const bool read = mode == qnn::PersistentKvMode::Read || mode == qnn::PersistentKvMode::ReadWrite;
+    EXPECT_EQ(kernel.num_inputs, write ? 3u : 1u);
+    EXPECT_EQ(kernel.num_outputs, read ? 3u : 1u);
+    EXPECT_EQ(kernel.cache_inputs_bound, write ? 2u : 0u);
+    EXPECT_EQ(kernel.cache_outputs_bound, read ? 2u : 0u);
+    std::vector<uint32_t> expected_ids;
+    std::vector<Qnn_TensorType_t> expected_types;
+    if (write) {
+      expected_ids.insert(expected_ids.end(), {8, 9});
+      expected_types.insert(expected_types.end(), 2, static_cast<Qnn_TensorType_t>(14));
+    }
+    if (read) {
+      expected_ids.insert(expected_ids.end(), {8, 9});
+      expected_types.insert(expected_types.end(), 2, QNN_TENSOR_TYPE_APP_READ);
+    }
+    EXPECT_EQ(kernel.suffix_ids, expected_ids);
+    EXPECT_EQ(kernel.suffix_types, expected_types);
+    EXPECT_EQ(static_cast<const uint8_t*>(kernel.inputs[1].GetTensorData<void>())[0], 0xa5);
+    EXPECT_EQ(static_cast<const uint8_t*>(kernel.inputs[2].GetTensorData<void>())[0], 0xa5);
+  }
+  EXPECT_EQ(static_cast<const uint8_t*>(kernel.outputs[1].GetTensorData<void>())[0], 1);
+  EXPECT_EQ(static_cast<const uint8_t*>(kernel.outputs[2].GetTensorData<void>())[0], 2);
+  env.stub_ort_api.KernelContext_GetInputCount = [](const OrtKernelContext*, size_t* count) noexcept -> OrtStatus* {
+    *count = 3;
+    return nullptr;
+  };
+  env.stub_ort_api.KernelContext_GetOutputCount = env.stub_ort_api.KernelContext_GetInputCount;
+  kernel.result = QNN_COMMON_ERROR_INVALID_ARGUMENT;
+  auto failure = model.ExecuteGraph(reinterpret_cast<OrtKernelContext*>(&kernel), env.logger, qnn::EpContextIoDispatch());
+  EXPECT_FALSE(failure.IsOK());
+  EXPECT_NE(failure.GetErrorMessage().find("QNN graph execute error"), std::string::npos);
 }
 
 TEST(QnnUnit_ModelTest, SetupTensors_SparseOutputIndex_ReturnsCompactedTensorInfo) {

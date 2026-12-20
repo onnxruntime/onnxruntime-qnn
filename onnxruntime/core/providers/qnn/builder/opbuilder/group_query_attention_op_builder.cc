@@ -105,7 +105,7 @@ Ort::Status GroupQueryAttentionOpBuilder::IsOpSupported(QnnModelWrapper& qnn_mod
             "attention_bias is only supported by QNN GroupQueryAttention on HTP");
 #else
   RETURN_IF(has_attention_bias,
-            "attention_bias requires QNN EP built with QAIRT SDK >= 2.53 (QNN API >= 2.42)");
+            "attention_bias requires an extended-GQA EP build (QNN API >= 2.41 in this experiment)");
 #endif  // QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 
   // Reject unsupported inputs when present, allowing empty trailing optional slots as the schema evolves.
@@ -151,7 +151,7 @@ Ort::Status GroupQueryAttentionOpBuilder::IsOpSupported(QnnModelWrapper& qnn_mod
 #else
   RETURN_IF(uses_window_features,
             "Truncating local windows and sliding_window_cache require QNN EP built with "
-            "QAIRT SDK >= 2.53 (QNN API >= 2.42)");
+            "extended GQA support (QNN API >= 2.41 in this experiment)");
 #endif  // QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
 
   int32_t qk_output = node_helper.Get("qk_output", 0);

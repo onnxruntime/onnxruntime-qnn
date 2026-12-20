@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "core/providers/qnn/builder/qnn_model.h"
+#include "core/providers/qnn/builder/onnx_ctx_model_helper.h"
 
 #include <iostream>
 #include <fstream>
@@ -70,6 +71,63 @@ std::vector<std::string> ResolveGraphInputOutputOrder(
 
 }  // namespace
 
+std::string QnnModel::SerializePersistentKvCaches() const {
+  if (persistent_kv_caches_.empty()) return {};
+  nlohmann::json caches = nlohmann::json::array();
+  for (const auto& cache : persistent_kv_caches_) {
+    caches.push_back({{"input", cache.tensor.GetName()}, {"output", cache.output_name}, {"id", GetQnnTensorID(cache.tensor.GetQnnTensor())}});
+  }
+  return caches.dump();
+}
+
+Ort::Status QnnModel::DeserializePersistentKvCaches(const std::string& metadata) {
+  try {
+    const auto entries = nlohmann::json::parse(metadata);
+    RETURN_IF_NOT(entries.is_array() && !entries.empty() && entries.size() % 2 == 0,
+                  "Persistent KV metadata must contain complete K/V pairs.");
+    std::vector<PersistentKvCache> caches;
+    std::unordered_set<std::string> inputs, outputs;
+    std::unordered_set<uint32_t> ids;
+    for (const auto& entry : entries) {
+      const auto name = entry.at("input").get<std::string>();
+      const auto output_name = entry.at("output").get<std::string>();
+      const auto& id_value = entry.at("id");
+      RETURN_IF_NOT(id_value.is_number_integer(), "Persistent KV tensor ID must be an integer.");
+      const auto id = id_value.get<int64_t>();
+      RETURN_IF_NOT(id > 0 && id <= UINT32_MAX && ids.insert(static_cast<uint32_t>(id)).second,
+                    "Persistent KV tensor IDs must be distinct nonzero uint32 values.");
+      RETURN_IF_NOT(inputs.insert(name).second && outputs.insert(output_name).second,
+                    "Persistent KV input/output names must be distinct.");
+      const auto input = graph_inputs_.tensors.find(name);
+      const auto output = graph_outputs_.tensors.find(output_name);
+      RETURN_IF_NOT(input != graph_inputs_.tensors.end() && output != graph_outputs_.tensors.end(),
+                    "Persistent KV metadata does not match the retained graph I/O.");
+      const auto& info = input->second;
+      RETURN_IF_NOT(info.data_type_ == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 &&
+                        output->second.data_type_ == info.data_type_ && info.shape_.size() == 4 &&
+                        output->second.shape_ == info.shape_,
+                    "Persistent KV metadata requires matching rank-4 FP16 past/present tensors.");
+      std::vector<uint32_t> dims;
+      size_t bytes = sizeof(uint16_t);
+      for (const auto dim : info.shape_) {
+        RETURN_IF_NOT(dim > 0 && static_cast<uint64_t>(dim) <= UINT32_MAX / bytes,
+                      "Persistent KV tensor exceeds the supported buffer size.");
+        bytes *= static_cast<size_t>(dim);
+        dims.push_back(static_cast<uint32_t>(dim));
+      }
+      QnnTensorWrapper tensor(name, static_cast<Qnn_TensorType_t>(14), QNN_DATATYPE_FLOAT_16,
+                              QnnQuantParamsWrapper(), std::move(dims));
+      SetQnnTensorID(tensor.GetQnnTensor(), static_cast<uint32_t>(id));
+      caches.push_back({std::move(tensor), output_name});
+    }
+    persistent_kv_caches_ = std::move(caches);
+    enable_htp_persistent_buffer_ = true;
+    return Ort::Status();
+  } catch (const nlohmann::json::exception& error) {
+    return MAKE_EP_FAIL(("Invalid persistent KV metadata: " + std::string(error.what())).c_str());
+  }
+}
+
 bool QnnModel::GetGraphInfoFromModel(QnnModelWrapper& model_wrapper, const Ort::Logger& /* logger */) {
   bool rt = true;
 
@@ -89,6 +147,7 @@ Ort::Status QnnModel::SetGraphInputOutputInfo(const QnnModelContext& context) {
 
   graph_inputs_.Clear();
   graph_outputs_.Clear();
+  persistent_kv_caches_.clear();
 
   Ort::ConstNode fused_node{&context.fused_node};
   std::vector<Ort::ConstValueInfo> input_defs = fused_node.GetInputs();
@@ -249,6 +308,14 @@ Ort::Status QnnModel::SetGraphInputOutputInfo(const QnnModelContext& context) {
     }
   }
 
+  OrtNodeAttrHelper node_helper(context.ep_context_node ? *context.ep_context_node : context.fused_node);
+  const auto metadata = node_helper.Get(PERSISTENT_KV_CACHES, std::string{});
+  if (!metadata.empty()) {
+    RETURN_IF_ERROR(DeserializePersistentKvCaches(metadata));
+  } else if (enable_htp_persistent_buffer_ && (context.ep_context_node || fused_node.GetOperatorType() == EPCONTEXT_OP) &&
+             graph_info_ && graph_info_->OutputTensors().size() < output_defs.size()) {
+    return MAKE_EP_FAIL("Persistent KV context metadata is missing. Regenerate the context model with this EP.");
+  }
   return Ort::Status();
 }
 
@@ -361,6 +428,22 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
   }
 
   LogTensorDetails(qnn_model_wrapper, graph_name, context.json_qnn_graph_path, logger);
+
+  if (enable_htp_persistent_buffer_) {
+    nlohmann::json caches = nlohmann::json::array();
+    for (const auto& unit : node_unit_holder) {
+      if (unit->OpType() != "GroupQueryAttention") continue;
+      if (unit->Inputs().size() <= 4 || !unit->Inputs()[3].Exists() || !unit->Inputs()[4].Exists()) continue;
+      for (size_t i : {3u, 4u}) {
+        const auto& name = unit->Inputs()[i].name;
+        const auto& tensor = qnn_model_wrapper.GetQnnTensorWrapper(name).GetQnnTensor();
+        RETURN_IF_NOT(GetQnnTensorType(tensor) == static_cast<Qnn_TensorType_t>(14),
+                      "GQA cache was not created as a persistent tensor.");
+        caches.push_back({{"input", name}, {"output", unit->Outputs()[i - 2].name}, {"id", GetQnnTensorID(tensor)}});
+      }
+    }
+    if (!caches.empty()) RETURN_IF_ERROR(DeserializePersistentKvCaches(caches.dump()));
+  }
 
   if (build_json_graph) {
     const nlohmann::json& json_graph = qnn_model_wrapper.GetQnnJSONGraph();
@@ -600,7 +683,8 @@ Ort::Status QnnModel::RecoverFromSSR(const Ort::Logger& logger, const qnn::EpCon
 Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
                                           const Ort::Logger& logger,
                                           Qnn_ErrorHandle_t& execute_status,
-                                          QnnEpProfiler* ort_profiler) {
+                                          QnnEpProfiler* ort_profiler,
+                                          PersistentKvMode persistent_mode) {
   using namespace qnn::utils;
   auto TensorDataSize = [&ort_api = api_ptrs_.ort_api](auto ort_tensor) -> size_t {
     OrtTensorTypeAndShapeInfo* tensor_type_and_shape = nullptr;
@@ -705,6 +789,56 @@ Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
         qnn_outputs.back()));
   }
 
+  // The engineering backend routes cache tensors appended after ordinary graph I/O.
+  for (bool write : {true, false}) {
+    if (persistent_mode != PersistentKvMode::ReadWrite &&
+        persistent_mode != (write ? PersistentKvMode::Write : PersistentKvMode::Read)) continue;
+    for (const auto& cache : persistent_kv_caches_) {
+      Qnn_Tensor_t tensor = cache.tensor.GetQnnTensor();
+      const uint32_t bytes = static_cast<uint32_t>(GetQnnTensorDataSizeInBytes(
+          cache.tensor.GetTensorDims(), cache.tensor.GetTensorDataType()));
+      void* data = nullptr;
+      const OrtMemoryInfo* memory_info = nullptr;
+      if (write) {
+        const OrtValue* input = nullptr;
+        ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.KernelContext_GetInput(context, GetOrtInputIndex(cache.tensor.GetName()), &input));
+        RETURN_IF_NOT(input != nullptr && TensorDataSize(input) == bytes,
+                      "Persistent KV write input buffer size does not match the compiled cache capacity.");
+        const void* raw_data = nullptr;
+        ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.GetTensorData(input, &raw_data));
+        data = const_cast<void*>(raw_data);
+        ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.GetTensorMemoryInfo(input, &memory_info));
+      } else {
+        const auto& output_info = graph_outputs_.tensors.at(cache.output_name);
+        OrtValue* output = nullptr;
+        ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.KernelContext_GetOutput(
+            context, output_info.index_, output_info.shape_.data(), output_info.shape_.size(), &output));
+        RETURN_IF_NOT(output != nullptr && TensorDataSize(output) == bytes,
+                      "Persistent KV read output buffer size does not match the compiled cache capacity.");
+        ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.GetTensorMutableData(output, &data));
+        ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.GetTensorMemoryInfo(output, &memory_info));
+        SetQnnTensorType(tensor, QNN_TENSOR_TYPE_APP_READ);
+      }
+      RETURN_IF_ERROR(BindQnnTensorMemoryToOrtValueMemory(logger, memory_info, data, bytes,
+                                                          graph_info_->GraphContext(), tensor));
+      (write ? qnn_inputs : qnn_outputs).push_back(tensor);
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                  ("Persistent KV suffix: " + cache.tensor.GetName() + " id=" +
+                   std::to_string(GetQnnTensorID(tensor)) + " type=" +
+                   std::to_string(GetQnnTensorType(tensor)))
+                      .c_str());
+    }
+  }
+  if (!persistent_kv_caches_.empty()) {
+    const char* mode = persistent_mode == PersistentKvMode::ReadWrite ? "read_write" : persistent_mode == PersistentKvMode::Write ? "write"
+                                                                                   : persistent_mode == PersistentKvMode::Read    ? "read"
+                                                                                                                                  : "update";
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_INFO,
+                (std::string("Persistent KV graphExecute mode=") + mode + " inputs=" +
+                 std::to_string(qnn_inputs.size()) + " outputs=" + std::to_string(qnn_outputs.size()))
+                    .c_str());
+  }
+
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("Start execute QNN graph:" + graph_info_->Name()).c_str());
 
   qnn::profile::ProfilingInfo profiling_info;
@@ -788,19 +922,20 @@ Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
 Ort::Status QnnModel::ExecuteGraph(OrtKernelContext* context,
                                    const Ort::Logger& logger,
                                    const qnn::EpContextIoDispatch& io_dispatch,
-                                   QnnEpProfiler* ort_profiler) {
+                                   QnnEpProfiler* ort_profiler,
+                                   PersistentKvMode persistent_mode) {
   ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, "QnnModel::ExecuteGraphs");
-  if (enable_htp_persistent_buffer_) {
-    return Ort::Status("Persistent KV execution is not implemented: backend initialization is not wired.",
-                       ORT_NOT_IMPLEMENTED);
-  }
   size_t num_inputs;
   ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.KernelContext_GetInputCount(context, &num_inputs));
 
   size_t num_outputs;
   ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.KernelContext_GetOutputCount(context, &num_outputs));
   RETURN_IF_NOT(qnn_input_infos_.size() <= num_inputs, "Inconsistent input sizes");
-  RETURN_IF_NOT(qnn_output_infos_.size() == num_outputs, "Inconsistent output sizes");
+  RETURN_IF_NOT(qnn_output_infos_.size() + persistent_kv_caches_.size() == num_outputs,
+                ("Inconsistent output sizes: main=" + std::to_string(qnn_output_infos_.size()) +
+                 " persistent=" + std::to_string(persistent_kv_caches_.size()) +
+                 " ORT=" + std::to_string(num_outputs))
+                    .c_str());
 
   // Hold graph_exec_mutex_ for the entire bind+execute sequence (including any SSR recovery)
   // to prevent data races on qnn_input_infos_/qnn_output_infos_ when multiple threads call
@@ -817,6 +952,8 @@ Ort::Status QnnModel::ExecuteGraph(OrtKernelContext* context,
       context_is_stale = !qnn_backend_manager_->HasContextHandle(graph_info_->GraphContext());
     }
     if (context_is_stale) {
+      RETURN_IF_NOT(persistent_kv_caches_.empty(),
+                    "Persistent KV state was lost after SSR. Create a new session and explicitly write the cache.");
       ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
                   "SSR recovery: context was already freed by another QnnModel in the same context, "
                   "recovering proactively.");
@@ -830,9 +967,11 @@ Ort::Status QnnModel::ExecuteGraph(OrtKernelContext* context,
   const size_t pending_extraction_mark =
       ort_profiler ? ort_profiler->MarkPendingExecuteProfilingExtractions() : 0;
 #endif
-  RETURN_IF_ERROR(BindAndExecuteGraph(context, logger, execute_status, ort_profiler));
+  RETURN_IF_ERROR(BindAndExecuteGraph(context, logger, execute_status, ort_profiler, persistent_mode));
 
   if (QNN_COMMON_ERROR_SYSTEM_COMMUNICATION == execute_status) {
+    RETURN_IF_NOT(persistent_kv_caches_.empty(),
+                  "Persistent KV state was lost after SSR. Create a new session and explicitly write the cache.");
 #if QNN_ORT_EP_PROFILING_API_ENABLED
     if (ort_profiler) {
       ort_profiler->DiscardPendingExecuteProfilingExtractionsSince(pending_extraction_mark);
@@ -845,7 +984,7 @@ Ort::Status QnnModel::ExecuteGraph(OrtKernelContext* context,
       RETURN_IF_ERROR(RecoverFromSSR(logger, io_dispatch));
 
       // Retry once with fresh context and re-bound tensors.
-      RETURN_IF_ERROR(BindAndExecuteGraph(context, logger, execute_status, ort_profiler));
+      RETURN_IF_ERROR(BindAndExecuteGraph(context, logger, execute_status, ort_profiler, persistent_mode));
       if (QNN_COMMON_ERROR_SYSTEM_COMMUNICATION == execute_status) {
 #if QNN_ORT_EP_PROFILING_API_ENABLED
         if (ort_profiler) {

@@ -206,7 +206,11 @@ class QnnEp : public OrtEp, public ApiPtrs {
   void GetPerThreadHtpPowerConfigs(qnn::PerThreadHtpPowerConfigs_t& per_thread_htp_power_configs,
                                    const ::OrtRunOptions* run_options);
 
-  OrtStatus* ValidatePersistentKvRunOptions(const ::OrtRunOptions* run_options) const;
+  OrtStatus* ValidatePersistentKvRunOptions(const ::OrtRunOptions* run_options,
+                                            qnn::PersistentKvMode& mode, bool& persistent) const;
+  std::mutex persistent_run_mutex_;
+  bool persistent_run_active_ = false;
+  qnn::PersistentKvMode persistent_run_mode_ = qnn::PersistentKvMode::Update;
 
   void CreateHtpPowerConfigId() const;
   // Will return false if htp_power_config_id_ has no value
