@@ -70,6 +70,7 @@ def inputs():
         "target_platform": "windows-arm64",
         "target_htp_arch": 73,
         "accuracy_outcomes": {CASE: "passed"},
+        "evidence_complete": True,
         "errors": [],
     }
     policy = {
@@ -280,7 +281,6 @@ def test_shadow_windows_artifact_name_matches_producer(runner_arch, python_versi
         "target_identity",
         "build_identity",
         "target_arch",
-        "target_error",
         "drift",
         "missing_snapshot",
         "missing_mapping",
@@ -316,8 +316,6 @@ def test_uncertainty_proposes_run(inputs, change):
         target["build"]["identity"] = {**IDENTITY, "source_commit_sha": "other"}
     elif change == "target_arch":
         target["target_htp_arch"] = 81
-    elif change == "target_error":
-        target["errors"] = ["missing report"]
     elif change == "drift":
         artifact["accuracy_decisions"][0]["status"] = "drift"
     elif change == "missing_snapshot":
@@ -347,6 +345,42 @@ def test_failed_target_outcome_is_a_false_skip_candidate(inputs):
     assert result["false_skip_candidates"] == 1
 
 
+@pytest.mark.parametrize("completeness", [False, None, True])
+def test_incomplete_target_keeps_rows_but_totals_are_unknown(inputs, completeness):
+    artifact, target, policy = inputs
+    if completeness is None:
+        target.pop("evidence_complete")
+    else:
+        target["evidence_complete"] = completeness
+    # Errors must override an otherwise complete marker.
+    if completeness is True:
+        target["errors"] = ["Expected provider report is missing: shard1"]
+    result = CONSUMER.select_shadow(artifact, target, policy, IDENTITY)
+    assert result["target_evidence_complete"] is False
+    assert "target_evidence_incomplete" in result["fallback_reasons"]
+    assert result["target_evidence_errors"] == target["errors"]
+    assert result["cases"][0]["accuracy_test_id"] == CASE
+    assert result["cases"][0]["actual_outcome"] == "passed"
+    assert result["cases"][0]["proposed_action"] == "run"
+    assert all(result[key] is None for key in ("would_skip", "would_run", "false_skip_candidates"))
+    assert not result["target_execution_changed"]
+
+
+def test_workflow_declares_both_expected_provider_shards():
+    repo = SCRIPT.parents[3]
+    workflow = yaml.safe_load((repo / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml").read_text())
+    collector = next(
+        step
+        for step in workflow["jobs"]["test"]["steps"]
+        if step.get("name") == "Collect Windows ARM64 routing observation evidence"
+    )
+    for index in range(2):
+        assert (
+            f'--expected-report="onnxruntime_provider_test.exe.${{{{ inputs.build_config }}}}.shard{index}.results.xml"'
+            in collector["run"]
+        )
+
+
 @pytest.mark.parametrize("data", [None, "not-json", "[]", '{"snapshots":null}'])
 def test_cli_missing_or_malformed_input_emits_fallback_report(tmp_path, data):
     artifact = tmp_path / "artifact.json"
@@ -372,12 +406,18 @@ def test_cli_missing_or_malformed_input_emits_fallback_report(tmp_path, data):
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(output.read_text())["would_skip"] == 0
+    report = json.loads(output.read_text())
+    assert all(report[key] is None for key in ("would_skip", "would_run", "false_skip_candidates"))
+    assert "would skip=unknown" in result.stdout
 
 
-def test_cli_valid_artifact_and_unresolved_policy(inputs, tmp_path):
+@pytest.mark.parametrize("complete", [True, False])
+def test_cli_valid_artifact_and_unresolved_policy(inputs, tmp_path, complete):
     artifact, target, policy = inputs
     policy["cases"] = {}
+    if not complete:
+        target["evidence_complete"] = False
+        target["errors"] = ["Expected provider report is missing: shard1"]
     for name, value in (("artifact", artifact), ("target", target), ("policy", policy)):
         (tmp_path / f"{name}.json").write_text(json.dumps(value))
     result = subprocess.run(
@@ -404,5 +444,11 @@ def test_cli_valid_artifact_and_unresolved_policy(inputs, tmp_path):
     )
     assert result.returncode == 0, result.stderr
     report = json.loads((tmp_path / "observation.json").read_text())
-    assert report["would_run"] == 1
+    if complete:
+        assert report["would_run"] == 1
+    else:
+        assert all(report[key] is None for key in ("would_skip", "would_run", "false_skip_candidates"))
+        assert "would skip=unknown, would run=unknown, false-skip candidates=unknown" in result.stdout
+        assert "target_evidence_incomplete" in result.stdout
+        assert report["cases"][0]["actual_outcome"] == "passed"
     assert "unresolved_responsibility" in report["cases"][0]["reasons"]

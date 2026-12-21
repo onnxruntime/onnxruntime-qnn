@@ -20,9 +20,11 @@ small context travels alongside the temporary internal-symbol test archive.
 
 The test runner records observation start time before its normal test task.
 Afterward, the collector reads fresh Accuracy JUnit reports across the provider
-shards and the actual HTP architecture printed in `LastTest.log`. Missing or
-ambiguous architecture, stale reports, or duplicate testcase identities make
-the evidence incomplete. No architecture is inferred from runner labels.
+shards and the actual HTP architecture printed in `LastTest.log`. The workflow
+declares both expected provider shard reports for the selected build configuration.
+A missing, stale, malformed, or ambiguous shard report makes the evidence incomplete,
+as do missing or ambiguous architecture and duplicate testcase identities.
+No architecture is inferred from runner labels.
 
 ## Selection Policy
 
@@ -67,13 +69,19 @@ actual Windows Accuracy execution remains unchanged by this shadow observer.
 
 ## Observation Report
 
-- `would_skip` / `would_run`: proposed selection counts. An unavailable target
-  testcase universe is reported as unknown rather than zero tests to run.
+- `would_skip` / `would_run`: proposed selection counts.
 - `cases`: exact target IDs, proposed action, actual outcome, and reasons.
 - `false_skip_candidates`: skip proposals whose actual target outcome did not
   pass, including skipped or failed cases. These require investigation.
 - `fallback_reasons`: input, identity, version, profile, or policy failures.
+- `target_evidence_complete` / `target_evidence_errors`: target report completeness
+  and collection errors, including the missing shard report name.
 - `target_execution_changed`: always false in this shadow implementation.
+
+When target evidence is incomplete or unavailable, all three aggregate counts
+(`would_skip`, `would_run`, and `false_skip_candidates`) are JSON `null` and appear
+as `unknown` in the log. Observed testcase rows are retained and propose run/fallback;
+they do not establish a complete result for the target run.
 
 The report is uploaded as
 `qnn-routing-windows-arm64-v73-shadow-<run-attempt>`. Download or collection errors

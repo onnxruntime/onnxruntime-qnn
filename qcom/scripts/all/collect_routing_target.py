@@ -39,15 +39,23 @@ def collect_build(bin_dir: Path) -> dict:
     }
 
 
-def collect_evidence(build_context: Path, reports_dir: Path, started: Path) -> dict:
+def collect_evidence(build_context: Path, reports_dir: Path, started: Path, expected_reports: list[str]) -> dict:
     build = json.loads(build_context.read_text(encoding="utf-8"))
     start_time = float(started.read_text(encoding="utf-8"))
     cases = {}
     arches = set()
     errors = []
-    # Reports must come from this test invocation rather than a prior runner job.
-    for path in sorted(reports_dir.rglob("*.results.xml")):
+    # Check the complete provider report set, not just whichever shards survived.
+    if not expected_reports:
+        errors.append("Expected provider reports are missing")
+    for name in expected_reports:
+        paths = sorted(reports_dir.rglob(name))
+        if len(paths) != 1:
+            errors.append(f"Expected provider report is missing or ambiguous: {name}")
+            continue
+        path = paths[0]
         if path.stat().st_mtime < start_time:
+            errors.append(f"Expected provider report is stale: {name}")
             continue
         try:
             root = ET.parse(path).getroot()
@@ -55,9 +63,9 @@ def collect_evidence(build_context: Path, reports_dir: Path, started: Path) -> d
                 if not suite.get("name", "").startswith("QnnAcc_"):
                     continue
                 for case in suite.findall("testcase"):
-                    name = suite.attrib["name"] + "." + case.attrib["name"]
-                    if name in cases:
-                        raise ValueError(f"Duplicate target testcase: {name}")
+                    case_id = suite.attrib["name"] + "." + case.attrib["name"]
+                    if case_id in cases:
+                        raise ValueError(f"Duplicate target testcase: {case_id}")
                     passed = (
                         case.get("status") == "run"
                         and case.get("result") == "completed"
@@ -65,9 +73,9 @@ def collect_evidence(build_context: Path, reports_dir: Path, started: Path) -> d
                         and case.find("error") is None
                         and case.find("skipped") is None
                     )
-                    cases[name] = "passed" if passed else "not_passed"
-        except (ET.ParseError, KeyError, ValueError) as error:
-            errors.append(str(error))
+                    cases[case_id] = "passed" if passed else "not_passed"
+        except (OSError, ET.ParseError, KeyError, ValueError) as error:
+            errors.append(f"Invalid provider report {name}: {error}")
     for path in reports_dir.rglob("LastTest.log"):
         if path.stat().st_mtime >= start_time:
             arches.update(int(value) for value in re.findall(r"HTP arch:\s*(\d+)", path.read_text(errors="replace")))
@@ -82,6 +90,8 @@ def collect_evidence(build_context: Path, reports_dir: Path, started: Path) -> d
         "target_platform": "windows-arm64",
         "target_htp_arch": next(iter(arches)) if len(arches) == 1 else None,
         "accuracy_outcomes": cases,
+        "evidence_complete": not errors,
+        "expected_reports": expected_reports,
         "errors": errors,
     }
 
@@ -95,6 +105,7 @@ def main() -> None:
     modes.add_argument("--build-context", type=Path)
     parser.add_argument("--reports-dir", type=Path)
     parser.add_argument("--started", type=Path)
+    parser.add_argument("--expected-report", action="append", default=[])
     args = parser.parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.unlink(missing_ok=True)
@@ -104,9 +115,9 @@ def main() -> None:
     if args.bin_dir:
         result = collect_build(args.bin_dir)
     else:
-        if args.reports_dir is None or args.started is None:
-            parser.error("Evidence capture requires --reports-dir and --started")
-        result = collect_evidence(args.build_context, args.reports_dir, args.started)
+        if args.reports_dir is None or args.started is None or not args.expected_report:
+            parser.error("Evidence capture requires --reports-dir, --started and --expected-report")
+        result = collect_evidence(args.build_context, args.reports_dir, args.started, args.expected_report)
     args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
