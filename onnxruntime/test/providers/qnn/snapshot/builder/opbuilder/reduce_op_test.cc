@@ -18,10 +18,10 @@ namespace {
 
 // Direct Snapshot builds a mock node unit; only its CPU reference needs ONNX.
 // Keep this builder local rather than coupling the mock path to session builders.
-GetTestModelFn BuildReduceL2SnapshotReference(const ReduceL2Spec& spec) {
+GetTestModelFn BuildReduceL2Fp32ReferenceModel(const ReduceL2Spec& spec) {
   return [spec](ModelTestBuilder& builder) {
-    MakeTestInput<float>(builder, "input", MakeReduceL2InputDef(spec));
-    RecordReduceL2Input(builder);
+    MakeTestInput<float>(builder, "input", MakeReduceL2Input(spec));
+    RecordReduceL2InputData(builder);
     std::vector<std::string> inputs{"input"};
     std::vector<ONNX_NAMESPACE::AttributeProto> attrs{MakeAttribute("keepdims", static_cast<int64_t>(spec.keepdims))};
     if (ReduceOpHasAxesInput("ReduceL2", spec.opset)) {
@@ -38,8 +38,8 @@ GetTestModelFn BuildReduceL2SnapshotReference(const ReduceL2Spec& spec) {
 
 // Derive direct Snapshot output QDQ from its actual tier-local float CPU reference.
 template <typename QType>
-inline std::vector<QuantParams<QType>> GetReduceL2OutputQuantParams(const ReduceL2Spec& spec,
-                                                                    const GetTestModelFn& build_reference) {
+inline std::vector<QuantParams<QType>> MakeReduceL2OutputQuantParams(const ReduceL2Spec& spec,
+                                                                     const GetTestModelFn& build_reference) {
   ModelTestBuilder builder;
   build_reference(builder);
   const std::unordered_map<std::string, int> versions{{"", spec.opset}, {kMSDomain, 1}};
@@ -61,7 +61,7 @@ inline std::vector<QuantParams<QType>> GetReduceL2OutputQuantParams(const Reduce
   return {GetDataQuantParams<QType>(gsl::span<const float>(data, info.GetElementCount()))};
 }
 
-void RegisterAxes(const ReduceL2Spec& s) {
+void InitializeReduceL2AxesInitializer(const ReduceL2Spec& s) {
   if (s.opset < 18) return;
   MockInitSpec axes;
   axes.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
@@ -71,7 +71,7 @@ void RegisterAxes(const ReduceL2Spec& s) {
   g_mock_init_reg.Add("axes", std::move(axes));
 }
 
-std::vector<FakeOpAttr> ReduceAttributes(const ReduceL2Spec& s) {
+std::vector<FakeOpAttr> MakeReduceL2Attributes(const ReduceL2Spec& s) {
   std::vector<FakeOpAttr> attrs{FakeOpAttr::MakeInt64("keepdims", s.keepdims ? 1 : 0)};
   if (s.opset < 18)
     attrs.push_back(FakeOpAttr::MakeInt64s("axes", s.axes));
@@ -81,12 +81,12 @@ std::vector<FakeOpAttr> ReduceAttributes(const ReduceL2Spec& s) {
 }
 
 template <typename QType>
-void RunReduceQDQSnapshot(const ReduceL2Spec& s) {
+void RunReduceL2QDQSnapshot(const ReduceL2Spec& s) {
   // CPU inference must finish before MockNodeUnit overrides the global OrtApi.
-  const auto output_params = GetReduceL2OutputQuantParams<QType>(s, BuildReduceL2SnapshotReference(s));
-  const auto input_params = GetTestInputQuantParams<QType>(MakeReduceL2InputDef(s));
+  const auto output_params = MakeReduceL2OutputQuantParams<QType>(s, BuildReduceL2Fp32ReferenceModel(s));
+  const auto input_params = GetTestInputQuantParams<QType>(MakeReduceL2Input(s));
   g_mock_init_reg.clear();
-  RegisterAxes(s);
+  InitializeReduceL2AxesInitializer(s);
   const auto* input_scale = g_mock_init_reg.AddScalarFloat("input_scale", input_params.scale);
   const auto* output_scale = g_mock_init_reg.AddScalarFloat("output_scale", output_params[0].scale);
   const auto add_zp = [](const char* name, QType value) {
@@ -108,8 +108,8 @@ void RunReduceQDQSnapshot(const ReduceL2Spec& s) {
   std::vector<OrtNodeUnitIODef> inputs{MakeMockQDQIODef("input", s.qdq_dtype, s.input_shape, input_scale, input_zp)};
   if (s.opset >= 18) inputs.push_back(MakeMockIODef("axes", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
                                                     std::vector<int64_t>{static_cast<int64_t>(s.axes.size())}));
-  auto output = MakeMockQDQIODef("output", s.qdq_dtype, ReduceL2OutputShape(s), output_scale, output_zp);
-  auto unit = MakeMockQDQNodeUnit("ReduceL2", inputs, {output}, "reduce", "", s.opset, 0, ReduceAttributes(s));
+  auto output = MakeMockQDQIODef("output", s.qdq_dtype, MakeReduceL2OutputShape(s), output_scale, output_zp);
+  auto unit = MakeMockQDQNodeUnit("ReduceL2", inputs, {output}, "reduce", "", s.opset, 0, MakeReduceL2Attributes(s));
   const auto* builder = qnn::GetOpBuilder("ReduceL2");
   ASSERT_NE(builder, nullptr);
   const auto status = builder->AddToModelBuilder(*wrapper, unit, ctx.ort_logger, false);
@@ -129,13 +129,13 @@ TEST_P(QnnSnapshot_ReduceL2_OpBuilder_QDQTest, Case) {
   const auto& s = GetParam();
   switch (s.qdq_dtype) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
-      RunReduceQDQSnapshot<uint8_t>(s);
+      RunReduceL2QDQSnapshot<uint8_t>(s);
       break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
-      RunReduceQDQSnapshot<int8_t>(s);
+      RunReduceL2QDQSnapshot<int8_t>(s);
       break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
-      RunReduceQDQSnapshot<uint16_t>(s);
+      RunReduceL2QDQSnapshot<uint16_t>(s);
       break;
     default:
       FAIL() << "Unsupported ReduceL2 QDQ dtype";

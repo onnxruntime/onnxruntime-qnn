@@ -1,8 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
-
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -15,10 +13,10 @@ namespace test {
 namespace {
 
 // Accuracy owns its float reference and QDQ model builders.
-inline GetTestModelFn BuildReduceL2Float(const ReduceL2Spec& spec) {
+inline GetTestModelFn BuildReduceL2Fp32Model(const ReduceL2Spec& spec) {
   return [spec](ModelTestBuilder& builder) {
-    MakeTestInput<float>(builder, "input", MakeReduceL2InputDef(spec));
-    RecordReduceL2Input(builder);
+    MakeTestInput<float>(builder, "input", MakeReduceL2Input(spec));
+    RecordReduceL2InputData(builder);
     std::vector<std::string> inputs{"input"};
     std::vector<ONNX_NAMESPACE::AttributeProto> attrs{MakeAttribute("keepdims", static_cast<int64_t>(spec.keepdims))};
     if (ReduceOpHasAxesInput("ReduceL2", spec.opset)) {
@@ -34,12 +32,12 @@ inline GetTestModelFn BuildReduceL2Float(const ReduceL2Spec& spec) {
 }
 
 template <typename QType>
-inline GetTestQDQModelFn<QType> BuildReduceL2QDQ(const ReduceL2Spec& spec) {
+inline GetTestQDQModelFn<QType> BuildReduceL2QDQModel(const ReduceL2Spec& spec) {
   return [spec](ModelTestBuilder& builder, std::vector<QuantParams<QType>>& output_params) {
-    const auto input_def = MakeReduceL2InputDef(spec);
+    const auto input_def = MakeReduceL2Input(spec);
     MakeTestInput<float>(builder, "input", input_def);
     const auto input_params = GetTestInputQuantParams<QType>(input_def);
-    RecordReduceL2Input(builder);
+    RecordReduceL2InputData(builder);
     ASSERT_EQ(output_params.size(), 1u);
     ::testing::Test::RecordProperty("reduce_quantization", nlohmann::json{
                                                                {"input", {{"scale", input_params.scale}, {"zero_point", static_cast<int64_t>(input_params.zero_point)}}},
@@ -64,7 +62,7 @@ inline GetTestQDQModelFn<QType> BuildReduceL2QDQ(const ReduceL2Spec& spec) {
 
 // Public JSON/Ort assertions also compile in Accuracy builds without internal-symbol access.
 template <typename AssertGraph>
-inline void AssertReduceGraphDump(const std::filesystem::path& dump_dir, AssertGraph assert_graph) {
+inline void AssertReduceL2GraphDump(const std::filesystem::path& dump_dir, AssertGraph assert_graph) {
   std::vector<std::filesystem::path> graphs;
   for (const auto& entry : std::filesystem::directory_iterator(dump_dir)) {
     const auto name = entry.path().filename().string();
@@ -84,7 +82,7 @@ inline void AssertReduceL2SharedAxesOutput(const std::vector<Ort::Value>& output
   const auto info = outputs[0].GetTensorTypeAndShapeInfo();
   ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
   const auto& scenario = kReduceL2SharedAxesSpec;
-  ASSERT_EQ(info.GetShape(), ReduceL2OutputShape(scenario.reduction));
+  ASSERT_EQ(info.GetShape(), MakeReduceL2OutputShape(scenario.reduction));
   ASSERT_EQ(info.GetElementCount(), scenario.expected_output.size());
   const float* data = outputs[0].GetTensorData<float>();
   for (size_t i = 0; i < scenario.expected_output.size(); ++i) {
@@ -95,7 +93,7 @@ inline void AssertReduceL2SharedAxesOutput(const std::vector<Ort::Value>& output
 
 // Reuse the maintained testcase artifact directory. Remove only previous QNN JSON
 // dumps in this testcase's own directory so a failed writer cannot reuse stale output.
-std::filesystem::path PrepareReduceAccuracyGraphDump() {
+std::filesystem::path SetupReduceL2AccuracyGraphDump() {
   const auto dump_dir = QNNTestEnvironment::GetInstance().CreateTestcaseDirs();
   for (const auto& entry : std::filesystem::directory_iterator(dump_dir)) {
     const auto name = entry.path().filename().string();
@@ -107,12 +105,12 @@ std::filesystem::path PrepareReduceAccuracyGraphDump() {
 }
 
 template <typename QType>
-void RunReduceAccuracy(const ReduceL2Spec& s) {
-  const auto dump_dir = PrepareReduceAccuracyGraphDump();
+void RunReduceL2QDQAccuracy(const ReduceL2Spec& s) {
+  const auto dump_dir = SetupReduceL2AccuracyGraphDump();
   ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}, {"json_qnn_graph_dir", dump_dir.string()}};
   std::vector<QuantParams<QType>> output_params;
   std::string graph_output_name;
-  const auto build_qdq = BuildReduceL2QDQ<QType>(s);
+  const auto build_qdq = BuildReduceL2QDQModel<QType>(s);
   // Capture the maintained helper's actual CPU-derived output QDQ parameters.
   // Structural assertions must check the model that ran, without another inference.
   const GetTestQDQModelFn<QType> build_model = [&](ModelTestBuilder& builder, std::vector<QuantParams<QType>>& params) {
@@ -121,12 +119,12 @@ void RunReduceAccuracy(const ReduceL2Spec& s) {
     graph_output_name = builder.graph_->output(0).name();
     output_params = params;
   };
-  TestQDQModelAccuracy(BuildReduceL2Float(s), build_model, options, s.opset,
+  TestQDQModelAccuracy(BuildReduceL2Fp32Model(s), build_model, options, s.opset,
                        ExpectedEPNodeAssignment::All, QDQTolerance());
   if (::testing::Test::IsSkipped() || ::testing::Test::HasFatalFailure()) return;
-  const auto input = GetTestInputQuantParams<QType>(MakeReduceL2InputDef(s));
+  const auto input = GetTestInputQuantParams<QType>(MakeReduceL2Input(s));
   ASSERT_EQ(output_params.size(), 1u);
-  AssertReduceGraphDump(dump_dir, [&](const nlohmann::json& graph) {
+  AssertReduceL2GraphDump(dump_dir, [&](const nlohmann::json& graph) {
     AssertReduceL2Graph(graph, s, input.scale, input.zero_point, output_params[0].scale, output_params[0].zero_point, true,
                         graph_output_name);
   });
@@ -142,13 +140,13 @@ TEST_P(QnnAcc_ReduceL2_Accuracy_QDQTest, Case) {
   const auto& s = GetParam();
   switch (s.qdq_dtype) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
-      RunReduceAccuracy<uint8_t>(s);
+      RunReduceL2QDQAccuracy<uint8_t>(s);
       break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
-      RunReduceAccuracy<int8_t>(s);
+      RunReduceL2QDQAccuracy<int8_t>(s);
       break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
-      RunReduceAccuracy<uint16_t>(s);
+      RunReduceL2QDQAccuracy<uint16_t>(s);
       break;
     default:
       FAIL() << "Unsupported ReduceL2 QDQ dtype";
@@ -162,11 +160,11 @@ INSTANTIATE_TEST_SUITE_P(
 class QnnAcc_ReduceL2_Accuracy_SharedAxesTest : public QnnHTPBackendTests {};
 
 TEST_F(QnnAcc_ReduceL2_Accuracy_SharedAxesTest, SharedAxesInitializer_TwoReductions) {
-  const auto dump_dir = PrepareReduceAccuracyGraphDump();
+  const auto dump_dir = SetupReduceL2AccuracyGraphDump();
   ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}, {"dump_json_qnn_graph", "1"}, {"json_qnn_graph_dir", dump_dir.string()}};
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
   ModelTestBuilder builder;
-  BuildReduceL2SharedAxes()(builder);
+  BuildReduceL2SharedAxesModel()(builder);
   ASSERT_FALSE(::testing::Test::HasFatalFailure());
   auto* version = builder.model_.add_opset_import();
   version->set_domain("");
@@ -186,10 +184,8 @@ TEST_F(QnnAcc_ReduceL2_Accuracy_SharedAxesTest, SharedAxesInitializer_TwoReducti
                  builder.feeds_, qnn_outputs);
   AssertReduceL2SharedAxesOutput(qnn_outputs);
   if (::testing::Test::HasFatalFailure()) return;
-  AssertReduceGraphDump(dump_dir, AssertReduceL2SharedAxesGraph);
+  AssertReduceL2GraphDump(dump_dir, AssertReduceL2SharedAxesGraph);
 }
 
 }  // namespace test
 }  // namespace onnxruntime
-
-#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS

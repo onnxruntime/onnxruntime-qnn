@@ -20,7 +20,7 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
-void RejectAxes(const std::vector<int64_t>& shape, bool noop, const char* diagnostic) {
+void AssertReduceL2AxesRejected(const std::vector<int64_t>& shape, bool noop, const char* diagnostic) {
   OpBuilderTestContext ctx;
   auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
   auto data = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{2, 2});
@@ -39,7 +39,7 @@ void RejectAxes(const std::vector<int64_t>& shape, bool noop, const char* diagno
   EXPECT_EQ(wrapper->GetModelTensorsMap().count("output"), 0u);
 }
 
-void RejectPerChannel(bool input_per_channel) {
+void AssertReduceL2PerChannelRejected(bool input_per_channel) {
   g_mock_init_reg.clear();
   const auto* scales = g_mock_init_reg.AddTensorFloat("scales", {2}, {0.1f, 0.2f});
   const auto* zero_points = g_mock_init_reg.AddTensorUint8("zero_points", {2}, {128, 128});
@@ -67,23 +67,23 @@ void RejectPerChannel(bool input_per_channel) {
 }  // namespace
 
 TEST(QnnUnit_ReduceL2_ComponentTest, RejectDynamicAxes) {
-  RejectAxes({2}, false, "must be an initializer");
+  AssertReduceL2AxesRejected({2}, false, "must be an initializer");
 }
 
 TEST(QnnUnit_ReduceL2_ComponentTest, RejectNonVectorAxes) {
-  RejectAxes({1, 2}, false, "must have shape [M]");
+  AssertReduceL2AxesRejected({1, 2}, false, "must have shape [M]");
 }
 
 TEST(QnnUnit_ReduceL2_ComponentTest, RejectEmptyAxesNoOp) {
-  RejectAxes({0}, true, "does not support NoOp for reduction operators with empty axes");
+  AssertReduceL2AxesRejected({0}, true, "does not support NoOp for reduction operators with empty axes");
 }
 
 TEST(QnnUnit_ReduceL2_ComponentTest, RejectPerChannelInput) {
-  RejectPerChannel(true);
+  AssertReduceL2PerChannelRejected(true);
 }
 
 TEST(QnnUnit_ReduceL2_ComponentTest, RejectPerChannelOutput) {
-  RejectPerChannel(false);
+  AssertReduceL2PerChannelRejected(false);
 }
 
 // The two CPU legacy cases expose common standalone selection and float32
@@ -111,7 +111,7 @@ TEST_P(QnnUnit_ReduceL2_Component_FloatTest, StandaloneFloatDecomposition) {
     attrs.push_back(FakeOpAttr::MakeInt64s("axes", s.axes));
   }
   auto mock = MakeMockNodeUnit("ReduceL2", inputs,
-                               {MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, ReduceL2OutputShape(s))},
+                               {MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, MakeReduceL2OutputShape(s))},
                                "reduce", "", s.opset, 0, std::move(attrs));
   // Copy the fake node into a one-node graph, retaining its mock-owned values
   // and attributes, then construct a NodeUnit at the graph's actual node address.

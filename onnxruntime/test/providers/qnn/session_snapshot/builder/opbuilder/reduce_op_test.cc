@@ -17,7 +17,7 @@ TEST_F(QnnSnapshot_ReduceL2_Session_SharedAxesTest, SharedAxesInitializer_TwoRed
   options["num_graph_prepare_threads"] = "1";
 #endif
   const auto& s = kReduceL2SharedAxesSpec.reduction;
-  AssertSessionSnapshotJson(BuildReduceL2SharedAxes(), options, s.opset, s.name,
+  AssertSessionSnapshotJson(BuildReduceL2SharedAxesModel(), options, s.opset, s.name,
                             "", AssertReduceL2SharedAxesGraph, __FILE__);
 }
 
