@@ -49,7 +49,7 @@ def validate_inputs(artifact: dict, target: dict, policy: dict, expected: dict) 
         reasons.append("producer_run_failed")
     if target.get("schema_version") != 1 or target.get("build", {}).get("schema_version") != 1:
         reasons.append("unsupported_target_schema")
-    if target.get("errors"):
+    if target.get("evidence_complete") is not True or target.get("errors"):
         reasons.append("target_evidence_incomplete")
     if (
         policy.get("schema_version") != 1
@@ -118,15 +118,18 @@ def select_shadow(artifact: dict, target: dict, policy: dict, expected: dict) ->
                 "reasons": sorted(set(case_reasons)),
             }
         )
+    complete = "target_evidence_incomplete" not in reasons and bool(target.get("accuracy_outcomes"))
     return {
         "schema_version": 1,
         "mode": "shadow",
         "target_execution_changed": False,
         "fallback_reasons": reasons,
         "cases": results,
-        "would_skip": sum(case["proposed_action"] == "skip" for case in results),
-        "would_run": sum(case["proposed_action"] == "run" for case in results),
-        "false_skip_candidates": sum(case["false_skip_candidate"] for case in results),
+        "target_evidence_complete": complete,
+        "target_evidence_errors": target.get("errors", []),
+        "would_skip": sum(case["proposed_action"] == "skip" for case in results) if complete else None,
+        "would_run": sum(case["proposed_action"] == "run" for case in results) if complete else None,
+        "false_skip_candidates": sum(case["false_skip_candidate"] for case in results) if complete else None,
     }
 
 
@@ -166,20 +169,24 @@ def main() -> None:
             "fallback_reasons": ["input_or_selection_failure"],
             "detail": str(error),
             "cases": [],
-            "would_skip": 0,
+            "target_evidence_complete": False,
+            "would_skip": None,
             "would_run": None,
-            "false_skip_candidates": 0,
+            "false_skip_candidates": None,
         }
     result["fallback_reasons"].extend(read_errors)
     result["expected_identity"] = expected
     if not inputs[1].get("accuracy_outcomes"):
-        result["would_run"] = None
         result["fallback_reasons"].append("target_accuracy_universe_unavailable")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    totals = {
+        key: "unknown" if result[key] is None else result[key]
+        for key in ("would_skip", "would_run", "false_skip_candidates")
+    }
     print(
-        f"Shadow routing: would skip={result['would_skip']}, would run={result['would_run']}, "
-        f"false-skip candidates={result['false_skip_candidates']}"
+        f"Shadow routing: would skip={totals['would_skip']}, would run={totals['would_run']}, "
+        f"false-skip candidates={totals['false_skip_candidates']}"
     )
     for case in result["cases"]:
         print(

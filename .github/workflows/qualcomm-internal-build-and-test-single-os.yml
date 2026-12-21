@@ -508,6 +508,8 @@ jobs:
           --build-context="${{ github.workspace }}/build/routing_target_build.json"
           --reports-dir="${{ github.workspace }}/build/windows-${{ env.BUILD_DIR_ARCH }}"
           --started="${{ github.workspace }}/build/routing_target_started.txt"
+          --expected-report="onnxruntime_provider_test.exe.${{ inputs.build_config }}.shard0.results.xml"
+          --expected-report="onnxruntime_provider_test.exe.${{ inputs.build_config }}.shard1.results.xml"
           --output="${{ github.workspace }}/build/windows-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}/routing_target_evidence.json"
 
       - name: Publish Test Report
