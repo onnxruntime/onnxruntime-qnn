@@ -3,12 +3,13 @@
 
 #pragma once
 
-#include <array>
 #include <memory>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
+#include "core/providers/qnn/builder/qnn_node_group/sequence_utils.h"
 #include "core/providers/qnn/ort_api.h"
 
 namespace onnxruntime {
@@ -20,7 +21,7 @@ class QnnModelWrapper;
 /// Fuses the two-node pattern
 ///   SequenceConstruct(t0..tN-1) -> seq -> SequenceAt(seq, pos) -> out
 /// into a sequence of QNN primitives that consume only tensor-typed edges:
-///   Reshape x N  →  Concat(axis=0)  →  Gather(axis=0)
+///   Reshape x N -> Concat(axis=0, N > 1) -> Gather(axis=0) -> Reshape
 ///
 /// Rationale: The QNN EP type system is tensor-only; a standalone SequenceAt
 /// op builder cannot be registered because the sequence-typed input edge
@@ -33,13 +34,13 @@ class QnnModelWrapper;
 ///     (currently float32 and float16 on HTP; other types fall back to CPU EP).
 ///   - The sequence output of SequenceConstruct must have exactly one
 ///     consumer, which must be SequenceAt.
-///   - The position input of SequenceAt must be a scalar of dtype int32 or
-///     int64.
+///   - Position must be a constant scalar int32/int64 initializer in [-N, N-1].
+///   - Dynamic, computed, and overridable positions require CPU fallback.
 ///   - SequenceAt must be a SingleNode (not QDQ-wrapped).
 /// </summary>
 class SequenceAtFusion : public IQnnNodeGroup {
  public:
-  SequenceAtFusion(const OrtNodeUnit& seq_construct_unit,
+  SequenceAtFusion(SequenceState&& sequence,
                    const OrtNodeUnit& seq_at_unit);
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(SequenceAtFusion);
 
@@ -57,7 +58,9 @@ class SequenceAtFusion : public IQnnNodeGroup {
       const Ort::Logger& logger);
 
  private:
-  std::array<const OrtNodeUnit*, 2> node_units_;  // [0] = SequenceConstruct, [1] = SequenceAt
+  SequenceState sequence_;
+  std::vector<const OrtNodeUnit*> node_units_;
+  const OrtNodeUnit* terminal_unit_;
 };
 
 }  // namespace qnn
