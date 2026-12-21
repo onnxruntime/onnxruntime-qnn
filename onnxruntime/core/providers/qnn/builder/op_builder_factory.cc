@@ -11,6 +11,7 @@ namespace onnxruntime {
 namespace qnn {
 
 OpBuilderRegistrations::OpBuilderRegistrations() {
+  CreateAcosOpBuilder("Acos", *this);
   CreateArgMaxMinOpBuilder("ArgMax", *this);
   CreateArgMaxMinOpBuilder("ArgMin", *this);
   CreateArrayFeatureExtractorOpBuilder("ArrayFeatureExtractor", *this);
@@ -33,6 +34,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateGatherBlockQuantizedOpBuilder("GatherBlockQuantized", *this);
   CreateGatherNDOpBuilder("GatherND", *this);
   CreateGemmOpBuilder("Gemm", *this);
+  CreateGridSampleOpBuilder("GridSample", *this);
   CreateGroupNormalizationOpBuilder("GroupNormalization", *this);
   CreateGroupQueryAttentionOpBuilder("GroupQueryAttention", *this);
   CreateGRUOpBuilder("GRU", *this);
@@ -77,6 +79,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateReduceOpBuilder("ReduceMin", *this);
   CreateReduceOpBuilder("ReduceProd", *this);
   CreateReduceOpBuilder("ReduceSum", *this);
+  CreateReduceOpBuilder("ReduceSumSquare", *this);
   CreateReshapeOpBuilder("Flatten", *this);
   CreateReshapeOpBuilder("Reshape", *this);
   CreateReshapeOpBuilder("Squeeze", *this);
@@ -103,7 +106,6 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateSimpleOpBuilder("Gelu", *this);
   CreateSimpleOpBuilder("Greater", *this);
   CreateSimpleOpBuilder("GreaterOrEqual", *this);
-  CreateSimpleOpBuilder("GridSample", *this);
   CreateSimpleOpBuilder("HardSigmoid", *this);
   CreateSimpleOpBuilder("HardSwish", *this);
   CreateSimpleOpBuilder("LeakyRelu", *this);

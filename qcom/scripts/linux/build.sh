@@ -25,6 +25,9 @@ function update_needed() {
   elif [ "$(cat "${qnn_build_mode_file_path}")" != "${3}" ]; then
     log_debug "QNN coverage/internal-symbol build mode changed"
     echo "1"
+  elif [ ! -f "${ort_build_identity_file_path}" ] || [ "$(cat "${ort_build_identity_file_path}")" != "${4}" ]; then
+    log_debug "ORT SDK or test-assets configuration changed"
+    echo "1"
   else
     log_debug "No update needed"
   fi
@@ -153,6 +156,10 @@ build_udo_packages="${ORT_QNN_BUILD_UDO_OP_PACKAGES:-${build_udo_packages}}"
 if [[ "${build_udo_packages}" != "ON" && "${build_udo_packages}" != "OFF" ]]; then
   die "ORT_QNN_BUILD_UDO_OP_PACKAGES must be ON or OFF"
 fi
+if [[ "${target_platform}" == "linux" && "${target_arch}" == aarch64* ]]; then
+  # ARM64 consumes prebuilt contexts; it never builds the host generator.
+  build_udo_packages=OFF
+fi
 udo_generator_python="$(command -v python)"
 qnn_build_mode="coverage=${coverage_cmake_value};internal_symbols=${internal_symbols_cmake_value};udo=${build_udo_packages}"
 
@@ -164,9 +171,14 @@ fi
 build_dir="${build_root}/${build_dir_name}"
 
 qairt_sdk_file_path="${build_dir}/qairt-sdk-path-${config}.txt"
+qairt_sdk_identity_file_path="${build_dir}/qairt-sdk-identity-${config}.json"
 # build.py reruns CMake only when --update is provided. Track the resolved mode
 # so switching coverage/internal-symbol settings cannot reuse a stale CMake cache.
 qnn_build_mode_file_path="${build_dir}/qnn-build-mode-${config}.txt"
+ort_build_identity_file_path="${build_dir}/ort-build-identity-${config}.txt"
+ort_test_assets_root="${ORT_TEST_ASSETS_ROOT:-}"
+ort_build_identity=$(python "${REPO_ROOT}/qcom/scripts/all/ort_build_identity.py" \
+  --sdk="${ort_prebuilt_root}" --assets="${ort_test_assets_root}")
 
 if [ -z "${qairt_sdk_root}" ]; then
     qairt_sdk_root="$(get_qairt_contentdir)"
@@ -182,10 +194,23 @@ if [[ "${build_udo_packages}" == "ON" ]]; then
   PATH="${llvm_contentdir}/bin:${PATH}"
 fi
 
+sdk_build_matches=
+if python "${REPO_ROOT}/qcom/scripts/all/qairt_sdk_identity.py" \
+    --sdk "${qairt_sdk_root}" --check-build "${build_dir}/${config}" > /dev/null 2>&1; then
+  sdk_build_matches=1
+fi
+
+# Runtime copies run at POST_BUILD, and package generators may have unchanged
+# headers. A new SDK identity therefore requires fresh outputs, not just CMake.
+if [[ "${mode}" == "build" && -z "${sdk_build_matches}" ]]; then
+  rm -rf "${build_dir}/${config}"
+  rm -f "${qairt_sdk_identity_file_path}"
+fi
 mkdir -p "${build_dir}/${config}"
 
+# SDK cleanup removes build.ninja, so decide whether to configure afterward.
 build_is_dirty=
-if [ "$(update_needed "${build_dir}/${config}" "${qairt_sdk_root}" "${qnn_build_mode}")" ]; then
+if [ "$(update_needed "${build_dir}/${config}" "${qairt_sdk_root}" "${qnn_build_mode}" "${ort_build_identity}")" ]; then
   build_is_dirty=1
 fi
 
@@ -194,6 +219,10 @@ common_args=(--cmake_generator "${cmake_generator}" \
              --parallel \
              --build_dir "${build_dir}" \
 )
+# Pass empty values too, to clear inputs cached by a previous configuration.
+common_args+=(--cmake_extra_defines
+              "onnxruntime_ORT_HOME:PATH=${ort_prebuilt_root}"
+              "onnxruntime_ORT_TEST_ASSETS_HOME:PATH=${ort_test_assets_root}")
 
 common_args+=(--cmake_extra_defines "onnxruntime_QNN_BUILD_UDO_OP_PACKAGES:BOOL=${build_udo_packages}"
               "onnxruntime_QNN_UDO_GENERATOR_PYTHON:FILEPATH=${udo_generator_python}")
@@ -215,7 +244,7 @@ if [ -n "${target_py_version}" ]; then
     else
       log_info "Neither uv nor python${target_py_version} found; bootstrapping uv into ${build_dir}/_uv_bootstrap."
       uv_bootstrap_dir="${build_dir}/_uv_bootstrap"
-      python3 -m pip install --quiet --target="${uv_bootstrap_dir}" uv
+      python3 -m pip install --quiet --target="${uv_bootstrap_dir}" -r "${REPO_ROOT}/uv-requirements.txt"
       # Prefer the console-script binary; fall back to module form if the wheel didn't ship one.
       if [ -x "${uv_bootstrap_dir}/bin/uv" ]; then
         "${uv_bootstrap_dir}/bin/uv" venv --seed --python "${target_py_version}" "${build_venv}"
@@ -225,7 +254,7 @@ if [ -n "${target_py_version}" ]; then
     fi
   fi
 
-  bash -c ". ${build_venv}/bin/activate && pip install uv"
+  bash -c ". ${build_venv}/bin/activate && pip install -r ${REPO_ROOT}/uv-requirements.txt"
   bash -c ". ${build_venv}/bin/activate && uv pip install -r ${REPO_ROOT}/tools/ci_build/github/linux/python/requirements.txt"
 
   python_for_build="${build_venv}/bin/python"
@@ -300,6 +329,15 @@ case "${target_platform}" in
         ;;
       test)
         run_tests=1
+        # Source-built binaries may come from a container or extracted archive.
+        # Only prebuilt tests own SDK/assets regeneration in this process.
+        if [ -n "${ort_prebuilt_root}" ]; then
+          if [ -n "${build_is_dirty}" ]; then
+            action_args+=("--update" "--build")
+          elif [ -n "${ort_test_assets_root}" ]; then
+            action_args+=("--build")
+          fi
+        fi
         ;;
       archive)
         make_test_archive=1
@@ -310,7 +348,7 @@ case "${target_platform}" in
     ;;
 
   android)
-    if [ -n "${build_is_dirty}" ]; then
+    if [[ "${mode}" == "build" && -n "${build_is_dirty}" ]]; then
       # The ORT Android build doesn't seem to support --update, but our QNN root has changed
       # so we really want to re-run cmake. Blow away the build.
       log_debug "Build is dirty: blowing away ${build_dir}/${config}"
@@ -379,6 +417,33 @@ function scrub_mirror() {
 trap scrub_mirror EXIT
 
 if [ -n "${make_test_archive}" ]; then
+  archive_custom_op="${build_udo_packages}"
+  if [[ "${target_platform}" == "linux" && "${target_arch}" == aarch64* ]]; then
+    archive_custom_op="${ORT_QNN_BUILD_UDO_OP_PACKAGES:-ON}"
+  fi
+  if [[ "${build_udo_packages}" == "ON" ]]; then
+    python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" \
+      --build "${build_dir}/${config}" \
+      --qairt-sdk "${qairt_sdk_root}"
+    if [[ "${target_platform}" == "linux" ]]; then
+      # Package Windows target metadata; generate contexts only during testing.
+      python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" \
+        --build "${build_dir}/${config}" --profile windows \
+        --targets "${REPO_ROOT}/qcom/scripts/all/custom_op/custom_op_windows_targets.json" \
+        --qairt-sdk "${qairt_sdk_root}"
+    fi
+  fi
+  if [[ "${target_platform}" == "linux" && "${target_arch}" == aarch64* &&
+        "${ORT_QNN_BUILD_UDO_OP_PACKAGES:-ON}" != "OFF" ]]; then
+    udo_host_build="${ORT_QNN_UDO_HOST_BUILD:-${build_root}/custom-op-packages/${config}}"
+    udo_runtime_abi="${qnn_arch_abi:-aarch64-oe-linux-gcc11.2}"
+    python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" \
+      --producer-package "${udo_host_build}/custom_op" \
+      --build "${build_dir}/${config}" \
+      --qairt-sdk "${qairt_sdk_root}" \
+      --runtime-abi "${udo_runtime_abi}"
+  fi
+  echo "${archive_custom_op}" > "${build_dir}/${config}/custom_op_policy.txt"
   python "${REPO_ROOT}/qcom/scripts/all/archive_tests.py" \
     "--config=${config}" \
     "--target-platform=${build_dir_name}" \
@@ -396,7 +461,11 @@ else
 
   if [ "${#action_args[@]}" -gt 0 ]; then
 
-    python "${REPO_ROOT}/qcom/scripts/all/fetch_cmake_deps.py"
+    fetch_deps_args=()
+    if [ -n "${ort_prebuilt_root}" ]; then
+      fetch_deps_args+=("--ort-home=${ort_prebuilt_root}")
+    fi
+    python "${REPO_ROOT}/qcom/scripts/all/fetch_cmake_deps.py" "${fetch_deps_args[@]}"
 
     package_args=()
     if [ -n "${build_archive}" ]; then
@@ -423,7 +492,7 @@ else
     # Reconfiguration may change the cache even if the subsequent build fails.
     # Keep the old mode invalid until the entire build succeeds.
     if [ -n "${build_is_dirty}" ]; then
-      rm -f "${qnn_build_mode_file_path}"
+      rm -f "${qnn_build_mode_file_path}" "${qairt_sdk_identity_file_path}" "${ort_build_identity_file_path}"
     fi
 
     "${python_for_build}" ${REPO_ROOT}/tools/ci_build/build.py \
@@ -435,13 +504,23 @@ else
 
     # Record the resolved configuration only after CMake/build succeeds. A
     # failed reconfigure must be retried rather than treated as cache-valid.
+    python "${REPO_ROOT}/qcom/scripts/all/qairt_sdk_identity.py" \
+      --sdk "${qairt_sdk_root}" --output "${qairt_sdk_identity_file_path}"
+    echo "${build_udo_packages}" > "${build_dir}/${config}/custom_op_policy.txt"
     if [ -n "${build_is_dirty}" ]; then
       save_qairt_sdk_path "${qairt_sdk_root}"
       save_qnn_build_mode "${qnn_build_mode}"
+      printf '%s\n' "${ort_build_identity}" > "${ort_build_identity_file_path}"
     fi
   fi
 
   if [ -n "${run_tests}" ]; then
+    # Fresh build -> test must schedule CustomOp AOT without an earlier archive.
+    if [[ "${build_udo_packages}" == "ON" ]]; then
+      python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" \
+        --build "${build_dir}/${config}" \
+        --qairt-sdk "${qairt_sdk_root}"
+    fi
     cd "${build_dir}/${config}/"
 
     # Run tests using our ctest wrapper.

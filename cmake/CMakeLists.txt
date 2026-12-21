@@ -59,9 +59,6 @@ endif()
 option(onnxruntime_USE_VCPKG "Build with the vcpkg package manager" OFF)
 option(onnxruntime_RUN_ONNX_TESTS "Enable ONNX Compatibility Testing" OFF)
 option(onnxruntime_GENERATE_TEST_REPORTS "Enable test report generation" OFF)
-option(onnxruntime_ENABLE_STATIC_ANALYSIS "Enable static analysis" OFF)
-option(onnxruntime_USE_CUSTOM_STATIC_ANALYSIS_RULES "Use a custom SDL Rule. It is mainly for our CI build" OFF)
-option(onnxruntime_REDIRECT_STATIC_ANALYSIS_OUTPUTS_TO_FILE "Use a custom SDL Rule. It is mainly for our CI build" OFF)
 # Enable it may cause LNK1169 error
 option(onnxruntime_ENABLE_MEMLEAK_CHECKER "Experimental: Enable memory leak checker in Windows debug build" OFF)
 option(onnxruntime_ENABLE_CONVSYMKERNELAVX2_SAT_CHECKER "Experimental: Enable ConvSymKernelAvx2 assembly saturation checker in build" OFF)
@@ -83,6 +80,7 @@ option(onnxruntime_DONT_VECTORIZE "Do not vectorize operations in Eigen" OFF)
 option(ENABLE_COVERAGE "Enable GCC code coverage instrumentation (Linux only)" OFF)
 option(onnxruntime_QNN_ENABLE_INTERNAL_TEST_SYMBOLS
        "Build QNN EP with internal symbols exported for tests. Do not use for production binaries." OFF)
+option(onnxruntime_USE_QAIRT_API "Enable QAIRT C++ API path (experimental)" OFF)
 
 # This mode must keep the QNN EP export/link configuration and its direct-access
 # test bodies in lockstep. It is consumed by both provider and unit-test targets.
@@ -500,6 +498,21 @@ if (MSVC OR ${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
                                 "${onnxruntime_QNN_HOME}/lib/hexagon-v85/unsigned/libQnnHtpV85Skel.so")
     endif()
     message(STATUS "QNN lib files: " ${QNN_LIB_FILES})
+
+    if(onnxruntime_USE_QAIRT_API)
+      file(GLOB QAIRT_LIB_FILES LIST_DIRECTORIES false "${onnxruntime_QNN_HOME}/lib/${QNN_ARCH_ABI}/libQairt*.so"
+                                                       "${onnxruntime_QNN_HOME}/lib/${QNN_ARCH_ABI}/Qairt*.dll")
+      if (${QNN_ARCH_ABI} STREQUAL "aarch64-windows-msvc" OR ${QNN_ARCH_ABI} STREQUAL "arm64x-windows-msvc")
+        file(GLOB QAIRT_HTP_LIB_FILES LIST_DIRECTORIES false
+             "${onnxruntime_QNN_HOME}/lib/hexagon-v73/unsigned/libQairtHtpV73Skel.so"
+             "${onnxruntime_QNN_HOME}/lib/hexagon-v73/unsigned/libqairthtpv73.cat"
+             "${onnxruntime_QNN_HOME}/lib/hexagon-v81/unsigned/libQairtHtpV81Skel.so"
+             "${onnxruntime_QNN_HOME}/lib/hexagon-v81/unsigned/libqairthtpv81.cat")
+        list(APPEND QAIRT_LIB_FILES ${QAIRT_HTP_LIB_FILES})
+      endif()
+      list(APPEND QNN_LIB_FILES ${QAIRT_LIB_FILES})
+      message(STATUS "QAIRT lib files: " ${QAIRT_LIB_FILES})
+    endif()
 endif()
 if (onnxruntime_USE_LOCK_FREE_QUEUE)
     add_compile_definitions(USE_LOCK_FREE_QUEUE)
@@ -614,17 +627,6 @@ function(onnxruntime_set_compile_flags target_name)
       #endif()
       target_compile_options(${target_name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX,C>:/external:I${CMAKE_CURRENT_SOURCE_DIR}>" "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--compiler-options /external:I${CMAKE_CURRENT_SOURCE_DIR}>")
       target_compile_options(${target_name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX,C>:/external:I${CMAKE_CURRENT_BINARY_DIR}>" "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--compiler-options /external:I${CMAKE_CURRENT_BINARY_DIR}>")
-      if (onnxruntime_ENABLE_STATIC_ANALYSIS)
-        target_compile_options(${target_name} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--compiler-options /analyze>" "$<$<COMPILE_LANGUAGE:CXX,C>:/analyze>")
-        if (onnxruntime_REDIRECT_STATIC_ANALYSIS_OUTPUTS_TO_FILE)
-          target_compile_options(${target_name} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--compiler-options /analyze:autolog:ext.sarif>" "$<$<COMPILE_LANGUAGE:CXX,C>:/analyze:autolog:ext.sarif>")
-        endif()
-        target_compile_options(${target_name} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--compiler-options /analyze:external->" "$<$<COMPILE_LANGUAGE:CXX,C>:/analyze:external->")
-        target_compile_options(${target_name} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--compiler-options /wd6385>" )
-        # There are many such warnings from STL:
-        # include\list(148): warning C6011: Dereferencing NULL pointer '_Mycont'. : Lines: 146, 147, 148
-        target_compile_options(${target_name} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--compiler-options /wd6011>" )
-      endif()
     else()
       # Enable warning
       target_compile_options(${target_name} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--compiler-options -Wall>" "$<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:-Wall>")
@@ -677,9 +679,6 @@ function(onnxruntime_configure_target target_name)
   target_link_directories(${target_name} PRIVATE ${onnxruntime_LINK_DIRS})
   onnxruntime_set_compile_flags(${target_name})
   onnxruntime_set_source_file_properties(${target_name})
-  if(WIN32 AND onnxruntime_ENABLE_STATIC_ANALYSIS AND onnxruntime_USE_CUSTOM_STATIC_ANALYSIS_RULES)
-    set_target_properties(${target_name} PROPERTIES VS_USER_PROPS ${PROJECT_SOURCE_DIR}/EnableVisualStudioCodeAnalysis.props)
-  endif()
   target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${ONNXRUNTIME_ROOT})
   if (onnxruntime_ENABLE_TRAINING_OPS)
     target_include_directories(${target_name} PRIVATE ${ORTTRAINING_ROOT})
@@ -959,9 +958,4 @@ endif()
 if(onnxruntime_BUILD_UNIT_TESTS)
   include(onnxruntime_unittests.cmake)
   include("${CMAKE_CURRENT_SOURCE_DIR}/onnxruntime_test_pch.cmake")
-endif()
-
-# Include precompiled header configuration for providers
-if(TARGET onnxruntime_providers)
-  include("${CMAKE_CURRENT_SOURCE_DIR}/onnxruntime_providers_pch.cmake")
 endif()

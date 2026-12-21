@@ -767,8 +767,8 @@ void QnnHTPBackendTests::SetUp() {
 
   Ort::Status query_status = EnsurePlatformAttributes(logger);
   if (!query_status.IsOK()) {
-    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
-                ("QueryQnnPlatformAttributesDirectly failed: " + query_status.GetErrorMessage()).c_str());
+    // Test setup has no backing OrtLogger, including when only QAIRT libraries are staged.
+    std::cerr << "QueryQnnPlatformAttributesDirectly failed: " << query_status.GetErrorMessage() << std::endl;
   }
 }
 
@@ -1230,6 +1230,7 @@ bool ReduceOpHasAxesInput(const std::string& op_type, int opset_version) {
       {"ReduceSum", 13},
       {"ReduceL2", 18},
       {"ReduceLogSumExp", 18},
+      {"ReduceSumSquare", 18},
   };
 
   const auto it = opset_with_axes_as_input.find(op_type);

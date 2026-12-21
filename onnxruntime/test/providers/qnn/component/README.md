@@ -2,7 +2,10 @@
 
 ## Why this directory exists
 
-Tests in `onnxruntime/test/providers/qnn/` have historically been integration tests — they require a QNN SDK runtime, physical hardware, and a fully compiled EP stack. This makes them expensive to run and impossible to execute in most developer and CI environments.
+Many older tests in `onnxruntime/test/providers/qnn/` use a full ORT session to
+check operator accuracy. Their runtime and hardware requirements depend on the
+backend and platform. Component tests isolate behavior that can be checked without
+an ORT session, such as function logic, error handling, and op-builder validation.
 
 The `component/` subdirectory is the **component tier** in the tier-based test layout:
 function-level and component-level white-box tests that target the internal logic of the
@@ -52,9 +55,21 @@ All test code in this directory is guarded by `#if !defined(ORT_MINIMAL_BUILD) &
 | `qnn_execution_provider_test.cc` | `QnnUnit_ExecutionProviderTest` | `qnn_execution_provider.cc` |
 | `qnn_execution_provider_test.cc` | `QnnUnit_ExecutionProviderHtpTest` | `qnn_execution_provider.cc` (real HTP backend paths) |
 
-Future op-builder migrations can add `component/builder/opbuilder/<op>_test.cc` files
-using `QnnUnit_<Op>_ComponentTest` suites. Those PRs should keep component-only
-logic here and put graph-structure / accuracy coverage in the sibling tiers.
+Op-builder tests use `component/builder/opbuilder/<builder>_op_test.cc`, following
+the actual implementation owner and the shared
+[source-alignment and naming rules](../README.md#source-alignment-and-file-naming).
+Suite names identify the tested operator or contract. Keep function/component
+behavior, error handling, and op-builder validation without an ORT session here.
+Use Snapshot for the op-builder QNN graph, Session Snapshot for the graph after
+ORT session initialization and transforms, Accuracy for numerical results and
+expected EP node assignment, and Integration for interactions between EP
+components through a real session. Creating a session alone does not determine
+the tier. Follow the [shared placement and migration rules](../README.md#directory-structure),
+including the maintained paths in legacy files whose HTP tests have migrated.
+
+The same scenario can need checks in several tiers. Reuse maintained specs from
+`test_support/` and use each tier to check a different part of the scenario.
+See the [test-tier examples](../README.md#test-tier-examples) for concrete test references.
 
 ## Benefits
 
@@ -100,7 +115,7 @@ build\windows-x86_64-internal-symbols\Release\onnxruntime_provider_test.exe --gt
 Review standards for new tests in this directory.
 
 **File structure**
-- Add to an existing `*_test.cc` or create a new file following the same pattern (one source file under test → one test file).
+- Add to the existing owning test file where appropriate. New op-builder files use `<builder>_op_test.cc` and source-aligned directories per the [shared naming rules](../README.md#source-alignment-and-file-naming); existing layouts may be handled by a separate cleanup.
 - Wrap everything except `#include "gtest/gtest.h"` in `#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS` ... `#endif`. (Keep the gtest include outside the guard so the file always parses; the body becomes an empty TU when internal-symbol access is disabled.) Files without this guard will fail to link against EP-internal symbols in normal builds.
 - Test suite name: `QnnUnit_<Component>Test`. Test name: `<Function>_<Scenario>_<ExpectedResult>` (e.g., `ValidateQnnNode_HtpBackend_Relu_Succeeds`).
 
