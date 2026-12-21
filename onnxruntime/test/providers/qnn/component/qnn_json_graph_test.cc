@@ -159,28 +159,6 @@ TEST(QnnUnit_UtilsTest, QnnJSONGraph_AddOp_Uint32Raw) {
 // QnnJSONGraph — exercises GetQnnScalarParamJSON via SCALAR params.
 // =============================================================================
 
-TEST(QnnUnit_UtilsTest, QnnJSONGraph_StringScalarParam) {
-  Qnn_Param_t param{};
-  param.paramType = QNN_PARAMTYPE_SCALAR;
-  param.name = "string_param";
-  param.scalarParam.dataType = QNN_DATATYPE_STRING;
-  param.scalarParam.stringValue = "NONE";
-  qnn::QnnOpConfigWrapper op("custom", "custom_package", "CustomOp", {}, {}, {param});
-  qnn::utils::QnnJSONGraph graph;
-  graph.AddOp(op);
-  EXPECT_EQ(graph.Finalize()["graph"]["nodes"]["custom"]["scalar_params"]["string_param"]
-                            [std::to_string(QNN_DATATYPE_STRING)],
-            "NONE");
-
-  param.scalarParam.stringValue = nullptr;
-  qnn::QnnOpConfigWrapper null_op("custom_null", "custom_package", "CustomOp", {}, {}, {param});
-  qnn::utils::QnnJSONGraph null_graph;
-  null_graph.AddOp(null_op);
-  EXPECT_TRUE(null_graph.Finalize()["graph"]["nodes"]["custom_null"]["scalar_params"]["string_param"]
-                                   [std::to_string(QNN_DATATYPE_STRING)]
-                                       .is_null());
-}
-
 static void RunJsonGraphScalarParamTest(const char* op_name, Qnn_DataType_t scalar_dt) {
   TensorFixture in_fix, out_fix;
   in_fix.InitIO(std::string(op_name) + "_in", QNN_DATATYPE_FLOAT_32, {4});

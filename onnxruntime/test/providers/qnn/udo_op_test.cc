@@ -22,6 +22,8 @@
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #endif
 
+#include "nlohmann/json.hpp"
+
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
@@ -356,10 +358,11 @@ TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd_OverridesOnnxAddQdqGroup) {
   opset->set_version(13);
   builder.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
 
-  const auto options = UdoProviderOptions(package_path(), dsp_path(), "Add");
-  QnnTestLogCapture diagnostics;
+  QnnScopedTempDir graph_directory;
+  auto options = UdoProviderOptions(package_path(), dsp_path(), "Add");
+  options["dump_json_qnn_graph"] = "1";
+  options["json_qnn_graph_dir"] = graph_directory.path().string();
   Ort::SessionOptions session_options;
-  AttachQnnTestLogCapture(session_options, diagnostics);
   session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
   session_options.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");
   RegisteredEpDeviceUniquePtr registered_ep;
@@ -367,7 +370,21 @@ TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd_OverridesOnnxAddQdqGroup) {
   const auto model_data = builder.model_.SerializeAsString();
   Ort::Session session(*GetOrtEnv(), model_data.data(), model_data.size(), session_options);
   ASSERT_NO_FATAL_FAILURE(VerifyEPNodeAssignment(session, "QNNExecutionProvider", ExpectedEPNodeAssignment::All));
-  EXPECT_GT(diagnostics.CountContaining("UDO node 'custom_add', package 'MyAddOpPackage', candidate grouped passed validation"), 0u);
+  size_t add_count = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(graph_directory.path())) {
+    if (entry.path().extension() != ".json" ||
+        entry.path().stem().string().find("_tensor_log") != std::string::npos) continue;
+    std::ifstream stream(entry.path());
+    ASSERT_TRUE(stream.good());
+    const auto graph = nlohmann::json::parse(stream);
+    for (const auto& node : graph.at("graph").at("nodes")) {
+      if (node.at("type") == "Add") {
+        EXPECT_EQ(node.at("package"), "MyAddOpPackage");
+        ++add_count;
+      }
+    }
+  }
+  EXPECT_EQ(add_count, 1u);
 
   std::vector<Ort::Value> outputs;
   Ort::RunOptions run_options;
