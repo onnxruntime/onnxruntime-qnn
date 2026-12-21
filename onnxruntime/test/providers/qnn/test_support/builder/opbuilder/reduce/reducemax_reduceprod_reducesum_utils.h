@@ -19,7 +19,7 @@ namespace onnxruntime {
 namespace test {
 
 // Shared input adapter: preserve the maintained legacy generator and value-range policy.
-inline TestInputDef<float> MakeReduceInputDef(const ReduceSpec& spec) {
+inline TestInputDef<float> MakeReduceInput(const ReduceSpec& spec) {
   if (spec.input_kind == ReduceInputKind::Values) {
     return TestInputDef<float>(spec.input_shape, false, spec.input_values);
   }
@@ -44,7 +44,7 @@ inline std::vector<ONNX_NAMESPACE::AttributeProto> MakeReduceAttributes(const Re
   return attrs;
 }
 
-inline ProviderOptions ReduceHtpOptions(const ReduceSpec& spec) {
+inline ProviderOptions MakeReduceHtpProviderOptions(const ReduceSpec& spec) {
   ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
   if (spec.profile == ReduceProfile::Fp32AsFp16) {
     options["enable_htp_fp16_precision"] = "1";
@@ -96,7 +96,7 @@ inline void AssertReduceQuantization(const nlohmann::json& tensor, const QuantPa
 }
 
 template <typename QType>
-inline void AssertQdqReduceGraph(const nlohmann::json& graph, const ReduceSpec& spec,
+inline void AssertReduceQDQGraph(const nlohmann::json& graph, const ReduceSpec& spec,
                                  const QuantParams<QType>& input_params,
                                  const std::vector<QuantParams<QType>>& output_params) {
   const auto& nodes = graph.at("graph").at("nodes");
@@ -119,7 +119,7 @@ inline void AssertQdqReduceGraph(const nlohmann::json& graph, const ReduceSpec& 
   }
 }
 
-inline void AssertFloatReduceGraph(const nlohmann::json& graph, const ReduceSpec& spec, uint32_t dtype) {
+inline void AssertReduceGraph(const nlohmann::json& graph, const ReduceSpec& spec, uint32_t dtype) {
   const auto& nodes = graph.at("graph").at("nodes");
   ASSERT_EQ(nodes.size(), 1u);
   // The direct builder and full session generate different internal node names.

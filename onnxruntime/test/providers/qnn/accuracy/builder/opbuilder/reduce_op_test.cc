@@ -1,8 +1,6 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
-
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -22,9 +20,9 @@ namespace test {
 namespace {
 
 // Scenario construction stays local to this tier; only input/settings/assertions are shared.
-GetTestModelFn BuildReduceFloatModel(const ReduceSpec& spec) {
+GetTestModelFn BuildReduceFp32Model(const ReduceSpec& spec) {
   return [spec](ModelTestBuilder& model) {
-    MakeTestInput<float>(model, "input", MakeReduceInputDef(spec));
+    MakeTestInput<float>(model, "input", MakeReduceInput(spec));
     std::vector<std::string> inputs{"input"};
     if (ReduceOpHasAxesInput(spec.op_type, spec.opset)) {
       model.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
@@ -40,10 +38,10 @@ GetTestModelFn BuildReduceFloatModel(const ReduceSpec& spec) {
 }
 
 template <typename QType>
-GetTestQDQModelFn<QType> BuildReduceQdqModel(const ReduceSpec& spec) {
+GetTestQDQModelFn<QType> BuildReduceQDQModel(const ReduceSpec& spec) {
   return [spec](ModelTestBuilder& model, std::vector<QuantParams<QType>>& output_params) {
     ASSERT_EQ(output_params.size(), spec.shared_axes ? 2u : 1u);
-    const auto input = MakeReduceInputDef(spec);
+    const auto input = MakeReduceInput(spec);
     MakeTestInput<float>(model, "input", input);
     const auto params = GetTestInputQuantParams<QType>(input);
     const auto qdq_input = AddQDQNodePair<QType>(model, "qdq_in", "input", params.scale, params.zero_point);
@@ -77,7 +75,7 @@ struct ReduceAccuracyDump {
     std::error_code ec;
     std::filesystem::remove_all(directory, ec);
   }
-  void Check(const std::function<void(const nlohmann::json&)>& assertion) const {
+  void AssertReduceGraph(const std::function<void(const nlohmann::json&)>& assertion) const {
     std::vector<std::filesystem::path> dumps;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
       if (entry.path().extension() == ".json" &&
@@ -94,8 +92,8 @@ struct ReduceAccuracyDump {
 };
 
 template <typename QType>
-void RunQdqReduceAccuracy(const ReduceSpec& spec) {
-  auto options = ReduceHtpOptions(spec);
+void RunReduceQDQAccuracy(const ReduceSpec& spec) {
+  auto options = MakeReduceHtpProviderOptions(spec);
   // Match the default skip_v68_qdq=true before creating any temporary files.
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", QType);
   const auto assignment = ExpectedEPNodeAssignment::All;
@@ -103,16 +101,16 @@ void RunQdqReduceAccuracy(const ReduceSpec& spec) {
   ReduceAccuracyDump dump;
   options["json_qnn_graph_dir"] = dump.directory.string();
   std::vector<QuantParams<QType>> output_params;
-  const auto input_params = GetTestInputQuantParams<QType>(MakeReduceInputDef(spec));
-  const auto build = BuildReduceQdqModel<QType>(spec);
+  const auto input_params = GetTestInputQuantParams<QType>(MakeReduceInput(spec));
+  const auto build = BuildReduceQDQModel<QType>(spec);
   auto checked_build = [&](ModelTestBuilder& model, std::vector<QuantParams<QType>>& params) {
     output_params = params;  // Actual CPU-derived params supplied by the maintained helper.
     build(model, params);
   };
   std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
-    dump.Check([&](const nlohmann::json& graph) { AssertQdqReduceGraph(graph, spec, input_params, output_params); });
+    dump.AssertReduceGraph([&](const nlohmann::json& graph) { AssertReduceQDQGraph(graph, spec, input_params, output_params); });
   };
-  TestQDQModelAccuracy<QType>(BuildReduceFloatModel(spec), checked_build, options, spec.opset, assignment, tolerance,
+  TestQDQModelAccuracy<QType>(BuildReduceFp32Model(spec), checked_build, options, spec.opset, assignment, tolerance,
                               OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &checker);
 }
 
@@ -121,20 +119,20 @@ void RunReduceAccuracy(const ReduceSpec& spec) {
 #if defined(_WIN32)
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
-    auto options = ReduceHtpOptions(spec);
+    auto options = MakeReduceHtpProviderOptions(spec);
     CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
     ReduceAccuracyDump dump;
     options["dump_json_qnn_graph"] = "1";
     options["json_qnn_graph_dir"] = dump.directory.string();
     std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
-      dump.Check([&](const nlohmann::json& graph) { AssertFloatReduceGraph(graph, spec, 0x0232u); });
+      dump.AssertReduceGraph([&](const nlohmann::json& graph) { AssertReduceGraph(graph, spec, 0x0232u); });
     };
-    RunQnnModelTest(BuildReduceFloatModel(spec), options, spec.opset,
+    RunQnnModelTest(BuildReduceFp32Model(spec), options, spec.opset,
                     EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.03f), &checker});
   } else if (spec.profile == ReduceProfile::S8) {
-    RunQdqReduceAccuracy<int8_t>(spec);
+    RunReduceQDQAccuracy<int8_t>(spec);
   } else {
-    RunQdqReduceAccuracy<uint8_t>(spec);
+    RunReduceQDQAccuracy<uint8_t>(spec);
   }
 }
 
@@ -163,5 +161,3 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace test
 }  // namespace onnxruntime
-
-#endif  // non-minimal focused tier build

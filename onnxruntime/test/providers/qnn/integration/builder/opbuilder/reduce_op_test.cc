@@ -23,7 +23,7 @@ class QnnInteg_ReduceSum_PartitionTest : public QnnHTPBackendTests {};
 TEST_F(QnnInteg_ReduceSum_PartitionTest, Rank6FallsBackToCpu) {
   const auto& spec = kReduceSumRank6Spec;
   GetTestModelFn build_float = [spec](ModelTestBuilder& model) {
-    MakeTestInput<float>(model, "input", MakeReduceInputDef(spec));
+    MakeTestInput<float>(model, "input", MakeReduceInput(spec));
     model.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
     model.MakeOutput("output");
     model.AddNode("reduce", spec.op_type, {"input", "axes"}, {"output"}, "", MakeReduceAttributes(spec));
@@ -31,7 +31,7 @@ TEST_F(QnnInteg_ReduceSum_PartitionTest, Rank6FallsBackToCpu) {
   GetTestQDQModelFn<int8_t> build_qdq = [spec](ModelTestBuilder& model,
                                                std::vector<QuantParams<int8_t>>& output_params) {
     ASSERT_EQ(output_params.size(), 1u);
-    const auto input = MakeReduceInputDef(spec);
+    const auto input = MakeReduceInput(spec);
     MakeTestInput<float>(model, "input", input);
     const auto params = GetTestInputQuantParams<int8_t>(input);
     const auto qdq_input = AddQDQNodePair<int8_t>(model, "qdq_in", "input", params.scale, params.zero_point);
@@ -42,7 +42,7 @@ TEST_F(QnnInteg_ReduceSum_PartitionTest, Rank6FallsBackToCpu) {
   };
   // Preserve legacy's default V68 QDQ skip and None assignment check. The
   // maintained helper deliberately makes no numerical claim for None.
-  TestQDQModelAccuracy<int8_t>(build_float, build_qdq, ReduceHtpOptions(spec), spec.opset,
+  TestQDQModelAccuracy<int8_t>(build_float, build_qdq, MakeReduceHtpProviderOptions(spec), spec.opset,
                                ExpectedEPNodeAssignment::None, QDQTolerance());
 }
 

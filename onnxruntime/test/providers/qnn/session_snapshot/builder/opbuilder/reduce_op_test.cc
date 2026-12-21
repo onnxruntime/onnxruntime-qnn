@@ -21,9 +21,9 @@ namespace test {
 namespace {
 
 // Scenario construction stays local to this tier; only input/settings/assertions are shared.
-GetTestModelFn BuildReduceFloatModel(const ReduceSpec& spec) {
+GetTestModelFn BuildReduceFp32Model(const ReduceSpec& spec) {
   return [spec](ModelTestBuilder& model) {
-    MakeTestInput<float>(model, "input", MakeReduceInputDef(spec));
+    MakeTestInput<float>(model, "input", MakeReduceInput(spec));
     std::vector<std::string> inputs{"input"};
     if (ReduceOpHasAxesInput(spec.op_type, spec.opset)) {
       model.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
@@ -39,10 +39,10 @@ GetTestModelFn BuildReduceFloatModel(const ReduceSpec& spec) {
 }
 
 template <typename QType>
-GetTestQDQModelFn<QType> BuildReduceQdqModel(const ReduceSpec& spec) {
+GetTestQDQModelFn<QType> BuildReduceQDQModel(const ReduceSpec& spec) {
   return [spec](ModelTestBuilder& model, std::vector<QuantParams<QType>>& output_params) {
     ASSERT_EQ(output_params.size(), spec.shared_axes ? 2u : 1u);
-    const auto input = MakeReduceInputDef(spec);
+    const auto input = MakeReduceInput(spec);
     MakeTestInput<float>(model, "input", input);
     const auto params = GetTestInputQuantParams<QType>(input);
     const auto qdq_input = AddQDQNodePair<QType>(model, "qdq_in", "input", params.scale, params.zero_point);
@@ -63,10 +63,13 @@ GetTestQDQModelFn<QType> BuildReduceQdqModel(const ReduceSpec& spec) {
 }
 
 template <typename QType>
-void RunQdqReduceSessionSnapshot(const ReduceSpec& spec) {
+void RunReduceQDQSessionSnapshot(const ReduceSpec& spec) {
+  auto options = MakeReduceHtpProviderOptions(spec);
+  // Preserve the legacy/Accuracy default before CPU reference or session preparation.
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", QType);
   std::vector<QuantParams<QType>> output_params;
-  const auto build_float = BuildReduceFloatModel(spec);
-  const auto build_qdq = BuildReduceQdqModel<QType>(spec);
+  const auto build_float = BuildReduceFp32Model(spec);
+  const auto build_qdq = BuildReduceQDQModel<QType>(spec);
   auto build = [&](ModelTestBuilder& model) {
     // Same maintained CPU reference and output calibration as TestQDQModelAccuracy.
     ModelTestBuilder reference;
@@ -90,10 +93,10 @@ void RunQdqReduceSessionSnapshot(const ReduceSpec& spec) {
     }
     build_qdq(model, output_params);
   };
-  const auto input_params = GetTestInputQuantParams<QType>(MakeReduceInputDef(spec));
-  AssertSessionSnapshotJson(build, ReduceHtpOptions(spec), spec.opset, spec.name, "",
+  const auto input_params = GetTestInputQuantParams<QType>(MakeReduceInput(spec));
+  AssertSessionSnapshotJson(build, options, spec.opset, spec.name, "",
                             [&](const nlohmann::json& graph) {
-                              AssertQdqReduceGraph(graph, spec, input_params, output_params);
+                              AssertReduceQDQGraph(graph, spec, input_params, output_params);
                             });
 }
 
@@ -102,12 +105,14 @@ void RunReduceSessionSnapshot(const ReduceSpec& spec) {
 #if defined(_WIN32)
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
-    AssertSessionSnapshotJson(BuildReduceFloatModel(spec), ReduceHtpOptions(spec), spec.opset, spec.name, "",
-                              [&](const nlohmann::json& graph) { AssertFloatReduceGraph(graph, spec, 0x0232u); });
+    auto options = MakeReduceHtpProviderOptions(spec);
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+    AssertSessionSnapshotJson(BuildReduceFp32Model(spec), options, spec.opset, spec.name, "",
+                              [&](const nlohmann::json& graph) { AssertReduceGraph(graph, spec, 0x0232u); });
   } else if (spec.profile == ReduceProfile::S8) {
-    RunQdqReduceSessionSnapshot<int8_t>(spec);
+    RunReduceQDQSessionSnapshot<int8_t>(spec);
   } else {
-    RunQdqReduceSessionSnapshot<uint8_t>(spec);
+    RunReduceQDQSessionSnapshot<uint8_t>(spec);
   }
 }
 

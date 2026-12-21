@@ -24,7 +24,7 @@ const QNN_INTERFACE_VER_TYPE* reduce_validator = nullptr;
 size_t reduce_validation_calls = 0;
 Qnn_ErrorHandle_t reduce_validation_result = QNN_SUCCESS;
 
-void RegisterReduceAxes(const std::vector<int64_t>& axes) {
+void SetupReduceAxesInitializer(const std::vector<int64_t>& axes) {
   MockInitSpec init;
   init.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
   init.dims = {static_cast<int64_t>(axes.size())};
@@ -33,7 +33,7 @@ void RegisterReduceAxes(const std::vector<int64_t>& axes) {
   g_mock_init_reg.Add("axes", std::move(init));
 }
 
-std::vector<FakeOpAttr> ReduceMockAttributes(const ReduceSpec& spec) {
+std::vector<FakeOpAttr> MakeReduceMockAttributes(const ReduceSpec& spec) {
   std::vector<FakeOpAttr> attrs{FakeOpAttr::MakeInt64("keepdims", spec.keepdims)};
   if (ReduceOpHasAxesInput(spec.op_type, spec.opset)) {
     attrs.push_back(FakeOpAttr::MakeInt64("noop_with_empty_axes", 0));
@@ -43,10 +43,10 @@ std::vector<FakeOpAttr> ReduceMockAttributes(const ReduceSpec& spec) {
   return attrs;
 }
 
-void CheckReduceTranslation(const ReduceSpec& spec) {
+void RunReduceTranslation(const ReduceSpec& spec) {
   g_mock_init_reg.clear();
   const bool axes_input = ReduceOpHasAxesInput(spec.op_type, spec.opset);
-  if (axes_input) RegisterReduceAxes(spec.axes);
+  if (axes_input) SetupReduceAxesInitializer(spec.axes);
   OpBuilderTestContext ctx;
   SetupMockInitRegistryStubs(ctx);
   ctx.input_info.names = {"input"};
@@ -79,23 +79,23 @@ void CheckReduceTranslation(const ReduceSpec& spec) {
                                    std::vector<int64_t>{static_cast<int64_t>(spec.axes.size())}));
   }
   auto output = MakeMockIODef("output", dtype, spec.output_shape);
-  auto node = MakeMockNodeUnit(spec.op_type, inputs, {output}, "reduce", "", spec.opset, 0, ReduceMockAttributes(spec));
+  auto node = MakeMockNodeUnit(spec.op_type, inputs, {output}, "reduce", "", spec.opset, 0, MakeReduceMockAttributes(spec));
   const auto* builder = qnn::GetOpBuilder(spec.op_type);
   ASSERT_NE(builder, nullptr);
   const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
-  ASSERT_NO_FATAL_FAILURE(AssertFloatReduceGraph(wrapper->GetQnnJSONGraph(), spec,
-                                                 spec.profile == ReduceProfile::Int32 ? 0x0032u : 0x0232u));
+  ASSERT_NO_FATAL_FAILURE(AssertReduceGraph(wrapper->GetQnnJSONGraph(), spec,
+                                            spec.profile == ReduceProfile::Int32 ? 0x0032u : 0x0232u));
   EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("axes"));  // initializer becomes a parameter, not a data edge
   EXPECT_EQ(wrapper->GetQnnTensorWrapper("input").GetTensorType(), QNN_TENSOR_TYPE_APP_WRITE);
   EXPECT_EQ(wrapper->GetQnnTensorWrapper("output").GetTensorType(), QNN_TENSOR_TYPE_APP_READ);
 }
 
-void CheckAxesRejection(const char* op, bool empty_noop) {
+void AssertReduceAxesRejection(const char* op, bool empty_noop) {
   const int opset = std::string(op) == "ReduceSum" ? 13 : 18;
   g_mock_init_reg.clear();
-  if (empty_noop) RegisterReduceAxes({});
+  if (empty_noop) SetupReduceAxesInitializer({});
   OpBuilderTestContext ctx;
   SetupMockInitRegistryStubs(ctx);
   auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::CPU);
@@ -118,37 +118,37 @@ void CheckAxesRejection(const char* op, bool empty_noop) {
 }  // namespace
 
 class QnnUnit_ReduceMax_OpBuilderTest : public ::testing::TestWithParam<ReduceSpec> {};
-TEST_P(QnnUnit_ReduceMax_OpBuilderTest, EmitsDeclaredDtypeShapeAndAxes) { CheckReduceTranslation(GetParam()); }
+TEST_P(QnnUnit_ReduceMax_OpBuilderTest, EmitsDeclaredDtypeShapeAndAxes) { RunReduceTranslation(GetParam()); }
 INSTANTIATE_TEST_SUITE_P(
     , QnnUnit_ReduceMax_OpBuilderTest, ::testing::ValuesIn(kReduceMaxComponentSpecs),
     [](const ::testing::TestParamInfo<ReduceSpec>& info) { return std::string(info.param.name); });
 
 class QnnUnit_ReduceProd_OpBuilderTest : public ::testing::TestWithParam<ReduceSpec> {};
-TEST_P(QnnUnit_ReduceProd_OpBuilderTest, EmitsDeclaredDtypeShapeAndAxes) { CheckReduceTranslation(GetParam()); }
+TEST_P(QnnUnit_ReduceProd_OpBuilderTest, EmitsDeclaredDtypeShapeAndAxes) { RunReduceTranslation(GetParam()); }
 INSTANTIATE_TEST_SUITE_P(
     , QnnUnit_ReduceProd_OpBuilderTest, ::testing::ValuesIn(kReduceProdComponentSpecs),
     [](const ::testing::TestParamInfo<ReduceSpec>& info) { return std::string(info.param.name); });
 
 class QnnUnit_ReduceSum_OpBuilderTest : public ::testing::TestWithParam<ReduceSpec> {};
-TEST_P(QnnUnit_ReduceSum_OpBuilderTest, EmitsDeclaredDtypeShapeAndAxes) { CheckReduceTranslation(GetParam()); }
+TEST_P(QnnUnit_ReduceSum_OpBuilderTest, EmitsDeclaredDtypeShapeAndAxes) { RunReduceTranslation(GetParam()); }
 INSTANTIATE_TEST_SUITE_P(
     , QnnUnit_ReduceSum_OpBuilderTest, ::testing::ValuesIn(kReduceSumComponentSpecs),
     [](const ::testing::TestParamInfo<ReduceSpec>& info) { return std::string(info.param.name); });
 
 // Enhancements: common early rejections, before QNN backend validation.
-TEST(QnnUnit_ReduceMax_ValidationTest, DynamicAxesRejected) { CheckAxesRejection("ReduceMax", false); }
-TEST(QnnUnit_ReduceProd_ValidationTest, DynamicAxesRejected) { CheckAxesRejection("ReduceProd", false); }
-TEST(QnnUnit_ReduceSum_ValidationTest, DynamicAxesRejected) { CheckAxesRejection("ReduceSum", false); }
-TEST(QnnUnit_ReduceMax_ValidationTest, EmptyAxesNoopRejected) { CheckAxesRejection("ReduceMax", true); }
-TEST(QnnUnit_ReduceProd_ValidationTest, EmptyAxesNoopRejected) { CheckAxesRejection("ReduceProd", true); }
-TEST(QnnUnit_ReduceSum_ValidationTest, EmptyAxesNoopRejected) { CheckAxesRejection("ReduceSum", true); }
+TEST(QnnUnit_ReduceMax_ValidationTest, DynamicAxesRejected) { AssertReduceAxesRejection("ReduceMax", false); }
+TEST(QnnUnit_ReduceProd_ValidationTest, DynamicAxesRejected) { AssertReduceAxesRejection("ReduceProd", false); }
+TEST(QnnUnit_ReduceSum_ValidationTest, DynamicAxesRejected) { AssertReduceAxesRejection("ReduceSum", false); }
+TEST(QnnUnit_ReduceMax_ValidationTest, EmptyAxesNoopRejected) { AssertReduceAxesRejection("ReduceMax", true); }
+TEST(QnnUnit_ReduceProd_ValidationTest, EmptyAxesNoopRejected) { AssertReduceAxesRejection("ReduceProd", true); }
+TEST(QnnUnit_ReduceSum_ValidationTest, EmptyAxesNoopRejected) { AssertReduceAxesRejection("ReduceSum", true); }
 
 TEST(QnnUnit_ReduceMax_ValidationTest, NegativeUnsortedAxesNormalizeToUint32) {
-  CheckReduceTranslation({"NegativeUnsortedAxes", "ReduceMax", ReduceProfile::Float, 18, {2, 3, 4}, {1, 3, 1}, {-1, 0}, true});
+  RunReduceTranslation({"NegativeUnsortedAxes", "ReduceMax", ReduceProfile::Float, 18, {2, 3, 4}, {1, 3, 1}, {-1, 0}, true});
 }
 
 TEST(QnnUnit_ReduceSum_ValidationTest, EmptyAxesDefaultToAllDimensions) {
-  CheckReduceTranslation({"EmptyAxesDefault", "ReduceSum", ReduceProfile::Float, 13, {2, 2}, {1, 1}, {}, true});
+  RunReduceTranslation({"EmptyAxesDefault", "ReduceSum", ReduceProfile::Float, 13, {2, 2}, {1, 1}, {}, true});
 }
 
 TEST(QnnUnit_ReduceProd_ValidationTest, HtpRejectedBeforeTranslation) {
@@ -175,8 +175,8 @@ TEST(QnnUnit_ReduceSum_ValidationTest, Rank6RejectedByHtpValidator) {
   if (!backend.IsValid()) GTEST_SKIP() << "HTP backend unavailable";
   const auto& spec = kReduceSumRank6Spec;
   g_mock_init_reg.clear();
-  RegisterReduceAxes(spec.axes);
-  const auto params = GetTestInputQuantParams<int8_t>(MakeReduceInputDef(spec));
+  SetupReduceAxesInitializer(spec.axes);
+  const auto params = GetTestInputQuantParams<int8_t>(MakeReduceInput(spec));
   const auto* scale = g_mock_init_reg.AddScalarFloat("scale", params.scale);
   const auto* zp = g_mock_init_reg.AddScalarInt8("zp", params.zero_point);
   OpBuilderTestContext ctx;
@@ -195,7 +195,7 @@ TEST(QnnUnit_ReduceSum_ValidationTest, Rank6RejectedByHtpValidator) {
   auto input = MakeMockQDQIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, spec.input_shape, scale, zp);
   auto axes = MakeMockIODef("axes", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, std::vector<int64_t>{1});
   auto output = MakeMockQDQIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, spec.output_shape, scale, zp);
-  auto node = MakeMockQDQNodeUnit("ReduceSum", {input, axes}, {output}, "reduce", "", 13, 0, ReduceMockAttributes(spec));
+  auto node = MakeMockQDQNodeUnit("ReduceSum", {input, axes}, {output}, "reduce", "", 13, 0, MakeReduceMockAttributes(spec));
   const auto* builder = qnn::GetOpBuilder("ReduceSum");
   ASSERT_NE(builder, nullptr);
   const auto status = builder->IsOpSupported(*wrapper, node, ctx.ort_logger);
