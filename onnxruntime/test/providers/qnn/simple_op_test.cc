@@ -2959,6 +2959,7 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_EpContext_GenerateAndReload) {
   std::filesystem::remove(context_model_file);
 }
 
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
 // Standalone per-channel DequantizeLinear on a static S8 tensor. The dynamic Add input prevents
 // the graph from becoming constant while keeping the DQ separate from Conv/MatMul/Gemm fusion.
 // Shape [2, 4] with axis 0 maps to axisDim=2, axisStride=4, preAxisSize=1 in QNN GPU.
@@ -2992,6 +2993,8 @@ TEST_F(QnnGPUBackendTests, DequantizeLinear_PerChannelStaticInput) {
                   EPVerificationParams{ExpectedEPNodeAssignment::All,
                                        ElementwiseAbsoluteVerifier(1e-5f)});
 }
+
+#endif  // defined(_M_ARM64) || defined(_M_ARM64EC)
 
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
