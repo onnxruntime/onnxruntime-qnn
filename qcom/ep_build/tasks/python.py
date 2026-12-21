@@ -43,7 +43,7 @@ def uv_pip_install_cmd(
     index_url: str | None = None,
 ) -> list[str]:
     cmd = (
-        ["uv", "pip", "install", "--native-tls"]
+        ["uv", "pip", "install"]
         + [f"--requirement={r}" for r in requirements]
         + [f"--find-links={p}" for p in find_links]
         + [str(p) for p in packages]
