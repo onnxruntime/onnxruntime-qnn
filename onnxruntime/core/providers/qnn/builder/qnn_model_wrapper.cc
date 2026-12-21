@@ -251,8 +251,7 @@ bool QnnModelWrapper::CreateQnnInputOutputTensors(const std::string& qnn_node_na
       QnnTensorWrapper& null_tensor = model_tensors_map_.at(null_tensor_name);
       if (!do_op_validation) {
         std::string error_string;
-        if (!null_tensor.CreateQnnGraphTensor(qnn_backend_manager_.GetQnnInterface(),
-                                              graph_,
+        if (!null_tensor.CreateQnnGraphTensor(*graph_emitter_,
                                               qnn_node_name,
                                               qnn_tensor_id_map_,
                                               error_string)) {
