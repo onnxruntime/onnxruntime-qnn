@@ -17,8 +17,7 @@ namespace qnn {
 
 class QnnModelWrapper;
 /// <summary>
-/// Represents a standalone UDO, optionally fused with its surrounding DQ/Q nodes.
-/// All contained OrtNodeUnits are SingleNode units, not pre-existing QDQ groups.
+/// Represents a UDO using a QDQ group or a standalone target, optionally fused with DQ/Q nodes.
 /// </summary>
 class UDOQDQFusion : public IQnnNodeGroup {
  public:
@@ -37,14 +36,14 @@ class UDOQDQFusion : public IQnnNodeGroup {
   std::string_view Type() const override { return "UDOQDQFusion"; }
 
   /// <summary>
-  /// Validates a standalone UDO with either its original I/O or safely fused DQ/Q I/O.
+  /// Validates a QDQ group with its grouped I/O, or a standalone UDO with original or fused I/O.
   /// </summary>
   /// <param name="qnn_model_wrapper">Used for validation and traverse/query the graph</param>
-  /// <param name="udo_node_unit">Standalone UDO target node unit</param>
+  /// <param name="udo_node_unit">UDO target node unit</param>
   /// <param name="node_to_node_unit">Maps a Node to a OrtNodeUnit.</param>
   /// <param name="node_unit_to_qnn_node_group">Maps a OrtNodeUnit to a IQnnNodeGroup.</param>
   /// <param name="logger"></param>
-  /// <param name="fuse_qdq">Whether to discover and fuse surrounding DQ/Q nodes</param>
+  /// <param name="fuse_qdq">Whether to use grouped I/O or discover and fuse surrounding DQ/Q nodes</param>
   /// <returns>A valid IQnnNodeGroup on success or an empty std::unique_ptr otherwise</returns>
   static std::unique_ptr<IQnnNodeGroup> TryFusion(
       const std::string& op_type,

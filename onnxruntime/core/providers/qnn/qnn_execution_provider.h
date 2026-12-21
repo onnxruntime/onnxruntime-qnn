@@ -131,8 +131,9 @@ class QnnEp : public OrtEp, public ApiPtrs {
 #endif
 #endif
   OrtStatus* GetSupportedNodes(const OrtGraph* graph,
-                               const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map,
+                               std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map,
                                const size_t node_unit_size,
+                               std::vector<std::unique_ptr<OrtNodeUnit>>& split_node_units,
                                std::vector<const OrtNode*>& supported_nodes,
                                std::vector<qnn::UnsupportedNodeInfo>& unsupported_nodes) const;
 

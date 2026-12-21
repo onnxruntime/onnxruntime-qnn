@@ -392,7 +392,7 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
   qnn_node_groups.reserve(node_unit_holder.size());
 
   RETURN_IF_ERROR(qnn::GetQnnNodeGroups(qnn_node_groups, qnn_model_wrapper, node_unit_map,
-                                        node_unit_holder.size(), logger));
+                                        node_unit_holder.size(), node_unit_holder, logger));
 
   for (const std::unique_ptr<qnn::IQnnNodeGroup>& qnn_node_group : qnn_node_groups) {
     NodeGroupGuard guard(trace_collector.get(), qnn_node_group.get());

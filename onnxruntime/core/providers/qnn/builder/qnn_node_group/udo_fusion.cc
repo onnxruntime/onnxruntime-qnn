@@ -4,6 +4,7 @@
 #include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/qnn_node_group/udo_fusion.h"
 
+#include <algorithm>
 #include <gsl/gsl>
 #include <map>
 #include <memory>
@@ -24,18 +25,22 @@ namespace qnn {
 namespace {
 
 Ort::Status CheckExclusiveConsumer(const OrtApi& ort_api, const OrtValueInfo* value_info,
-                                   const OrtNode* expected_consumer) {
+                                   const OrtNode* expected_consumer, bool allow_multiple_uses = false) {
   bool is_graph_output = false;
   ORT_CXX_RETURN_ON_API_FAIL(ort_api.ValueInfo_IsGraphOutput(value_info, &is_graph_output));
   RETURN_IF(is_graph_output, "Cannot fuse a float value that is a graph output.");
 
   size_t num_consumers = 0;
   ORT_CXX_RETURN_ON_API_FAIL(ort_api.ValueInfo_GetValueNumConsumers(value_info, &num_consumers));
-  RETURN_IF(num_consumers != 1, "Cannot fuse a float value without an exclusive consumer.");
-  const OrtNode* consumer = nullptr;
-  int64_t consumer_index = 0;
-  ORT_CXX_RETURN_ON_API_FAIL(ort_api.ValueInfo_GetValueConsumers(value_info, &consumer, &consumer_index, 1));
-  RETURN_IF(consumer != expected_consumer, "Cannot fuse a float value consumed outside the UDO candidate.");
+  RETURN_IF(num_consumers == 0 || (!allow_multiple_uses && num_consumers != 1),
+            "Cannot fuse a float value without an exclusive consumer.");
+  std::vector<const OrtNode*> consumers(num_consumers);
+  std::vector<int64_t> consumer_indices(num_consumers);
+  ORT_CXX_RETURN_ON_API_FAIL(ort_api.ValueInfo_GetValueConsumers(value_info, consumers.data(),
+                                                                 consumer_indices.data(), num_consumers));
+  for (const OrtNode* consumer : consumers) {
+    RETURN_IF(consumer != expected_consumer, "Cannot fuse a float value consumed outside the UDO candidate.");
+  }
   return Ort::Status();
 }
 
@@ -71,7 +76,7 @@ Ort::Status GetInputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
         continue;
       }
 
-      RETURN_IF_ERROR(CheckExclusiveConsumer(ort_api, input_value_info, &node));
+      RETURN_IF_ERROR(CheckExclusiveConsumer(ort_api, input_value_info, &node, /*allow_multiple_uses=*/true));
 
       // Check if input quant node has already been handled. Should not be the case if the calling
       // fusion function has been called in topological order, but check to be safe.
@@ -338,15 +343,17 @@ std::unique_ptr<IQnnNodeGroup> UDOQDQFusion::TryFusion(
     bool fuse_qdq) {
   const std::string diagnostic = "UDO node '" + udo_node_unit.Name() + "', package '" + op_package +
                                  "', candidate " + (fuse_qdq ? "fused" : "unfused");
-  if (udo_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
-    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (diagnostic + " rejected: target is not standalone.").c_str());
+  const bool is_qdq_group = udo_node_unit.UnitType() == OrtNodeUnit::Type::QDQGroup;
+  if (is_qdq_group && (!fuse_qdq || udo_node_unit.GetRedundantClipNode() || udo_node_unit.GetOutputReshapeNode())) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                (diagnostic + " rejected: QDQ group requires an original-target retry.").c_str());
     return nullptr;
   }
   // find all input DequantizeLinear nodes
   std::map<size_t, const OrtNodeUnit*> input_node_units;
   // find all output QuantizeLinear nodes
   std::map<size_t, const OrtNodeUnit*> output_node_units;
-  if (fuse_qdq) {
+  if (fuse_qdq && !is_qdq_group) {
     Ort::Status status = GetInputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, node_unit_to_qnn_node_group, input_node_units);
     if (!status.IsOK()) {
       ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (diagnostic + " rejected: " + status.GetErrorMessage()).c_str());
@@ -389,7 +396,9 @@ UDOQDQFusion::UDOQDQFusion(
       output_node_units_(output_node_units) {
   // only return input dq nodes / node unit / output q nodes since they are the same group
   for (auto& input_node_unit : input_node_units_) {
-    all_nodes_.push_back(input_node_unit.second);
+    if (std::find(all_nodes_.begin(), all_nodes_.end(), input_node_unit.second) == all_nodes_.end()) {
+      all_nodes_.push_back(input_node_unit.second);
+    }
   }
   all_nodes_.push_back(node_unit_);
   for (auto& output_node_unit : output_node_units_) {

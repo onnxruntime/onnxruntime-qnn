@@ -244,7 +244,7 @@ TEST_P(QnnUnit_NodeGroupFusionValidationTest, GetQnnNodeGroups_ValidationRegistr
     graph_.nodes[1].name = "t";
   }
   ASSERT_NO_FATAL_FAILURE(InitializeFusionModel());
-  ASSERT_TRUE(qnn::GetQnnNodeGroups(groups_, *wrapper_, node_unit_map_, node_units_.size(), logger_).IsOK());
+  ASSERT_TRUE(qnn::GetQnnNodeGroups(groups_, *wrapper_, node_unit_map_, node_units_.size(), node_units_, logger_).IsOK());
   EXPECT_TRUE(wrapper_->IsQnnTensorWrapperExist("preexisting"));
 
   if (test_case.accept_later_candidate) {
@@ -326,6 +326,8 @@ struct UdoValidationSnapshot {
   std::vector<std::string> output_names;
   std::vector<Qnn_TensorType_t> input_types;
   std::vector<Qnn_TensorType_t> output_types;
+  std::vector<Qnn_DataType_t> input_data_types;
+  std::vector<Qnn_DataType_t> output_data_types;
 };
 
 struct UdoValidationState {
@@ -333,27 +335,37 @@ struct UdoValidationState {
   bool reject_all = false;
   bool expose_dq_output = false;
   bool expose_udo_output = false;
+  Qnn_DataType_t required_float_type = QNN_DATATYPE_UNDEFINED;
   std::vector<UdoValidationSnapshot> attempts;
 };
 
 UdoValidationState udo_validation_state;
 
 Qnn_ErrorHandle_t ValidateUdoOp(Qnn_BackendHandle_t, Qnn_OpConfig_t op_config) {
+  // Other suites can leave registrations in the process-wide registry.
+  if (std::string(op_config.v1.packageName) != "TestAttentionPackage") {
+    return static_cast<Qnn_ErrorHandle_t>(1);
+  }
   auto& state = udo_validation_state;
-  EXPECT_STREQ(op_config.v1.packageName, "TestAttentionPackage");
   EXPECT_STREQ(op_config.v1.typeName, "GroupQueryAttention");
   UdoValidationSnapshot snapshot;
   for (uint32_t i = 0; i < op_config.v1.numOfInputs; ++i) {
     snapshot.input_names.emplace_back(qnn::GetQnnTensorName(op_config.v1.inputTensors[i]));
     snapshot.input_types.push_back(qnn::GetQnnTensorType(op_config.v1.inputTensors[i]));
+    snapshot.input_data_types.push_back(qnn::GetQnnTensorDataType(op_config.v1.inputTensors[i]));
   }
   for (uint32_t i = 0; i < op_config.v1.numOfOutputs; ++i) {
     snapshot.output_names.emplace_back(qnn::GetQnnTensorName(op_config.v1.outputTensors[i]));
     snapshot.output_types.push_back(qnn::GetQnnTensorType(op_config.v1.outputTensors[i]));
+    snapshot.output_data_types.push_back(qnn::GetQnnTensorDataType(op_config.v1.outputTensors[i]));
   }
   state.attempts.push_back(std::move(snapshot));
   const bool quantized = qnn::GetQnnTensorDataType(op_config.v1.inputTensors[0]) == QNN_DATATYPE_UFIXED_POINT_8;
-  return state.reject_all || (state.reject_quantized && quantized) ? static_cast<Qnn_ErrorHandle_t>(1) : QNN_SUCCESS;
+  const bool wrong_float_type = !quantized && state.required_float_type != QNN_DATATYPE_UNDEFINED &&
+                                qnn::GetQnnTensorDataType(op_config.v1.inputTensors[0]) != state.required_float_type;
+  return state.reject_all || (state.reject_quantized && quantized) || wrong_float_type
+             ? static_cast<Qnn_ErrorHandle_t>(1)
+             : QNN_SUCCESS;
 }
 
 class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
@@ -398,9 +410,42 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
   }
 
   void GetGroups() {
-    for (const auto& node : graph_.nodes) {
-      node_units_.push_back(std::make_unique<OrtNodeUnit>(node.AsNode(), ctx_.stub_ort_api));
-      node_unit_map_.emplace(node.AsNode(), node_units_.back().get());
+    if (extra_group_op_ != nullptr) {
+      graph_.nodes.insert(graph_.nodes.begin() + 2,
+                          FakeNode{"extra", extra_group_op_, "", 13, {&udo_y_}, {&extra_y_}, {}, 3});
+      graph_.nodes[3].inputs[0] = &extra_y_;
+      x_.consumers = {&graph_.nodes[0]};
+      dq_x_.producer = &graph_.nodes[0];
+      dq_x_.consumers = {&graph_.nodes[1]};
+      udo_y_.producer = &graph_.nodes[1];
+      udo_y_.consumers = {&graph_.nodes[2]};
+      extra_y_.producer = &graph_.nodes[2];
+      extra_y_.consumers = {&graph_.nodes[3]};
+      y_.producer = &graph_.nodes[3];
+    }
+    if (grouped_target_) {
+      const size_t q_index = extra_group_op_ ? 3 : 2;
+      QDQ::OrtNodeGroup qdq_group{{graph_.nodes[0].AsNode()}, {graph_.nodes[q_index].AsNode()}, graph_.nodes[1].AsNode()};
+      if (graph_.nodes[1].inputs.size() == 2 && graph_.nodes[1].inputs[0] == graph_.nodes[1].inputs[1]) {
+        qdq_group.dq_nodes.push_back(graph_.nodes[0].AsNode());
+      }
+      if (extra_group_op_) {
+        if (std::string(extra_group_op_) == "Clip") {
+          qdq_group.redundant_clip_node = graph_.nodes[2].AsNode();
+        } else {
+          qdq_group.output_reshape_node = graph_.nodes[2].AsNode();
+        }
+      }
+      node_units_.push_back(std::make_unique<OrtNodeUnit>(graph_.AsGraph(), qdq_group, ctx_.stub_ort_api));
+      original_group_ = node_units_.back().get();
+      for (const OrtNode* node : original_group_->GetAllNodesInGroup()) {
+        node_unit_map_.emplace(node, original_group_);
+      }
+    } else {
+      for (const auto& node : graph_.nodes) {
+        node_units_.push_back(std::make_unique<OrtNodeUnit>(node.AsNode(), ctx_.stub_ort_api));
+        node_unit_map_.emplace(node.AsNode(), node_units_.back().get());
+      }
     }
     observer_unit_ = std::make_unique<OrtNodeUnit>(observer_.AsNode(), ctx_.stub_ort_api);
     node_unit_map_.emplace(observer_.AsNode(), observer_unit_.get());
@@ -418,7 +463,7 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
     settings_.op_affinity.SeedDefaultIfAbsent("GroupQueryAttention", qnn::QnnBackendType::CPU);
     wrapper_ = std::make_unique<qnn::QnnModelWrapper>(*graph_.AsGraph(), ctx_.MakeApiPtrs(), logger_,
                                                       *backend_->Get(), inputs, outputs, settings_);
-    ASSERT_TRUE(qnn::GetQnnNodeGroups(groups_, *wrapper_, node_unit_map_, node_units_.size(), logger_).IsOK());
+    ASSERT_TRUE(qnn::GetQnnNodeGroups(groups_, *wrapper_, node_unit_map_, node_units_.size(), node_units_, logger_).IsOK());
   }
 
   FakeValueInfo x_{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {2}};
@@ -443,13 +488,16 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
   std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_unit_map_;
   std::unique_ptr<qnn::QnnModelWrapper> wrapper_;
   qnn::ModelSettings settings_;
+  bool grouped_target_ = false;
+  const char* extra_group_op_ = nullptr;
+  const OrtNodeUnit* original_group_ = nullptr;
   std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> groups_;
 };
 
 TEST_F(QnnUnit_UdoTest, DefaultCpuAffinityRejectsUdoFusionAndRollsBackTensors) {
   settings_ = {};
   ASSERT_NO_FATAL_FAILURE(GetGroups());
-  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  EXPECT_TRUE(udo_validation_state.attempts.empty());
   ASSERT_EQ(groups_.size(), 3u);
   for (const auto& group : groups_) {
     EXPECT_EQ(group->Type(), "OrtNodeUnit");
@@ -538,17 +586,159 @@ TEST_F(QnnUnit_UdoTest, ClaimedQuantizeNodeIsNotClaimedAgain) {
   EXPECT_EQ(udo_validation_state.attempts.size(), 1u);
 }
 
-TEST_F(QnnUnit_UdoTest, PreexistingQdqGroupIsNotReinterpretedAsStandalone) {
+TEST_F(QnnUnit_UdoTest, QdqGroupAcceptanceClaimsTheOriginalGroup) {
+  grouped_target_ = true;
   ASSERT_NO_FATAL_FAILURE(GetGroups());
-  QDQ::OrtNodeGroup qdq_group{{graph_.nodes[0].AsNode()}, {graph_.nodes[2].AsNode()}, graph_.nodes[1].AsNode()};
-  OrtNodeUnit grouped_target(graph_.AsGraph(), qdq_group, ctx_.stub_ort_api);
-  for (const bool fuse_qdq : {true, false}) {
-    EXPECT_EQ(qnn::UDOQDQFusion::TryFusion("GroupQueryAttention", "TestAttentionPackage", *wrapper_,
-                                           grouped_target, node_unit_map_, {}, logger_, fuse_qdq),
-              nullptr);
+  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  ASSERT_EQ(groups_.size(), 1u);
+  EXPECT_EQ(groups_[0]->Type(), "UDOQDQFusion");
+  EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), original_group_);
+  EXPECT_EQ(groups_[0]->GetNodeUnits().size(), 1u);
+  EXPECT_EQ(groups_[0]->GetNodeUnits()[0]->GetAllNodesInGroup().size(), 3u);
+  EXPECT_EQ(udo_validation_state.attempts[0].input_names, (std::vector<std::string>{"x"}));
+  EXPECT_EQ(udo_validation_state.attempts[0].output_names, (std::vector<std::string>{"y"}));
+  for (const auto& node : graph_.nodes) {
+    EXPECT_EQ(node_unit_map_.at(node.AsNode()), original_group_);
   }
-  EXPECT_EQ(udo_validation_state.attempts.size(), 1u);
 }
+
+TEST_F(QnnUnit_UdoTest, RejectedQdqGroupRetriesOriginalFp16AndCommitsTheSplit) {
+  grouped_target_ = true;
+  dq_x_.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+  udo_y_.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+  udo_validation_state.reject_quantized = true;
+  udo_validation_state.required_float_type = QNN_DATATYPE_FLOAT_16;
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 2u);
+  const auto& attempts = udo_validation_state.attempts;
+  EXPECT_EQ(attempts[0].input_names, (std::vector<std::string>{"x"}));
+  EXPECT_EQ(attempts[1].input_names, (std::vector<std::string>{"dq_x"}));
+  EXPECT_EQ(attempts[1].output_names, (std::vector<std::string>{"udo_y"}));
+  EXPECT_EQ(attempts[1].input_data_types[0], QNN_DATATYPE_FLOAT_16);
+  EXPECT_EQ(attempts[1].output_data_types[0], QNN_DATATYPE_FLOAT_16);
+  ASSERT_EQ(groups_.size(), 3u);
+  EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
+  EXPECT_EQ(groups_[1]->Type(), "UDOQDQFusion");
+  EXPECT_EQ(groups_[2]->Type(), "OrtNodeUnit");
+  for (const auto& node : graph_.nodes) {
+    const OrtNodeUnit* unit = node_unit_map_.at(node.AsNode());
+    EXPECT_NE(unit, original_group_);
+    EXPECT_EQ(unit->UnitType(), OrtNodeUnit::Type::SingleNode);
+    EXPECT_EQ(&unit->GetNode(), node.AsNode());
+  }
+  EXPECT_EQ(groups_[1]->GetTargetNodeUnit(), node_unit_map_.at(graph_.nodes[1].AsNode()));
+  EXPECT_FALSE(wrapper_->IsQnnTensorWrapperExist("x"));
+  EXPECT_FALSE(wrapper_->IsQnnTensorWrapperExist("y"));
+  EXPECT_TRUE(wrapper_->IsQnnTensorWrapperExist("dq_x"));
+  EXPECT_TRUE(wrapper_->IsQnnTensorWrapperExist("udo_y"));
+}
+
+TEST_F(QnnUnit_UdoTest, QdqGroupWithFp32IoDoesNotConvertToAnFp16OnlyPackage) {
+  grouped_target_ = true;
+  udo_validation_state.reject_quantized = true;
+  udo_validation_state.required_float_type = QNN_DATATYPE_FLOAT_16;
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 2u);
+  EXPECT_EQ(udo_validation_state.attempts[1].input_data_types[0], QNN_DATATYPE_FLOAT_32);
+  ASSERT_EQ(groups_.size(), 1u);
+  EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
+  EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), original_group_);
+  EXPECT_EQ(node_units_.size(), 1u);
+  EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+}
+
+TEST_F(QnnUnit_UdoTest, BothQdqGroupCandidatesRejectedPreservesNativeGroupAndMap) {
+  grouped_target_ = true;
+  udo_validation_state.reject_all = true;
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 2u);
+  ASSERT_EQ(groups_.size(), 1u);
+  EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
+  EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), original_group_);
+  EXPECT_EQ(original_group_->GetAllNodesInGroup().size(), 3u);
+  EXPECT_EQ(node_units_.size(), 1u);
+  for (const auto& node : graph_.nodes) {
+    EXPECT_EQ(node_unit_map_.at(node.AsNode()), original_group_);
+  }
+  EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+}
+
+TEST_F(QnnUnit_UdoTest, RejectedQdqGroupPreservesOptionalSlotsDuringFloatRetry) {
+  grouped_target_ = true;
+  udo_validation_state.reject_quantized = true;
+  graph_.nodes[1].inputs = {&dq_x_, nullptr, &extra_};
+  graph_.nodes[1].outputs = {&udo_y_, nullptr, &extra_y_};
+  graph_.inputs.push_back(&extra_);
+  graph_.outputs.push_back(&extra_y_);
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 2u);
+  for (const auto& attempt : udo_validation_state.attempts) {
+    ASSERT_EQ(attempt.input_types.size(), 3u);
+    ASSERT_EQ(attempt.output_types.size(), 3u);
+    EXPECT_EQ(attempt.input_types[1], QNN_TENSOR_TYPE_NULL);
+    EXPECT_EQ(attempt.output_types[1], QNN_TENSOR_TYPE_NULL);
+    EXPECT_EQ(attempt.input_names[2], "extra");
+    EXPECT_EQ(attempt.output_names[2], "extra_y");
+  }
+  EXPECT_EQ(udo_validation_state.attempts[0].input_names[0], "x");
+  EXPECT_EQ(udo_validation_state.attempts[1].input_names[0], "dq_x");
+  ASSERT_EQ(groups_.size(), 3u);
+}
+
+TEST_F(QnnUnit_UdoTest, QdqGroupAffinityRejectionDoesNotSplitOrValidatePackage) {
+  grouped_target_ = true;
+  settings_ = {};
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  EXPECT_TRUE(udo_validation_state.attempts.empty());
+  ASSERT_EQ(groups_.size(), 1u);
+  EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
+  EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), original_group_);
+  EXPECT_EQ(node_units_.size(), 1u);
+  EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+}
+
+TEST_F(QnnUnit_UdoTest, RepeatedInputUseFusesOneDqNodeAndKeepsBothInputPositions) {
+  graph_.nodes[1].inputs = {&dq_x_, &dq_x_};
+  dq_x_.consumers = {&graph_.nodes[1], &graph_.nodes[1]};
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  EXPECT_EQ(udo_validation_state.attempts[0].input_names, (std::vector<std::string>{"x", "x"}));
+  ASSERT_EQ(groups_.size(), 1u);
+  EXPECT_EQ(groups_[0]->GetNodeUnits().size(), 3u);
+}
+
+TEST_F(QnnUnit_UdoTest, RepeatedQdqGroupInputCreatesOneSplitUnitPerNode) {
+  grouped_target_ = true;
+  udo_validation_state.reject_quantized = true;
+  graph_.nodes[1].inputs = {&dq_x_, &dq_x_};
+  dq_x_.consumers = {&graph_.nodes[1], &graph_.nodes[1]};
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 2u);
+  EXPECT_EQ(udo_validation_state.attempts[1].input_names, (std::vector<std::string>{"dq_x", "dq_x"}));
+  EXPECT_EQ(node_units_.size(), 4u);  // Original group plus three unique single nodes.
+  ASSERT_EQ(groups_.size(), 3u);
+  EXPECT_EQ(groups_[1]->Type(), "UDOQDQFusion");
+}
+
+class QnnUnit_UdoExtraGroupNodeTest : public QnnUnit_UdoTest,
+                                      public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(QnnUnit_UdoExtraGroupNodeTest, FloatRetryRetainsAdditionalGroupNodes) {
+  grouped_target_ = true;
+  extra_group_op_ = GetParam();
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  EXPECT_EQ(udo_validation_state.attempts[0].input_names[0], "dq_x");
+  EXPECT_EQ(udo_validation_state.attempts[0].output_names[0], "udo_y");
+  ASSERT_EQ(groups_.size(), 4u);
+  EXPECT_EQ(groups_[1]->Type(), "UDOQDQFusion");
+  EXPECT_EQ(groups_[2]->Type(), "OrtNodeUnit");
+  EXPECT_EQ(&groups_[2]->GetTargetNodeUnit()->GetNode(), graph_.nodes[2].AsNode());
+  EXPECT_EQ(node_unit_map_.at(graph_.nodes[2].AsNode())->UnitType(), OrtNodeUnit::Type::SingleNode);
+}
+
+INSTANTIATE_TEST_SUITE_P(QnnUnit_UdoExtraGroupNodes, QnnUnit_UdoExtraGroupNodeTest,
+                         ::testing::Values("Clip", "Reshape"));
 
 TEST_F(QnnUnit_UdoTest, QuantizeScaleConsumerIsNotFusedAsData) {
   static const auto get_consumers = ctx_.stub_ort_api.ValueInfo_GetValueConsumers;

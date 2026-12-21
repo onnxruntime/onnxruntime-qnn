@@ -1966,8 +1966,9 @@ static void LogNodeSupport(const Ort::Logger& logger,
 }
 
 OrtStatus* QnnEp::GetSupportedNodes(const OrtGraph* graph,
-                                    const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map,
+                                    std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map,
                                     const size_t node_unit_size,
+                                    std::vector<std::unique_ptr<OrtNodeUnit>>& split_node_units,
                                     std::vector<const OrtNode*>& supported_nodes,
                                     std::vector<qnn::UnsupportedNodeInfo>& unsupported_nodes) const {
   size_t num_graph_inputs = 0;
@@ -2021,7 +2022,7 @@ OrtStatus* QnnEp::GetSupportedNodes(const OrtGraph* graph,
   std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> qnn_node_groups;
   qnn_node_groups.reserve(node_unit_size);
 
-  Ort::Status qnn_status = qnn::GetQnnNodeGroups(qnn_node_groups, qnn_model_wrapper, node_unit_map, node_unit_size, logger_);
+  Ort::Status qnn_status = qnn::GetQnnNodeGroups(qnn_node_groups, qnn_model_wrapper, node_unit_map, node_unit_size, split_node_units, logger_);
   if (!qnn_status.IsOK()) {
     return qnn_status.release();
   }
@@ -2087,9 +2088,12 @@ OrtStatus* QnnEp::GetMultiSocSupportedNodes(const OrtGraph* graph,
     // Get SoC-specific supported and unsupported nodes.
     std::vector<const OrtNode*> supported_nodes_per_soc;
     std::vector<qnn::UnsupportedNodeInfo> unsupported_nodes_per_soc;
+    auto per_soc_node_unit_map = node_unit_map;
+    std::vector<std::unique_ptr<OrtNodeUnit>> per_soc_split_units;
     RETURN_IF_NOT_NULL(GetSupportedNodes(graph,
-                                         node_unit_map,
+                                         per_soc_node_unit_map,
                                          node_unit_size,
+                                         per_soc_split_units,
                                          supported_nodes_per_soc,
                                          unsupported_nodes_per_soc));
 
@@ -2119,6 +2123,20 @@ OrtStatus* QnnEp::GetMultiSocSupportedNodes(const OrtGraph* graph,
                             supported_nodes.end());
     }
   }
+
+  // A split can differ by SoC. Keep original QDQ groups atomic for partitioning:
+  // no group may be claimed if any member is unsupported on one of the targets.
+  const std::unordered_set<const OrtNode*> supported_set(supported_nodes.begin(), supported_nodes.end());
+  std::unordered_set<const OrtNodeUnit*> unsupported_groups;
+  for (const auto& [node, unit] : node_unit_map) {
+    if (unit->UnitType() == OrtNodeUnit::Type::QDQGroup &&
+        supported_set.count(node) == 0) {
+      unsupported_groups.insert(unit);
+    }
+  }
+  supported_nodes.erase(std::remove_if(supported_nodes.begin(), supported_nodes.end(),
+                                       [&](const OrtNode* node) { return unsupported_groups.count(node_unit_map.at(node)) != 0; }),
+                        supported_nodes.end());
 
   if (enable_framework_op_trace_) {
     std::vector<qnn::UnsupportedNodeInfo> merged = qnn::MergePerSocUnsupportedNodes(per_soc_unsupported);
@@ -2622,6 +2640,7 @@ OrtStatus* QnnEp::GetOnnxGraphCapability(const OrtGraph* graph, OrtEpGraphSuppor
     RETURN_IF_NOT_NULL(ep->GetSupportedNodes(graph,
                                              node_unit_map,
                                              node_unit_holder.size(),
+                                             node_unit_holder,
                                              supported_nodes,
                                              ep->op_trace_builder_.UnsupportedNodes()));
   } else {
@@ -2634,12 +2653,15 @@ OrtStatus* QnnEp::GetOnnxGraphCapability(const OrtGraph* graph, OrtEpGraphSuppor
 
   // Helper function that returns a string that lists all unsupported nodes.
   // Ex: { name: mul_123, type: Mul }, {}, ...
-  auto get_unsupported_node_names = [&node_unit_holder, &supported_nodes]() -> std::string {
+  auto get_unsupported_node_names = [&node_unit_holder, &node_unit_map, &supported_nodes]() -> std::string {
     std::stringstream ss;
     const size_t num_node_units = node_unit_holder.size();
 
     for (size_t i = 0; i < num_node_units; ++i) {
       const auto& node_unit = node_unit_holder[i];
+      if (node_unit_map.at(&node_unit->GetNode()) != node_unit.get()) {
+        continue;  // The accepted float retry replaced this original QDQ group.
+      }
 
       auto it = std::find(supported_nodes.begin(), supported_nodes.end(), &node_unit->GetNode());
       if (it == supported_nodes.end()) {

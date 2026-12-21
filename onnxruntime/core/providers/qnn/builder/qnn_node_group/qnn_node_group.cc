@@ -120,21 +120,77 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
     {kOpSequenceConstruct, {SequenceAtFusion::TryFusion, SequenceLengthFusion::TryFusion}},
     {kOpTranspose, {ChannelShuffleFusion::TryFusion, TransposeReshapeTransposeFusion::TryFusion}}};
 
+// Keep UDO packages separate so QDQ targets can retry before native fusion selection.
+static std::unordered_map<std::string, std::vector<std::string>> udo_packages;
+
 void registerUDO(const std::string& node_type, const std::string& op_package) {
-  auto make_fusion = [node_type, op_package](bool fuse_qdq) -> FusionFunc {
-    return [node_type, op_package, fuse_qdq](QnnModelWrapper& qnn_model_wrapper,
-                                             const OrtNodeUnit& node_unit,
-                                             const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
-                                             const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
-                                             const Ort::Logger& logger) {
-      return UDOQDQFusion::TryFusion(node_type, op_package, qnn_model_wrapper, node_unit,
-                                     node_to_node_unit, node_unit_to_qnn_node_group, logger, fuse_qdq);
-    };
-  };
-  // A package may accept floating-point inputs but reject fused quantized tensors.
-  auto& candidates = fusions[node_type];
   // shortcut: registration is process-wide; use session-owned candidates when adding session isolation.
-  candidates.insert(candidates.begin(), {make_fusion(/*fuse_qdq=*/true), make_fusion(/*fuse_qdq=*/false)});
+  auto& packages = udo_packages[node_type];
+  packages.insert(packages.begin(), op_package);
+}
+
+static std::unique_ptr<IQnnNodeGroup> TryUdoCandidate(
+    const std::string& package, QnnModelWrapper& qmw, const OrtNodeUnit& target,
+    const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
+    const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& claimed,
+    const Ort::Logger& logger, bool fuse_qdq) {
+  QnnModelWrapper::FusionValidationGuard validation_guard(qmw);
+  auto candidate = UDOQDQFusion::TryFusion(target.OpType(), package, qmw, target,
+                                           node_to_node_unit, claimed, logger, fuse_qdq);
+  if (!candidate) {
+    return nullptr;
+  }
+  for (const OrtNodeUnit* member : candidate->GetNodeUnits()) {
+    if (!qmw.GetModelSettings().op_affinity.Evaluate(member->OpType(), qmw.GetQnnBackendType()).IsOK()) {
+      return nullptr;
+    }
+  }
+  validation_guard.Commit();
+  return candidate;
+}
+
+static std::unique_ptr<IQnnNodeGroup> TryUdoFusions(
+    QnnModelWrapper& qmw, const OrtNodeUnit& target,
+    std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
+    std::vector<std::unique_ptr<OrtNodeUnit>>& split_node_units,
+    const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& claimed,
+    const Ort::Logger& logger) {
+  const auto registered = udo_packages.find(target.OpType());
+  if (registered == udo_packages.end() ||
+      !qmw.GetModelSettings().op_affinity.Evaluate(target.OpType(), qmw.GetQnnBackendType()).IsOK()) {
+    return nullptr;
+  }
+
+  for (const auto& package : registered->second) {
+    if (auto candidate = TryUdoCandidate(package, qmw, target, node_to_node_unit, claimed, logger, true)) {
+      return candidate;
+    }
+    if (target.UnitType() == OrtNodeUnit::Type::SingleNode) {
+      if (auto candidate = TryUdoCandidate(package, qmw, target, node_to_node_unit, claimed, logger, false)) {
+        return candidate;
+      }
+      continue;
+    }
+
+    auto unfused_target = std::make_unique<OrtNodeUnit>(&target.GetNode(), qmw.GetOrtApi());
+    auto candidate = TryUdoCandidate(package, qmw, *unfused_target, node_to_node_unit, claimed, logger, false);
+    if (!candidate) {
+      continue;
+    }
+
+    // Commit the split only after float validation and affinity accept the target.
+    for (const OrtNode* node : target.GetAllNodesInGroup()) {
+      if (node_to_node_unit.at(node) != &target) {
+        continue;  // A DQ node can feed multiple input slots.
+      }
+      auto unit = node == &target.GetNode() ? std::move(unfused_target)
+                                            : std::make_unique<OrtNodeUnit>(node, qmw.GetOrtApi());
+      node_to_node_unit[node] = unit.get();
+      split_node_units.push_back(std::move(unit));
+    }
+    return candidate;
+  }
+  return nullptr;
 }
 /// <summary>
 /// Given a starting NodeUnit, this function tries all possible fusions that start with that NodeUnit.
@@ -150,9 +206,16 @@ void registerUDO(const std::string& node_type, const std::string& op_package) {
 static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
     QnnModelWrapper& qnn_model_wrapper,
     const OrtNodeUnit& starting_node_unit,
-    const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
+    std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
+    std::vector<std::unique_ptr<OrtNodeUnit>>& split_node_units,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
+  if (starting_node_unit.UnitType() == OrtNodeUnit::Type::SingleNode) {
+    if (auto candidate = TryUdoFusions(qnn_model_wrapper, starting_node_unit, node_to_node_unit,
+                                       split_node_units, node_unit_to_qnn_node_group, logger)) {
+      return candidate;
+    }
+  }
   // For now, all fusions involve standalone node units (i.e., no wrapping DQ/Q nodes) except
   // MatMul/Gemm w/ LPBQ encodings, Erf, Tanh, Reshape, Concat, and a few others.
   if (starting_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode &&
@@ -197,8 +260,9 @@ static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
 static Ort::Status GetQnnNodeGroupsImpl(/*out*/ std::vector<std::unique_ptr<IQnnNodeGroup>>& qnn_node_groups,
                                         /*out*/ std::vector<size_t>& sorted_qnn_node_group_indices,
                                         QnnModelWrapper& qnn_model_wrapper,
-                                        const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
+                                        std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
                                         const size_t num_node_units,
+                                        std::vector<std::unique_ptr<OrtNodeUnit>>& split_node_units,
                                         const Ort::Logger& logger) {
   const OrtGraph& graph = qnn_model_wrapper.GetOrtGraph();
   const OrtApi& ort_api = qnn_model_wrapper.GetOrtApi();
@@ -216,6 +280,27 @@ static Ort::Status GetQnnNodeGroupsImpl(/*out*/ std::vector<std::unique_ptr<IQnn
   std::unordered_map<const IQnnNodeGroup*, size_t> fused_qnn_node_group_indices;
   std::vector<gsl::not_null<const OrtNodeUnit*>> sorted_node_units;
   sorted_node_units.reserve(num_node_units);
+
+  // Resolve registered QDQ targets before native fusions. Float acceptance replaces
+  // the shared node map so capability partitioning and compilation retain DQ/Q.
+  for (const OrtNode* node : nodes) {
+    const auto found = node_to_node_unit.find(node);
+    RETURN_IF(found == node_to_node_unit.end(), "Could not find NodeUnit for Node.");
+    const OrtNodeUnit* target = found->second;
+    if (target->UnitType() != OrtNodeUnit::Type::QDQGroup || node != &target->GetNode()) {
+      continue;
+    }
+    auto candidate = TryUdoFusions(qnn_model_wrapper, *target, node_to_node_unit, split_node_units,
+                                   node_unit_to_qnn_node_group, logger);
+    if (!candidate) {
+      continue;
+    }
+    fused_qnn_node_group_indices[candidate.get()] = qnn_node_groups.size();
+    for (const OrtNodeUnit* member : candidate->GetNodeUnits()) {
+      node_unit_to_qnn_node_group.emplace(member, candidate.get());
+    }
+    qnn_node_groups.push_back(std::move(candidate));
+  }
 
   // Process just the fusions of NodeUnits first to ensure a correct topological order of all IQnnNodeGroups.
   // This is the same approach taken by ORT utilities for grouping Nodes into NodeUnits.
@@ -239,7 +324,7 @@ static Ort::Status GetQnnNodeGroupsImpl(/*out*/ std::vector<std::unique_ptr<IQnn
     }
 
     std::unique_ptr<IQnnNodeGroup> fused_node_group = TryQnnFusions(qnn_model_wrapper, *node_unit,
-                                                                    node_to_node_unit, node_unit_to_qnn_node_group,
+                                                                    node_to_node_unit, split_node_units, node_unit_to_qnn_node_group,
                                                                     logger);
 
     if (fused_node_group) {
@@ -285,13 +370,14 @@ static Ort::Status GetQnnNodeGroupsImpl(/*out*/ std::vector<std::unique_ptr<IQnn
 
 Ort::Status GetQnnNodeGroups(/*out*/ std::vector<std::unique_ptr<IQnnNodeGroup>>& qnn_node_groups,
                              QnnModelWrapper& qnn_model_wrapper,
-                             const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
+                             std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
                              const size_t num_node_units,
+                             std::vector<std::unique_ptr<OrtNodeUnit>>& split_node_units,
                              const Ort::Logger& logger) {
   std::vector<size_t> sorted_qnn_node_group_indices;
   std::vector<std::unique_ptr<IQnnNodeGroup>> qnn_node_groups_holder;
   RETURN_IF_ERROR(GetQnnNodeGroupsImpl(qnn_node_groups_holder, sorted_qnn_node_group_indices, qnn_model_wrapper,
-                                       node_to_node_unit, num_node_units, logger));
+                                       node_to_node_unit, num_node_units, split_node_units, logger));
 
   // Move IQnnNodeGroups to the output std::vector in sorted (topological) order.
   qnn_node_groups.resize(0);
