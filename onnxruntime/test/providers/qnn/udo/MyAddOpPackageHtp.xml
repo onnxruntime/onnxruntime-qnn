@@ -51,6 +51,52 @@
             <!--This Op is implemented on these Backends-->
             <SupportedBackend>HTP</SupportedBackend>
         </OpDef>
+        <OpDef>
+            <Name>Add</Name>
+            <Description>
+                <Content>
+                    Elementwise ONNX Add for custom-kernel routing tests
+                </Content>
+            </Description>
+            <Input>
+                <Name>in[0]</Name>
+                <Description>
+                    <Content>input</Content>
+                </Description>
+                <Mandatory>true</Mandatory>
+                <Datatype>QNN_DATATYPE_UFIXED_POINT_8</Datatype>
+                <Shape>
+                    <Rank>ND</Rank>
+                </Shape>
+            </Input>
+
+            <Input>
+                <Name>in[1]</Name>
+                <Description>
+                    <Content>input</Content>
+                </Description>
+                <Mandatory>true</Mandatory>
+                <Datatype>QNN_DATATYPE_UFIXED_POINT_8</Datatype>
+                <Shape>
+                    <Rank>ND</Rank>
+                </Shape>
+            </Input>
+
+            <Output>
+                <Name>out[0]</Name>
+                <Description>
+                    <Content>output</Content>
+                </Description>
+                <Mandatory>true</Mandatory>
+                <Datatype>QNN_DATATYPE_UFIXED_POINT_8</Datatype>
+                <Shape>
+                    <Rank>ND</Rank>
+                </Shape>
+            </Output>
+
+            <!--This Op is implemented on these Backends-->
+            <SupportedBackend>HTP</SupportedBackend>
+        </OpDef>
     </OpDefList>
 
 </OpDefCollection>

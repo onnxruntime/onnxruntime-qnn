@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <array>
 #include <gsl/gsl>
 #include <limits>
 #include <memory>
@@ -124,6 +125,10 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
 // UDO candidates can accept QDQ groups that native fusion entry points exclude.
 static std::unordered_map<std::string, std::vector<std::string>> udo_packages;
 
+void SwapUDORegistrationsForTesting(std::unordered_map<std::string, std::vector<std::string>>& packages) {
+  udo_packages.swap(packages);
+}
+
 void registerUDO(const std::string& node_type, const std::string& op_package) {
   // shortcut: registration is process-wide; use session-owned candidates when adding session isolation.
   auto& packages = udo_packages[node_type];
@@ -146,22 +151,42 @@ static std::unique_ptr<IQnnNodeGroup> TryUdoFusions(
                     .c_str());
     return nullptr;
   }
+  const auto& affinity = qmw.GetModelSettings().op_affinity;
+  const auto target_affinity = affinity.Evaluate(target.OpType(), qmw.GetQnnBackendType());
+  if (!target_affinity.IsOK()) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                ("UDO node '" + target.Name() + "' rejected by op affinity: " + target_affinity.GetErrorMessage()).c_str());
+    return nullptr;
+  }
+  using Mode = UDOQDQFusion::Mode;
+  const bool grouped = target.UnitType() == OrtNodeUnit::Type::QDQGroup;
+  const std::array<Mode, 2> modes{grouped ? Mode::Grouped : Mode::Fused, Mode::Unfused};
+  const gsl::span<const Mode> attempts(modes.data(), grouped ? 1 : modes.size());
   for (const auto& package : registered->second) {
-    for (const bool fuse_qdq : {true, false}) {
-      // Preserve selector-built groups; only standalone targets get an unfused retry.
-      if (!fuse_qdq && target.UnitType() == OrtNodeUnit::Type::QDQGroup) {
-        break;
-      }
+    for (const Mode mode : attempts) {
       QnnModelWrapper::FusionValidationGuard validation_guard(qmw);
       auto candidate = UDOQDQFusion::TryFusion(target.OpType(), package, qmw, target,
-                                               node_to_node_unit, claimed, logger, fuse_qdq);
+                                               node_to_node_unit, claimed, logger, mode);
       if (!candidate) {
         continue;
       }
+      bool members_supported = true;
       for (const OrtNodeUnit* member : candidate->GetNodeUnits()) {
-        if (!qmw.GetModelSettings().op_affinity.Evaluate(member->OpType(), qmw.GetQnnBackendType()).IsOK()) {
-          return nullptr;
+        if (member == &target) {
+          continue;
         }
+        const auto member_affinity = affinity.Evaluate(member->OpType(), qmw.GetQnnBackendType());
+        if (!member_affinity.IsOK()) {
+          ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                      ("UDO node '" + target.Name() + "', package '" + package + "' rejected by op affinity for member '" +
+                       member->Name() + "': " + member_affinity.GetErrorMessage())
+                          .c_str());
+          members_supported = false;
+          break;
+        }
+      }
+      if (!members_supported) {
+        continue;
       }
       validation_guard.Commit();
       return candidate;
@@ -172,7 +197,7 @@ static std::unique_ptr<IQnnNodeGroup> TryUdoFusions(
 /// <summary>
 /// Given a starting NodeUnit, this function tries all possible fusions that start with that NodeUnit.
 /// If successful, returns a IQnnNodeGroup object that represents the fusion of various NodeUnits.
-/// Currently only handles standalone NodeUnits that are not in a QDQ unit but that can change in the future.
+/// UDO routing preserves existing QDQ groups; native fusion entry restrictions are checked below.
 /// </summary>
 /// <param name="qnn_model_wrapper">QnnModelWrapper that contains the ONNX GraphViewer. Used for validation.</param>
 /// <param name="starting_node_unit">NodeUnit that potentially starts a fusion.</param>

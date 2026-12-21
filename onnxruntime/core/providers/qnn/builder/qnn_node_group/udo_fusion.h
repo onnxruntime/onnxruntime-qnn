@@ -21,6 +21,10 @@ class QnnModelWrapper;
 /// </summary>
 class UDOQDQFusion : public IQnnNodeGroup {
  public:
+  enum class Mode { Grouped,
+                    Fused,
+                    Unfused };
+
   UDOQDQFusion(
       const std::string& op_type,
       const std::string& op_package,
@@ -43,7 +47,7 @@ class UDOQDQFusion : public IQnnNodeGroup {
   /// <param name="node_to_node_unit">Maps a Node to a OrtNodeUnit.</param>
   /// <param name="node_unit_to_qnn_node_group">Maps a OrtNodeUnit to a IQnnNodeGroup.</param>
   /// <param name="logger"></param>
-  /// <param name="fuse_qdq">Whether to use grouped I/O or discover and fuse surrounding DQ/Q nodes</param>
+  /// <param name="mode">Grouped I/O, surrounding DQ/Q fusion, or original standalone I/O</param>
   /// <returns>A valid IQnnNodeGroup on success or an empty std::unique_ptr otherwise</returns>
   static std::unique_ptr<IQnnNodeGroup> TryFusion(
       const std::string& op_type,
@@ -53,7 +57,7 @@ class UDOQDQFusion : public IQnnNodeGroup {
       const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
       const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
       const Ort::Logger& logger,
-      bool fuse_qdq);
+      Mode mode);
 
  private:
   const std::string op_type_;

@@ -1959,19 +1959,18 @@ ORT QNN EP Custom Op examples and tests target the HTP backend. The `:CPU` op-pa
 
 ### UDO Workflow
 
-#### Step 1: Create a UDO Configuration File
-
+#### **Step 1: Create a UDO Configuration File**
 The configuration defines:
-
 - Operation name
 - Inputs / outputs
 - Parameter definitions
 - Supported data types
 - Backend information
 
-Schema references are available in the QNN SDK. You can also see [MyAddOpPackageHtp.xml](../../onnxruntime/test/providers/qnn/udo/MyAddOpPackageHtp.xml) for HTP backend.
+Schema references are available in the QNN SDK. You can also
+see [MyAddOpPackageHtp.xml](../../onnxruntime/test/providers/qnn/udo/MyAddOpPackageHtp.xml) for HTP backend.
 
-#### Step 2: Generate the UDO Package
+#### **Step 2: Generate the UDO Package**
 
 Use the QNN Op Package Generator:
 
@@ -1980,16 +1979,18 @@ qnn-op-package-generator -p <path/to/op.xml> -o <output_dir>
 ```
 
 The generator creates:
-
 - Package scaffolding
 - Interface provider
 - Backend-specific template code
 
-#### Step 3: Implement Custom Operation
+#### **Step 3: Implement Custom Operation**
 
-Implement the custom operation in the generated `src/ops/*.cpp` skeleton. See [MyAddHTP.cpp](../../onnxruntime/test/providers/qnn/udo/MyAddHTP.cpp) for HTP backend.
+Fill in the generated skeleton:
 
-#### Step 4: Compile the UDO Package
+Your custom logic goes into `src/ops/*.cpp`.
+see [MyAddHTP.cpp](../../onnxruntime/test/providers/qnn/udo/MyAddHTP.cpp) for HTP backend.
+
+#### **Step 4: Compile the UDO Package**
 
 Compile against the QNN SDK and backend toolchains to produce:
 
@@ -2011,9 +2012,11 @@ export HEXAGON_SDK_ROOT=$(realpath Hexagon_SDK/6.5.0.0)
 
 After Step 2 generated `<output_dir>/MyAddOpPackage/`, drop the implementation from Step 3 into `src/ops/MyAdd.cpp` and run `make` from inside the package directory.
 
-**HTP backend (`htp_x86` target):
+**HTP backend (`htp_x86` target):**
 
-The HTP `htp_x86` target needs a Makefile that links the LLVM C++ runtime statically; use the [HTP_Makefile](../../onnxruntime/test/providers/qnn/udo/HTP_Makefile) shipped with this repo in place of the one produced by the generator.
+The HTP `htp_x86` target needs a Makefile that links the LLVM C++ runtime statically; use the
+[HTP_Makefile](../../onnxruntime/test/providers/qnn/udo/HTP_Makefile) shipped with this repo
+in place of the one produced by the generator.
 
 ```bash
 export QNN_SDK_ROOT=<path-to-qnn-sdk>
@@ -2023,11 +2026,16 @@ make -C <output_dir>/MyAddOpPackage htp_x86
 # Output: <output_dir>/MyAddOpPackage/build/x86_64-linux-clang/libQnnMyAddOpPackage.so
 ```
 
-#### Step 5: Execute the Model with UDO
+#### **Step 5: Execute the Model with UDO**
 
-When a model contains nodes in a custom ONNX domain (e.g., `udo_domain::MyAdd`), ORT must have the domain registered before it can load and validate the model. Starting with QNN EP support for `ORT_QNN_CUSTOM_OP_DOMAINS`, the EP factory registers the domain automatically — no manual `Ort::CustomOpDomain` construction is required. This auto-registration is language-agnostic: it applies to any ORT binding (C, C++, Python, etc.) that registers the QNN EP through the plugin EP device path.
+When a model contains nodes in a custom ONNX domain (e.g., `udo_domain::MyAdd`), ORT must have
+the domain registered before it can load and validate the model. Starting with QNN EP support for
+`ORT_QNN_CUSTOM_OP_DOMAINS`, the EP factory registers the domain automatically — no manual
+`Ort::CustomOpDomain` construction is required. This auto-registration is language-agnostic: it
+applies to any ORT binding (C, C++, Python, etc.) that registers the QNN EP through the plugin EP
+device path.
 
-**Set the environment variable before the process starts:
+**Set the environment variable before the process starts:**
 
 ```bash
 export ORT_QNN_CUSTOM_OP_DOMAINS="udo_domain:MyAdd"
@@ -2041,7 +2049,7 @@ Multiple domains and op-types are separated by `;` and `,` respectively:
 export ORT_QNN_CUSTOM_OP_DOMAINS="udo_domain:MyAdd;other_domain:OpA,OpB"
 ```
 
-**Then run inference as usual:
+**Then run inference as usual:**
 
 ```bash
 ./onnxruntime_plugin_ep_onnx_test -v -j 1 \
@@ -2051,11 +2059,22 @@ export ORT_QNN_CUSTOM_OP_DOMAINS="udo_domain:MyAdd;other_domain:OpA,OpB"
   <model>
 ```
 
-> **Note:** `ORT_QNN_CUSTOM_OP_DOMAINS` must be set before `libonnxruntime_providers_qnn.so` is loaded (i.e., before the ORT environment is created). The env var names the *domain and op-types* needed for model-load schema validation. The actual QNN HW kernel still comes from `op_packages` at session time; the two config items are complementary. The ONNX model must declare the custom-op node's output type and shape in its graph (standard ONNX exports always do this); ORT uses that declared information for load-time validation — QNN EP imposes no additional type or shape constraint through the placeholder schema.
+> **Note:** `ORT_QNN_CUSTOM_OP_DOMAINS` must be set before `libonnxruntime_providers_qnn.so` is
+> loaded (i.e., before the ORT environment is created). The env var names the *domain and op-types*
+> needed for model-load schema validation. The actual QNN HW kernel still comes from `op_packages` at
+> session time; the two config items are complementary. The ONNX model must declare the custom-op
+> node's output type and shape in its graph (standard ONNX exports always do this); ORT uses that
+> declared information for load-time validation — QNN EP imposes no additional type or shape
+> constraint through the placeholder schema.
 
-> **Optional — manual domain registration for CPU fallback:** If you need a real CPU kernel to run the op on the CPU EP (e.g., for accuracy comparison), you can still construct an `Ort::CustomOpDomain` manually and register it via session options. The EP-registered placeholder domain and a user-supplied domain for the same domain name are deduplicated by ORT — both coexist safely.
+> **Optional — manual domain registration for CPU fallback:** If you need a real CPU kernel to run
+> the op on the CPU EP (e.g., for accuracy comparison), you can still construct an
+> `Ort::CustomOpDomain` manually and register it via session options. The EP-registered placeholder
+> domain and a user-supplied domain for the same domain name are deduplicated by ORT — both
+> coexist safely.
 
-For a complete end-to-end example, see the QNN UDO unit test at `onnxruntime/test/providers/qnn/udo_op_test.cc` in the source tree.
+For a complete end-to-end example, see the QNN UDO unit test at
+`onnxruntime/test/providers/qnn/udo_op_test.cc` in the source tree.
 
 ### Use a custom package for an existing ONNX operator
 
@@ -2099,7 +2118,7 @@ Use the package's exported interface symbol; QNN EP derives the QNN package name
 - Layout-sensitive operators rewritten by ORT to the internal NHWC domain (`com.ms.internal.nhwc`) are not supported by custom-package mapping. QNN EP logs a warning and continues with native support checks. Supporting these operators requires a follow-up.
 - A target may be a standalone node unit or an existing QDQ group selected by ORT. For an existing group, QNN EP validates the package with the grouped boundary I/O. Rejection preserves the group for native support checks; QNN EP does not split it or retry the original float operator. The package must implement the grouped I/O behavior to accept this candidate. Groups containing an extra Clip or Reshape remain on the native path.
 - Another native fusion may consume the target before UDO routing. Registration does not guarantee an override of a multi-operator pattern.
-- For a standalone target, QNN EP tries safe DQ/Q fusion first. Values bypassed by fusion must not be graph outputs or have consumers outside the candidate; an input may appear in multiple slots of the same target. Output Q fusion requires a single consumer using the value as its data input. If the boundary is unsafe or package validation rejects fusion, QNN EP tries the unfused operator, retaining the surrounding DQ/Q nodes. Each candidate must pass QNN backend op-config validation before QNN EP accepts it.
+- For a standalone target, QNN EP tries safe DQ/Q fusion first. Values bypassed by fusion must not be graph outputs or have consumers outside the candidate; an input may appear in multiple slots of the same target. Output Q fusion requires a single consumer using the value as its data input. If the boundary is unsafe, package validation rejects fusion, or an absorbed DQ/Q node fails op affinity, QNN EP tries the unfused operator, retaining the surrounding DQ/Q nodes. The target must pass op affinity before package validation. Each candidate must pass QNN backend op-config validation and affinity for all its members before QNN EP accepts it. When no DQ/Q nodes can be absorbed, QNN EP validates the original I/O only once per package.
 - When the applicable UDO candidates are rejected, QNN EP continues with the remaining fusion candidates and native op builder. If native support is also rejected, assignment to another EP depends on the session configuration. Explicit package loading/registration errors still fail QNN backend initialization.
 - `INFO` logs identify validated UDO candidates, their node, package, and fused/unfused path. `VERBOSE` logs include rejection reasons and continuation to fallback checks.
 
@@ -2109,17 +2128,13 @@ UDO registration uses a process-wide package registry, separate from native fusi
 
 ### Build and test limitations
 
-Op-package generation and the Hexagon toolchain require a Linux x86_64 build host and a Python 3.10 or 3.12 generator interpreter. The generator interpreter is selected independently of the wheel's target Python version.
+Op-package generation and the Hexagon toolchain require a Linux x86_64 build host and a Python 3.10 or 3.12 generator interpreter. The generator interpreter is selected independently of the wheel's target Python version. Linux x86_64 simulator tests and Android aarch64 JIT/context execution on HTP V81 with QAIRT 2.52 were manually validated. Linux ARM64 device execution remains unvalidated.
 
-Linux x86_64 simulator tests and Android aarch64 JIT/context execution on HTP V81 with QAIRT 2.52 were manually validated. Windows HTP Custom Op support is not claimed by these examples or tests: Windows package builds and HTP Custom Op execution remain unvalidated. Windows ARM64 AOT execution, including signed DSP skel EPContext loading, is deferred. Linux ARM64 device execution also remains unvalidated.
+Native Windows ARM64 hybrid AOT supports consuming Linux-generated Custom Op EPContexts and requires externally prepared DSP package signing artifacts. HTP V81 was manually validated; the V73 profile still requires on-device validation. Windows JIT, graph preparation, x64, ARM64EC, and ARM64X are outside this workflow. The repository does not provide or invoke a signing tool. See the [Windows ARM64 hybrid AOT workflow](../../qcom/scripts/all/custom_op/README.md#windows-arm64-hybrid-aot) for target profiles, staging and signing requirements, execution commands, and validation results. Windows device testing remains a manual QA acceptance step; automatic CI artifact handoff is deferred.
 
 The `onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` CMake option defaults to ON for Linux x86_64 and OFF for Android. With the wrapper, set `ORT_QNN_BUILD_UDO_OP_PACKAGES=ON` to enable Android packages or `OFF` to skip package generation and its tool downloads. An enabled Android fixture checks the built DSP architecture against the device before JIT tests. The graph-preparation fixture supports Linux x86_64 and Android aarch64; other targets skip those tests. Parsing tests reside in `component/qnn_custom_op_test.cc`.
 
-Build archives include CustomOp libraries, target metadata and test scripts without executing tests or generating contexts. The packaged `custom_op/run_custom_op_tests.sh` runs JIT and context-generation/loading unit tests in separate processes on Linux x86_64 and Android aarch64. Contexts are test outputs under `custom_op_contexts/`, outside the packaged assets. Android generates its context on-device without a Linux ORT producer dependency.
-
-Linux ARM64 AOT tests consume SDK-matched contexts produced by the Linux x86_64 test stage; their build archives contain DSP packages and runtime libraries only. Android CI enables the op-package build and runs the filtered test script. No build toolchain is required on test hosts. Windows hybrid AOT and signing are outside this milestone.
-
-Target settings and archive commands are in the sample README.
+Build archives include CustomOp libraries, target metadata and test scripts without executing tests or generating contexts. The packaged `custom_op/run_custom_op_tests.sh` runs JIT and context-generation/loading unit tests in separate processes on Linux x86_64 and Android aarch64. Contexts are test outputs under `custom_op_contexts/`, outside the packaged assets. Android generates its context on-device without a Linux ORT producer dependency. Linux ARM64 AOT tests consume SDK-matched contexts produced by the Linux x86_64 test stage; their build archives contain DSP packages and runtime libraries only. Android CI enables the op-package build and runs the filtered test script. No build toolchain is required on test hosts. Target settings and archive commands are in the sample README.
 
 ### UDO References
 

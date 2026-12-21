@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -30,6 +31,7 @@ namespace {
 class QnnUnit_NodeGroupTest : public ::testing::Test {
  protected:
   void SetUp() override {
+    qnn::SwapUDORegistrationsForTesting(saved_udo_packages_);
     InstallFakeGraphApiStubs(ctx_.stub_ort_api);
     ctx_.stub_ort_api.Graph_GetModelPath = [](const OrtGraph*, const ORTCHAR_T** out) noexcept -> OrtStatus* {
       *out = ORT_TSTR("");
@@ -50,6 +52,11 @@ class QnnUnit_NodeGroupTest : public ::testing::Test {
     backend_ = std::make_unique<StubBackendManager>(ctx_.MakeApiPtrs(), logger_);
   }
 
+  void TearDown() override {
+    qnn::SwapUDORegistrationsForTesting(saved_udo_packages_);
+  }
+
+  std::unordered_map<std::string, std::vector<std::string>> saved_udo_packages_;
   // These dependencies outlive graph/model objects owned by derived fixtures.
   OrtApiStubContext ctx_;
   std::unique_ptr<OrtGlobalApiOverride> api_guard_;
@@ -362,12 +369,7 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
   void SetUp() override {
     QnnUnit_NodeGroupTest::SetUp();
     udo_validation_state = {};
-    // Register once because the production registry intentionally persists across sessions.
-    static const bool registered = [] {
-      qnn::registerUDO("GroupQueryAttention", "TestAttentionPackage");
-      return true;
-    }();
-    (void)registered;
+    qnn::registerUDO("GroupQueryAttention", "TestAttentionPackage");
     ctx_.stub_ort_api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo* vi, bool* out) noexcept -> OrtStatus* {
       *out = reinterpret_cast<const FakeValueInfo*>(vi)->initializer_value != nullptr;
       return nullptr;
@@ -381,7 +383,8 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
     };
     backend_->BackendType() = qnn::QnnBackendType::HTP;
     backend_->QnnInterface().backendValidateOpConfig = ValidateUdoOp;
-    const auto affinity_path = std::filesystem::temp_directory_path() / "udo_gqa_htp_affinity.json";
+    const auto affinity_path = std::filesystem::temp_directory_path() /
+                               ("udo_affinity_" + std::to_string(std::random_device{}()) + "_" + std::to_string(std::random_device{}()) + ".json");
     {
       std::ofstream config(affinity_path);
       config << R"({"op_type":{"GroupQueryAttention":"HTP"}})";
@@ -480,10 +483,10 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
   std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> groups_;
 };
 
-TEST_F(QnnUnit_UdoTest, DefaultCpuAffinityRejectsUdoFusionAndRollsBackTensors) {
+TEST_F(QnnUnit_UdoTest, DefaultCpuAffinitySkipsUdoValidation) {
   settings_ = {};
   ASSERT_NO_FATAL_FAILURE(GetGroups());
-  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  EXPECT_TRUE(udo_validation_state.attempts.empty());
   ASSERT_EQ(groups_.size(), 3u);
   for (const auto& group : groups_) {
     EXPECT_EQ(group->Type(), "OrtNodeUnit");
@@ -567,10 +570,59 @@ TEST_F(QnnUnit_UdoTest, ClaimedQuantizeNodeIsNotClaimedAgain) {
   std::unordered_map<const OrtNodeUnit*, const qnn::IQnnNodeGroup*> claimed{
       {node_units_[2].get(), groups_[0].get()}};
   EXPECT_EQ(qnn::UDOQDQFusion::TryFusion("GroupQueryAttention", "TestAttentionPackage", *wrapper_,
-                                         *node_units_[1], node_unit_map_, claimed, logger_, /*fuse_qdq=*/true),
+                                         *node_units_[1], node_unit_map_, claimed, logger_, qnn::UDOQDQFusion::Mode::Fused),
             nullptr);
   EXPECT_EQ(udo_validation_state.attempts.size(), 1u);
 }
+
+class QnnUnit_UdoMemberAffinityTest : public QnnUnit_UdoTest,
+                                      public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(QnnUnit_UdoMemberAffinityTest, RejectedAbsorbedMemberRetriesOriginalIo) {
+  settings_.op_affinity.SeedDefaultIfAbsent(GetParam(), qnn::QnnBackendType::CPU);
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 2u);
+  EXPECT_EQ(udo_validation_state.attempts[0].input_names, (std::vector<std::string>{"x"}));
+  EXPECT_EQ(udo_validation_state.attempts[1].input_names, (std::vector<std::string>{"dq_x"}));
+  EXPECT_EQ(udo_validation_state.attempts[1].output_names, (std::vector<std::string>{"udo_y"}));
+  ASSERT_EQ(groups_.size(), 3u);
+  EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
+  EXPECT_EQ(groups_[1]->Type(), "UDOQDQFusion");
+  EXPECT_EQ(groups_[1]->GetNodeUnits().size(), 1u);
+  EXPECT_EQ(groups_[2]->Type(), "OrtNodeUnit");
+  EXPECT_FALSE(wrapper_->IsQnnTensorWrapperExist("x"));
+  EXPECT_FALSE(wrapper_->IsQnnTensorWrapperExist("y"));
+  EXPECT_TRUE(wrapper_->IsQnnTensorWrapperExist("dq_x"));
+  EXPECT_TRUE(wrapper_->IsQnnTensorWrapperExist("udo_y"));
+}
+
+INSTANTIATE_TEST_SUITE_P(QnnUnit_UdoAffinity, QnnUnit_UdoMemberAffinityTest,
+                         ::testing::Values("DequantizeLinear", "QuantizeLinear"));
+
+class QnnUnit_UdoNoQdqTest : public QnnUnit_UdoTest,
+                             public ::testing::WithParamInterface<bool> {};
+
+TEST_P(QnnUnit_UdoNoQdqTest, ValidatesOriginalIoOnlyOnce) {
+  udo_validation_state.reject_all = GetParam();
+  graph_.nodes = {{"attention", "GroupQueryAttention", "com.microsoft", 1, {&dq_x_}, {&udo_y_}, {}, 0}};
+  graph_.inputs = {&dq_x_};
+  graph_.outputs = {&udo_y_};
+  dq_x_.producer = nullptr;
+  dq_x_.consumers = {&graph_.nodes[0]};
+  udo_y_.producer = &graph_.nodes[0];
+  udo_y_.consumers.clear();
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  EXPECT_EQ(udo_validation_state.attempts[0].input_names, (std::vector<std::string>{"dq_x"}));
+  EXPECT_EQ(udo_validation_state.attempts[0].output_names, (std::vector<std::string>{"udo_y"}));
+  ASSERT_EQ(groups_.size(), 1u);
+  EXPECT_EQ(groups_[0]->Type(), GetParam() ? "OrtNodeUnit" : "UDOQDQFusion");
+  if (GetParam()) {
+    EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(QnnUnit_UdoNoQdq, QnnUnit_UdoNoQdqTest, ::testing::Bool());
 
 TEST_F(QnnUnit_UdoTest, InternalNhwcSingletonSkipsCustomPackageValidation) {
   graph_.nodes[1].domain = kMSInternalNHWCDomain;
@@ -635,10 +687,6 @@ TEST_F(QnnUnit_UdoTest, RejectedQdqGroupPreservesNativeGroupWithoutFloatRetry) {
     EXPECT_EQ(node_unit_map_.at(node.AsNode()), original_group_);
   }
   EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
-  EXPECT_EQ(qnn::UDOQDQFusion::TryFusion("GroupQueryAttention", "TestAttentionPackage", *wrapper_,
-                                         *original_group_, node_unit_map_, {}, logger_, /*fuse_qdq=*/false),
-            nullptr);
-  EXPECT_EQ(udo_validation_state.attempts.size(), 1u);
 }
 
 TEST_F(QnnUnit_UdoTest, QdqGroupPreservesOptionalInputAndOutputSlots) {
@@ -664,7 +712,7 @@ TEST_F(QnnUnit_UdoTest, QdqGroupAffinityRejectionRetainsOriginalGroup) {
   grouped_target_ = true;
   settings_ = {};
   ASSERT_NO_FATAL_FAILURE(GetGroups());
-  EXPECT_EQ(udo_validation_state.attempts.size(), 1u);
+  EXPECT_TRUE(udo_validation_state.attempts.empty());
   ASSERT_EQ(groups_.size(), 1u);
   EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
   EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), original_group_);

@@ -340,20 +340,22 @@ std::unique_ptr<IQnnNodeGroup> UDOQDQFusion::TryFusion(
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger,
-    bool fuse_qdq) {
+    Mode mode) {
+  const bool fuse_qdq = mode == Mode::Fused;
   const std::string diagnostic = "UDO node '" + udo_node_unit.Name() + "', package '" + op_package +
-                                 "', candidate " + (fuse_qdq ? "fused" : "unfused");
+                                 "', candidate " + (mode == Mode::Grouped ? "grouped" : fuse_qdq ? "fused"
+                                                                                                 : "unfused");
   const bool is_qdq_group = udo_node_unit.UnitType() == OrtNodeUnit::Type::QDQGroup;
-  if (is_qdq_group && (!fuse_qdq || udo_node_unit.GetRedundantClipNode() || udo_node_unit.GetOutputReshapeNode())) {
+  if (is_qdq_group && (udo_node_unit.GetRedundantClipNode() || udo_node_unit.GetOutputReshapeNode())) {
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
-                (diagnostic + " rejected: existing QDQ groups cannot be unpacked or absorb extra Clip/Reshape nodes.").c_str());
+                (diagnostic + " rejected: existing QDQ groups with extra Clip/Reshape nodes are not supported.").c_str());
     return nullptr;
   }
   // find all input DequantizeLinear nodes
   std::map<size_t, const OrtNodeUnit*> input_node_units;
   // find all output QuantizeLinear nodes
   std::map<size_t, const OrtNodeUnit*> output_node_units;
-  if (fuse_qdq && !is_qdq_group) {
+  if (fuse_qdq) {
     Ort::Status status = GetInputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, node_unit_to_qnn_node_group, input_node_units);
     if (!status.IsOK()) {
       ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (diagnostic + " rejected: " + status.GetErrorMessage()).c_str());
@@ -364,6 +366,10 @@ std::unique_ptr<IQnnNodeGroup> UDOQDQFusion::TryFusion(
       ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (diagnostic + " rejected: " + status.GetErrorMessage()).c_str());
       return nullptr;
     }
+  }
+
+  if (fuse_qdq && input_node_units.empty() && output_node_units.empty()) {
+    return nullptr;  // The caller will validate the identical unfused I/O once.
   }
 
   // Convert UDO node

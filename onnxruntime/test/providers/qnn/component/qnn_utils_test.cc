@@ -428,7 +428,7 @@ TEST(QnnUnit_UtilsTest, OstreamQnnStringScalar) {
   scalar.stringValue = nullptr;
   std::ostringstream null_output;
   null_output << scalar;
-  EXPECT_EQ(null_output.str(), "NULL");
+  EXPECT_EQ(null_output.str(), "<null>");
 }
 
 TEST(QnnUnit_UtilsTest, OstreamQnnScalar_INT64PrintsNotSupported) {

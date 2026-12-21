@@ -18,6 +18,10 @@
 #include "onnxruntime_cxx_api.h"
 #include "onnxruntime_c_api.h"
 
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+#include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
+#endif
+
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
@@ -253,9 +257,10 @@ class QnnHTPUdoConfigurationErrorTests : public QnnHTPBackendTests {
   }
 };
 
-static ProviderOptions UdoProviderOptions(const std::filesystem::path& host, const std::filesystem::path& dsp = {}) {
-  std::string packages = "MyAdd:" + host.string() + ":MyAddOpPackageInterfaceProvider:CPU";
-  if (!dsp.empty()) packages += ",MyAdd:" + dsp.string() + ":MyAddOpPackageInterfaceProvider:HTP";
+static ProviderOptions UdoProviderOptions(const std::filesystem::path& host, const std::filesystem::path& dsp = {},
+                                          const std::string& op_type = "MyAdd") {
+  std::string packages = op_type + ":" + host.string() + ":MyAddOpPackageInterfaceProvider:CPU";
+  if (!dsp.empty()) packages += "," + op_type + ":" + dsp.string() + ":MyAddOpPackageInterfaceProvider:HTP";
   return {{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}, {"op_packages", packages}};
 }
 
@@ -328,6 +333,57 @@ TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd) {
   RunOpTestOnHTP("MyAdd", TestInputDef<float>({1, 32}, false, -1.0f, 1.0f),
                  {MakeAttribute("constant", kMyAddConstant)},
                  UdoProviderOptions(package_path(), dsp_path()), 11, ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd_OverridesOnnxAddQdqGroup) {
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+  struct ScopedRegistry {
+    std::unordered_map<std::string, std::vector<std::string>> saved;
+    ScopedRegistry() { qnn::SwapUDORegistrationsForTesting(saved); }
+    ~ScopedRegistry() { qnn::SwapUDORegistrationsForTesting(saved); }
+  } registry;
+  ScopedUdoDomain env(nullptr);
+  ModelTestBuilder builder;
+  const TestInputDef<float> input({1, 32}, false, 0.0f, 1.0f);
+  for (const std::string name : {"lhs", "rhs"}) {
+    MakeTestInput<float>(builder, name, input);
+    AddQDQNodePair<uint8_t>(builder, name + "_qdq", name, 1.0f / 255.0f, 0);
+  }
+  builder.AddNode("custom_add", "Add", {"lhs_qdq_dq_out", "rhs_qdq_dq_out"}, {"sum"});
+  AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "sum_qdq", "sum", 2.0f / 255.0f, 0);
+  auto* opset = builder.model_.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(13);
+  builder.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+
+  const auto options = UdoProviderOptions(package_path(), dsp_path(), "Add");
+  QnnTestLogCapture diagnostics;
+  Ort::SessionOptions session_options;
+  AttachQnnTestLogCapture(session_options, diagnostics);
+  session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
+  session_options.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");
+  RegisteredEpDeviceUniquePtr registered_ep;
+  ASSERT_NO_FATAL_FAILURE(RegisterQnnEpLibrary(registered_ep, session_options, "QNNExecutionProvider", options));
+  const auto model_data = builder.model_.SerializeAsString();
+  Ort::Session session(*GetOrtEnv(), model_data.data(), model_data.size(), session_options);
+  ASSERT_NO_FATAL_FAILURE(VerifyEPNodeAssignment(session, "QNNExecutionProvider", ExpectedEPNodeAssignment::All));
+  EXPECT_GT(diagnostics.CountContaining("UDO node 'custom_add', package 'MyAddOpPackage', candidate grouped passed validation"), 0u);
+
+  std::vector<Ort::Value> outputs;
+  Ort::RunOptions run_options;
+  ASSERT_NO_FATAL_FAILURE(RunWithEP(session, run_options, builder.feeds_, outputs));
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto count = builder.feeds_.at("lhs").GetTensorTypeAndShapeInfo().GetElementCount();
+  const auto* lhs = builder.feeds_.at("lhs").GetTensorData<float>();
+  const auto* rhs = builder.feeds_.at("rhs").GetTensorData<float>();
+  ASSERT_EQ(outputs[0].GetTensorTypeAndShapeInfo().GetElementCount(), count);
+  const auto* actual = outputs[0].GetTensorData<float>();
+  for (size_t i = 0; i < count; ++i) {
+    EXPECT_NEAR(actual[i], lhs[i] + rhs[i], 3.0f * 2.0f / 255.0f);
+  }
+#else
+  GTEST_SKIP() << "Native-op override test requires internal symbols to isolate the package registry";
+#endif
 }
 
 TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd_AutoDomainOnly) {
