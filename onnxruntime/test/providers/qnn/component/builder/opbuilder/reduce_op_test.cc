@@ -16,7 +16,7 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
-void RegisterReduceMeanAxes(const std::vector<int64_t>& axes) {
+void InitializeReduceMeanAxesInitializer(const std::vector<int64_t>& axes) {
   MockInitSpec spec;
   spec.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
   spec.dims = {static_cast<int64_t>(axes.size())};
@@ -25,9 +25,9 @@ void RegisterReduceMeanAxes(const std::vector<int64_t>& axes) {
   g_mock_init_reg.Add("axes", std::move(spec));
 }
 
-void CheckReduceMeanFloatTranslation(int opset) {
+void AssertReduceMeanFp32Translation(int opset) {
   g_mock_init_reg.clear();
-  if (opset == 18) RegisterReduceMeanAxes({0, 1});
+  if (opset == 18) InitializeReduceMeanAxesInitializer({0, 1});
   OpBuilderTestContext ctx;
   SetupMockInitRegistryStubs(ctx);
   ctx.input_info.names = {"input"};
@@ -83,9 +83,9 @@ void CheckReduceMeanFloatTranslation(int opset) {
   EXPECT_EQ(wrapper->GetQnnTensorWrapper("output").GetTensorType(), QNN_TENSOR_TYPE_APP_READ);
 }
 
-void CheckReduceMeanAxesRejection(bool empty_noop, const char* error) {
+void AssertReduceMeanAxesRejection(bool empty_noop, const char* error) {
   g_mock_init_reg.clear();
-  if (empty_noop) RegisterReduceMeanAxes({});
+  if (empty_noop) InitializeReduceMeanAxesInitializer({});
   OpBuilderTestContext ctx;
   SetupMockInitRegistryStubs(ctx);
   auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
@@ -110,16 +110,16 @@ void CheckReduceMeanAxesRejection(bool empty_noop, const char* error) {
 // These assert the common translation contract from CPU legacy cases; mock
 // tensors do not execute their random inputs or establish CPU backend numerics.
 TEST(QnnUnit_ReduceMean_OpBuilderTest, ReduceMeanOpset18) {
-  CheckReduceMeanFloatTranslation(18);
+  AssertReduceMeanFp32Translation(18);
 }
 TEST(QnnUnit_ReduceMean_OpBuilderTest, ReduceMeanOpset13) {
-  CheckReduceMeanFloatTranslation(13);
+  AssertReduceMeanFp32Translation(13);
 }
 TEST(QnnUnit_ReduceMean_OpBuilderTest, DynamicAxes_Rejected) {
-  CheckReduceMeanAxesRejection(false, "must be an initializer");
+  AssertReduceMeanAxesRejection(false, "must be an initializer");
 }
 TEST(QnnUnit_ReduceMean_OpBuilderTest, EmptyAxesNoop_Rejected) {
-  CheckReduceMeanAxesRejection(true, "does not support NoOp");
+  AssertReduceMeanAxesRejection(true, "does not support NoOp");
 }
 
 }  // namespace test
@@ -160,7 +160,7 @@ void SetupReduceMinEmission(OpBuilderTestContext& ctx) {
   };
 }
 
-void CheckReduceMinEmission(const ReduceMinSpec& spec, const std::vector<int64_t>& expected_axes) {
+void AssertReduceMinEmission(const ReduceMinSpec& spec, const std::vector<int64_t>& expected_axes) {
   g_mock_init_reg.clear();
   OpBuilderTestContext ctx;
   SetupReduceMinEmission(ctx);
@@ -195,7 +195,7 @@ void CheckReduceMinEmission(const ReduceMinSpec& spec, const std::vector<int64_t
   EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("axes"));  // Parameter, not a data input.
 }
 
-void CheckReduceMinAxesRejection(bool empty_noop) {
+void AssertReduceMinAxesRejection(bool empty_noop) {
   g_mock_init_reg.clear();
   OpBuilderTestContext ctx;
   SetupMockInitRegistryStubs(ctx);
@@ -230,7 +230,7 @@ void CheckReduceMinAxesRejection(bool empty_noop) {
 class QnnUnit_ReduceMin_OpBuilderTest : public ::testing::TestWithParam<ReduceMinSpec> {};
 
 TEST_P(QnnUnit_ReduceMin_OpBuilderTest, EmitsMinWithAxesAndDeclaredFp32Shapes) {
-  CheckReduceMinEmission(GetParam(), GetParam().axes);
+  AssertReduceMinEmission(GetParam(), GetParam().axes);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -238,20 +238,20 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<ReduceMinSpec>& info) { return std::string(info.param.name); });
 
 TEST(QnnUnit_ReduceMin_EnhancementTest, NegativeAxesSorted_NoKeepDims) {
-  CheckReduceMinEmission({"NegativeAxesSorted_NoKeepDims", ReduceMinProfile::Float, 18, {2, 3, 4}, {2}, {-1, 1}, false},
-                         {1, 2});
+  AssertReduceMinEmission({"NegativeAxesSorted_NoKeepDims", ReduceMinProfile::Float, 18, {2, 3, 4}, {2}, {-1, 1}, false},
+                          {1, 2});
 }
 
 TEST(QnnUnit_ReduceMin_EnhancementTest, EmptyAxes_DefaultAllDimensions) {
-  CheckReduceMinEmission({"EmptyAxes_DefaultAllDimensions", ReduceMinProfile::Float, 18, {2, 2}, {1, 1}, {}}, {0, 1});
+  AssertReduceMinEmission({"EmptyAxes_DefaultAllDimensions", ReduceMinProfile::Float, 18, {2, 2}, {1, 1}, {}}, {0, 1});
 }
 
 TEST(QnnUnit_ReduceMin_EnhancementTest, DynamicAxes_RejectedBeforeBackendValidation) {
-  CheckReduceMinAxesRejection(false);
+  AssertReduceMinAxesRejection(false);
 }
 
 TEST(QnnUnit_ReduceMin_EnhancementTest, EmptyAxesNoOp_RejectedBeforeBackendValidation) {
-  CheckReduceMinAxesRejection(true);
+  AssertReduceMinAxesRejection(true);
 }
 
 TEST(QnnUnit_ReduceMin_EnhancementTest, SharedAxesInitializer_EmitsConnectedReductions) {

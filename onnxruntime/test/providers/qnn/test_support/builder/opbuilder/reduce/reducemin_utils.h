@@ -77,8 +77,8 @@ inline InputDef MakeReduceMinInput(const ReduceMinSpec& spec) {
 }
 
 template <typename ModelBuilder>
-inline void AddReduceMinNode(ModelBuilder& builder, const ReduceMinSpec& spec,
-                             const std::string& data_name, const std::string& output_name) {
+inline void BuildReduceMinNode(ModelBuilder& builder, const ReduceMinSpec& spec,
+                               const std::string& data_name, const std::string& output_name) {
   std::vector<std::string> inputs{data_name};
   auto attrs = std::vector{builder.MakeScalarAttribute("keepdims", static_cast<int64_t>(spec.keepdims))};
   if (spec.opset >= 18) {
@@ -92,24 +92,24 @@ inline void AddReduceMinNode(ModelBuilder& builder, const ReduceMinSpec& spec,
 }
 
 template <typename InputDef>
-inline auto MakeReduceMinFloatModelFn(const ReduceMinSpec& spec, const InputDef& input) {
+inline auto BuildReduceMinFp32Model(const ReduceMinSpec& spec, const InputDef& input) {
   return [spec, input](auto& builder) {
     MakeTestInput(builder, "input", input);
     builder.MakeOutput("output");
-    AddReduceMinNode(builder, spec, "input", "output");
+    BuildReduceMinNode(builder, spec, "input", "output");
   };
 }
 
 template <typename InputDef, typename Params>
-inline auto MakeReduceMinQdqModelFn(const ReduceMinSpec& spec, const InputDef& input,
-                                    const Params& input_params) {
+inline auto BuildReduceMinQDQModel(const ReduceMinSpec& spec, const InputDef& input,
+                                   const Params& input_params) {
   return [spec, input, input_params](auto& builder, std::vector<Params>& output_params) {
     ASSERT_EQ(output_params.size(), 1u);
     EXPECT_EQ(builder.rand_gen_.GetRandomSeed(), 2345u);
     MakeTestInput(builder, "input", input);
     const auto input_qdq = AddQDQNodePair(builder, "qdq_in", "input", input_params.scale,
                                           input_params.zero_point, false);
-    AddReduceMinNode(builder, spec, input_qdq, "reduce_out");
+    BuildReduceMinNode(builder, spec, input_qdq, "reduce_out");
     // TestQDQModelAccuracy computes these from real CPU FP32 outputs. ReduceMin
     // does not preserve the input range; never substitute input_params here.
     AddQDQNodePairWithOutputAsGraphOutput(builder, "qdq_out", "reduce_out", output_params[0].scale,
