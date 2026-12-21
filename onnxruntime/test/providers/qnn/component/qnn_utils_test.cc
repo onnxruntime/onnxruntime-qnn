@@ -66,6 +66,38 @@ namespace test {
 // `oss << qnn_value` resolves to the qnn::utils overload.
 using qnn::utils::operator<<;
 
+TEST(QnnUnit_UtilsTest, UnpackInitializerData_Int32PreservesSignedValues) {
+  g_mock_init_reg.clear();
+  const std::vector<int32_t> values = {std::numeric_limits<int32_t>::min(), -7, 0,
+                                       std::numeric_limits<int32_t>::max()};
+  const auto* initializer = g_mock_init_reg.AddTensorInt32("signed_values", {2, 2}, values);
+  OrtApiStubContext context;
+  SetupMockInitRegistryStubs(context);
+  std::vector<uint8_t> bytes;
+
+  const auto status = qnn::utils::UnpackInitializerData(context.stub_ort_api, initializer, {}, bytes);
+
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_EQ(bytes.size(), values.size() * sizeof(int32_t));
+  EXPECT_EQ(std::memcmp(bytes.data(), values.data(), bytes.size()), 0);
+}
+
+TEST(QnnUnit_UtilsTest, UnpackInitializerData_Int64PreservesSignedValues) {
+  g_mock_init_reg.clear();
+  const std::vector<int64_t> values = {std::numeric_limits<int64_t>::min(), -7, 0,
+                                       std::numeric_limits<int64_t>::max()};
+  const auto* initializer = g_mock_init_reg.AddTensorInt64("signed_values", {2, 2}, values);
+  OrtApiStubContext context;
+  SetupMockInitRegistryStubs(context);
+  std::vector<uint8_t> bytes;
+
+  const auto status = qnn::utils::UnpackInitializerData(context.stub_ort_api, initializer, {}, bytes);
+
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_EQ(bytes.size(), values.size() * sizeof(int64_t));
+  EXPECT_EQ(std::memcmp(bytes.data(), values.data(), bytes.size()), 0);
+}
+
 TEST(QnnUnit_UtilsTest, LowPowerBlockQuantizeData_ZeroBlockSizeReturnsError) {
   const std::vector<float> data = {1.0f, 2.0f, 4.0f, 6.0f};
   const std::vector<uint32_t> shape = {1, 4};
@@ -467,11 +499,46 @@ TEST(QnnUnit_UtilsTest, OstreamQnnScalar_FLOAT64PrintsValue) {
   EXPECT_FALSE(oss.str().empty());
 }
 
+TEST(QnnUnit_UtilsTest, OstreamQnnScalar_StringPrintsValue) {
+  Qnn_Scalar_t scalar = QNN_SCALAR_INIT;
+  scalar.dataType = QNN_DATATYPE_STRING;
+  scalar.stringValue = "string attribute";
+  std::ostringstream stream;
+  stream << scalar;
+  EXPECT_EQ(stream.str(), "string attribute");
+}
+
+TEST(QnnUnit_UtilsTest, OstreamQnnScalar_EmptyStringPrintsEmptyValue) {
+  Qnn_Scalar_t scalar = QNN_SCALAR_INIT;
+  scalar.dataType = QNN_DATATYPE_STRING;
+  scalar.stringValue = "";
+  std::ostringstream stream;
+  stream << scalar;
+  EXPECT_TRUE(stream.good());
+  EXPECT_TRUE(stream.str().empty());
+}
+
+TEST(QnnUnit_UtilsTest, OstreamQnnScalar_NullStringPrintsPlaceholder) {
+  Qnn_Scalar_t scalar = QNN_SCALAR_INIT;
+  scalar.dataType = QNN_DATATYPE_STRING;
+  scalar.stringValue = nullptr;
+  std::ostringstream stream;
+  stream << scalar;
+  EXPECT_TRUE(stream.good());
+  EXPECT_EQ(stream.str(), "<null>");
+}
+
 TEST(QnnUnit_UtilsTest, OstreamQnnScalar_UnknownThrows) {
   Qnn_Scalar_t s{};
   s.dataType = static_cast<Qnn_DataType_t>(9999);
   std::ostringstream oss;
   EXPECT_THROW(oss << s, Ort::Exception);
+}
+
+TEST(QnnUnit_UtilsTest, OstreamQnnDataType_StringPrintsSymbolicName) {
+  std::ostringstream stream;
+  stream << QNN_DATATYPE_STRING;
+  EXPECT_EQ(stream.str(), "QNN_DATATYPE_STRING");
 }
 
 TEST(QnnUnit_UtilsTest, OstreamQnnDataType_UnknownThrows) {

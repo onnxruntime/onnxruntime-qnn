@@ -45,9 +45,12 @@ def build_repo(tmp_path: Path) -> Path:
         "get_android_sdk_root() { get_tools_dir; }\n"
         "get_android_ndk_root() { get_tools_dir; }\n"
     )
-    (scripts / "run_tests.sh").touch()
+    test_runner = scripts / "run_tests.sh"
+    test_runner.write_text("#!/bin/sh\nexit 0\n")
+    test_runner.chmod(0o755)
     all_scripts = tmp_path / "qcom/scripts/all"
     all_scripts.mkdir()
+    shutil.copy2(QCOM_ROOT / "scripts/all/ort_build_identity.py", all_scripts / "ort_build_identity.py")
     (all_scripts / "python_test_files.txt").touch()
     (all_scripts / "fetch_cmake_deps.py").touch()
     shutil.copy2(QCOM_ROOT / "scripts/all/qairt_sdk_identity.py", all_scripts / "qairt_sdk_identity.py")
@@ -208,6 +211,27 @@ def test_successful_mode_switches_reconfigure_and_replace_marker(build_repo: Pat
     calls = (build_repo / "build/linux-x86_64/calls.jsonl").read_text().splitlines()
     assert len(calls) == 4
     assert all(json.loads(call) == {"update": True, "marker_exists": False} for call in calls)
+
+
+@pytest.mark.parametrize("target_arch", ["x86_64", "x86_64_ubuntu_22_04", "aarch64_manylinux_2_34"])
+def test_source_test_mode_does_not_reconfigure_container_build(build_repo: Path, target_arch: str) -> None:
+    result = run_build(build_repo, "normal", target_arch=target_arch)
+    assert result.returncode == 0, result.stderr
+    root = build_repo / f"build/linux-{target_arch}"
+    cache = root / "RelWithDebInfo/CMakeCache.txt"
+    container_cache = (
+        f"CMAKE_CACHEFILE_DIR:INTERNAL=/ort/build/linux-{target_arch}/RelWithDebInfo\n"
+        "CMAKE_HOME_DIRECTORY:INTERNAL=/ort/cmake\n"
+    )
+    cache.write_text(container_cache)
+    # The container writes different SDK paths and may not export host-side markers.
+    (root / "qairt-sdk-path-RelWithDebInfo.txt").write_text("/ort_caches/qairt")
+    (root / "ort-build-identity-RelWithDebInfo.txt").unlink()
+    result = run_build(build_repo, "normal", task_mode="test", target_arch=target_arch)
+    assert result.returncode == 0, result.stderr
+    calls = (root / "calls.jsonl").read_text().splitlines()
+    assert len(calls) == 1
+    assert cache.read_text() == container_cache
 
 
 @pytest.mark.parametrize("initial_mode", ["normal", "coverage"])
@@ -638,3 +662,14 @@ def test_fresh_x86_build_schedules_custom_op_aot_without_archiving(build_repo, m
     ]
     assert not (build / "custom_op/contexts").exists()
     assert (build / "custom_op_contexts/81/myadd_ctx.onnx").is_file()
+
+
+def test_native_archive_packages_windows_metadata_without_generating_contexts(build_repo):
+    result = run_build(build_repo, "normal")
+    assert result.returncode == 0, result.stderr
+    result = run_build(build_repo, "normal", task_mode="archive")
+    assert result.returncode == 0, result.stderr
+    call = (build_repo / "custom-op-prepare.txt").read_text()
+    assert "--profile windows" in call
+    assert "custom_op_windows_targets.json" in call
+    assert "--host-build" not in call
