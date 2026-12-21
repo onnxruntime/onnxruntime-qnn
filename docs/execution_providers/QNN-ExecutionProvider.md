@@ -2096,6 +2096,7 @@ Use the package's exported interface symbol; QNN EP derives the QNN package name
 
 #### Routing and validation
 
+- Layout-sensitive operators rewritten by ORT to the internal NHWC domain (`com.ms.internal.nhwc`) are not supported by custom-package mapping. QNN EP logs a warning and continues with native support checks. Supporting these operators requires a follow-up.
 - A target may be a standalone node unit or an existing QDQ group selected by ORT. For an existing group, QNN EP validates the package with the grouped boundary I/O. Rejection preserves the group for native support checks; QNN EP does not split it or retry the original float operator. The package must implement the grouped I/O behavior to accept this candidate. Groups containing an extra Clip or Reshape remain on the native path.
 - Another native fusion may consume the target before UDO routing. Registration does not guarantee an override of a multi-operator pattern.
 - For a standalone target, QNN EP tries safe DQ/Q fusion first. Values bypassed by fusion must not be graph outputs or have consumers outside the candidate; an input may appear in multiple slots of the same target. Output Q fusion requires a single consumer using the value as its data input. If the boundary is unsafe or package validation rejects fusion, QNN EP tries the unfused operator, retaining the surrounding DQ/Q nodes. Each candidate must pass QNN backend op-config validation before QNN EP accepts it.

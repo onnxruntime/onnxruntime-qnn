@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
+#include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #include "core/providers/qnn/builder/qnn_node_group/udo_fusion.h"
 #include "test/providers/qnn/infra/qnn_fake_ort_graph.h"
@@ -569,6 +570,36 @@ TEST_F(QnnUnit_UdoTest, ClaimedQuantizeNodeIsNotClaimedAgain) {
                                          *node_units_[1], node_unit_map_, claimed, logger_, /*fuse_qdq=*/true),
             nullptr);
   EXPECT_EQ(udo_validation_state.attempts.size(), 1u);
+}
+
+TEST_F(QnnUnit_UdoTest, InternalNhwcSingletonSkipsCustomPackageValidation) {
+  graph_.nodes[1].domain = kMSInternalNHWCDomain;
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  EXPECT_TRUE(udo_validation_state.attempts.empty());
+  ASSERT_EQ(groups_.size(), 3u);
+  EXPECT_EQ(node_units_.size(), 3u);
+  for (size_t i = 0; i < graph_.nodes.size(); ++i) {
+    EXPECT_EQ(node_unit_map_.at(graph_.nodes[i].AsNode()), node_units_[i].get());
+  }
+  for (const auto& group : groups_) {
+    EXPECT_EQ(group->Type(), "OrtNodeUnit");
+  }
+  EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+}
+
+TEST_F(QnnUnit_UdoTest, InternalNhwcQdqGroupSkipsCustomPackageValidation) {
+  graph_.nodes[1].domain = kMSInternalNHWCDomain;
+  grouped_target_ = true;
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  EXPECT_TRUE(udo_validation_state.attempts.empty());
+  ASSERT_EQ(groups_.size(), 1u);
+  EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
+  EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), original_group_);
+  EXPECT_EQ(node_units_.size(), 1u);
+  for (const auto& node : graph_.nodes) {
+    EXPECT_EQ(node_unit_map_.at(node.AsNode()), original_group_);
+  }
+  EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
 }
 
 TEST_F(QnnUnit_UdoTest, QdqGroupAcceptanceClaimsTheOriginalGroup) {
