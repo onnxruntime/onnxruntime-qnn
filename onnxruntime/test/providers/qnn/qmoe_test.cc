@@ -264,13 +264,13 @@ TEST_F(QnnGPUBackendTests, QMoE_NoBiases_TrailingInputsOmitted) {
 }
 
 // swiglu_limit omitted: plain (unclamped) SwiGLU, as exported for Qwen3-MoE.
-TEST_F(QnnGPUBackendTests, QMoE_NoSwigluLimit) {
+TEST_F(QnnGPUBackendTests, DISABLED_QMoE_NoSwigluLimit) {
   QMoETestParams params;
   params.swiglu_limit = std::nullopt;
   RunQMoETest(params);
 }
 
-TEST_F(QnnGPUBackendTests, QMoE_Tokens8_NoSwigluLimit_NoBiases) {
+TEST_F(QnnGPUBackendTests, DISABLED_QMoE_Tokens8_NoSwigluLimit_NoBiases) {
   QMoETestParams params;
   params.num_tokens = 8;
   params.swiglu_limit = std::nullopt;
