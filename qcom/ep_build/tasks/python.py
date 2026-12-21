@@ -43,7 +43,7 @@ def uv_pip_install_cmd(
     index_url: str | None = None,
 ) -> list[str]:
     cmd = (
-        ["uv", "pip", "install"]
+        ["uv", "pip", "install", "--tls-ca-store", "system"]
         + [f"--requirement={r}" for r in requirements]
         + [f"--find-links={p}" for p in find_links]
         + [str(p) for p in packages]
@@ -204,7 +204,7 @@ class CreateVenvTask(CompositeTask):
                                         "pip",
                                         "--upgrade",
                                     ],
-                                    ["python", "-m", "pip", "install", "uv"],
+                                    ["python", "-m", "pip", "install", "-r", str(REPO_ROOT / "uv-requirements.txt")],
                                 ],
                             ),
                         ],

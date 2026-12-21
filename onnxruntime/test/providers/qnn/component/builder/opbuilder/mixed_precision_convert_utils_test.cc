@@ -3,6 +3,7 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -14,6 +15,7 @@
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/mock_init_registry.h"
 #include "test/providers/qnn/infra/mock_node_unit.h"
+#include "test/providers/qnn/infra/qnn_module_state_test_utils.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
 using namespace onnxruntime;
@@ -149,7 +151,26 @@ TEST_P(QnnUnit_MatMulComponentTest, DynamicU16Conversion) {
                                    std::vector<int64_t>{2, 2}, lhs_scale, lhs_zp);
     auto node_unit = MakeMockQDQNodeUnit("MatMul", {lhs, rhs}, {output}, "matmul");
 
-    const auto status = builder->AddToModelBuilder(*wrapper, node_unit, ctx.ort_logger, do_op_validation);
+    std::vector<std::string> log_messages;
+    OrtApi logging_api = Ort::GetApi();
+    logging_api.Logger_GetLoggingSeverityLevel =
+        [](const OrtLogger*, OrtLoggingLevel* severity) noexcept -> OrtStatus* {
+      *severity = ORT_LOGGING_LEVEL_VERBOSE;
+      return nullptr;
+    };
+    logging_api.Logger_LogMessage =
+        [](const OrtLogger* logger, OrtLoggingLevel severity, const char* message,
+           const ORTCHAR_T*, int, const char*) noexcept -> OrtStatus* {
+      if (severity == ORT_LOGGING_LEVEL_VERBOSE) {
+        auto& messages = *reinterpret_cast<std::vector<std::string>*>(const_cast<OrtLogger*>(logger));
+        messages.emplace_back(message);
+      }
+      return nullptr;
+    };
+    OrtGlobalApiOverride logging_override{&logging_api};
+    Ort::Logger conversion_logger{reinterpret_cast<const OrtLogger*>(&log_messages)};
+
+    const auto status = builder->AddToModelBuilder(*wrapper, node_unit, conversion_logger, do_op_validation);
     ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
 
     size_t convert_count = 0;
@@ -167,6 +188,25 @@ TEST_P(QnnUnit_MatMulComponentTest, DynamicU16Conversion) {
       }
     }
     EXPECT_EQ(convert_count, test_case.expect_convert ? 1u : 0u);
+
+    size_t conversion_log_count = 0;
+    for (const auto& message : log_messages) {
+      const std::string option = std::string("force_symmetric_uint16_on_matmul=") + (test_case.enabled ? "1" : "0");
+      if (message.find(option) == std::string::npos) {
+        continue;
+      }
+      ++conversion_log_count;
+      EXPECT_NE(message.find("MatMul node 'matmul', input 'input1'"), std::string::npos);
+      const char* output_type = test_case.expected_type == QNN_DATATYPE_UFIXED_POINT_16 ? "symmetric uint16" : "uint8";
+      const char* policy = test_case.arch < QNN_HTP_DEVICE_ARCH_V73                  ? "Symmetric uint16 unavailable on the resolved HTP architecture"
+                           : test_case.enabled                                       ? "Heuristic overridden"
+                           : test_case.expected_type == QNN_DATATYPE_UFIXED_POINT_16 ? "Satisfied heuristic"
+                                                                                     : "Did not satisfy heuristic";
+      EXPECT_NE(message.find(option + "; " + policy + ", asymmetric uint16 -> " + output_type), std::string::npos);
+    }
+    const bool expect_conversion_log = test_case.expect_convert && !test_case.static_rhs &&
+                                       qnn::IsNpuBackend(test_case.backend_type);
+    EXPECT_EQ(conversion_log_count, expect_conversion_log ? 1u : 0u);
   }
 }
 
@@ -176,10 +216,16 @@ INSTANTIATE_TEST_SUITE_P(
         MatMulConversionCase{"DefaultLowRange", false, QNN_HTP_DEVICE_ARCH_V73, 0.0001525f, 32787,
                              QNN_DATATYPE_UFIXED_POINT_8},
         MatMulConversionCase{"DefaultHighRange", false, QNN_HTP_DEVICE_ARCH_V73, 0.002f, 32787,
+                             QNN_DATATYPE_UFIXED_POINT_16},
+        MatMulConversionCase{"DefaultAtThreshold", false, QNN_HTP_DEVICE_ARCH_V73, 0.15f / 128.5f, 32787,
                              QNN_DATATYPE_UFIXED_POINT_8},
+        MatMulConversionCase{"DefaultAboveThreshold", false, QNN_HTP_DEVICE_ARCH_V73,
+                             std::nextafter(0.15f / 128.5f, 1.0f), 32787, QNN_DATATYPE_UFIXED_POINT_16},
         MatMulConversionCase{"EnabledLowRange", true, QNN_HTP_DEVICE_ARCH_V73, 0.0001525f, 32787,
                              QNN_DATATYPE_UFIXED_POINT_16},
         MatMulConversionCase{"EnabledHighRange", true, QNN_HTP_DEVICE_ARCH_V73, 0.002f, 32787,
+                             QNN_DATATYPE_UFIXED_POINT_16},
+        MatMulConversionCase{"EnabledAtThreshold", true, QNN_HTP_DEVICE_ARCH_V73, 0.15f / 128.5f, 32787,
                              QNN_DATATYPE_UFIXED_POINT_16},
         MatMulConversionCase{"EnabledV69", true, QNN_HTP_DEVICE_ARCH_V69, 0.0001525f, 32787,
                              QNN_DATATYPE_UFIXED_POINT_8},
@@ -193,6 +239,10 @@ INSTANTIATE_TEST_SUITE_P(
                              QNN_DATATYPE_UFIXED_POINT_8},
         MatMulConversionCase{"EnabledV69HighRange", true, QNN_HTP_DEVICE_ARCH_V69, 0.002f, 32787,
                              QNN_DATATYPE_UFIXED_POINT_8},
+        MatMulConversionCase{"DefaultV69HighRange", false, QNN_HTP_DEVICE_ARCH_V69, 0.002f, 32787,
+                             QNN_DATATYPE_UFIXED_POINT_8},
+        MatMulConversionCase{"DefaultUnspecifiedArchHighRange", false, QNN_HTP_DEVICE_ARCH_NONE, 0.002f, 32787,
+                             QNN_DATATYPE_UFIXED_POINT_8},
         MatMulConversionCase{"SymmetricDefault", false, QNN_HTP_DEVICE_ARCH_V73, 0.0001525f, 32768,
                              QNN_DATATYPE_UFIXED_POINT_16, false},
         MatMulConversionCase{"SymmetricEnabled", true, QNN_HTP_DEVICE_ARCH_V73, 0.0001525f, 32768,
@@ -203,7 +253,7 @@ INSTANTIATE_TEST_SUITE_P(
                              QNN_DATATYPE_SFIXED_POINT_16, true, true},
         MatMulConversionCase{"StaticUnspecifiedArch", true, QNN_HTP_DEVICE_ARCH_NONE, 0.0001525f, 32787,
                              QNN_DATATYPE_SFIXED_POINT_16, true, true},
-        MatMulConversionCase{"CpuBackend", true, QNN_HTP_DEVICE_ARCH_V73, 0.0001525f, 32787,
+        MatMulConversionCase{"CpuBackend", true, QNN_HTP_DEVICE_ARCH_V73, 0.002f, 32787,
                              QNN_DATATYPE_UFIXED_POINT_16, false, false, qnn::QnnBackendType::CPU},
         MatMulConversionCase{"CpuUnspecifiedArch", true, QNN_HTP_DEVICE_ARCH_NONE, 0.0001525f, 32787,
                              QNN_DATATYPE_UFIXED_POINT_16, false, false, qnn::QnnBackendType::CPU}),
