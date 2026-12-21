@@ -67,27 +67,6 @@ inline ProviderOptions MakeStatefulGruProviderOptions(const StatefulGruSpec& s) 
   if (s.kind != StatefulGruDataKind::Fp32) options["offload_graph_io_quantization"] = "0";
   return options;
 }
-inline std::vector<OrtNodeUnitIODef> MakeStatefulGruInputs(const StatefulGruSpec& s) {
-  std::vector<OrtNodeUnitIODef> inputs;
-  for (const char* name : {"X", "W", "R"}) inputs.push_back(MakeMockIODef(name, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, MakeStatefulGruInput(s, name).GetShape()));
-  inputs.push_back(s.bias ? MakeMockIODef("B", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, MakeStatefulGruInput(s, "B").GetShape()) : MakeMockIODef("", ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED));
-  inputs.push_back(MakeMockIODef("", ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED));
-  inputs.push_back(s.initial_h ? MakeMockIODef("initial_h", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, MakeStatefulGruInput(s, "initial_h").GetShape()) : MakeMockIODef("", ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED));
-  if (s.reset) inputs.push_back(MakeMockIODef("sgru_reset", ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, std::vector<int64_t>{}));
-  return inputs;
-}
-inline std::vector<OrtNodeUnitIODef> MakeStatefulGruOutputs(const StatefulGruSpec& s) {
-  const int64_t dirs = std::string(s.direction) == "bidirectional" ? 2 : 1;
-  return {
-      s.y ? MakeMockIODef("Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{s.sequence, dirs, s.batch, s.hidden}) : MakeMockIODef("", ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED),
-      s.yh ? MakeMockIODef("Y_h", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{dirs, s.batch, s.hidden}) : MakeMockIODef("", ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED)};
-}
-inline MockNodeUnit BuildStatefulGruMockModel(const StatefulGruSpec& s,
-                                              std::vector<OrtNodeUnitIODef> inputs,
-                                              std::vector<OrtNodeUnitIODef> outputs) {
-  return MakeMockNodeUnit("StatefulGru", std::move(inputs), std::move(outputs), "sgru", "qti_aisw", 1, 0,
-                          {FakeOpAttr::MakeString("direction", s.direction), FakeOpAttr::MakeInt64("hidden_size", s.hidden), FakeOpAttr::MakeInt64("linear_before_reset", s.linear_before_reset)});
-}
 // Follow each emitted Gru's consumed reset edge into the actual wrapper buffer.
 // JSON exposes metadata, so the synthesized byte must be read from the tensor.
 inline void AssertStatefulGruDefaultResetBuffer(qnn::QnnModelWrapper& wrapper, const StatefulGruSpec& s) {
