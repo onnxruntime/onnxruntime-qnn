@@ -21,9 +21,9 @@ struct StftSpec {
   std::optional<int64_t> onesided = 1;
   bool signed_signal = false;
 
-  bool FallsBack() const { return !constant_step || (has_length && !constant_length); }
-  std::vector<int64_t> SignalShape() const { return rank2 ? std::vector<int64_t>{1, 128} : std::vector<int64_t>{1, 128, 1}; }
-  std::vector<int64_t> OutputShape() const { return {1, 15, onesided.value_or(1) ? 9 : 16, 2}; }
+  bool IsStftFallback() const { return !constant_step || (has_length && !constant_length); }
+  std::vector<int64_t> MakeStftInputShape() const { return rank2 ? std::vector<int64_t>{1, 128} : std::vector<int64_t>{1, 128, 1}; }
+  std::vector<int64_t> MakeStftOutputShape() const { return {1, 15, onesided.value_or(1) ? 9 : 16, 2}; }
 };
 
 // Preserve each legacy source-case identity, including the duplicate accepted
@@ -47,18 +47,18 @@ inline const std::vector<StftSpec>& GetStftSpecs() {
 }
 
 // Snapshot and Accuracy use the same catalog, preserving exact one-to-one IDs.
-inline std::vector<StftSpec> GetStftGraphSpecs() {
+inline std::vector<StftSpec> MakeStftGraphSpecs() {
   std::vector<StftSpec> specs;
   for (const auto& spec : GetStftSpecs()) {
-    if (!spec.FallsBack()) specs.push_back(spec);
+    if (!spec.IsStftFallback()) specs.push_back(spec);
   }
   return specs;
 }
 
-inline std::vector<StftSpec> GetStftFallbackSpecs() {
+inline std::vector<StftSpec> MakeStftFallbackSpecs() {
   std::vector<StftSpec> specs;
   for (const auto& spec : GetStftSpecs()) {
-    if (spec.FallsBack()) specs.push_back(spec);
+    if (spec.IsStftFallback()) specs.push_back(spec);
   }
   return specs;
 }

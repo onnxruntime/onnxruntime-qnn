@@ -47,7 +47,7 @@ TEST_P(QnnSnapshot_Stft_OpBuilderTest, Case) {
   ASSERT_NE(wrapper, nullptr);
   const auto scalar_type = spec.scalar_int64 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 : ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
   std::vector<OrtNodeUnitIODef> inputs{
-      MakeMockIODef("signal", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.SignalShape()),
+      MakeMockIODef("signal", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.MakeStftInputShape()),
       MakeMockIODef("frame_step", scalar_type, std::vector<int64_t>{})};
   if (spec.has_window) {
     inputs.push_back(MakeMockIODef("window", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{16}));
@@ -58,7 +58,7 @@ TEST_P(QnnSnapshot_Stft_OpBuilderTest, Case) {
   std::vector<FakeOpAttr> attrs;
   if (spec.onesided) attrs.push_back(FakeOpAttr::MakeInt64("onesided", *spec.onesided));
   auto node = MakeMockNodeUnit("STFT", inputs,
-                               {MakeMockIODef("Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.OutputShape())},
+                               {MakeMockIODef("Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.MakeStftOutputShape())},
                                "STFT", "", 17, 0, attrs);
   if (!spec.has_window && spec.has_length) {
     // The legal ONNX absent-window slot must reach the real NodeUnit path.
@@ -77,7 +77,7 @@ TEST_P(QnnSnapshot_Stft_OpBuilderTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_Stft_OpBuilderTest, ::testing::ValuesIn(GetStftGraphSpecs()),
+    , QnnSnapshot_Stft_OpBuilderTest, ::testing::ValuesIn(MakeStftGraphSpecs()),
     [](const ::testing::TestParamInfo<StftSpec>& info) { return std::string(info.param.name); });
 
 }  // namespace test

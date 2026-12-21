@@ -16,7 +16,7 @@
 namespace onnxruntime {
 namespace test {
 
-inline std::vector<float> MakeStftInput(const StftSpec& spec) {
+inline std::vector<float> MakeStftInputData(const StftSpec& spec) {
   std::vector<float> values(128, 1.0f);
   if (spec.signed_signal) {
     // Fixed binary fractions exercise nonzero spectral components without a
@@ -32,8 +32,8 @@ inline std::vector<float> MakeStftInput(const StftSpec& spec) {
 // keeps its mock NodeUnit construction in its test file. Preserve legacy data
 // and input creation order for both scalar dtypes.
 template <typename Scalar>
-inline void BuildStftModelWithScalar(ModelTestBuilder& builder, const StftSpec& spec) {
-  builder.MakeInput<float>("signal", spec.SignalShape(), MakeStftInput(spec));
+inline void BuildStftScalarModel(ModelTestBuilder& builder, const StftSpec& spec) {
+  builder.MakeInput<float>("signal", spec.MakeStftInputShape(), MakeStftInputData(spec));
   if (spec.constant_step) {
     builder.MakeInitializer<Scalar>("frame_step", {}, std::vector<Scalar>{8});
   } else {
@@ -61,9 +61,9 @@ inline void BuildStftModelWithScalar(ModelTestBuilder& builder, const StftSpec& 
 
 inline void BuildStftModel(ModelTestBuilder& builder, const StftSpec& spec) {
   if (spec.scalar_int64) {
-    BuildStftModelWithScalar<int64_t>(builder, spec);
+    BuildStftScalarModel<int64_t>(builder, spec);
   } else {
-    BuildStftModelWithScalar<int32_t>(builder, spec);
+    BuildStftScalarModel<int32_t>(builder, spec);
   }
 }
 
@@ -96,8 +96,8 @@ inline void AssertStftGraph(const nlohmann::json& json, const StftSpec& spec) {
     }
   }
   ASSERT_NE(stft, nullptr);
-  AssertQnnGraphTensor(tensors.at("signal"), spec.SignalShape(), QNN_DATATYPE_FLOAT_32);
-  AssertQnnGraphTensor(tensors.at("Y"), spec.OutputShape(), QNN_DATATYPE_FLOAT_32);
+  AssertQnnGraphTensor(tensors.at("signal"), spec.MakeStftInputShape(), QNN_DATATYPE_FLOAT_32);
+  AssertQnnGraphTensor(tensors.at("Y"), spec.MakeStftOutputShape(), QNN_DATATYPE_FLOAT_32);
   EXPECT_EQ(tensors.at("signal").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
   EXPECT_EQ(tensors.at("Y").at("type"), QNN_TENSOR_TYPE_APP_READ);
 
