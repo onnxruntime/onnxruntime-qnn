@@ -33,7 +33,7 @@ inline QnnTestQparams MakeLeakyReluOutputQuantParams(const LeakyReluSpec& spec) 
 namespace {
 
 // Models the operator boundary after QDQ grouping; no numerical inference.
-// Keep this helper local to the TU that owns its initializer registry.
+// Keep this helper local to the translation unit that owns its initializer registry.
 inline MockNodeUnit MakeLeakyReluNode(const LeakyReluSpec& spec, bool explicit_alpha = true) {
   const int since_version = spec.opset < 16 ? 6 : 16;
   std::vector<FakeOpAttr> attrs;
