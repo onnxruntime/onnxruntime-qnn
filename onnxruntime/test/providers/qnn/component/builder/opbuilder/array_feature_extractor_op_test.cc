@@ -17,11 +17,11 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
-void CheckArrayFeatureExtractorRejection(ONNXTensorElementDataType data_type,
-                                         const std::vector<int64_t>& input_shape,
-                                         const std::vector<int64_t>& indices_shape,
-                                         const std::vector<int64_t>& indices,
-                                         bool omit_indices, const char* reason) {
+void AssertArrayFeatureExtractorRejection(ONNXTensorElementDataType data_type,
+                                          const std::vector<int64_t>& input_shape,
+                                          const std::vector<int64_t>& indices_shape,
+                                          const std::vector<int64_t>& indices,
+                                          bool omit_indices, const char* reason) {
   g_mock_init_reg.clear();
   if (!omit_indices) {
     MockInitSpec initializer;
@@ -54,33 +54,33 @@ void CheckArrayFeatureExtractorRejection(ONNXTensorElementDataType data_type,
 
 // Parity: scalar indices are rejected before backend validation/graph emission.
 TEST(QnnUnit_ArrayFeatureExtractor_OpBuilderTest, ScalarIndicesRejected) {
-  CheckArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {3, 5}, {}, {2}, false, "scalar (rank-0) Y");
+  AssertArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {3, 5}, {}, {2}, false, "scalar (rank-0) Y");
 }
 
 // Enhancements: distinct rejection contracts; deliberately invalid shapes or
 // index values are named explicitly rather than used as translation scenarios.
 TEST(QnnUnit_ArrayFeatureExtractor_EnhancementTest, DoubleDataRejected) {
-  CheckArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE, {2, 5}, {1}, {0}, false, "double or string");
+  AssertArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE, {2, 5}, {1}, {0}, false, "double or string");
 }
 
 TEST(QnnUnit_ArrayFeatureExtractor_EnhancementTest, StringDataRejected) {
-  CheckArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING, {2, 5}, {1}, {0}, false, "double or string");
+  AssertArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING, {2, 5}, {1}, {0}, false, "double or string");
 }
 
 TEST(QnnUnit_ArrayFeatureExtractor_EnhancementTest, DynamicDataDimensionRejected) {
-  CheckArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {2, -1}, {1}, {0}, false, "Cannot get shape");
+  AssertArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {2, -1}, {1}, {0}, false, "Cannot get shape");
 }
 
 TEST(QnnUnit_ArrayFeatureExtractor_EnhancementTest, MissingIndicesRejected) {
-  CheckArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {2, 5}, {1}, {0}, true, "exactly two inputs");
+  AssertArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {2, 5}, {1}, {0}, true, "exactly two inputs");
 }
 
 TEST(QnnUnit_ArrayFeatureExtractor_EnhancementTest, StaticIndexAtAxisLengthRejected) {
-  CheckArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {2, 5}, {1}, {5}, false, "out-of-bounds");
+  AssertArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {2, 5}, {1}, {5}, false, "out-of-bounds");
 }
 
 TEST(QnnUnit_ArrayFeatureExtractor_EnhancementTest, StaticIndexBelowNegativeAxisLengthRejected) {
-  CheckArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {2, 5}, {1}, {-6}, false, "out-of-bounds");
+  AssertArrayFeatureExtractorRejection(ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, {2, 5}, {1}, {-6}, false, "out-of-bounds");
 }
 
 }  // namespace test

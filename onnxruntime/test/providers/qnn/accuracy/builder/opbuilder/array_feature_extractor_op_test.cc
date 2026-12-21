@@ -1,9 +1,6 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS && \
-    (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
-
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -41,8 +38,8 @@ GetTestModelFn BuildArrayFeatureExtractorAccuracyModel(const ArrayFeatureExtract
 
 // Preserve the legacy QNN-only oracle and its absence of the general helper's
 // broad ARM64 V68 skip. CPU ArrayFeatureExtractor rejects negative indices.
-void RunNegativeIndicesAccuracy(const GetTestModelFn& build, ProviderOptions options,
-                                const std::function<void()>& check_graph) {
+void RunArrayFeatureExtractorNegativeIndicesAccuracy(const GetTestModelFn& build, ProviderOptions options,
+                                                     const std::function<void()>& AssertArrayFeatureExtractorDumpedGraph) {
   ModelTestBuilder model;
   build(model);
   for (const auto& [domain, version] : std::unordered_map<std::string, int>{{"", 9}, {kMSDomain, 1}}) {
@@ -65,7 +62,7 @@ void RunNegativeIndicesAccuracy(const GetTestModelFn& build, ProviderOptions opt
   ScopedOrtSession session(std::move(ep_device),
                            Ort::Session(*GetOrtEnv(), data.data(), data.size(), session_options));
   ASSERT_NO_FATAL_FAILURE(VerifyEPNodeAssignment(session.session(), registration, ExpectedEPNodeAssignment::All));
-  ASSERT_NO_FATAL_FAILURE(check_graph());
+  ASSERT_NO_FATAL_FAILURE(AssertArrayFeatureExtractorDumpedGraph());
   Ort::RunOptions run_options;
   run_options.SetRunTag("QNN_EP_TestLogID");
   std::vector<Ort::Value> outputs;
@@ -80,7 +77,7 @@ void RunNegativeIndicesAccuracy(const GetTestModelFn& build, ProviderOptions opt
   for (size_t i = 0; i < expected.size(); ++i) EXPECT_EQ(actual[i], expected[i]) << "index " << i;
 }
 
-void CheckArrayFeatureExtractorAccuracy(const ArrayFeatureExtractorSpec& spec) {
+void RunArrayFeatureExtractorAccuracy(const ArrayFeatureExtractorSpec& spec) {
   // Keep hardware-only scenarios registered so exact Snapshot fallback IDs
   // remain visible. This reproduces the legacy no-execution policy on x86 Linux.
 #if defined(__linux__) && !defined(__aarch64__)
@@ -104,7 +101,7 @@ void CheckArrayFeatureExtractorAccuracy(const ArrayFeatureExtractorSpec& spec) {
   } cleanup{directory};
   options["dump_json_qnn_graph"] = "1";
   options["json_qnn_graph_dir"] = directory.string();
-  const auto check_graph = [&] {
+  const auto AssertArrayFeatureExtractorDumpedGraph = [&] {
     std::vector<std::filesystem::path> dumps;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
       if (entry.path().extension() == ".json" && entry.path().filename().string().find("_tensor_log") == std::string::npos) {
@@ -126,11 +123,11 @@ void CheckArrayFeatureExtractorAccuracy(const ArrayFeatureExtractorSpec& spec) {
     build = BuildArrayFeatureExtractorAccuracyModel<int32_t>(spec);
   }
   if (spec.qnn_only) {
-    RunNegativeIndicesAccuracy(build, options, check_graph);
+    RunArrayFeatureExtractorNegativeIndicesAccuracy(build, options, AssertArrayFeatureExtractorDumpedGraph);
   } else {
-    std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) { check_graph(); };
+    std::function<void(const Ort::Session&)> AssertArrayFeatureExtractorSessionGraph = [&](const Ort::Session&) { AssertArrayFeatureExtractorDumpedGraph(); };
     RunQnnModelTest(build, options, kArrayFeatureExtractorOnnxOpset,
-                    EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-3f), &checker});
+                    EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-3f), &AssertArrayFeatureExtractorSessionGraph});
   }
 }
 
@@ -140,7 +137,7 @@ class QnnAcc_ArrayFeatureExtractor_AccuracyTest : public QnnHTPBackendTests,
                                                   public ::testing::WithParamInterface<ArrayFeatureExtractorSpec> {};
 
 TEST_P(QnnAcc_ArrayFeatureExtractor_AccuracyTest, Case) {
-  CheckArrayFeatureExtractorAccuracy(GetParam());
+  RunArrayFeatureExtractorAccuracy(GetParam());
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -150,10 +147,8 @@ INSTANTIATE_TEST_SUITE_P(
 class QnnAcc_ArrayFeatureExtractor_Accuracy_EnhancementTest : public QnnHTPBackendTests {};
 
 TEST_F(QnnAcc_ArrayFeatureExtractor_Accuracy_EnhancementTest, Int32_DynamicInt64Indices) {
-  CheckArrayFeatureExtractorAccuracy(kArrayFeatureExtractorDynamicIntegerSpec);
+  RunArrayFeatureExtractorAccuracy(kArrayFeatureExtractorDynamicIntegerSpec);
 }
 
 }  // namespace test
 }  // namespace onnxruntime
-
-#endif  // non-minimal Accuracy build on legacy HTP platforms

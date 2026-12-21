@@ -15,7 +15,7 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
-void CheckArrayFeatureExtractorSnapshot(const ArrayFeatureExtractorSpec& spec) {
+void RunArrayFeatureExtractorSnapshot(const ArrayFeatureExtractorSpec& spec) {
   g_mock_init_reg.clear();
   if (spec.static_indices) {
     MockInitSpec indices;
@@ -66,7 +66,7 @@ void CheckArrayFeatureExtractorSnapshot(const ArrayFeatureExtractorSpec& spec) {
 class QnnSnapshot_ArrayFeatureExtractor_OpBuilderTest : public ::testing::TestWithParam<ArrayFeatureExtractorSpec> {};
 
 TEST_P(QnnSnapshot_ArrayFeatureExtractor_OpBuilderTest, Case) {
-  CheckArrayFeatureExtractorSnapshot(GetParam());
+  RunArrayFeatureExtractorSnapshot(GetParam());
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -74,7 +74,7 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<ArrayFeatureExtractorSpec>& info) { return std::string(info.param.name); });
 
 TEST(QnnSnapshot_ArrayFeatureExtractor_OpBuilder_EnhancementTest, Int32_DynamicInt64Indices) {
-  CheckArrayFeatureExtractorSnapshot(kArrayFeatureExtractorDynamicIntegerSpec);
+  RunArrayFeatureExtractorSnapshot(kArrayFeatureExtractorDynamicIntegerSpec);
 }
 
 }  // namespace test

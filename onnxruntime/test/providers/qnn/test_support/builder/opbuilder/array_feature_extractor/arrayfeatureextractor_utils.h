@@ -52,7 +52,7 @@ inline void AssertArrayFeatureExtractorGraph(const nlohmann::json& json,
   EXPECT_EQ(tensors.at(output_name).at("type"), QNN_TENSOR_TYPE_APP_READ);
   AssertQnnGraphTensor(tensors.at(gather_indices), spec.indices_shape, QNN_DATATYPE_INT_32);
 
-  const auto assert_cast = [&](const std::string& from, const std::string& to) {
+  const auto AssertArrayFeatureExtractorCast = [&](const std::string& from, const std::string& to) {
     size_t found = 0;
     for (const auto& node : nodes) {
       if (node.at("type") == "Cast" && node.at("input_names") == nlohmann::json::array({from}) &&
@@ -67,8 +67,8 @@ inline void AssertArrayFeatureExtractorGraph(const nlohmann::json& json,
   AssertQnnGraphTensor(tensors.at(gather_input), spec.input_shape, gather_type);
   AssertQnnGraphTensor(tensors.at(gather_output), spec.output_shape, gather_type);
   if (int64_data) {
-    assert_cast(input_name, gather_input);
-    assert_cast(gather_output, output_name);
+    AssertArrayFeatureExtractorCast(input_name, gather_input);
+    AssertArrayFeatureExtractorCast(gather_output, output_name);
     EXPECT_EQ(tensors.at(gather_input).at("type"), QNN_TENSOR_TYPE_NATIVE);
     EXPECT_EQ(tensors.at(gather_output).at("type"), QNN_TENSOR_TYPE_NATIVE);
   } else {
@@ -82,7 +82,7 @@ inline void AssertArrayFeatureExtractorGraph(const nlohmann::json& json,
     AssertQnnGraphTensor(tensors.at(indices_name), spec.indices_shape, QNN_DATATYPE_INT_64);
     EXPECT_EQ(tensors.at(indices_name).at("type"), QNN_TENSOR_TYPE_APP_WRITE);
     EXPECT_EQ(tensors.at(gather_indices).at("type"), QNN_TENSOR_TYPE_NATIVE);
-    assert_cast(indices_name, gather_indices);
+    AssertArrayFeatureExtractorCast(indices_name, gather_indices);
   }
   EXPECT_EQ(cast_count, (int64_data ? 2u : 0u) + (spec.static_indices ? 0u : 1u));
 }
