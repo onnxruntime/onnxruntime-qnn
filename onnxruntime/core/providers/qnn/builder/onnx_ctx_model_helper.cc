@@ -20,7 +20,8 @@ namespace qnn {
 bool IsQnnEpContextSource(const std::string& source) {
   const std::string lowercase_source = qnn::utils::GetLowercaseString(source);
   return lowercase_source == "qnnexecutionprovider" ||
-         lowercase_source == "qnnexecutionprovider.virtual" || lowercase_source == "qnn";
+         lowercase_source == "qnnexecutionprovider.virtual" || lowercase_source == "qnn" ||
+         lowercase_source == "qairtexport";
 }
 
 bool GraphHasEpContextNode(const OrtGraph* graph, const OrtApi& ort_api, const std::string& ep_context_type) {
@@ -38,7 +39,7 @@ bool GraphHasEpContextNode(const OrtGraph* graph, const OrtApi& ort_api, const s
       OrtNodeAttrHelper node_helper(*node);
       std::string cache_source = qnn::utils::GetLowercaseString(node_helper.Get(SOURCE, ""));
       std::string ep_context_type_of_node = qnn::utils::GetLowercaseString(node_helper.Get(EP_CONTEXT_TYPE, EP_CONTEXT_TYPE_BIN));
-      if ((IsQnnEpContextSource(cache_source) || cache_source == "qairtexport") && ep_context_type == ep_context_type_of_node) {
+      if (IsQnnEpContextSource(cache_source) && ep_context_type == ep_context_type_of_node) {
         return true;
       }
     }

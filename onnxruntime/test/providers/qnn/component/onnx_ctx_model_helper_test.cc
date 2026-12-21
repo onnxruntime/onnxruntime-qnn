@@ -146,6 +146,30 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, GraphHasEpContextNode_QairtexportSource_Ret
   EXPECT_TRUE(GraphHasEpContextNode(graph.AsGraph(), ctx.api, EP_CONTEXT_TYPE_BIN));
 }
 
+TEST(QnnUnit_OnnxCtxModelHelperTest, GraphHasEpContextNode_QairtexportExplicitBinPreservesTypeSelection) {
+  CtxHelperTestContext ctx;
+  FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, "QaIrTeXpOrT");
+  FakeOpAttr type = FakeOpAttr::MakeString(EP_CONTEXT_TYPE, "BiN");
+  FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
+  node.attrs[SOURCE] = &source;
+  node.attrs[EP_CONTEXT_TYPE] = &type;
+  FakeGraph graph{{node}, {}, {}, {}};
+  EXPECT_TRUE(GraphHasEpContextNode(graph.AsGraph(), ctx.api, EP_CONTEXT_TYPE_BIN));
+  EXPECT_FALSE(qnn::GraphHasDlcContextNode(graph.AsGraph(), ctx.api));
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, GraphHasEpContextNode_QairtexportDlcPreservesTypeSelection) {
+  CtxHelperTestContext ctx;
+  FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, "qairtexport");
+  FakeOpAttr type = FakeOpAttr::MakeString(EP_CONTEXT_TYPE, "dlc");
+  FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
+  node.attrs[SOURCE] = &source;
+  node.attrs[EP_CONTEXT_TYPE] = &type;
+  FakeGraph graph{{node}, {}, {}, {}};
+  EXPECT_FALSE(GraphHasEpContextNode(graph.AsGraph(), ctx.api, EP_CONTEXT_TYPE_BIN));
+  EXPECT_TRUE(qnn::GraphHasDlcContextNode(graph.AsGraph(), ctx.api));
+}
+
 TEST(QnnUnit_OnnxCtxModelHelperTest, GraphHasEpContextNode_UnknownSource_ReturnsFalse) {
   CtxHelperTestContext ctx;
   FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, "some_other_ep");
