@@ -1123,6 +1123,7 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_LowQuantErrorUsesAsymme
 
 // Symmetric U16 is no longer chosen automatically; it requires force_symmetric_uint16_on_matmul.
 TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_HighQuantErrorUsesSymmetricU16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
   RunDynamicInput1QuantErrorTest("high_error", 0.0f, 80.0f, QNN_DATATYPE_UFIXED_POINT_16, 1, "1");
 }
 
@@ -1134,6 +1135,7 @@ TEST_F(QnnHTPBackendTests, MatMulOpQdqU8ActivationU16DynamicInput1LowQuantErrorU
 }
 
 TEST_F(QnnHTPBackendTests, MatMulOpQdqU8ActivationU16DynamicInput1HighQuantErrorUsesSymmetricU16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
   RunDynamicInput1QuantErrorTest<uint8_t, uint8_t>("u8U8HighError", 0.0f, 80.0f,
                                                    QNN_DATATYPE_UFIXED_POINT_16, /*expected_convert_count=*/3, "1");
   RunDynamicInput1QuantErrorTest<uint8_t, uint16_t>("u8U16HighError", 0.0f, 80.0f,
@@ -1152,6 +1154,14 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_LowRange
 
 TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_Disabled) {
   RunDynamicInput1QuantErrorTest("opt_in_disabled", 0.0f, 60.0f, QNN_DATATYPE_UFIXED_POINT_8, 1, "0");
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_HeuristicHighRange) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
+  for (const char* option : {static_cast<const char*>(nullptr), "0"}) {
+    SCOPED_TRACE(option ? option : "default");
+    RunDynamicInput1QuantErrorTest("heuristic_high_range", 0.0f, 80.0f, QNN_DATATYPE_UFIXED_POINT_16, 1, option);
+  }
 }
 
 TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_SymmetricPassThrough) {
