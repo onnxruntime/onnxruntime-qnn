@@ -2766,8 +2766,6 @@ static void RunAcosDynamicEncodingNegativeTest(AcosDynamicEncoding dynamic) {
 }
 
 // T8: dynamic (non-initializer) encodings on the input DQ or output Q are rejected; the unit stays on CPU EP.
-// NOTE: expects *no* node of the model on QNN, including the standalone Q/DQ nodes. If QNN EP claims those
-// standalone nodes, relax this to a check that only the Acos node is left unassigned.
 TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_DynamicInputScale_FallsBackToCpu) {
   RunAcosDynamicEncodingNegativeTest(AcosDynamicEncoding::InputScale);
 }
@@ -2785,7 +2783,6 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_DynamicOutputZeroPoint_FallsBackToCpu
 }
 
 // T8: per-channel quantization on the input and output (axis 1) is rejected; the unit stays on CPU EP.
-// Same caveat as the dynamic-encoding tests about standalone Q/DQ nodes.
 TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_PerChannel_FallsBackToCpu) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
@@ -2929,6 +2926,616 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_EpContext_GenerateAndReload) {
 
   const TestInputDef<float> input_def = MakeAcosAllCodesInput<uint8_t>(-1.0f, 1.0f);
   const std::string op_type = "Acos";
+
+  // 1st run: generates the context model.
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       provider_options,
+                       13,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       "",  // context model file path, not required for this inference
+                       session_option_pairs);
+
+  ASSERT_TRUE(std::filesystem::exists(context_model_file));
+
+  // 2nd run: loads and runs from the context model.
+  std::unordered_map<std::string, std::string> session_option_pairs2;
+  session_option_pairs2.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       provider_options,
+                       13,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       context_model_file,
+                       session_option_pairs2);
+
+  std::filesystem::remove(context_model_file);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Asinh tests.
+//
+// Asinh has no native QNN op. The EP lowers it two ways:
+//   - FP32/FP16: series for |x| < 0.5, sign(x) * ln(|x| + sqrt(x^2+1)) otherwise, ln(|x|)+ln2 for |x| > 128
+//   - 8-bit per-tensor QDQ: Cast + Gather over a 256-entry static lookup table
+// Everything else (16-bit QDQ, per-channel, dynamic encodings, rank > 4) must stay on CPU.
+//
+// QDQ and FP16 accuracy helpers (TestQDQModelAccuracy / TestFp16ModelAccuracy) skip Linux ARM64 v68 on their own.
+// Tests below that bypass those helpers call CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64 explicitly.
+// ---------------------------------------------------------------------------------------------------------------
+
+// Float tolerances. The float path is a ~20-node chain evaluated at FP16-class precision, so it is looser than the
+// 1e-5 default. RunOpTest only supports an absolute bound; RunAsinhFloatAgainstCpu applies atol + rtol * |expected|.
+constexpr float kAsinhFp32AbsTol = 5e-3f;
+constexpr float kAsinhFp32Atol = 5e-3f;
+constexpr float kAsinhFp32Rtol = 2.5e-3f;
+
+// Float Asinh on HTP vs CPU EP. The float chain needs enable_htp_fp16_precision (v68 has no FP32). RunOpTest skips
+// Windows v68 in that case; Linux ARM64 v68 is skipped here.
+static void RunAsinhFp32OpTest(const std::vector<TestInputDef<float>>& input_defs,
+                               int opset_version,
+                               ExpectedEPNodeAssignment expected_ep_assignment) {
+  ProviderOptions provider_options;
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  RunOpTest("Asinh", input_defs, {}, opset_version, expected_ep_assignment, kOnnxDomain, kAsinhFp32AbsTol,
+            /*enable_htp_fp16_precision=*/true);
+}
+
+// Runs a float Asinh model on HTP and on CPU EP, then compares element by element. Elements where CPU EP returns NaN
+// (NaN input) are logged and skipped. With assert_accuracy = false the
+// comparison is only logged (used for inputs where the FP16-class chain is known to leave its range).
+static void RunAsinhFloatAgainstCpu(const std::vector<float>& input_data,
+                                    const std::vector<int64_t>& shape,
+                                    float atol,
+                                    float rtol,
+                                    float* out_max_abs_err = nullptr,
+                                    float* out_max_rel_err = nullptr,
+                                    bool assert_accuracy = true) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+
+  // v68 has no FP32 and does not support enable_htp_fp16_precision; skip as RunAsinhFp32OpTest does.
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  EnableHtpFp16Precision(provider_options);
+
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(
+      model, [&input_data, &shape](ModelTestBuilder& builder) {
+        builder.MakeInput<float>("X", shape, input_data);
+        builder.MakeOutput("Y");
+        builder.AddNode("Asinh_node", "Asinh", {"X"}, {"Y"});
+      },
+      13);
+
+  std::vector<Ort::Value> cpu_outputs;
+  InferenceModelCPU(model->model_data, "asinh_cpu_ref", model->builder.feeds_, cpu_outputs);
+  ASSERT_EQ(cpu_outputs.size(), 1u);
+
+  std::vector<Ort::Value> qnn_outputs;
+  ASSERT_NO_FATAL_FAILURE(InferenceModel(model->model_data, "asinh_qnn", provider_options,
+                                         ExpectedEPNodeAssignment::All, model->builder.feeds_, qnn_outputs));
+  ASSERT_EQ(qnn_outputs.size(), 1u);
+
+  const size_t num_elems = cpu_outputs[0].GetTensorTypeAndShapeInfo().GetElementCount();
+  ASSERT_EQ(num_elems, qnn_outputs[0].GetTensorTypeAndShapeInfo().GetElementCount());
+  ASSERT_EQ(num_elems, input_data.size());
+
+  const float* expected = cpu_outputs[0].GetTensorData<float>();
+  const float* actual = qnn_outputs[0].GetTensorData<float>();
+
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  for (size_t i = 0; i < num_elems; ++i) {
+    if (std::isnan(expected[i])) {
+      std::cout << "[  ASINH   ] NaN-input asinh(" << input_data[i] << ") at index " << i << ": CPU EP NaN, QNN "
+                << actual[i] << " (not asserted)" << std::endl;
+      continue;
+    }
+
+    if (!assert_accuracy) {
+      std::cout << "[  ASINH   ] asinh(" << input_data[i] << ") at index " << i << ": expected " << expected[i]
+                << ", QNN " << actual[i] << " (not asserted)" << std::endl;
+      continue;
+    }
+
+    if (!std::isfinite(actual[i])) {
+      ADD_FAILURE() << "Non-finite QNN output " << actual[i] << " for asinh(" << input_data[i] << ") at index " << i
+                    << ", expected " << expected[i];
+      continue;
+    }
+
+    const float abs_err = std::abs(expected[i] - actual[i]);
+    max_abs_err = std::max(max_abs_err, abs_err);
+    if (std::abs(expected[i]) > 1e-3f) {
+      max_rel_err = std::max(max_rel_err, abs_err / std::abs(expected[i]));
+    }
+    EXPECT_LE(abs_err, atol + rtol * std::abs(expected[i]))
+        << "asinh(" << input_data[i] << ") at index " << i << ": expected " << expected[i] << ", got " << actual[i];
+  }
+
+  std::cout << "[  ASINH   ] max abs error = " << max_abs_err << ", max rel error = " << max_rel_err
+            << " over " << num_elems << " elements" << std::endl;
+
+  if (out_max_abs_err != nullptr) {
+    *out_max_abs_err = max_abs_err;
+  }
+  if (out_max_rel_err != nullptr) {
+    *out_max_rel_err = max_rel_err;
+  }
+}
+
+// Builds an input def that sweeps the 256 8-bit codes for a [rmin, rmax] quantization range.
+// Each element is scale * (code - zero_point) for an exact grid code. Asinh is defined on all reals, so every code is
+// in domain.
+template <typename QType>
+static TestInputDef<float> MakeAsinhAllCodesInput(float rmin, float rmax) {
+  static_assert(sizeof(QType) == 1, "8-bit codes only");
+  constexpr int kMinCode = static_cast<int>(std::numeric_limits<QType>::min());
+  const QuantParams<QType> qparams = QuantParams<QType>::Compute(rmin, rmax);
+
+  std::vector<float> data(256);
+  for (size_t i = 0; i < data.size(); ++i) {
+    const int code = kMinCode + static_cast<int>(i);
+    data[i] = qparams.scale * (static_cast<float>(code) - static_cast<float>(qparams.zero_point));
+  }
+
+  const std::set<float> distinct_values(data.begin(), data.end());
+  EXPECT_EQ(distinct_values.size(), data.size())
+      << "range [" << rmin << ", " << rmax << "]: sweep must cover every code exactly once";
+
+  TestInputDef<float> input_def({1, 16, 16}, false, std::move(data));
+  // Force the test's quantization parameters to match the (rmin, rmax) used above.
+  input_def.OverrideValueRange(rmin, rmax);
+  return input_def;
+}
+
+// T1: float Asinh on HTP, rank 2, 3, and 4. Inputs lie in [-100, 100] and cross all three branches.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_Rank2) {
+  RunAsinhFp32OpTest({TestInputDef<float>({4, 6}, false, GetFloatDataInRange(-100.0f, 100.0f, 24))},
+                     13,
+                     ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_Rank3) {
+  RunAsinhFp32OpTest({TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-100.0f, 100.0f, 6))},
+                     13,
+                     ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_Rank4) {
+  RunAsinhFp32OpTest({TestInputDef<float>({1, 3, 4, 4}, false, GetFloatDataInRange(-100.0f, 100.0f, 48))},
+                     13,
+                     ExpectedEPNodeAssignment::All);
+}
+
+// T1: opset 22 is the latest Asinh version (adds bfloat16); checks float still lowers at that opset.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_Opset22) {
+  RunAsinhFp32OpTest({TestInputDef<float>({1, 2, 3, 4}, false, GetFloatDataInRange(-100.0f, 100.0f, 24))},
+                     22,
+                     ExpectedEPNodeAssignment::All);
+}
+
+// T2: FP16 Asinh on HTP via TestFp16ModelAccuracy (skips Linux ARM64 v68).
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP16) {
+  RunFP16OpTest("Asinh",
+                {TestInputDef<float>({1, 2, 2, 4}, false, GetFloatDataInRange(-50.0f, 50.0f, 16))},
+                {},
+                13,
+                ExpectedEPNodeAssignment::All);
+}
+
+// T3: 8-bit QDQ Asinh (LUT lowering). Every one of the 256 input codes, for several (scale, zero_point) pairs.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_U8_AllCodes) {
+  const std::vector<std::pair<float, float>> ranges = {{-3.0f, 3.0f}, {-10.0f, 10.0f}, {-100.0f, 100.0f}, {-256.0f, 256.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<uint8_t>("Asinh",
+                          {MakeAsinhAllCodesInput<uint8_t>(rmin, rmax)},
+                          {},
+                          13,
+                          ExpectedEPNodeAssignment::All);
+  }
+}
+
+// T3: 8-bit QDQ Asinh with asymmetric and one-sided encodings (non-trivial zero-points).
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_U8_AsymmetricEncoding) {
+  const std::vector<std::pair<float, float>> ranges = {{-2.0f, 5.0f}, {0.5f, 5.0f}, {-1.0f, 20.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<uint8_t>("Asinh",
+                          {MakeAsinhAllCodesInput<uint8_t>(rmin, rmax)},
+                          {},
+                          13,
+                          ExpectedEPNodeAssignment::All);
+  }
+}
+
+// T3: 8-bit QDQ Asinh on a small rank-3 input.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_U8_Rank3) {
+  RunQDQOpTest<uint8_t>("Asinh",
+                        {TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-10.0f, 10.0f, 6))},
+                        {},
+                        13,
+                        ExpectedEPNodeAssignment::All);
+}
+
+// T3: signed 8-bit QDQ Asinh. Checks that every one of the 256 codes (-128..127) lands on the right table entry.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_S8_AllCodes) {
+  const std::vector<std::pair<float, float>> ranges = {{-3.0f, 3.0f}, {-10.0f, 10.0f}, {-100.0f, 100.0f}, {-256.0f, 256.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<int8_t>("Asinh",
+                         {MakeAsinhAllCodesInput<int8_t>(rmin, rmax)},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::All);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_S8_AsymmetricEncoding) {
+  const std::vector<std::pair<float, float>> ranges = {{-2.0f, 5.0f}, {0.5f, 5.0f}, {-1.0f, 20.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<int8_t>("Asinh",
+                         {MakeAsinhAllCodesInput<int8_t>(rmin, rmax)},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::All);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_S8_Rank3) {
+  RunQDQOpTest<int8_t>("Asinh",
+                       {TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-10.0f, 10.0f, 6))},
+                       {},
+                       13,
+                       ExpectedEPNodeAssignment::All);
+}
+
+// T8: 16-bit QDQ has no Asinh lowering; the unit stays on CPU EP and the output is still correct.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_U16_FallsBackToCpu) {
+  RunQDQOpTest<uint16_t>("Asinh",
+                         {TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-10.0f, 10.0f, 6))},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::None,
+                         kOnnxDomain,
+                         true);  // Q/DQ op domain is com.microsoft
+}
+
+// T5: float edge values: zero, the series/log seam at |x| = 0.5, the log/large seam at |x| = 128, and both signs.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_EdgeValues) {
+  RunAsinhFloatAgainstCpu({0.0f, 1.0e-3f, -1.0e-3f, 0.1f, 0.49f, 0.5f, 0.51f, -0.5f, 1.0f, -1.0f, 10.0f, 127.0f,
+                           128.0f, 129.0f, -129.0f, 256.0f, 1000.0f, -1000.0f, 1.0e4f, -1.0e4f},
+                          {1, 20},
+                          kAsinhFp32Atol,
+                          kAsinhFp32Rtol);
+}
+
+// T5: NaN input. The CPU EP returns NaN; the HTP result is only logged. The test checks that it runs end to end; the
+// finite element is asserted.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_NaN_Logged) {
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  RunAsinhFloatAgainstCpu({kNaN, 2.0f, -2.0f, 0.25f},
+                          {1, 4},
+                          kAsinhFp32Atol,
+                          kAsinhFp32Rtol);
+}
+
+// T5: |x| up to the FP16 maximum (65504). Above 128 the log branch is ln(|x|)+ln2, so nothing overflows; 40000 and 60000
+// give about 11.29 and 11.70. Results are asserted finite and accurate.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_FP16OverflowRange) {
+  RunAsinhFloatAgainstCpu({3.0e4f, -3.0e4f, 3.3e4f, 4.0e4f, -4.0e4f, 6.0e4f, -6.0e4f, 65504.0f, -65504.0f},
+                          {1, 9},
+                          kAsinhFp32Atol,
+                          kAsinhFp32Rtol);
+}
+
+// T5: |x| beyond the FP16 maximum. HTP rounds the input to FP16 first, so it becomes Inf; results are only logged.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_BeyondFp16Range_Logged) {
+  RunAsinhFloatAgainstCpu({1.0e5f, -1.0e6f},
+                          {1, 2},
+                          kAsinhFp32Atol,
+                          kAsinhFp32Rtol,
+                          nullptr,
+                          nullptr,
+                          /*assert_accuracy=*/false);
+}
+
+// T2: FP16 Asinh with large inputs. Small values keep the output range wide so the fractional tolerance is meaningful.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP16_LargeInputs) {
+  RunFP16OpTest("Asinh",
+                {TestInputDef<float>({1, 8}, false, {1.5f, -100.0f, 255.0f, 257.0f, 3.0e4f, 4.0e4f, -6.0e4f, 65504.0f})},
+                {},
+                13,
+                ExpectedEPNodeAssignment::All);
+}
+
+// T5: dense sweep of [-300, 300] (4096 points). Reports max abs/rel error.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_FullRangeSweep) {
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunAsinhFloatAgainstCpu(GetFloatDataInRange(-300.0f, 300.0f, 4096),
+                          {1, 4, 32, 32},
+                          kAsinhFp32Atol,
+                          kAsinhFp32Rtol,
+                          &max_abs_err,
+                          &max_rel_err);
+  RecordProperty("asinh_fp32_sweep_max_abs_err", std::to_string(max_abs_err));
+  RecordProperty("asinh_fp32_sweep_max_rel_err", std::to_string(max_rel_err));
+}
+
+// T5: dense sweep of [-1, 1], which covers the series branch, the series/log seam at |x| = 0.5, and zero, where the
+// log form alone loses most of its precision in FP16.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_NearZeroSweep) {
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunAsinhFloatAgainstCpu(GetFloatDataInRange(-1.0f, 1.0f, 2048),
+                          {1, 2, 32, 32},
+                          kAsinhFp32Atol,
+                          kAsinhFp32Rtol,
+                          &max_abs_err,
+                          &max_rel_err);
+  RecordProperty("asinh_fp32_near_zero_max_abs_err", std::to_string(max_abs_err));
+  RecordProperty("asinh_fp32_near_zero_max_rel_err", std::to_string(max_rel_err));
+}
+
+// T5: inputs straddling the two branch seams, |x| = 0.5 (series/log) and |x| = 128 (log/large). The float path rounds
+// the input to FP16 first (spacing 2^-11 near 0.5 and 2^-4 near 128), so a value just below a seam can land on the other
+// branch. Asinh has slope <= 1, so this costs at most half an FP16 ulp of x; the test asserts the documented bound and
+// records the measured errors.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_SeamNeighborhood) {
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunAsinhFloatAgainstCpu({0.4990f, 0.4998f, 0.4999f, 0.5001f, 0.5002f, 0.5010f, -0.4990f, -0.4998f, -0.4999f,
+                           -0.5001f, -0.5002f, -0.5010f, 127.0f, 127.9f, 127.99f, 128.01f, 128.1f, 129.0f,
+                           -127.9f, -127.99f, -128.01f, -128.1f},
+                          {1, 22},
+                          kAsinhFp32Atol,
+                          kAsinhFp32Rtol,
+                          &max_abs_err,
+                          &max_rel_err);
+  RecordProperty("asinh_fp32_seam_max_abs_err", std::to_string(max_abs_err));
+  RecordProperty("asinh_fp32_seam_max_rel_err", std::to_string(max_rel_err));
+}
+
+// T8: rank 5 float input is rejected (HTP SquareRoot/Log/Sign support rank <= 4). Asinh stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_Rank5_FallsBackToCpu) {
+  RunAsinhFp32OpTest({TestInputDef<float>({1, 2, 3, 4, 5}, false, GetFloatDataInRange(-100.0f, 100.0f, 120))},
+                     13,
+                     ExpectedEPNodeAssignment::None);
+}
+
+// Which encoding of the QDQ unit around Asinh the negative tests below make non-constant.
+enum class AsinhDynamicEncoding {
+  InputScale,
+  InputZeroPoint,
+  OutputScale,
+  OutputZeroPoint,
+};
+
+// DQ -> Asinh -> Q where one of the unit's encodings is a graph input instead of an initializer.
+static GetTestModelFn BuildAsinhDynamicEncodingModel(AsinhDynamicEncoding dynamic) {
+  return [dynamic](ModelTestBuilder& builder) {
+    constexpr float kInScale = 10.0f / 255.0f;
+    constexpr uint8_t kInZp = 0;
+    constexpr float kOutScale = 3.0f / 255.0f;
+    constexpr uint8_t kOutZp = 0;
+
+    builder.MakeInput<float>("X", {1, 2, 3}, GetFloatDataInRange(1.0f, 10.0f, 6));
+    builder.AddQuantizeLinearNode<uint8_t>("q_in", "X", kInScale, kInZp, "q_in_out");
+
+    std::string dq_scale = "dq_in_scale";
+    std::string dq_zp = "dq_in_zp";
+    if (dynamic == AsinhDynamicEncoding::InputScale) {
+      builder.MakeInput<float>(dq_scale, std::vector<int64_t>{}, std::vector<float>{kInScale});
+    } else {
+      builder.MakeScalarInitializer<float>(dq_scale, kInScale);
+    }
+    if (dynamic == AsinhDynamicEncoding::InputZeroPoint) {
+      builder.MakeInput<uint8_t>(dq_zp, std::vector<int64_t>{}, std::vector<uint8_t>{kInZp});
+    } else {
+      builder.MakeScalarInitializer<uint8_t>(dq_zp, kInZp);
+    }
+    builder.AddNode("dq_in", "DequantizeLinear", {"q_in_out", dq_scale, dq_zp}, {"dq_in_out"});
+
+    builder.AddNode("Asinh_node", "Asinh", {"dq_in_out"}, {"asinh_out"});
+
+    std::string q_scale = "q_out_scale";
+    std::string q_zp = "q_out_zp";
+    if (dynamic == AsinhDynamicEncoding::OutputScale) {
+      builder.MakeInput<float>(q_scale, std::vector<int64_t>{}, std::vector<float>{kOutScale});
+    } else {
+      builder.MakeScalarInitializer<float>(q_scale, kOutScale);
+    }
+    if (dynamic == AsinhDynamicEncoding::OutputZeroPoint) {
+      builder.MakeInput<uint8_t>(q_zp, std::vector<int64_t>{}, std::vector<uint8_t>{kOutZp});
+    } else {
+      builder.MakeScalarInitializer<uint8_t>(q_zp, kOutZp);
+    }
+    builder.AddNode("q_out", "QuantizeLinear", {"asinh_out", q_scale, q_zp}, {"q_out_out"});
+
+    builder.AddDequantizeLinearNode<uint8_t>("dq_out", "q_out_out", kOutScale, kOutZp, "Y");
+    builder.MakeOutput("Y");
+  };
+}
+
+static void RunAsinhDynamicEncodingNegativeTest(AsinhDynamicEncoding dynamic) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  // The CPU EP runs the whole model, so the output matches the CPU reference exactly.
+  RunQnnModelTest(BuildAsinhDynamicEncodingModel(dynamic),
+                  provider_options,
+                  13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
+}
+
+// T8: dynamic (non-initializer) encodings on the input DQ or output Q are rejected; the unit stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_U8_DynamicInputScale_FallsBackToCpu) {
+  RunAsinhDynamicEncodingNegativeTest(AsinhDynamicEncoding::InputScale);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_U8_DynamicInputZeroPoint_FallsBackToCpu) {
+  RunAsinhDynamicEncodingNegativeTest(AsinhDynamicEncoding::InputZeroPoint);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_U8_DynamicOutputScale_FallsBackToCpu) {
+  RunAsinhDynamicEncodingNegativeTest(AsinhDynamicEncoding::OutputScale);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_U8_DynamicOutputZeroPoint_FallsBackToCpu) {
+  RunAsinhDynamicEncodingNegativeTest(AsinhDynamicEncoding::OutputZeroPoint);
+}
+
+// T8: per-channel quantization on the input and output (axis 1) is rejected; the unit stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_U8_PerChannel_FallsBackToCpu) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 3, 2, 2}, GetFloatDataInRange(1.0f, 10.0f, 12));
+
+    const std::vector<ONNX_NAMESPACE::AttributeProto> axis_attrs = {
+        builder.MakeScalarAttribute("axis", static_cast<int64_t>(1))};
+
+    const std::string dq_in = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X",
+                                                      std::vector<float>{0.039f, 0.040f, 0.038f},
+                                                      std::vector<uint8_t>{0, 0, 0},
+                                                      axis_attrs, axis_attrs);
+
+    builder.AddNode("Asinh_node", "Asinh", {dq_in}, {"asinh_out"});
+
+    const std::string dq_out = AddQDQNodePair<uint8_t>(builder, "qdq_out", "asinh_out",
+                                                       std::vector<float>{0.0118f, 0.0120f, 0.0122f},
+                                                       std::vector<uint8_t>{0, 0, 0},
+                                                       axis_attrs, axis_attrs);
+    builder.MakeOutput(dq_out);
+  };
+
+  RunQnnModelTest(build_model,
+                  provider_options,
+                  13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
+}
+
+// Asserts that the QNN EP owns exactly one compiled subgraph.
+static void CheckSingleQnnSubgraphForAsinh(const Ort::Session& session) {
+  size_t num_qnn_subgraphs = 0;
+  for (const auto& subgraph : session.GetEpGraphAssignmentInfo()) {
+    if (subgraph.GetEpName() == kQnnExecutionProvider) {
+      ++num_qnn_subgraphs;
+    }
+  }
+  EXPECT_EQ(num_qnn_subgraphs, 1u) << "Asinh should not split the QNN partition.";
+}
+
+// T11: Exp -> Asinh -> Cos. Asinh sits between two supported ops, so the whole graph is a single QNN partition
+// instead of being split by a CPU fallback. Exp of [0.1, 2] keeps the Asinh input in [1.1, 7.4].
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_ExpAsinhCos_SinglePartition) {
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(0.1f, 2.0f, 24));
+    builder.AddNode("Exp_node", "Exp", {"X"}, {"exp_out"});
+    builder.AddNode("Asinh_node", "Asinh", {"exp_out"}, {"asinh_out"});
+    builder.MakeOutput("Y");
+    builder.AddNode("Cos_node", "Cos", {"asinh_out"}, {"Y"});
+  };
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+
+  // Float HTP graph: needs enable_htp_fp16_precision and is skipped on v68 (see RunAsinhFp32OpTest).
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  EnableHtpFp16Precision(provider_options);
+
+  std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForAsinh;
+  EPVerificationParams verification{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(kAsinhFp32AbsTol)};
+  verification.graph_verifier = &check;
+  RunQnnModelTest(build_model, provider_options, 13, verification);
+}
+
+// T11: Same partition check for a QDQ unit: Q/DQ(x) -> Asinh -> Q/DQ -> Sigmoid -> Q/DQ, all in one QNN partition.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_U8_Between_Ops_SinglePartition) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  auto build_f32 = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(1.0f, 10.0f, 24));
+    builder.AddNode("Asinh_node", "Asinh", {"X"}, {"asinh_out"});
+    builder.MakeOutput("Y");
+    builder.AddNode("Sigmoid_node", "Sigmoid", {"asinh_out"}, {"Y"});
+  };
+
+  auto build_qdq = [](ModelTestBuilder& builder, std::vector<QuantParams<uint8_t>>& output_qparams) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(1.0f, 10.0f, 24));
+
+    const QuantParams<uint8_t> in_qparams = QuantParams<uint8_t>::Compute(1.0f, 10.0f);
+    const std::string dq_in = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X", in_qparams.scale, in_qparams.zero_point);
+
+    builder.AddNode("Asinh_node", "Asinh", {dq_in}, {"asinh_out"});
+
+    // asinh([1, 10]) lies in [0.881, 2.998].
+    const QuantParams<uint8_t> asinh_qparams = QuantParams<uint8_t>::Compute(0.0f, 3.0f);
+    const std::string dq_asinh = AddQDQNodePair<uint8_t>(builder, "qdq_asinh", "asinh_out",
+                                                         asinh_qparams.scale, asinh_qparams.zero_point);
+
+    builder.AddNode("Sigmoid_node", "Sigmoid", {dq_asinh}, {"sigmoid_out"});
+    AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "qdq_out", "sigmoid_out",
+                                                   output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+
+  std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForAsinh;
+  TestQDQModelAccuracy<uint8_t>(build_f32,
+                                build_qdq,
+                                provider_options,
+                                13,
+                                ExpectedEPNodeAssignment::All,
+                                QDQTolerance(),
+                                OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                                "",
+                                {},
+                                std::nullopt,
+                                &check);
+}
+
+// T12: EPContext generate and reload for an 8-bit QDQ Asinh (the LUT's static table must survive the context binary).
+// 1st run generates the context model, 2nd run loads and runs it. Modeled on QnnContextBinaryCacheEmbedModeTest.
+TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_U8_EpContext_GenerateAndReload) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  // Avoid thread creation/destruction overhead; see QnnContextBinaryCacheEmbedModeTest.
+  provider_options["num_graph_prepare_threads"] = "1";
+#endif
+
+  const std::string context_model_file = "./qnn_context_binary_asinh_test.onnx";
+  std::filesystem::remove(context_model_file);
+
+  std::unordered_map<std::string, std::string> session_option_pairs;
+  session_option_pairs.emplace(kOrtSessionOptionEpContextEnable, "1");
+  session_option_pairs.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+
+  const TestInputDef<float> input_def = MakeAsinhAllCodesInput<uint8_t>(1.0f, 10.0f);
+  const std::string op_type = "Asinh";
 
   // 1st run: generates the context model.
   TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, {}),
