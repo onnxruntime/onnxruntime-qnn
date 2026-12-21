@@ -18,7 +18,7 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
-void SetupNonZeroStubs(OpBuilderTestContext& ctx) {
+void InstallNonZeroGraphStubs(OpBuilderTestContext& ctx) {
   g_mock_init_reg.clear();
   InstallFakeGraphApiStubs(ctx.stub_ort_api);
   SetupMockInitRegistryStubs(ctx);
@@ -28,10 +28,10 @@ void SetupNonZeroStubs(OpBuilderTestContext& ctx) {
   ctx.qnn_validator_interface.backendValidateOpConfig = ctx.qnn_interface.backendValidateOpConfig;
 }
 
-void CheckFp16Translation(bool graph_output) {
+void AssertNonZeroFp16Translation(bool graph_output) {
   int context_token{};
   OpBuilderTestContext ctx;
-  SetupNonZeroStubs(ctx);
+  InstallNonZeroGraphStubs(ctx);
   ctx.qnn_interface.graphCreate = [](Qnn_ContextHandle_t context, const char*, const QnnGraph_Config_t**,
                                      Qnn_GraphHandle_t* graph) -> Qnn_ErrorHandle_t {
     *graph = reinterpret_cast<Qnn_GraphHandle_t>(context);
@@ -65,9 +65,9 @@ void CheckFp16Translation(bool graph_output) {
 
 // Only NonZero is translated. The legal consumers' metadata lets its actual
 // IsOpSupported path inspect every immediate consumer without a live backend.
-void CheckConsumers(bool include_unsupported) {
+void AssertNonZeroConsumerSupport(bool include_unsupported) {
   OpBuilderTestContext ctx;
-  SetupNonZeroStubs(ctx);
+  InstallNonZeroGraphStubs(ctx);
   ctx.input_info.names = {"X"};
   ctx.input_info.indices = {{"X", 0}};
   ctx.output_info.names = {"Y"};
@@ -124,9 +124,9 @@ void CheckConsumers(bool include_unsupported) {
 // Backend profile is HTP, but rejection occurs at the static-shape boundary,
 // before runtime/backend validation. No graph or numerical partner is needed;
 // the unchanged legacy case retains its session/CPU-fallback checks.
-TEST(QnnUnit_NonZero_OpBuilderTest, RejectsDynamicOutputShape) {
+TEST(QnnUnit_NonZero_OpBuilderTest, NonZero_DynamicOutputShape_Negative) {
   OpBuilderTestContext ctx;
-  SetupNonZeroStubs(ctx);
+  InstallNonZeroGraphStubs(ctx);
   auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
   auto input = MakeMockIODef("X", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{2, 3});
   auto output = MakeMockIODef("Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, std::vector<int64_t>{2, -1});
@@ -141,19 +141,19 @@ TEST(QnnUnit_NonZero_OpBuilderTest, RejectsDynamicOutputShape) {
 }
 
 TEST(QnnUnit_NonZero_OpBuilderTest, Fp16InputHasNoExtraInputCast) {
-  CheckFp16Translation(true);
+  AssertNonZeroFp16Translation(true);
 }
 
 TEST(QnnUnit_NonZero_OpBuilderTest, NativeIndicesAreInt32WithoutGraphOutputCast) {
-  CheckFp16Translation(false);
+  AssertNonZeroFp16Translation(false);
 }
 
 TEST(QnnUnit_NonZero_OpBuilderTest, AcceptsMultipleAllowedConsumers) {
-  CheckConsumers(false);
+  AssertNonZeroConsumerSupport(false);
 }
 
 TEST(QnnUnit_NonZero_OpBuilderTest, RejectsUnsupportedConsumerAmongMultipleConsumers) {
-  CheckConsumers(true);
+  AssertNonZeroConsumerSupport(true);
 }
 
 }  // namespace test

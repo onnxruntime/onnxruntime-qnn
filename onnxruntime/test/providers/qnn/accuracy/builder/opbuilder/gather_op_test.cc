@@ -1,9 +1,6 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS && \
-    (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
-
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -48,5 +45,3 @@ TEST_F(QnnAcc_NonZero_Accuracy_GatherTest, NonZero_Gather_1D_Int32) {
 
 }  // namespace test
 }  // namespace onnxruntime
-
-#endif  // non-minimal Accuracy build on legacy HTP platforms

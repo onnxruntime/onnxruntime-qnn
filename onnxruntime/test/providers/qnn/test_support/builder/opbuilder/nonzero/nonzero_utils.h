@@ -20,11 +20,11 @@
 namespace onnxruntime {
 namespace test {
 
-inline int64_t NonZeroCapacity(const NonZeroSpec& spec) {
+inline int64_t ComputeNonZeroOutputCapacity(const NonZeroSpec& spec) {
   return std::accumulate(spec.input_shape.begin(), spec.input_shape.end(), int64_t{1}, std::multiplies<>{});
 }
 
-inline ProviderOptions NonZeroHtpProviderOptions() {
+inline ProviderOptions MakeNonZeroProviderOptions() {
   return {{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
 }
 
@@ -42,17 +42,17 @@ inline void BuildNonZeroModel(ModelTestBuilder& builder, const NonZeroSpec& spec
   }
   builder.AddNode("nonzero_node", "NonZero", {input}, {"Y"}, kOnnxDomain);
   builder.MakeOutput<int64_t>("Y", std::vector<int64_t>{static_cast<int64_t>(spec.input_shape.size()),
-                                                        NonZeroCapacity(spec)});
+                                                        ComputeNonZeroOutputCapacity(spec)});
 }
 
-inline GetTestModelFn BuildNonZeroModelFn(const NonZeroSpec& spec) {
+inline GetTestModelFn BuildNonZeroModel(const NonZeroSpec& spec) {
   return [spec](ModelTestBuilder& builder) { BuildNonZeroModel(builder, spec); };
 }
 
-inline const nlohmann::json* FindNonZeroGraphNode(const nlohmann::json& nodes,
-                                                  const std::string& type,
-                                                  const std::string& input = "",
-                                                  const std::string& output = "") {
+inline const nlohmann::json* GetNonZeroGraphNode(const nlohmann::json& nodes,
+                                                 const std::string& type,
+                                                 const std::string& input = "",
+                                                 const std::string& output = "") {
   const nlohmann::json* found = nullptr;
   for (const auto& node : nodes) {
     const auto& inputs = node.at("input_names");
@@ -82,7 +82,7 @@ inline void AssertNonZeroTranslation(const nlohmann::json& json,
   const auto& graph = json.at("graph");
   const auto& nodes = graph.at("nodes");
   const auto& tensors = graph.at("tensors");
-  const auto* nonzero = FindNonZeroGraphNode(nodes, "NonZero");
+  const auto* nonzero = GetNonZeroGraphNode(nodes, "NonZero");
   ASSERT_NE(nonzero, nullptr);
   ASSERT_EQ(nonzero->at("input_names").size(), 1u);
   ASSERT_EQ(nonzero->at("output_names").size(), 1u);
@@ -100,7 +100,7 @@ inline void AssertNonZeroTranslation(const nlohmann::json& json,
   // conversion may add another Cast; it cannot disconnect the FP16/QDQ path.
   std::string cursor = nz_input;
   for (size_t i = 0; cursor != input_name && i < nodes.size(); ++i) {
-    const auto* producer = FindNonZeroGraphNode(nodes, "", "", cursor);
+    const auto* producer = GetNonZeroGraphNode(nodes, "", "", cursor);
     ASSERT_NE(producer, nullptr);
     ASSERT_EQ(producer->at("input_names").size(), 1u);
     const auto type = producer->at("type").get<std::string>();
@@ -114,7 +114,7 @@ inline void AssertNonZeroTranslation(const nlohmann::json& json,
   }
   ASSERT_EQ(cursor, input_name);
 
-  const auto* transpose = FindNonZeroGraphNode(nodes, "Transpose", nz_output);
+  const auto* transpose = GetNonZeroGraphNode(nodes, "Transpose", nz_output);
   ASSERT_NE(transpose, nullptr);
   ASSERT_EQ(transpose->at("output_names").size(), 1u);
   const auto transposed = transpose->at("output_names").at(0).get<std::string>();
@@ -125,7 +125,7 @@ inline void AssertNonZeroTranslation(const nlohmann::json& json,
   AssertQnnGraphTensor(perm.begin().value(), {2}, QNN_DATATYPE_UINT_32);
   EXPECT_EQ(perm.begin().value().at("data"), nlohmann::json({1, 0}));
   if (graph_output) {
-    const auto* cast = FindNonZeroGraphNode(nodes, "Cast", transposed, output_name);
+    const auto* cast = GetNonZeroGraphNode(nodes, "Cast", transposed, output_name);
     ASSERT_NE(cast, nullptr);
     AssertQnnGraphNode(*cast, "Cast", {transposed}, {output_name});
     AssertQnnGraphTensor(tensors.at(output_name), {rank, capacity}, QNN_DATATYPE_INT_64);
@@ -133,7 +133,7 @@ inline void AssertNonZeroTranslation(const nlohmann::json& json,
   } else {
     EXPECT_EQ(transposed, output_name);
     EXPECT_EQ(tensors.at(output_name).at("type"), QNN_TENSOR_TYPE_NATIVE);
-    EXPECT_EQ(FindNonZeroGraphNode(nodes, "Cast", transposed), nullptr);
+    EXPECT_EQ(GetNonZeroGraphNode(nodes, "Cast", transposed), nullptr);
   }
   // Integer indices have no output quantizer or quantization payload.
   EXPECT_EQ(tensors.at(output_name).at("quant_params").at("encoding"),
@@ -152,7 +152,7 @@ inline void AssertNonZeroScenarioGraph(const nlohmann::json& json, const NonZero
                                                    source_dtype, nz_dtype));
   if (spec.kind == NonZeroInputKind::QdqU8 || spec.kind == NonZeroInputKind::QdqU16) {
     const auto& graph = json.at("graph");
-    const auto* node = FindNonZeroGraphNode(graph.at("nodes"), "NonZero");
+    const auto* node = GetNonZeroGraphNode(graph.at("nodes"), "NonZero");
     ASSERT_NE(node, nullptr);
     const auto& quant = graph.at("tensors").at(node->at("input_names").at(0).get<std::string>()).at("quant_params");
     EXPECT_EQ(quant.at("encoding"), QNN_QUANTIZATION_ENCODING_SCALE_OFFSET);

@@ -35,8 +35,8 @@ inline void AssertNonZeroGatherGraph(const nlohmann::json& json) {
   const auto& graph = json.at("graph");
   const auto& nodes = graph.at("nodes");
   const auto& tensors = graph.at("tensors");
-  const auto* gather1 = FindNonZeroGraphNode(nodes, "Gather", "", "output1");
-  const auto* gather2 = FindNonZeroGraphNode(nodes, "Gather", "", "output2");
+  const auto* gather1 = GetNonZeroGraphNode(nodes, "Gather", "", "output1");
+  const auto* gather2 = GetNonZeroGraphNode(nodes, "Gather", "", "output2");
   ASSERT_NE(gather1, nullptr);
   ASSERT_NE(gather2, nullptr);
   ASSERT_EQ(gather1->at("input_names").size(), 2u);
@@ -46,7 +46,7 @@ inline void AssertNonZeroGatherGraph(const nlohmann::json& json) {
   AssertQnnGraphNode(*gather1, "Gather", {"data1", indices}, {"output1"});
   AssertQnnGraphNode(*gather2, "Gather", {"data2", indices}, {"output2"});
   AssertQnnGraphTensor(tensors.at(indices), {5}, QNN_DATATYPE_INT_32);
-  const auto* cast = FindNonZeroGraphNode(nodes, "Cast", "", indices);
+  const auto* cast = GetNonZeroGraphNode(nodes, "Cast", "", indices);
   ASSERT_NE(cast, nullptr);
   ASSERT_EQ(cast->at("input_names").size(), 1u);
   const auto reshaped = cast->at("input_names").at(0).get<std::string>();
@@ -54,13 +54,13 @@ inline void AssertNonZeroGatherGraph(const nlohmann::json& json) {
   // nonzero_out is also a graph output, ProcessInt64Tensors inserts the
   // consumer's INT64 -> INT32 bridge before Reshape.
   AssertQnnGraphTensor(tensors.at(reshaped), {5}, QNN_DATATYPE_INT_32);
-  const auto* reshape = FindNonZeroGraphNode(nodes, "Reshape", "", reshaped);
+  const auto* reshape = GetNonZeroGraphNode(nodes, "Reshape", "", reshaped);
   ASSERT_NE(reshape, nullptr);
   ASSERT_EQ(reshape->at("input_names").size(), 1u);
   const auto reshape_input = reshape->at("input_names").at(0).get<std::string>();
   AssertQnnGraphNode(*reshape, "Reshape", {reshape_input}, {reshaped});
   AssertQnnGraphTensor(tensors.at(reshape_input), {1, 5}, QNN_DATATYPE_INT_32);
-  const auto* input_cast = FindNonZeroGraphNode(nodes, "Cast", "nonzero_out", reshape_input);
+  const auto* input_cast = GetNonZeroGraphNode(nodes, "Cast", "nonzero_out", reshape_input);
   ASSERT_NE(input_cast, nullptr);
   AssertQnnGraphNode(*input_cast, "Cast", {"nonzero_out"}, {reshape_input});
   for (const auto* gather : {gather1, gather2}) {
