@@ -69,10 +69,10 @@ inline void AssertReduceMeanSessionBranch(const nlohmann::json& json,
   AssertReduceMeanQuantization(tensors.at(quantized_output), output_scale, output_zp);
 }
 
-inline TestInputDef<float> ReduceMeanInput(const ReduceMeanSpec& spec) {
+inline TestInputDef<float> MakeReduceMeanInput(const ReduceMeanSpec& spec) {
   return TestInputDef<float>(spec.shape, false, spec.data);
 }
-inline std::vector<ONNX_NAMESPACE::AttributeProto> ReduceMeanAttributes(const ReduceMeanSpec& spec) {
+inline std::vector<ONNX_NAMESPACE::AttributeProto> MakeReduceMeanAttributes(const ReduceMeanSpec& spec) {
   auto attrs = std::vector<ONNX_NAMESPACE::AttributeProto>{
       MakeAttribute("keepdims", static_cast<int64_t>(spec.keepdims))};
   if (ReduceOpHasAxesInput("ReduceMean", spec.opset)) {
@@ -84,22 +84,22 @@ inline std::vector<ONNX_NAMESPACE::AttributeProto> ReduceMeanAttributes(const Re
 }
 
 // Preserve the legacy single-node float model and Q -> DQ -> ReduceMean -> Q -> DQ setup.
-inline void BuildReduceMeanFloatModel(ModelTestBuilder& builder, const ReduceMeanSpec& spec) {
-  MakeTestInput<float>(builder, "input", ReduceMeanInput(spec));
+inline void BuildReduceMeanFp32Model(ModelTestBuilder& builder, const ReduceMeanSpec& spec) {
+  MakeTestInput<float>(builder, "input", MakeReduceMeanInput(spec));
   std::vector<std::string> inputs{"input"};
   if (ReduceOpHasAxesInput("ReduceMean", spec.opset)) {
     builder.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
     inputs.push_back("axes");
   }
   builder.MakeOutput("output");
-  builder.AddNode("reduce", "ReduceMean", inputs, {"output"}, "", ReduceMeanAttributes(spec));
+  builder.AddNode("reduce", "ReduceMean", inputs, {"output"}, "", MakeReduceMeanAttributes(spec));
 }
 
 template <typename QType>
 inline void BuildReduceMeanQDQModel(ModelTestBuilder& builder, const ReduceMeanSpec& spec,
                                     std::vector<QuantParams<QType>>& output_qparams) {
   ASSERT_EQ(output_qparams.size(), 1u);
-  const auto input = ReduceMeanInput(spec);
+  const auto input = MakeReduceMeanInput(spec);
   MakeTestInput<float>(builder, "input", input);
   const auto input_qparams = GetTestInputQuantParams<QType>(input);
   const auto dq_input = AddQDQNodePair<QType>(builder, "qdq_in", "input",
@@ -109,7 +109,7 @@ inline void BuildReduceMeanQDQModel(ModelTestBuilder& builder, const ReduceMeanS
     builder.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
     inputs.push_back("axes");
   }
-  builder.AddNode("reduce", "ReduceMean", inputs, {"reduce_out"}, "", ReduceMeanAttributes(spec));
+  builder.AddNode("reduce", "ReduceMean", inputs, {"reduce_out"}, "", MakeReduceMeanAttributes(spec));
   AddQDQNodePairWithOutputAsGraphOutput<QType>(builder, "qdq_out", "reduce_out",
                                                output_qparams[0].scale, output_qparams[0].zero_point, false);
 }
@@ -120,13 +120,13 @@ inline void AssertReduceMeanSessionGraph(const nlohmann::json& graph, const Redu
   ASSERT_EQ(output_qparams.size(), 1u);
   ASSERT_EQ(graph.at("graph").at("nodes").size(), 3u);
   const auto dtype = std::is_same_v<QType, int8_t> ? QNN_DATATYPE_SFIXED_POINT_8 : QNN_DATATYPE_UFIXED_POINT_8;
-  const auto input_params = GetTestInputQuantParams<QType>(ReduceMeanInput(spec));
+  const auto input_params = GetTestInputQuantParams<QType>(MakeReduceMeanInput(spec));
   AssertReduceMeanSessionBranch(graph, "", spec.shape, spec.output_shape,
                                 spec.axes, spec.keepdims, dtype, input_params.scale, input_params.zero_point,
                                 output_qparams[0].scale, output_qparams[0].zero_point);
 }
 
-inline ProviderOptions ReduceMeanProviderOptions() {
+inline ProviderOptions MakeReduceMeanProviderOptions() {
   ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   options["num_graph_prepare_threads"] = "1";

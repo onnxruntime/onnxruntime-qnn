@@ -16,10 +16,10 @@ namespace {
 // Snapshot metadata must use the actual CPU float outputs, just as
 // TestQDQModelAccuracy does. An analytic mean or fixed scale would change parity.
 template <typename QType>
-void ComputeReduceMeanOutputQuantParams(const ReduceMeanSpec& spec,
-                                        std::vector<QuantParams<QType>>& output_qparams) {
+void MakeReduceMeanOutputQuantParams(const ReduceMeanSpec& spec,
+                                     std::vector<QuantParams<QType>>& output_qparams) {
   ModelTestBuilder helper;
-  BuildReduceMeanFloatModel(helper, spec);
+  BuildReduceMeanFp32Model(helper, spec);
   for (const auto& [domain, version] : std::unordered_map<std::string, int>{{"", spec.opset}, {kMSDomain, 1}}) {
     auto* import = helper.model_.add_opset_import();
     import->set_domain(domain);
@@ -41,11 +41,11 @@ void ComputeReduceMeanOutputQuantParams(const ReduceMeanSpec& spec,
 }
 
 template <typename QType>
-void CheckReduceMeanSessionSnapshot(const ReduceMeanSpec& spec) {
-  auto options = ReduceMeanProviderOptions();
+void RunReduceMeanQDQSessionSnapshot(const ReduceMeanSpec& spec) {
+  auto options = MakeReduceMeanProviderOptions();
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", QType);
   std::vector<QuantParams<QType>> output_params;
-  ASSERT_NO_FATAL_FAILURE(ComputeReduceMeanOutputQuantParams<QType>(spec, output_params));
+  ASSERT_NO_FATAL_FAILURE(MakeReduceMeanOutputQuantParams<QType>(spec, output_params));
   auto build = [&](ModelTestBuilder& builder) { BuildReduceMeanQDQModel<QType>(builder, spec, output_params); };
   auto check = [&](const nlohmann::json& graph) { AssertReduceMeanSessionGraph<QType>(graph, spec, output_params); };
   AssertSessionSnapshotJson(build, options, spec.opset, spec.name,
@@ -58,9 +58,9 @@ class QnnSnapshot_ReduceMean_SessionTest : public QnnHTPBackendTests,
                                            public ::testing::WithParamInterface<ReduceMeanSpec> {};
 TEST_P(QnnSnapshot_ReduceMean_SessionTest, Case) {
   if (GetParam().signed_qdq)
-    CheckReduceMeanSessionSnapshot<int8_t>(GetParam());
+    RunReduceMeanQDQSessionSnapshot<int8_t>(GetParam());
   else
-    CheckReduceMeanSessionSnapshot<uint8_t>(GetParam());
+    RunReduceMeanQDQSessionSnapshot<uint8_t>(GetParam());
 }
 INSTANTIATE_TEST_SUITE_P(
     , QnnSnapshot_ReduceMean_SessionTest, ::testing::ValuesIn(kReduceMeanSpecs),
@@ -86,7 +86,7 @@ namespace test {
 namespace {
 
 template <typename QType>
-void RunReduceMinSessionSnapshot(const ReduceMinSpec& spec) {
+void RunReduceMinQDQSessionSnapshot(const ReduceMinSpec& spec) {
   ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", QType);
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
@@ -95,8 +95,8 @@ void RunReduceMinSessionSnapshot(const ReduceMinSpec& spec) {
   const auto input = MakeReduceMinInput<TestInputDef<float>>(spec);
   const auto input_params = GetTestInputQuantParams<QType>(input);
   QuantParams<QType> output_params;
-  auto build_float = MakeReduceMinFloatModelFn(spec, input);
-  auto build_qdq = MakeReduceMinQdqModelFn(spec, input, input_params);
+  auto build_float = BuildReduceMinFp32Model(spec, input);
+  auto build_qdq = BuildReduceMinQDQModel(spec, input, input_params);
   GetTestModelFn build_session = [&](ModelTestBuilder& builder) {
     ModelTestBuilder float_builder;
     build_float(float_builder);
@@ -140,9 +140,9 @@ class QnnSnapshot_ReduceMin_SessionTest : public ::testing::TestWithParam<Reduce
 TEST_P(QnnSnapshot_ReduceMin_SessionTest, Case) {
   const auto& spec = GetParam();
   if (spec.profile == ReduceMinProfile::QdqU8) {
-    RunReduceMinSessionSnapshot<uint8_t>(spec);
+    RunReduceMinQDQSessionSnapshot<uint8_t>(spec);
   } else {
-    RunReduceMinSessionSnapshot<int8_t>(spec);
+    RunReduceMinQDQSessionSnapshot<int8_t>(spec);
   }
 }
 
