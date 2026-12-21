@@ -25,7 +25,7 @@ TEST_P(QnnSnapshot_RandomNormalLike_SessionTest, Case) {
 #endif
   auto build = [&spec](ModelTestBuilder& builder) { BuildRandomNormalLikeModel(builder, spec); };
   auto check = [&spec](const nlohmann::json& graph) { AssertRandomNormalLikeGraph(graph, spec); };
-  AssertSessionSnapshotJson(build, options, RandomNormalLikeOpset(spec), spec.name,
+  AssertSessionSnapshotJson(build, options, GetRandomNormalLikeOpset(spec), spec.name,
                             "session_snapshot/builder/opbuilder/randomnormallike", check);
 }
 

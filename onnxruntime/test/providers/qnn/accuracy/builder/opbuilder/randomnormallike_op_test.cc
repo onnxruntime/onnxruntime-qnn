@@ -1,9 +1,6 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS && \
-    (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -24,9 +21,9 @@ namespace {
 // Same-run QDQ oracle from the legacy setup: random algorithms are backend
 // dependent, so comparing CPU and QNN sequences would not be meaningful.
 template <typename QuantType>
-void CheckQuantizedSamples(const Ort::Session& session,
-                           const std::unordered_map<std::string, Ort::Value>& feeds,
-                           const RandomNormalLikeSpec& spec) {
+void AssertRandomNormalLikeQuantizedSamples(const Ort::Session& session,
+                                            const std::unordered_map<std::string, Ort::Value>& feeds,
+                                            const RandomNormalLikeSpec& spec) {
   OrtIoBinding* raw_binding = nullptr;
   Ort::ThrowOnError(Ort::GetApi().CreateIoBinding(session, &raw_binding));
   auto release_binding = gsl::finally([&]() { Ort::GetApi().ReleaseIoBinding(raw_binding); });
@@ -93,14 +90,14 @@ void RunRandomNormalLikeAccuracy(const RandomNormalLikeSpec& spec) {
     if (spec.output_quant != RandomNormalLikeQuantType::None && spec.output_use == RandomNormalLikeOutputUse::GraphOutput) {
       ASSERT_NE(feeds, nullptr);
       if (spec.output_quant == RandomNormalLikeQuantType::U16)
-        CheckQuantizedSamples<uint16_t>(session, *feeds, spec);
+        AssertRandomNormalLikeQuantizedSamples<uint16_t>(session, *feeds, spec);
       else
-        CheckQuantizedSamples<uint8_t>(session, *feeds, spec);
+        AssertRandomNormalLikeQuantizedSamples<uint8_t>(session, *feeds, spec);
     }
   };
   // All-assignment plus successful inference is the legacy float contract.
   // The exposed QDQ outputs additionally use the same-run numerical oracle.
-  RunQnnModelTest(build, options, RandomNormalLikeOpset(spec),
+  RunQnnModelTest(build, options, GetRandomNormalLikeOpset(spec),
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-5f), &check},
                   OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, /*verify_outputs=*/false);
 }
@@ -120,5 +117,3 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace test
 }  // namespace onnxruntime
-
-#endif  // non-minimal Accuracy build on legacy HTP platforms

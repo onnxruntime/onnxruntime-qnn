@@ -16,11 +16,11 @@
 namespace onnxruntime {
 namespace test {
 
-inline int RandomNormalLikeOpset(const RandomNormalLikeSpec& spec) {
+inline int GetRandomNormalLikeOpset(const RandomNormalLikeSpec& spec) {
   return spec.output_quant == RandomNormalLikeQuantType::None ? 14 : 21;
 }
 
-inline Qnn_DataType_t RandomNormalLikeQuantDtype(RandomNormalLikeQuantType type) {
+inline Qnn_DataType_t GetRandomNormalLikeQuantDtype(RandomNormalLikeQuantType type) {
   switch (type) {
     case RandomNormalLikeQuantType::U16:
       return QNN_DATATYPE_UFIXED_POINT_16;
@@ -31,7 +31,7 @@ inline Qnn_DataType_t RandomNormalLikeQuantDtype(RandomNormalLikeQuantType type)
   }
 }
 
-inline int32_t RandomNormalLikeInputZeroPoint(RandomNormalLikeQuantType type) {
+inline int32_t GetRandomNormalLikeInputZeroPoint(RandomNormalLikeQuantType type) {
   return type == RandomNormalLikeQuantType::U16 ? 2000 : (type == RandomNormalLikeQuantType::S8 ? 0 : 12);
 }
 
@@ -108,7 +108,7 @@ inline void BuildRandomNormalLikeModel(ModelTestBuilder& builder, const RandomNo
                               ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
   std::string rnl_input = "runtime_input";
   if (spec.input_quant != RandomNormalLikeQuantType::None) {
-    const auto zp = RandomNormalLikeInputZeroPoint(spec.input_quant);
+    const auto zp = GetRandomNormalLikeInputZeroPoint(spec.input_quant);
     switch (spec.input_quant) {
       case RandomNormalLikeQuantType::U8:
         builder.MakeInput<uint8_t>("quant_input", spec.shape, std::vector<uint8_t>(count, static_cast<uint8_t>(zp)));
@@ -239,7 +239,7 @@ inline void AssertRandomNormalLikeGraph(const nlohmann::json& root, const Random
   ASSERT_EQ(rnl_outputs.size(), 1u);
   const auto& rnl_tensor = tensors.at(rnl_outputs[0]);
   AssertQnnGraphTensor(rnl_tensor, spec.shape,
-                       native_quant ? RandomNormalLikeQuantDtype(spec.output_quant) : QNN_DATATYPE_FLOAT_16);
+                       native_quant ? GetRandomNormalLikeQuantDtype(spec.output_quant) : QNN_DATATYPE_FLOAT_16);
   if (native_quant) {
     EXPECT_EQ(rnl_outputs[0], "quant_out");
     AssertRandomNormalLikeQuantization(rnl_tensor, spec.output_quant_scale, spec.output_zero_point);
@@ -261,7 +261,7 @@ inline void AssertRandomNormalLikeGraph(const nlohmann::json& root, const Random
     AssertQnnGraphNode(quantizer, "Quantize", {"random_out"}, outputs);
     const bool second = outputs[0] == "quant_out2";
     AssertQnnGraphTensor(tensors.at(outputs[0]), spec.shape,
-                         second ? QNN_DATATYPE_UFIXED_POINT_16 : RandomNormalLikeQuantDtype(spec.output_quant));
+                         second ? QNN_DATATYPE_UFIXED_POINT_16 : GetRandomNormalLikeQuantDtype(spec.output_quant));
     AssertRandomNormalLikeQuantization(tensors.at(outputs[0]), second ? 0.0005f : spec.output_quant_scale,
                                        second ? 10000 : spec.output_zero_point);
   }

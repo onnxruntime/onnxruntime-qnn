@@ -15,7 +15,7 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
-void CheckShapeRejected(const std::optional<std::vector<int64_t>>& shape, const char* message) {
+void AssertRandomNormalLikeShapeRejected(const std::optional<std::vector<int64_t>>& shape, const char* message) {
   g_mock_init_reg.clear();
   OpBuilderTestContext ctx;
   SetupMockInitRegistryStubs(ctx);
@@ -65,11 +65,11 @@ void CheckShapeRejected(const std::optional<std::vector<int64_t>>& shape, const 
 class QnnUnit_RandomNormalLike_OpBuilderTest : public ::testing::Test {};
 
 TEST_F(QnnUnit_RandomNormalLike_OpBuilderTest, RejectsUnknownShapeBeforeTensorRegistration) {
-  CheckShapeRejected(std::nullopt, "Input shape is unknown");
+  AssertRandomNormalLikeShapeRejected(std::nullopt, "Input shape is unknown");
 }
 
 TEST_F(QnnUnit_RandomNormalLike_OpBuilderTest, RejectsSymbolicDimensionBeforeTensorRegistration) {
-  CheckShapeRejected(std::vector<int64_t>{2, -1}, "Found symbolic/unknown dimension");
+  AssertRandomNormalLikeShapeRejected(std::vector<int64_t>{2, -1}, "Found symbolic/unknown dimension");
 }
 
 }  // namespace test
