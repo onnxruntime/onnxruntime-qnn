@@ -20,14 +20,14 @@ namespace test {
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 TEST(QnnEpContextSourceTests, RecognizesCanonicalVirtualAndLegacyNames) {
   for (const char* source : {"QNNExecutionProvider", "QNNExecutionProvider.virtual", "QNN",
-                             "qnnexecutionprovider", "qnnexecutionprovider.virtual", "QnN"}) {
+                             "qnnexecutionprovider", "qnnexecutionprovider.virtual", "QnN", "qairtexport", "QaIrTeXpOrT"}) {
     EXPECT_TRUE(qnn::IsQnnEpContextSource(source)) << source;
   }
 }
 
 TEST(QnnEpContextSourceTests, RejectsOtherProvidersAndUnknownSuffixes) {
   for (const char* source : {"", "CPUExecutionProvider", "OtherExecutionProvider.virtual",
-                             "QNNExecutionProvider.other", "QNNExecutionProvider.virtual.other", "Qairtexport"}) {
+                             "QNNExecutionProvider.other", "QNNExecutionProvider.virtual.other", "Qairtexport.other", "Qairtexport.virtual"}) {
     EXPECT_FALSE(qnn::IsQnnEpContextSource(source)) << source;
   }
 }
@@ -190,6 +190,14 @@ TEST_F(QnnVirtualNpuAotTests, CanonicalExternalToCanonical) {
 
 TEST_F(QnnVirtualNpuAotTests, LegacySourceToCanonical) {
   RunRoundTrip("QNNExecutionProvider", "QNNExecutionProvider", false, "QNN");
+}
+
+TEST_F(QnnVirtualNpuAotTests, QairtExportSourceExternalToCanonical) {
+  RunRoundTrip("QNNExecutionProvider", "QNNExecutionProvider", false, "qairtexport");
+}
+
+TEST_F(QnnVirtualNpuAotTests, QairtExportSourceEmbeddedToCanonical) {
+  RunRoundTrip("QNNExecutionProvider.virtual", "QNNExecutionProvider", true, "QaIrTeXpOrT");
 }
 
 TEST_F(QnnVirtualNpuAotTests, MixedCaseVirtualSourceToCanonical) {
