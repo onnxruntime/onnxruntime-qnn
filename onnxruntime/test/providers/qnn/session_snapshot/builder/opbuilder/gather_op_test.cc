@@ -15,7 +15,7 @@ class QnnSnapshot_NonZero_Session_GatherTest : public QnnHTPBackendTests {};
 TEST_F(QnnSnapshot_NonZero_Session_GatherTest, NonZero_Gather_1D_Int32) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const auto& spec = GetNonZeroGatherSpec();
-  AssertSessionSnapshotJson(BuildNonZeroGatherModel, NonZeroHtpProviderOptions(), spec.opset, spec.name,
+  AssertSessionSnapshotJson(BuildNonZeroGatherModel, MakeNonZeroProviderOptions(), spec.opset, spec.name,
                             "session_snapshot/builder/opbuilder/gather", AssertNonZeroGatherGraph);
 }
 

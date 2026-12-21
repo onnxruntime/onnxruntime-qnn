@@ -14,10 +14,10 @@ namespace test {
 namespace {
 
 void RunNonZeroSessionSnapshot(const NonZeroSpec& spec) {
-  auto options = NonZeroHtpProviderOptions();
+  auto options = MakeNonZeroProviderOptions();
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
   auto check = [&spec](const nlohmann::json& graph) { AssertNonZeroScenarioGraph(graph, spec); };
-  AssertSessionSnapshotJson(BuildNonZeroModelFn(spec), options, spec.opset, spec.name,
+  AssertSessionSnapshotJson(BuildNonZeroModel(spec), options, spec.opset, spec.name,
                             "session_snapshot/builder/opbuilder/nonzero", check);
 }
 

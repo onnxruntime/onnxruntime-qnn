@@ -1,9 +1,6 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS && \
-    (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
-
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -25,7 +22,7 @@ void RunNonZeroAccuracy(const NonZeroSpec& spec, const GetTestModelFn& build_mod
                         const std::function<void(const nlohmann::json&)>& check_graph,
                         std::vector<Ort::Value>& expected, std::vector<Ort::Value>& actual,
                         size_t output_count = 1, bool skip_fp16_on_linux_arm64 = true) {
-  auto options = NonZeroHtpProviderOptions();
+  auto options = MakeNonZeroProviderOptions();
   ModelTestBuilder helper;
   build_model(helper);
   if (skip_fp16_on_linux_arm64) {
@@ -91,7 +88,7 @@ void RunNonZeroAccuracy(const NonZeroSpec& spec, const GetTestModelFn& build_mod
   const auto act_shape = actual_info.GetShape();
   const auto rank = static_cast<int64_t>(spec.input_shape.size());
   ASSERT_EQ(exp_shape, (std::vector<int64_t>{rank, spec.nonzero_count}));
-  ASSERT_EQ(act_shape, (std::vector<int64_t>{rank, NonZeroCapacity(spec)}));
+  ASSERT_EQ(act_shape, (std::vector<int64_t>{rank, ComputeNonZeroOutputCapacity(spec)}));
   const auto* exp_data = expected[0].GetTensorData<int64_t>();
   const auto* act_data = actual[0].GetTensorData<int64_t>();
   for (int64_t row = 0; row < rank; ++row) {
@@ -114,7 +111,7 @@ TEST_P(QnnAcc_NonZero_AccuracyTest, Case) {
   const auto& spec = GetParam();
   std::vector<Ort::Value> expected, actual;
   auto check = [&spec](const nlohmann::json& graph) { AssertNonZeroScenarioGraph(graph, spec); };
-  RunNonZeroAccuracy(spec, BuildNonZeroModelFn(spec), check, expected, actual);
+  RunNonZeroAccuracy(spec, BuildNonZeroModel(spec), check, expected, actual);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -127,7 +124,7 @@ TEST_F(QnnAcc_NonZero_Accuracy_EnhancementTest, NonZero_NegativeAndSignedZero) {
   const auto& spec = GetNonZeroSignedZeroSpec();
   std::vector<Ort::Value> expected, actual;
   auto check = [&spec](const nlohmann::json& graph) { AssertNonZeroScenarioGraph(graph, spec); };
-  ASSERT_NO_FATAL_FAILURE(RunNonZeroAccuracy(spec, BuildNonZeroModelFn(spec), check, expected, actual));
+  ASSERT_NO_FATAL_FAILURE(RunNonZeroAccuracy(spec, BuildNonZeroModel(spec), check, expected, actual));
   if (::testing::Test::HasFailure() || ::testing::Test::IsSkipped()) return;
   const auto* indices = actual[0].GetTensorData<int64_t>();
   EXPECT_EQ(indices[0], 0);
@@ -137,5 +134,3 @@ TEST_F(QnnAcc_NonZero_Accuracy_EnhancementTest, NonZero_NegativeAndSignedZero) {
 
 }  // namespace test
 }  // namespace onnxruntime
-
-#endif  // non-minimal Accuracy build on legacy HTP platforms
