@@ -17,7 +17,7 @@ namespace qnn {
 
 class QnnModelWrapper;
 /// <summary>
-/// Represents a UDO using a QDQ group or a standalone target, optionally fused with DQ/Q nodes.
+/// Represents a UDO using an existing QDQ group or a standalone target with optional DQ/Q fusion.
 /// </summary>
 class UDOQDQFusion : public IQnnNodeGroup {
  public:
@@ -36,7 +36,7 @@ class UDOQDQFusion : public IQnnNodeGroup {
   std::string_view Type() const override { return "UDOQDQFusion"; }
 
   /// <summary>
-  /// Validates a QDQ group with its grouped I/O, or a standalone UDO with original or fused I/O.
+  /// Validates grouped I/O for an existing QDQ group, or original/fused I/O for a standalone target.
   /// </summary>
   /// <param name="qnn_model_wrapper">Used for validation and traverse/query the graph</param>
   /// <param name="udo_node_unit">UDO target node unit</param>

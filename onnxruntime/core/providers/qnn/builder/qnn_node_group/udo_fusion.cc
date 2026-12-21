@@ -346,7 +346,7 @@ std::unique_ptr<IQnnNodeGroup> UDOQDQFusion::TryFusion(
   const bool is_qdq_group = udo_node_unit.UnitType() == OrtNodeUnit::Type::QDQGroup;
   if (is_qdq_group && (!fuse_qdq || udo_node_unit.GetRedundantClipNode() || udo_node_unit.GetOutputReshapeNode())) {
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
-                (diagnostic + " rejected: QDQ group requires an original-target retry.").c_str());
+                (diagnostic + " rejected: existing QDQ groups cannot be unpacked or absorb extra Clip/Reshape nodes.").c_str());
     return nullptr;
   }
   // find all input DequantizeLinear nodes
@@ -370,7 +370,7 @@ std::unique_ptr<IQnnNodeGroup> UDOQDQFusion::TryFusion(
   Ort::Status status = CreateOrValidateOnQnn(op_type, op_package, qnn_model_wrapper, input_node_units, udo_node_unit, output_node_units, true, logger);
   if (!status.IsOK()) {
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (diagnostic + " rejected: " + status.GetErrorMessage()).c_str());
-    if (!fuse_qdq) {
+    if (!fuse_qdq || is_qdq_group) {
       ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
                   ("No UDO candidate accepted for node '" + udo_node_unit.Name() +
                    "' in package '" + op_package + "'; continuing with remaining candidates or native support checks.")
