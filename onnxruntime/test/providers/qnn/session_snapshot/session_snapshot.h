@@ -77,7 +77,9 @@ inline void AssertSessionSnapshotJson(
     const std::string& golden_basename,
     std::string golden_subdir = "",
     const std::function<void(const nlohmann::json&)>& check_graph = {},
-    const char* caller_file = __builtin_FILE()) {
+    const char* caller_file = __builtin_FILE(),
+    const std::unordered_map<std::string, std::string>& session_option_pairs = {},
+    const std::function<void(const Ort::Session&)>& check_session = {}) {
   if (golden_subdir.empty()) {
     golden_subdir = DeriveGoldenSubdirFromFile(caller_file);
     ASSERT_FALSE(golden_subdir.empty())
@@ -121,11 +123,13 @@ inline void AssertSessionSnapshotJson(
   // only verifies graph structure, not numerics.
   Ort::SessionOptions session_options;
   session_options.SetLogSeverityLevel(OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR);
+  for (const auto& [key, value] : session_option_pairs) session_options.AddConfigEntry(key.c_str(), value.c_str());
   RegisteredEpDeviceUniquePtr registered_ep_device;
   const std::string registration_name = "QNNExecutionProvider";
   RegisterQnnEpLibrary(registered_ep_device, session_options, registration_name, provider_options);
 
   Ort::Session session(*GetOrtEnv(), model_data.data(), model_data.size(), session_options);
+  if (check_session) check_session(session);
 
   // Locate the dumped QNN graph JSON(s). Skip `_tensor_log.json` (a separate
   // log EP writes alongside the main graph dump). PoC scope: exactly one
