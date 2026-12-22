@@ -20,7 +20,7 @@ inline void AssertReduceMinNode(const nlohmann::json& node, const std::string& i
   AssertQnnGraphNode(node, "ReduceMin", {input_name}, {output_name});
   const auto& axes_params = node.at("tensor_params").at("axes");
   ASSERT_EQ(axes_params.size(), 1u);
-  const auto& axes_tensor = axes_params.begin().value();
+  const auto axes_tensor = axes_params.begin().value();
   AssertQnnGraphTensor(axes_tensor, {static_cast<int64_t>(axes.size())}, 0x0132);  // UINT32
   EXPECT_EQ(axes_tensor.at("data"), nlohmann::json(axes));
   const auto& keep_dims = node.at("scalar_params").at("keep_dims");

@@ -24,7 +24,7 @@ inline void AssertReduceMeanParameters(const nlohmann::json& node,
   std::sort(axes.begin(), axes.end());
   const auto& params = node.at("tensor_params").at("axes");
   ASSERT_EQ(params.size(), 1u);
-  const auto& tensor = params.begin().value();
+  const auto tensor = params.begin().value();
   EXPECT_EQ(tensor.at("data"), nlohmann::json(axes));
   EXPECT_EQ(tensor.at("dims"), nlohmann::json(std::vector<size_t>{axes.size()}));
   EXPECT_EQ(tensor.at("data_type"), QNN_DATATYPE_UINT_32);
