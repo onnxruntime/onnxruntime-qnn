@@ -657,6 +657,66 @@ TEST_F(QnnHTPBackendTests, LayerNorm_QDQ_LeadingOnes_DynamicScale_AU8_WU8) {
       ExpectedEPNodeAssignment::All);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Graph-level check: how scale/bias with leading 1-dims is reshaped (compile-time fold vs runtime Reshape).
+// Accuracy tests cannot tell the two apart, so these inspect the compiled QNN graph for Reshape nodes.
+// ---------------------------------------------------------------------------------------------
+
+// Runs an FP32 LayerNorm (axis -1, X [1,2,3]) and asserts the number of Reshape nodes in the QNN graph.
+static void RunLayerNormFpAndCountReshapes(const char* test_name,
+                                           const TestInputDef<float>& scale_def,
+                                           const TestInputDef<float>& bias_def,
+                                           size_t expected_reshape_count) {
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = fs::temp_directory_path() / (std::string("LayerNormReshapeCount_") + test_name);
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  provider_options["enable_htp_fp16_precision"] = "1";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = graph_dir.string();
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+#endif
+
+  const TestInputDef<float> input_def({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6));
+  RunQnnModelTest(BuildOpTestCase<float, int64_t>("layer_norm_node", "LayerNormalization",
+                                                  {input_def, scale_def}, {}, {bias_def},
+                                                  {test::MakeAttribute("axis", static_cast<int64_t>(-1))}),
+                  provider_options,
+                  17,  // opset
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.01f)});
+
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInQnnGraph(graph_dir, "LayerNorm", 1);
+  AssertOpInQnnGraph(graph_dir, "Reshape", expected_reshape_count);
+}
+
+// FP32 initializer scale/bias [1,1,C] are folded at compile time: no Reshape node in the QNN graph.
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_StaticScaleAndBias_NoReshapeNode) {
+  RunLayerNormFpAndCountReshapes(
+      "StaticScaleAndBias",
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(0.5f, 1.5f, 3)),
+      TestInputDef<float>({1, 1, 3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      /*expected_reshape_count=*/0);
+}
+
+// Control: a dynamic (non-initializer) scale [1,1,C] cannot be folded, so exactly one runtime Reshape
+// remains. This proves the check above would detect a Reshape if one were emitted.
+TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_DynamicScale_OneReshapeNode) {
+  RunLayerNormFpAndCountReshapes(
+      "DynamicScale",
+      TestInputDef<float>({1, 1, 3}, false, GetFloatDataInRange(0.5f, 1.5f, 3)),  // Dynamic
+      TestInputDef<float>({3}, true, GetFloatDataInRange(-0.1f, 0.1f, 3)),
+      /*expected_reshape_count=*/1);
+}
+
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 }  // namespace test

@@ -237,10 +237,11 @@ Ort::Status flatten_input(QnnModelWrapper& qnn_model_wrapper,
   }
   out_name = utils::UniqueNameGenerator().New(node_unit, suffix);
 
-  // Constant input: reshape at compile time by registering a STATIC tensor with the same bytes and the new
-  // shape. This avoids a runtime Reshape, which HTP rejects for 32-bit signed (QDQ bias) tensors.
-  // Per-channel quantization carries an axis tied to the old shape, so it keeps the Reshape path.
-  if (info.is_initializer && info.initializer_tensor != nullptr && info.quant_param.IsPerTensor()) {
+  // Constant input (FP32 or per-tensor quantized): reshape at compile time by registering a STATIC tensor with
+  // the same bytes and the new shape. This avoids a runtime Reshape, which HTP rejects for 32-bit signed
+  // (QDQ bias) tensors. Per-channel quantized scale/bias never get here: IsOpSupported rejects them.
+  if (info.is_initializer && info.initializer_tensor != nullptr &&
+      (!info.quant_param.IsQuantized() || info.quant_param.IsPerTensor())) {
     std::vector<uint8_t> raw_data;
     RETURN_IF_ERROR(qnn_model_wrapper.UnpackInitializerData(info.initializer_tensor, raw_data));
     QnnTensorWrapper static_tensor(out_name, QNN_TENSOR_TYPE_STATIC, info.qnn_data_type,
@@ -316,6 +317,18 @@ Ort::Status LayerNormalizationOpBuilder::IsOpSupported(QnnModelWrapper& qnn_mode
 
   LoweringPlan plan;
   RETURN_IF_ERROR(GetLoweringPlan(qnn_model_wrapper, node_unit, plan));
+
+  // Per-channel quantized scale/bias pass op validation but then fail in graphAddNode, which breaks the whole
+  // graph compile instead of falling back to CPU. Reject them here so the node runs on CPU.
+  for (size_t i = 1; i < inputs.size() && i <= 2; ++i) {
+    if (!inputs[i].Exists()) {
+      continue;
+    }
+    TensorInfo param_info = {};
+    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[i], param_info));
+    RETURN_IF(param_info.quant_param.IsPerChannel(),
+              "QNN LayerNorm: per-channel quantized scale/bias is not supported.");
+  }
 
   // Flattened/decomposed lowerings construct their own outputs and cannot use the precision bridge.
   if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType())) {
