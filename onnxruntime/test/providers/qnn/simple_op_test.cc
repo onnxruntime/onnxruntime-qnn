@@ -2978,8 +2978,8 @@ constexpr float kAcoshFp32AbsTol = 2e-2f;
 constexpr float kAcoshFp32Atol = 6e-3f;
 constexpr float kAcoshFp32Rtol = 2e-3f;
 
-// Measured on HTP: the input is rounded to FP16 first (spacing 2^-10 above 1), so x within 2^-11 of 1 gives acosh(1) = 0
-// and acosh is steepest there (about sqrt(2(x-1))). Worst case acosh(1 + 2^-11) = 0.031, measured 0.028.
+// The input is rounded to FP16 first (spacing 2^-10 above 1), so x within 2^-11 of 1 gives acosh(1) = 0
+// and acosh is steepest there (about sqrt(2(x-1))). Worst case is acosh(1 + 2^-11) = 0.031.
 constexpr float kAcoshFp32NearOneAtol = 4e-2f;
 
 // Float Acosh on HTP vs CPU EP. The float chain needs enable_htp_fp16_precision (v68 has no FP32). RunOpTest skips
