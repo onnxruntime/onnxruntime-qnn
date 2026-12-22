@@ -62,15 +62,14 @@ QnnBackendType QnnModelWrapper::GetQnnBackendType() const {
 }
 
 bool QnnModelWrapper::CreateQnnGraph(IGraphEmitter& graph_emitter,
-                                     const Qnn_ContextHandle_t& context,
-                                     const std::string& graph_name,
-                                     const QnnGraph_Config_t** graph_configs) {
+                                     const IGraphContext& context,
+                                     const std::string& graph_name) {
   if (!graph_name_.empty()) {
     // only one graph is allowed per QnnModel
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, ("Graph" + graph_name + " already initialized.").c_str());
     return false;
   }
-  const Ort::Status status = graph_emitter.CreateGraph(context, graph_name.c_str(), graph_configs);
+  const Ort::Status status = graph_emitter.CreateGraph(context, graph_name.c_str());
   if (!status.IsOK()) {
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, status.GetErrorMessage().c_str());
     return false;

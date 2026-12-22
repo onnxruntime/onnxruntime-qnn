@@ -14,8 +14,34 @@
 namespace onnxruntime {
 namespace qnn {
 
-QairtGraphEmitter::QairtGraphEmitter(Dependencies dependencies)
-    : dependencies_(std::move(dependencies)) {}
+QairtGraphEmitter::QairtGraphEmitter(std::shared_ptr<const qairt::Api> api)
+    : api_(std::move(api)) {
+  if (!api_) {
+    throw std::invalid_argument("QAIRT graph emitter requires an API.");
+  }
+}
+
+Ort::Status QairtGraphEmitter::CreateGraph(const IGraphContext& context, const char* name) {
+  RETURN_IF(context.RuntimeKind() != GraphRuntimeKind::Qairt,
+            "QAIRT graph received a context for a different runtime.");
+  const auto& qairt_context = static_cast<const QairtGraphContext&>(context);
+  RETURN_IF(name == nullptr || name[0] == '\0', "Empty QAIRT graph name.");
+  try {
+    RETURN_IF(qairt_graph_, "A QAIRT emitter already owns a graph.");
+    auto sdk_context = qairt_context.Context();
+    RETURN_IF(sdk_context == nullptr, "QAIRT context is not initialized.");
+    const auto* graph_configs = qairt_context.Configs();
+    const auto config = graph_configs != nullptr
+                            ? qairt::ApiTypeRef<const qairt::GraphConfiguration&>{*graph_configs}
+                            : qairt::ApiTypeRef<const qairt::GraphConfiguration&>{};
+    auto graph = std::make_shared<qairt::Graph>(sdk_context->createGraph(name, config));
+    qairt_graph_ = std::move(graph);
+    qairt_context_ = std::move(sdk_context);
+    return Ort::Status();
+  } catch (const std::exception& e) {
+    return MAKE_EP_FAIL(e.what());
+  }
+}
 
 Ort::Status QairtGraphEmitter::RetrieveGraph(std::shared_ptr<qairt::Context> context, const std::string& name) {
   RETURN_IF(context == nullptr, "QAIRT context is not initialized.");
@@ -23,7 +49,6 @@ Ort::Status QairtGraphEmitter::RetrieveGraph(std::shared_ptr<qairt::Context> con
   try {
     auto graph = context->retrieveGraph(name.c_str());
     RETURN_IF(graph == nullptr, ("Failed to retrieve QAIRT graph: " + name).c_str());
-    RETURN_IF_ERROR(dependencies_.configure_retrieved_graph(*graph));
     qairt_graph_ = std::move(graph);
     qairt_context_ = std::move(context);
     registered_tensors_.clear();
@@ -36,31 +61,11 @@ Ort::Status QairtGraphEmitter::RetrieveGraph(std::shared_ptr<qairt::Context> con
   }
 }
 
-Ort::Status QairtGraphEmitter::CreateGraph(Qnn_ContextHandle_t context, const char* name,
-                                           const QnnGraph_Config_t** graph_configs) {
-  ORT_UNUSED_PARAMETER(context);
-  RETURN_IF(graph_configs != nullptr && graph_configs[0] != nullptr,
-            "QNN graph configurations cannot be passed to a QAIRT graph; use QAIRT configuration callbacks.");
-  RETURN_IF(name == nullptr || name[0] == '\0', "Empty QAIRT graph name.");
-  try {
-    RETURN_IF(qairt_graph_, "A QAIRT emitter already owns a graph.");
-    auto qairt_context = dependencies_.get_context();
-    RETURN_IF(qairt_context == nullptr, "QAIRT context is not initialized.");
-    auto config = dependencies_.create_graph_config();
-    auto graph = std::make_shared<qairt::Graph>(qairt_context->createGraph(name, config));
-    qairt_graph_ = std::move(graph);
-    qairt_context_ = std::move(qairt_context);
-    return Ort::Status();
-  } catch (const std::exception& e) {
-    return MAKE_EP_FAIL(e.what());
-  }
-}
-
 Ort::Status QairtGraphEmitter::CreateTensor(Qnn_Tensor_t& tensor) {
   RETURN_IF(qairt_graph_ == nullptr, "QAIRT graph is not initialized.");
   try {
     qairt::Tensor qairt_tensor;
-    RETURN_IF_ERROR(qairt_convert::FromQnnTensor(tensor, dependencies_.api, qairt_tensor));
+    RETURN_IF_ERROR(qairt_convert::FromQnnTensor(tensor, *api_, qairt_tensor));
     qairt_graph_->createGraphTensor(qairt_tensor);
     // Write back the assigned tensor ID so the caller can reference it later.
     uint32_t id = static_cast<uint32_t>(qairt_tensor.getId());
@@ -84,7 +89,7 @@ Ort::Status QairtGraphEmitter::CreateTensor(Qnn_Tensor_t& tensor) {
 Ort::Status QairtGraphEmitter::AddNode(const Qnn_OpConfig_t& op) {
   RETURN_IF(qairt_graph_ == nullptr, "QAIRT graph is not initialized.");
   try {
-    qairt::OpConfig qairt_op = dependencies_.api.make<qairt::OpConfig>();
+    qairt::OpConfig qairt_op = api_->make<qairt::OpConfig>();
     const auto& v1 = op.v1;
 
     if (v1.name) {
@@ -102,14 +107,14 @@ Ort::Status QairtGraphEmitter::AddNode(const Qnn_OpConfig_t& op) {
     params.reserve(v1.numOfParams);
     for (uint32_t i = 0; i < v1.numOfParams; ++i) {
       const auto& qp = v1.params[i];
-      auto param = dependencies_.api.make<qairt::Param>();
+      auto param = api_->make<qairt::Param>();
       if (qp.name) {
         param.setName(qp.name);
       }
 
       if (qp.paramType == QNN_PARAMTYPE_SCALAR) {
         qairt::Scalar scalar;
-        RETURN_IF_ERROR(qairt_convert::ConvertScalarPublic(qp.scalarParam, dependencies_.api, scalar));
+        RETURN_IF_ERROR(qairt_convert::ConvertScalarPublic(qp.scalarParam, *api_, scalar));
         param.setScalar(scalar);
       } else if (qp.paramType == QNN_PARAMTYPE_TENSOR) {
         uint32_t id = GetQnnTensorID(qp.tensorParam);
@@ -211,10 +216,10 @@ Ort::Status QairtGraphEmitter::Execute(Qnn_Tensor_t* inputs, uint32_t n_inputs,
     if (!io_metadata_initialized_) {
       std::vector<qairt::Tensor> in(n_inputs), out(n_outputs);
       for (uint32_t i = 0; i < n_inputs; ++i) {
-        RETURN_IF_ERROR(qairt_convert::FromQnnTensor(inputs[i], dependencies_.api, in[i]));
+        RETURN_IF_ERROR(qairt_convert::FromQnnTensor(inputs[i], *api_, in[i]));
       }
       for (uint32_t i = 0; i < n_outputs; ++i) {
-        RETURN_IF_ERROR(qairt_convert::FromQnnTensor(outputs[i], dependencies_.api, out[i]));
+        RETURN_IF_ERROR(qairt_convert::FromQnnTensor(outputs[i], *api_, out[i]));
       }
       input_tensors_ = std::move(in);
       output_tensors_ = std::move(out);

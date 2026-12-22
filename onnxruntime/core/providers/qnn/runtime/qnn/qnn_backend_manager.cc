@@ -3,7 +3,6 @@
 // Licensed under the MIT License.
 
 #include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
-#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 
 #include <filesystem>
 #include <fstream>
@@ -58,15 +57,11 @@ static_assert(QNN_API_VERSION_MAJOR > 2 ||
 namespace onnxruntime {
 namespace qnn {
 
-std::unique_ptr<IGraphEmitter> QnnBackendManager::CreateGraphEmitter() {
-  return std::make_unique<QnnGraphEmitter>(qnn_interface_);
-}
-
 Ort::Status QnnBackendManager::ValidateOp(const Qnn_OpConfig_t& op) {
   // Serializer sessions validate against their target backend when available.
   const auto validator = GetQnnValidatorBackendHandle();
-  const auto status = QnnGraphEmitter::ValidateOp(validator != nullptr ? GetQnnValidatorInterface() : GetQnnInterface(),
-                                                  validator != nullptr ? validator : GetQnnBackendHandle(), op);
+  const auto& qnn_interface = validator != nullptr ? GetQnnValidatorInterface() : GetQnnInterface();
+  const auto status = qnn_interface.backendValidateOpConfig(validator != nullptr ? validator : GetQnnBackendHandle(), op);
   RETURN_IF(status != QNN_SUCCESS, ("QNN backendValidateOpConfig failed with error code " + std::to_string(status)).c_str());
   return Ort::Status();
 }
@@ -231,7 +226,7 @@ Ort::Status QnnBackendManager::ParseLoraConfig(std::string lora_config_path) {
         bool graph_retrieve_success = false;
         for (size_t cIdx = 0; cIdx < contexts_.size(); cIdx++) {
           auto graph_retrieve_rt =
-              QnnGraphEmitter::RetrieveGraphHandle(qnn_interface_, contexts_[cIdx], graph_name.c_str(), &graph);
+              qnn_interface_.graphRetrieve(contexts_[cIdx], graph_name.c_str(), &graph);
           if (QNN_SUCCESS != graph_retrieve_rt) {
             continue;
           }

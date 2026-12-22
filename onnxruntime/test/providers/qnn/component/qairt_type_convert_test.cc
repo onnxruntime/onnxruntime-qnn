@@ -4,10 +4,11 @@
 #include "gtest/gtest.h"
 
 #if defined(USE_QAIRT_API) && QNN_EP_INTERNAL_SYMBOL_ACCESS
+#include <stdexcept>
+
 #include "core/providers/qnn/runtime/qairt/qairt_type_convert.h"
 #include "core/providers/qnn/runtime/qairt/qairt_profiling_manager.h"
 #include "core/providers/qnn/runtime/qairt/qairt_backend_manager.h"
-#include "core/providers/qnn/runtime/qairt/qairt_backend_configuration.h"
 #include "core/providers/qnn/runtime/qairt/qairt_graph_emitter.h"
 
 namespace onnxruntime::test {
@@ -195,6 +196,10 @@ TEST(QairtProfilingTests, DisabledScopeDoesNotOwnSessionLock) {
 
 TEST(QairtRuntimeTests, ValidationBeforeSetupFailsExplicitly) {
   auto manager = std::make_shared<qnn::QairtBackendManager>(qnn::QairtBackendManager::Config{});
+  EXPECT_THROW(manager->GetApi(), std::logic_error);
+  EXPECT_THROW(manager->GetSharedApi(), std::logic_error);
+  EXPECT_THROW(manager->GetBackend(), std::logic_error);
+  EXPECT_THROW(manager->GetContext(), std::logic_error);
   Qnn_OpConfig_t op = QNN_OPCONFIG_INIT;
 
   const auto status = manager->ValidateOp(op);
@@ -203,43 +208,17 @@ TEST(QairtRuntimeTests, ValidationBeforeSetupFailsExplicitly) {
   EXPECT_NE(std::string(status.GetErrorMessage()).find("Setup must complete"), std::string::npos);
 }
 
-TEST(QairtRuntimeTests, ConfigurationHooksAndRetrievedGraphLifetime) {
-  int backend_configs = 0, device_configs = 0, context_configs = 0, graph_configs = 0, retrieves = 0;
-  auto configuration = std::make_shared<qnn::QairtBackendConfiguration>();
-  configuration->backend = [&](const qairt::Api& api) {
-    ++backend_configs;
-    return api.make<qairt::BackendConfiguration>();
-  };
-  configuration->device = [&](const qairt::Api& api) {
-    ++device_configs;
-    return api.make<qairt::DeviceConfiguration>();
-  };
-  configuration->context = [&](const qairt::Api& api) {
-    ++context_configs;
-    auto config = api.make<qairt::ContextConfiguration>();
-    // HTP rejects the persistent-binary configuration option even when false.
-    // Leave it unspecified; future accelerators may opt in through this hook.
-    return config;
-  };
-  configuration->graph = [&](const qairt::Api& api) {
-    ++graph_configs;
-    return api.make<qairt::GraphConfiguration>();
-  };
-  configuration->after_retrieve = [&](qairt::Graph&) {
-    ++retrieves;
-    return Ort::Status();
-  };
+TEST(QairtRuntimeTests, RetrievedGraphOutlivesBackendManager) {
   qnn::QairtBackendManager::Config config;
 #ifdef _WIN32
   config.backend_lib_path = "QairtHtp.dll";
 #else
   config.backend_lib_path = "libQairtHtp.so";
 #endif
-  config.configuration = configuration;
   auto manager = std::make_shared<qnn::QairtBackendManager>(std::move(config));
   ASSERT_TRUE(manager->Setup().IsOK());
-  auto emitter = manager->CreateGraphEmitter();
-  ASSERT_TRUE(emitter->CreateGraph(nullptr, "hook_graph").IsOK());
+  auto emitter = std::make_unique<qnn::QairtGraphEmitter>(manager->GetSharedApi());
+  ASSERT_TRUE(emitter->CreateGraph(qnn::QairtGraphContext{manager->GetContext()}, "lifetime_graph").IsOK());
   uint32_t shape[] = {1, 4};
   Qnn_Tensor_t inputs[] = {QNN_TENSOR_INIT}, outputs[] = {QNN_TENSOR_INIT};
   inputs[0].v1.name = "input";
@@ -269,13 +248,10 @@ TEST(QairtRuntimeTests, ConfigurationHooksAndRetrievedGraphLifetime) {
   ASSERT_TRUE(manager->LoadContext(binary, cached).IsOK());
   ASSERT_EQ(cached.size(), 1u);
   EXPECT_FALSE(binary.empty());
-  auto loaded = manager->CreateGraphEmitter();
-  ASSERT_TRUE(static_cast<qnn::QairtGraphEmitter&>(*loaded).RetrieveGraph(cached[0].context, "hook_graph").IsOK());
-  EXPECT_EQ(backend_configs, 1);
-  EXPECT_EQ(device_configs, 1);
-  EXPECT_EQ(context_configs, 2);
-  EXPECT_EQ(graph_configs, 1);
-  EXPECT_EQ(retrieves, 1);
+  auto loaded = std::make_unique<qnn::QairtGraphEmitter>(manager->GetSharedApi());
+  ASSERT_TRUE(loaded->RetrieveGraph(cached[0].context, "lifetime_graph").IsOK());
+  // The retrieved emitter must retain its SDK dependencies after all other
+  // context owners and the backend manager are released.
   cached.clear();
   emitter.reset();
   manager.reset();

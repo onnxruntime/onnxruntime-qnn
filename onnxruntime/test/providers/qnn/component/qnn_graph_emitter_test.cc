@@ -43,6 +43,13 @@ struct StubContext {
   const QnnGraph_Config_t** configs = nullptr;
 };
 
+class OtherRuntimeGraphContext final : public qnn::IGraphContext {
+ public:
+  OtherRuntimeGraphContext() = default;
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(OtherRuntimeGraphContext);
+  qnn::GraphRuntimeKind RuntimeKind() const override { return qnn::GraphRuntimeKind::Qairt; }
+};
+
 class QnnGraphEmitterTest : public ::testing::Test {
  protected:
   QnnGraphEmitterTest() {
@@ -108,11 +115,11 @@ class QnnGraphEmitterTest : public ::testing::Test {
 TEST_F(QnnGraphEmitterTest, CreateGraphForwardsArgumentsAndRejectsReinitialization) {
   QnnGraph_Config_t config{};
   const QnnGraph_Config_t* configs[]{&config, nullptr};
-  ASSERT_TRUE(emitter_.CreateGraph(&original_context_, "original", configs).IsOK());
+  ASSERT_TRUE(emitter_.CreateGraph(qnn::QnnGraphContext{&original_context_, configs}, "original").IsOK());
   EXPECT_EQ(original_context_.configs, configs);
   EXPECT_EQ(original_context_.name, "original");
 
-  EXPECT_FALSE(emitter_.CreateGraph(&replacement_context_, "replacement").IsOK());
+  EXPECT_FALSE(emitter_.CreateGraph(qnn::QnnGraphContext{&replacement_context_}, "replacement").IsOK());
   EXPECT_EQ(replacement_context_.create_calls, 0u);
   EXPECT_EQ(emitter_.Graph(), &original_graph_);
   EXPECT_EQ(emitter_.Context(), &original_context_);
@@ -121,19 +128,19 @@ TEST_F(QnnGraphEmitterTest, CreateGraphForwardsArgumentsAndRejectsReinitializati
 TEST_F(QnnGraphEmitterTest, FailedCreationDoesNotInstallPartialHandlesAndCanBeRetried) {
   original_context_.create_result = QNN_COMMON_ERROR_INVALID_ARGUMENT;
   original_context_.retrieve_result = QNN_COMMON_ERROR_INVALID_ARGUMENT;
-  EXPECT_FALSE(emitter_.CreateGraph(&original_context_, "graph").IsOK());
+  EXPECT_FALSE(emitter_.CreateGraph(qnn::QnnGraphContext{&original_context_}, "graph").IsOK());
   EXPECT_EQ(emitter_.Graph(), nullptr);
   EXPECT_EQ(emitter_.Context(), nullptr);
   EXPECT_EQ(original_context_.retrieve_calls, 1u);
 
   original_context_.create_result = QNN_SUCCESS;
-  EXPECT_TRUE(emitter_.CreateGraph(&original_context_, "graph").IsOK());
+  EXPECT_TRUE(emitter_.CreateGraph(qnn::QnnGraphContext{&original_context_}, "graph").IsOK());
   EXPECT_EQ(emitter_.Graph(), &original_graph_);
   EXPECT_EQ(emitter_.Context(), &original_context_);
 }
 
 TEST_F(QnnGraphEmitterTest, RetrievalReplacesHandlesForFinalizeExecuteAndSetConfig) {
-  ASSERT_TRUE(emitter_.CreateGraph(&original_context_, "original").IsOK());
+  ASSERT_TRUE(emitter_.CreateGraph(qnn::QnnGraphContext{&original_context_}, "original").IsOK());
   ASSERT_TRUE(emitter_.RetrieveGraph(&replacement_context_, "replacement").IsOK());
   EXPECT_EQ(emitter_.Graph(), &replacement_graph_);
   EXPECT_EQ(emitter_.Context(), &replacement_context_);
@@ -169,7 +176,7 @@ TEST_F(QnnGraphEmitterTest, RetrievalReplacesHandlesForFinalizeExecuteAndSetConf
 }
 
 TEST_F(QnnGraphEmitterTest, FailedRetrievalDoesNotReplaceEitherHandle) {
-  ASSERT_TRUE(emitter_.CreateGraph(&original_context_, "original").IsOK());
+  ASSERT_TRUE(emitter_.CreateGraph(qnn::QnnGraphContext{&original_context_}, "original").IsOK());
   replacement_context_.retrieve_result = QNN_COMMON_ERROR_INVALID_ARGUMENT;
   EXPECT_FALSE(emitter_.RetrieveGraph(&replacement_context_, "replacement").IsOK());
   EXPECT_EQ(emitter_.Graph(), &original_graph_);
@@ -177,11 +184,21 @@ TEST_F(QnnGraphEmitterTest, FailedRetrievalDoesNotReplaceEitherHandle) {
 }
 
 TEST_F(QnnGraphEmitterTest, SuccessfulRetrievalWithNullGraphDoesNotReplaceEitherHandle) {
-  ASSERT_TRUE(emitter_.CreateGraph(&original_context_, "original").IsOK());
+  ASSERT_TRUE(emitter_.CreateGraph(qnn::QnnGraphContext{&original_context_}, "original").IsOK());
   replacement_context_.graph = nullptr;
   EXPECT_FALSE(emitter_.RetrieveGraph(&replacement_context_, "replacement").IsOK());
   EXPECT_EQ(emitter_.Graph(), &original_graph_);
   EXPECT_EQ(emitter_.Context(), &original_context_);
+}
+
+TEST_F(QnnGraphEmitterTest, CreateGraphRejectsOtherRuntimeBeforeSdkDispatch) {
+  OtherRuntimeGraphContext context;
+  const auto status = emitter_.CreateGraph(context, "graph");
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_NE(status.GetErrorMessage().find("different runtime"), std::string::npos);
+  EXPECT_EQ(original_context_.create_calls, 0u);
+  EXPECT_EQ(original_context_.retrieve_calls, 0u);
+  EXPECT_EQ(emitter_.Graph(), nullptr);
 }
 
 TEST_F(QnnGraphEmitterTest, ExecutePreservesSdkErrorsIncludingSsrCommunicationError) {

@@ -366,7 +366,6 @@ class QnnBackendManager : public IBackendManager,
   QnnBackendType GetQnnBackendType() const { return qnn_backend_type_; }
   BackendRuntimeKind GetRuntimeKind() const override { return BackendRuntimeKind::Qnn; }
   QnnBackendType GetBackendType() const override { return qnn_backend_type_; }
-  std::unique_ptr<IGraphEmitter> CreateGraphEmitter() override;
   Ort::Status ValidateOp(const Qnn_OpConfig_t& op) override;
 
   void SetQnnAllocatorType(QnnAllocatorType allocator_type) { qnn_allocator_type_ = allocator_type; }

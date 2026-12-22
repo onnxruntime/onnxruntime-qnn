@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/common/qnn_graph_utils.h"
+#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/upsample/upsample_specs.h"
@@ -65,9 +67,10 @@ void CheckTranslation(const UpsampleSpec& spec) {
   };
   auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
   int context_token{};
-  ctx.graph_emitter = ctx.backend_manager.GetMutable()->CreateGraphEmitter();
+  ctx.graph_emitter = std::make_unique<qnn::QnnGraphEmitter>(ctx.qnn_interface);
   ASSERT_NE(ctx.graph_emitter, nullptr);
-  ASSERT_TRUE(wrapper->CreateQnnGraph(*ctx.graph_emitter, reinterpret_cast<Qnn_ContextHandle_t>(&context_token), "upsample"));
+  ASSERT_TRUE(wrapper->CreateQnnGraph(
+      *ctx.graph_emitter, qnn::QnnGraphContext{reinterpret_cast<Qnn_ContextHandle_t>(&context_token)}, "upsample"));
   auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, input_shape);
   auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, output_shape);
   std::vector<OrtNodeUnitIODef> inputs{input};

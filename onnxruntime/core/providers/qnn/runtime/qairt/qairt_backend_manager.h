@@ -17,29 +17,28 @@ namespace qairt {
 class Api;
 class Log;
 class Backend;
+class BackendConfiguration;
 class Device;
+class DeviceConfiguration;
 class Context;
 class ContextConfiguration;
-class Graph;
-class GraphConfiguration;
 class Profile;
 }  // namespace qairt
 namespace onnxruntime::qnn {
-struct QairtBackendConfiguration;
 
 // Owns only QAIRT C++ objects. No QNN function table or C backend handles.
 // Accelerator-specific behavior (HTP, GPU, future LPAI) should be composed as
 // focused QAIRT extension services instead of adding it to IBackendManager.
-class QairtBackendManager final : public IBackendManager,
-                                  public std::enable_shared_from_this<QairtBackendManager> {
+class QairtBackendManager final : public IBackendManager {
  public:
+  // Plain initialization settings. Setup loads the API and initializes the backend.
   struct Config {
     std::string backend_lib_path;
     QnnBackendType backend_type = QnnBackendType::HTP;
     QnnHtpDevice_Arch_t htp_arch = QNN_HTP_DEVICE_ARCH_NONE;
     uint32_t soc_model = 0;
-    std::shared_ptr<const QairtBackendConfiguration> configuration;
   };
+
   explicit QairtBackendManager(Config config);
   ~QairtBackendManager();
   QairtBackendManager(const QairtBackendManager&) = delete;
@@ -61,22 +60,31 @@ class QairtBackendManager final : public IBackendManager,
   // Setup must succeed before publishing the manager to graph/profile callers.
   // Only Setup and lazy context creation may run concurrently during initialization.
   qairt::Api& GetApi();
+  std::shared_ptr<const qairt::Api> GetSharedApi();
   qairt::Backend& GetBackend();
   std::shared_ptr<qairt::Context> GetContext();
-  qairt::ContextConfiguration CreateContextConfiguration();
-  qairt::GraphConfiguration CreateGraphConfiguration();
-  Ort::Status ConfigureRetrievedGraph(qairt::Graph& graph);
   const std::shared_ptr<qairt::Device>& GetDevice() const { return qairt_device_; }
   BackendRuntimeKind GetRuntimeKind() const override { return BackendRuntimeKind::Qairt; }
   QnnBackendType GetBackendType() const override { return config_.backend_type; }
   QnnHtpDevice_Arch_t GetHtpArch() const override { return config_.htp_arch; }
   uint32_t GetSocModel() const override { return config_.soc_model; }
-  std::unique_ptr<IGraphEmitter> CreateGraphEmitter() override;
 
  private:
-  // Configuration callbacks may retain SDK objects. Release them after contexts
-  // and graphs, but before unloading the API library.
-  std::unique_ptr<qairt::Api> qairt_api_;
+  // Placeholders for native settings built with the API initialized by Setup. Null results
+  // preserve the default backend and avoid creating an explicit device.
+  std::shared_ptr<const qairt::BackendConfiguration> CreateBackendConfiguration();
+  std::shared_ptr<const qairt::DeviceConfiguration> CreateDeviceConfiguration();
+  // Native configuration is created lazily with the API established by Setup.
+  std::shared_ptr<const qairt::ContextConfiguration> CreateContextConfiguration();
+  // Returns shared ownership of a context together with its SDK dependencies:
+  // API, backend, device, log, and optional borrowed binary storage.
+  // These remain valid through SDK context teardown, even if the manager has
+  // already been destroyed. See the deleter and resource bundle in the implementation.
+  std::shared_ptr<qairt::Context> RetainContextResources(
+      qairt::Context context, std::shared_ptr<std::vector<char>> persistent_binary = nullptr);
+
+  // Declare the API before dependent SDK objects so it remains alive during teardown.
+  std::shared_ptr<qairt::Api> qairt_api_;
   Config config_;
   // Initialization is serialized; inference never holds this mutex.
   std::mutex initialization_mutex_;

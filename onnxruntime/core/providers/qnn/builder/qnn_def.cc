@@ -620,7 +620,7 @@ void QnnOpConfigWrapper::SetData(Qnn_Tensor_t* input_tensors,
 bool QnnOpConfigWrapper::QnnGraphOpValidation(const QNN_INTERFACE_VER_TYPE& qnn_interface,
                                               const Qnn_BackendHandle_t& backend_handle,
                                               std::string& error_msg) {
-  auto validation_status = QnnGraphEmitter::ValidateOp(qnn_interface, backend_handle, op_config_);
+  auto validation_status = qnn_interface.backendValidateOpConfig(backend_handle, op_config_);
   if (QNN_SUCCESS != validation_status) {
     std::ostringstream oss;
     oss << "QNN.backendValidateOpConfig() failed for node `" << name_ << "` of type `"
