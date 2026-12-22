@@ -3989,7 +3989,8 @@ OrtStatus* ORT_API_CALL QnnEp::SetDynamicOptionsImpl(_In_ OrtEp* this_ptr,
     } else if (key == kOrtEpDynamicOptionsQnnHtpPerformanceMode) {
       auto backend_type = ep->qnn_backend_manager_->GetQnnBackendType();
       if (qnn::QnnBackendType::HTP != backend_type && qnn::QnnBackendType::DSP != backend_type) {
-        return nullptr;
+        // Not applicable to this backend; skip only this option so later options are still processed.
+        continue;
       }
       qnn::HtpPerformanceMode htp_performance_mode = qnn::HtpPerformanceMode::kHtpDefault;
       ParseHtpPerformanceMode(value, htp_performance_mode, ep->logger_);
