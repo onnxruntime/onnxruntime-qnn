@@ -1626,6 +1626,25 @@ TEST_F(QnnHTPBackendTests, Reciprocal_QU8) {
                         ExpectedEPNodeAssignment::All);
 }
 
+// The input range ends below 1.0, so the constant 1.0 can't be represented with the input's encoding.
+TEST_F(QnnHTPBackendTests, Reciprocal_QU8_InputBelowOne) {
+  RunQDQOpTest<uint8_t>("Reciprocal",
+                        {TestInputDef<float>({2, 2}, false, {0.05f, 0.1f, 0.15f, 0.2f})},
+                        {},  // No attributes
+                        13,
+                        ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, Reciprocal_QU16_InputBelowOne) {
+  RunQDQOpTest<uint16_t>("Reciprocal",
+                         {TestInputDef<float>({2, 2}, false, {0.05f, 0.1f, 0.15f, 0.2f})},
+                         {},  // No attributes
+                         13,
+                         ExpectedEPNodeAssignment::All,
+                         kOnnxDomain,
+                         true);  // Use MS domain Q/DQ ops
+}
+
 // Test Mean Op on HTP
 TEST_F(QnnHTPBackendTests, Mean_TwoInputs) {
   std::vector<float> input1 = {1.0f, 2.0f, 3.0f, 4.0f};
