@@ -22,26 +22,26 @@ namespace test {
 namespace {
 
 template <typename T>
-std::vector<T> ChannelsLast(std::vector<T> values) {
+std::vector<T> MakeUpsampleChannelsLast(std::vector<T> values) {
   std::rotate(values.begin() + 1, values.begin() + 2, values.end());
   return values;
 }
 
-void AssertScalar(const nlohmann::json& params, const char* name, Qnn_DataType_t dtype, uint32_t value) {
+void AssertUpsampleScalar(const nlohmann::json& params, const char* name, Qnn_DataType_t dtype, uint32_t value) {
   EXPECT_EQ(params.at(name), (nlohmann::json{{std::to_string(static_cast<uint32_t>(dtype)), value}}));
 }
 
-void CheckTranslation(const UpsampleSpec& spec) {
+void AssertUpsampleTranslationGraph(const UpsampleSpec& spec) {
   ASSERT_EQ(spec.input_shape.size(), spec.output_shape.size());
   ASSERT_EQ(spec.scales.size(), spec.input_shape.size());
   for (size_t i = 0; i < spec.scales.size(); ++i) {
     EXPECT_EQ(static_cast<int64_t>(static_cast<float>(spec.input_shape[i]) * spec.scales[i]), spec.output_shape[i]);
   }
-  const auto input_shape = ChannelsLast(spec.input_shape);
-  const auto output_shape = ChannelsLast(spec.output_shape);
+  const auto input_shape = MakeUpsampleChannelsLast(spec.input_shape);
+  const auto output_shape = MakeUpsampleChannelsLast(spec.output_shape);
   g_mock_init_reg.clear();
   if (spec.opset > 7) {
-    g_mock_init_reg.AddTensorFloat("scales", {static_cast<int64_t>(spec.scales.size())}, ChannelsLast(spec.scales));
+    g_mock_init_reg.AddTensorFloat("scales", {static_cast<int64_t>(spec.scales.size())}, MakeUpsampleChannelsLast(spec.scales));
   }
   OpBuilderTestContext ctx;
   SetupMockInitRegistryStubs(ctx);
@@ -90,7 +90,8 @@ void CheckTranslation(const UpsampleSpec& spec) {
   const auto& graph = wrapper->GetQnnJSONGraph().at("graph");
   const auto& nodes = graph.at("nodes");
   ASSERT_EQ(nodes.size(), 1u);
-  const auto emitted = nodes.begin().value();
+  const auto node_it = nodes.begin();
+  const auto& emitted = node_it.value();
   AssertQnnGraphNode(emitted, spec.expected_qnn_type, {"input"}, {"output"});
   const auto& tensors = graph.at("tensors");
   ASSERT_EQ(tensors.size(), 2u);
@@ -103,23 +104,23 @@ void CheckTranslation(const UpsampleSpec& spec) {
   const bool linear = spec.mode && std::string(spec.mode) == "linear";
   if (std::string(spec.expected_qnn_type) == "Resize") {
     ASSERT_EQ(params.size(), linear ? 3u : 4u);
-    AssertScalar(params, "exclude_outside", QNN_DATATYPE_BOOL_8, 0);
-    AssertScalar(params, "transformation_mode", QNN_DATATYPE_UINT_32,
-                 linear ? QNN_OP_RESIZE_TRANSFORMATION_MODE_ASYMMETRIC : QNN_OP_RESIZE_TRANSFORMATION_MODE_HALF_PIXEL);
-    AssertScalar(params, "interpolation_mode", QNN_DATATYPE_UINT_32,
-                 linear ? QNN_OP_RESIZE_INTERPOLATION_MODE_LINEAR : QNN_OP_RESIZE_INTERPOLATION_MODE_NEAREST);
-    if (!linear) AssertScalar(params, "nearest_mode", QNN_DATATYPE_UINT_32, QNN_OP_RESIZE_NEAREST_MODE_ROUND_PREFER_FLOOR);
+    AssertUpsampleScalar(params, "exclude_outside", QNN_DATATYPE_BOOL_8, 0);
+    AssertUpsampleScalar(params, "transformation_mode", QNN_DATATYPE_UINT_32,
+                         linear ? QNN_OP_RESIZE_TRANSFORMATION_MODE_ASYMMETRIC : QNN_OP_RESIZE_TRANSFORMATION_MODE_HALF_PIXEL);
+    AssertUpsampleScalar(params, "interpolation_mode", QNN_DATATYPE_UINT_32,
+                         linear ? QNN_OP_RESIZE_INTERPOLATION_MODE_LINEAR : QNN_OP_RESIZE_INTERPOLATION_MODE_NEAREST);
+    if (!linear) AssertUpsampleScalar(params, "nearest_mode", QNN_DATATYPE_UINT_32, QNN_OP_RESIZE_NEAREST_MODE_ROUND_PREFER_FLOOR);
   } else {
     ASSERT_EQ(params.size(), linear ? 3u : 2u);
-    AssertScalar(params, "align_corners", QNN_DATATYPE_BOOL_8, 0);
-    AssertScalar(params, "half_pixel_centers", QNN_DATATYPE_BOOL_8, 0);
-    if (linear) AssertScalar(params, "antialias", QNN_DATATYPE_BOOL_8, 0);
+    AssertUpsampleScalar(params, "align_corners", QNN_DATATYPE_BOOL_8, 0);
+    AssertUpsampleScalar(params, "half_pixel_centers", QNN_DATATYPE_BOOL_8, 0);
+    if (linear) AssertUpsampleScalar(params, "antialias", QNN_DATATYPE_BOOL_8, 0);
   }
 }
 
-void CheckRejected(const std::optional<std::vector<int64_t>>& input_shape,
-                   const std::optional<std::vector<int64_t>>& output_shape,
-                   const char* mode, const char* domain, const char* expected_error) {
+void AssertUpsampleRejected(const std::optional<std::vector<int64_t>>& input_shape,
+                            const std::optional<std::vector<int64_t>>& output_shape,
+                            const char* mode, const char* domain, const char* expected_error) {
   g_mock_init_reg.clear();
   OpBuilderTestContext ctx;
   SetupMockInitRegistryStubs(ctx);
@@ -143,7 +144,7 @@ void CheckRejected(const std::optional<std::vector<int64_t>>& input_shape,
 class QnnUnit_Upsample_ParityTest : public ::testing::TestWithParam<UpsampleSpec> {};
 
 TEST_P(QnnUnit_Upsample_ParityTest, EmitsExpectedResizeWithConnectedFp32Graph) {
-  CheckTranslation(GetParam());
+  AssertUpsampleTranslationGraph(GetParam());
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -153,14 +154,14 @@ INSTANTIATE_TEST_SUITE_P(
 // Parity: unknown output shape for the legacy dynamic-scales model.
 TEST(QnnUnit_Upsample_ParityValidationTest, DynamicScalesUnknownOutputRejected) {
   // Dynamic scales leave the spatial dimensions unknown while preserving rank.
-  CheckRejected(std::vector<int64_t>{1, 3, 4, 4}, std::vector<int64_t>{1, 3, -1, -1}, "nearest", "",
-                "Dynamic scales input is not supported");
+  AssertUpsampleRejected(std::vector<int64_t>{1, 3, 4, 4}, std::vector<int64_t>{1, 3, -1, -1}, "nearest", "",
+                         "Dynamic scales input is not supported");
 }
 
 class QnnUnit_Upsample_EnhancementTest : public ::testing::TestWithParam<UpsampleSpec> {};
 
 TEST_P(QnnUnit_Upsample_EnhancementTest, EmitsExpectedResizeWithConnectedFp32Graph) {
-  CheckTranslation(GetParam());
+  AssertUpsampleTranslationGraph(GetParam());
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -168,23 +169,23 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<UpsampleSpec>& info) { return std::string(info.param.name); });
 
 TEST(QnnUnit_Upsample_EnhancementValidationTest, DynamicScalesDeclaredOutputRejectedDuringNhwcValidation) {
-  CheckRejected(std::vector<int64_t>{1, 4, 4, 3}, std::vector<int64_t>{1, 6, 6, 3}, "nearest", kMSInternalNHWCDomain,
-                "doesn't support dynamic scales input");
+  AssertUpsampleRejected(std::vector<int64_t>{1, 4, 4, 3}, std::vector<int64_t>{1, 6, 6, 3}, "nearest", kMSInternalNHWCDomain,
+                         "doesn't support dynamic scales input");
 }
 
 TEST(QnnUnit_Upsample_EnhancementValidationTest, BatchOrChannelResizeRejected) {
   for (const auto& shape : {std::vector<int64_t>{2, 3, 6, 6}, std::vector<int64_t>{1, 6, 6, 6}}) {
     SCOPED_TRACE(::testing::PrintToString(shape));
-    CheckRejected(std::vector<int64_t>{1, 3, 4, 4}, shape, "nearest", "", "may only change the spatial dimensions");
+    AssertUpsampleRejected(std::vector<int64_t>{1, 3, 4, 4}, shape, "nearest", "", "may only change the spatial dimensions");
   }
 }
 
 TEST(QnnUnit_Upsample_EnhancementValidationTest, UnsupportedModeRejectedBeforeTranslation) {
-  CheckRejected(std::vector<int64_t>{1, 3, 4, 4}, std::vector<int64_t>{1, 3, 6, 6}, "lanczos", "", "does not support mode");
+  AssertUpsampleRejected(std::vector<int64_t>{1, 3, 4, 4}, std::vector<int64_t>{1, 3, 6, 6}, "lanczos", "", "does not support mode");
 }
 
 TEST(QnnUnit_Upsample_EnhancementValidationTest, UnknownInputShapeRejectedBeforeTranslation) {
-  CheckRejected(std::vector<int64_t>{1, 3, -1, 4}, std::vector<int64_t>{1, 3, 6, 6}, "nearest", "", "Cannot get input shape");
+  AssertUpsampleRejected(std::vector<int64_t>{1, 3, -1, 4}, std::vector<int64_t>{1, 3, 6, 6}, "nearest", "", "Cannot get input shape");
 }
 
 }  // namespace test

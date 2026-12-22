@@ -65,7 +65,7 @@ void InitializeGraph(OpBuilderTestContext& ctx, qnn::QnnModelWrapper& wrapper) {
   ASSERT_TRUE(wrapper.CreateQnnGraph(*ctx.graph_emitter, context, "simple_component"));
 }
 
-void CheckHtpInputOutputConverts(qnn::QnnModelWrapper& wrapper) {
+void AssertPrecisionConversionGraph(qnn::QnnModelWrapper& wrapper) {
   ASSERT_TRUE(wrapper.ComposeQnnGraph(true));
   const auto& graph = wrapper.GetQnnJSONGraph().at("graph");
   const auto& nodes = graph.at("nodes");
@@ -115,7 +115,7 @@ namespace {
 // One shared-builder scenario, with backend-specific input order so each
 // CPU guard is independently observable. These are translation Components,
 // not real-backend numerical support checks.
-void RunPrecisionConversionCase(qnn::QnnBackendType backend, bool graph_output) {
+void RunPrecisionConversionTranslation(qnn::QnnBackendType backend, bool graph_output) {
   const bool htp = backend == qnn::QnnBackendType::HTP;
   g_mock_init_reg.clear();
   auto scale_in0 = g_mock_init_reg.AddScalarFloat("scale_in0", htp ? 0.0335f : 0.00017949f);
@@ -154,7 +154,7 @@ void RunPrecisionConversionCase(qnn::QnnBackendType backend, bool graph_output) 
   EXPECT_EQ(output.GetTensorType(), graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE);
   EXPECT_EQ(output.GetTensorDataType(), QNN_DATATYPE_UFIXED_POINT_8);
   if (htp) {
-    CheckHtpInputOutputConverts(*wrapper);
+    AssertPrecisionConversionGraph(*wrapper);
     return;
   }
   // Wide input first: removing input protection would convert in1; removing
@@ -169,8 +169,8 @@ void RunPrecisionConversionCase(qnn::QnnBackendType backend, bool graph_output) 
             (std::vector<std::string>{"in0", "in1"}));
   EXPECT_EQ(add.at("output_names").get<std::vector<std::string>>(),
             (std::vector<std::string>{"add_out"}));
-  auto check_tensor = [&wrapper](const char* name, Qnn_DataType_t dtype,
-                                 Qnn_TensorType_t type, float scale, int32_t offset) {
+  auto AssertPrecisionTensor = [&wrapper](const char* name, Qnn_DataType_t dtype,
+                                          Qnn_TensorType_t type, float scale, int32_t offset) {
     const auto& tensor = wrapper->GetModelTensorsMap().at(name);
     EXPECT_EQ(tensor.GetTensorDataType(), dtype);
     EXPECT_EQ(tensor.GetTensorType(), type);
@@ -180,10 +180,10 @@ void RunPrecisionConversionCase(qnn::QnnBackendType backend, bool graph_output) 
     EXPECT_FLOAT_EQ(qp.scale, scale);
     EXPECT_EQ(qp.offset, offset);
   };
-  check_tensor("in0", QNN_DATATYPE_UFIXED_POINT_16, QNN_TENSOR_TYPE_APP_WRITE, 0.00017949f, -46009);
-  check_tensor("in1", QNN_DATATYPE_UFIXED_POINT_8, QNN_TENSOR_TYPE_APP_WRITE, 0.0335f, -114);
-  check_tensor("add_out", QNN_DATATYPE_UFIXED_POINT_8,
-               graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE, 0.04008f, -165);
+  AssertPrecisionTensor("in0", QNN_DATATYPE_UFIXED_POINT_16, QNN_TENSOR_TYPE_APP_WRITE, 0.00017949f, -46009);
+  AssertPrecisionTensor("in1", QNN_DATATYPE_UFIXED_POINT_8, QNN_TENSOR_TYPE_APP_WRITE, 0.0335f, -114);
+  AssertPrecisionTensor("add_out", QNN_DATATYPE_UFIXED_POINT_8,
+                        graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE, 0.04008f, -165);
 }
 
 }  // namespace
@@ -194,7 +194,7 @@ class QnnUnit_SimpleOp_ConvertCpuGuardTest : public ::testing::Test,
                                              public ::testing::WithParamInterface<bool> {};
 
 TEST_P(QnnUnit_SimpleOp_ConvertCpuGuardTest, PreservesInputOutputPrecisionWithoutConvert) {
-  RunPrecisionConversionCase(qnn::QnnBackendType::CPU, GetParam());
+  RunPrecisionConversionTranslation(qnn::QnnBackendType::CPU, GetParam());
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -205,7 +205,7 @@ class QnnUnit_SimpleOp_ConvertGraphTest : public ::testing::Test,
                                           public ::testing::WithParamInterface<bool> {};
 
 TEST_P(QnnUnit_SimpleOp_ConvertGraphTest, HtpInputOutputConnectivity) {
-  RunPrecisionConversionCase(qnn::QnnBackendType::HTP, GetParam());
+  RunPrecisionConversionTranslation(qnn::QnnBackendType::HTP, GetParam());
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -400,4 +400,90 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace test
 }  // namespace onnxruntime
+#endif
+
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
+namespace onnxruntime::test {
+namespace {
+void AssertSoftplusDefaultTranslation(const nlohmann::json& json) {
+  const auto& graph = json.at("graph");
+  const auto& nodes = graph.at("nodes");
+  const auto& tensors = graph.at("tensors");
+  ASSERT_EQ(nodes.size(), 1u);
+  const auto node_it = nodes.cbegin();
+  const auto& node = node_it.value();
+  AssertQnnGraphNode(node, "ElementWiseNeuron", {"input"}, {"output"});
+  AssertQnnGraphTensor(tensors.at("input"), {1, 2, 3}, QNN_DATATYPE_FLOAT_32);
+  AssertQnnGraphTensor(tensors.at("output"), {1, 2, 3}, QNN_DATATYPE_FLOAT_32);
+  EXPECT_EQ(tensors.at("input").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
+  EXPECT_EQ(tensors.at("output").at("type"), QNN_TENSOR_TYPE_APP_READ);
+  const auto& params = node.at("scalar_params");
+  EXPECT_EQ(params.at("operation"), (nlohmann::json{{std::to_string(QNN_DATATYPE_UINT_32), QNN_OP_ELEMENT_WISE_NEURON_OPERATION_SOFTPLUS}}));
+  ASSERT_EQ(params.size(), 3u);
+  EXPECT_FLOAT_EQ(params.at("beta").at(std::to_string(QNN_DATATYPE_FLOAT_32)).get<float>(), 1.0f);
+  EXPECT_FLOAT_EQ(params.at("threshold").at(std::to_string(QNN_DATATYPE_FLOAT_32)).get<float>(), 20.0f);
+}
+void RunSoftplusDefaultTranslation() {
+  g_mock_init_reg.clear();
+  OpBuilderTestContext context;
+  InstallGraphStubs(context);
+  context.input_info.names = {"input"};
+  context.input_info.indices = {{"input", 0}};
+  context.output_info.names = {"output"};
+  context.output_info.indices = {{"output", 0}};
+  qnn::ModelSettings settings{};
+  auto wrapper = context.CreateWrapper(settings, qnn::QnnBackendType::CPU);
+  ASSERT_NO_FATAL_FAILURE(InitializeGraph(context, *wrapper));
+  auto node = MakeMockNodeUnit("Softplus", {MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{1, 2, 3})},
+                               {MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{1, 2, 3})}, "Softplus_node", "", 14);
+  const auto* builder = qnn::GetOpBuilder("Softplus");
+  ASSERT_NE(builder, nullptr);
+  const auto status = builder->AddToModelBuilder(*wrapper, node, context.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  AssertSoftplusDefaultTranslation(wrapper->GetQnnJSONGraph());
+}
+void AssertHardSwishDefaultTranslation(const nlohmann::json& json) {
+  const auto& graph = json.at("graph");
+  const auto& nodes = graph.at("nodes");
+  const auto& tensors = graph.at("tensors");
+  ASSERT_EQ(nodes.size(), 1u);
+  const auto node_it = nodes.cbegin();
+  const auto& node = node_it.value();
+  AssertQnnGraphNode(node, "ElementWiseNeuron", {"input"}, {"output"});
+  AssertQnnGraphTensor(tensors.at("input"), {1, 2, 3}, QNN_DATATYPE_FLOAT_32);
+  AssertQnnGraphTensor(tensors.at("output"), {1, 2, 3}, QNN_DATATYPE_FLOAT_32);
+  EXPECT_EQ(tensors.at("input").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
+  EXPECT_EQ(tensors.at("output").at("type"), QNN_TENSOR_TYPE_APP_READ);
+  const auto& params = node.at("scalar_params");
+  EXPECT_EQ(params.at("operation"), (nlohmann::json{{std::to_string(QNN_DATATYPE_UINT_32), QNN_OP_ELEMENT_WISE_NEURON_OPERATION_HARD_SWISH}}));
+  ASSERT_EQ(params.size(), 1u);
+  EXPECT_FALSE(params.contains("alpha"));
+  EXPECT_FALSE(params.contains("beta"));
+}
+void RunHardSwishDefaultTranslation() {
+  g_mock_init_reg.clear();
+  OpBuilderTestContext context;
+  InstallGraphStubs(context);
+  context.input_info.names = {"input"};
+  context.input_info.indices = {{"input", 0}};
+  context.output_info.names = {"output"};
+  context.output_info.indices = {{"output", 0}};
+  qnn::ModelSettings settings{};
+  auto wrapper = context.CreateWrapper(settings, qnn::QnnBackendType::CPU);
+  ASSERT_NO_FATAL_FAILURE(InitializeGraph(context, *wrapper));
+  auto node = MakeMockNodeUnit("HardSwish", {MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{1, 2, 3})},
+                               {MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{1, 2, 3})}, "HardSwish_node", "", 14);
+  const auto* builder = qnn::GetOpBuilder("HardSwish");
+  ASSERT_NE(builder, nullptr);
+  const auto status = builder->AddToModelBuilder(*wrapper, node, context.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  AssertHardSwishDefaultTranslation(wrapper->GetQnnJSONGraph());
+}
+}  // namespace
+TEST(QnnUnit_SimpleOp_G04Test, SoftplusDefaultTranslation) { RunSoftplusDefaultTranslation(); }
+TEST(QnnUnit_SimpleOp_G04Test, HardSwishDefaultTranslation) { RunHardSwishDefaultTranslation(); }
+}  // namespace onnxruntime::test
 #endif

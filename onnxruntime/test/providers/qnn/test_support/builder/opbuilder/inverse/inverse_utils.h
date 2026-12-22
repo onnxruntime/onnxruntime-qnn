@@ -31,8 +31,8 @@ namespace test {
 
 // Read the graph emitted by session compilation, excluding per-tensor logs.
 // Missing or ambiguous partitions fail even when a numerical check passes.
-inline void ReadInverseQnnGraphDump(const std::filesystem::path& directory,
-                                    nlohmann::json& graph) {
+inline void AssertInverseGraphDump(const std::filesystem::path& directory,
+                                   nlohmann::json& graph) {
   ASSERT_TRUE(std::filesystem::is_directory(directory)) << directory;
   std::vector<std::filesystem::path> graphs;
   for (const auto& entry : std::filesystem::directory_iterator(directory)) {
@@ -128,7 +128,8 @@ inline void AssertInverseGraph(const nlohmann::json& graph,
     ASSERT_EQ(slice->at("output_names").size(), 1u);
     const auto& ranges = slice->at("tensor_params").at(QNN_OP_STRIDED_SLICE_PARAM_RANGES);
     ASSERT_EQ(ranges.size(), 1u);
-    const auto range = ranges.begin().value();
+    const auto range_it = ranges.begin();
+    const auto& range = range_it.value();
     EXPECT_EQ(range.at("dims"), (Json{2, 3}));
     const auto& data = range.at("data");
     ASSERT_EQ(data.size(), 2u);
@@ -203,10 +204,10 @@ inline void AssertInverseGraph(const nlohmann::json& graph,
 }
 
 // Both direct Snapshot and numerical fallback retain the same FLOAT boundary.
-inline void AssertInverseFloatGraph(const nlohmann::json& graph,
-                                    const std::vector<int64_t>& shape,
-                                    const std::string& input = "",
-                                    const std::string& output = "") {
+inline void AssertInverseFp32Graph(const nlohmann::json& graph,
+                                   const std::vector<int64_t>& shape,
+                                   const std::string& input = "",
+                                   const std::string& output = "") {
   ASSERT_NO_FATAL_FAILURE(AssertInverseGraph(graph, shape, input, output));
   size_t inputs = 0;
   size_t outputs = 0;
@@ -225,7 +226,7 @@ inline void AssertInverseFloatGraph(const nlohmann::json& graph,
 }
 
 template <typename QuantParamsType>
-inline void AssertInverseQdqGraph(const nlohmann::json& graph,
+inline void AssertInverseQDQGraph(const nlohmann::json& graph,
                                   const std::vector<int64_t>& shape,
                                   const QuantParamsType& input_params,
                                   const QuantParamsType& output_params) {
@@ -335,10 +336,10 @@ inline TestInputDef<float> MakeInverseInput(const InverseSpec& spec) {
 // Shared QDQ model construction preserves contrib dtype/domain and
 // CPU-derived output parameters; observation adds no reference inference.
 template <typename QuantType>
-GetTestQDQModelFn<QuantType> BuildQDQInverseTestCase(const std::vector<TestInputDef<float>>& input_defs,
-                                                     const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
-                                                     bool use_contrib_qdq = false,
-                                                     std::vector<QuantParams<QuantType>>* observed_output_params = nullptr) {
+GetTestQDQModelFn<QuantType> BuildInverseQDQModel(const std::vector<TestInputDef<float>>& input_defs,
+                                                  const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
+                                                  bool use_contrib_qdq = false,
+                                                  std::vector<QuantParams<QuantType>>* observed_output_params = nullptr) {
   return [input_defs, attrs, use_contrib_qdq, observed_output_params](ModelTestBuilder& builder,
                                                                       std::vector<QuantParams<QuantType>>& output_qparams) {
     builder.graph_->set_name("qdq_inverse_graph");
