@@ -87,7 +87,7 @@ struct CtxHelperTestContext {
 
 TEST(QnnUnit_OnnxCtxModelHelperTest, IsQnnEpContextNode_AcceptsKnownSources) {
   CtxHelperTestContext ctx;
-  for (const char* name : {"QNNExecutionProvider", "QNNExecutionProvider.virtual", "QNN", "QaIrTeXpOrT"}) {
+  for (const char* name : {"QNNExecutionProvider", "QNN", "QaIrTeXpOrT"}) {
     FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, name);
     FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
     node.attrs[SOURCE] = &source;
@@ -97,7 +97,8 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, IsQnnEpContextNode_AcceptsKnownSources) {
 
 TEST(QnnUnit_OnnxCtxModelHelperTest, IsQnnEpContextNode_RejectsUnknownSources) {
   CtxHelperTestContext ctx;
-  for (const char* name : {"", "MyQNN", "MyQNN.virtual", "QNNExecutionProvider.other"}) {
+  for (const char* name : {"", "MyQNN", "MyQNN.virtual", "QNNExecutionProvider.other",
+                           "QNNExecutionProvider.virtual", "qnnexecutionprovider.virtual"}) {
     FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, name);
     FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
     node.attrs[SOURCE] = &source;

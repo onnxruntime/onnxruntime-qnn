@@ -20,8 +20,7 @@ namespace qnn {
 bool IsQnnEpContextSource(const std::string& source) {
   const std::string lowercase_source = qnn::utils::GetLowercaseString(source);
   return lowercase_source == "qnnexecutionprovider" ||
-         lowercase_source == "qnnexecutionprovider.virtual" || lowercase_source == "qnn" ||
-         lowercase_source == "qairtexport";
+         lowercase_source == "qnn" || lowercase_source == "qairtexport";
 }
 
 bool IsQnnEpContextNode(const OrtNode* node, const char* op_type) {

@@ -18,15 +18,16 @@ namespace onnxruntime {
 namespace test {
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
-TEST(QnnEpContextSourceTests, RecognizesCanonicalVirtualAndLegacyNames) {
-  for (const char* source : {"QNNExecutionProvider", "QNNExecutionProvider.virtual", "QNN",
-                             "qnnexecutionprovider", "qnnexecutionprovider.virtual", "QnN", "qairtexport", "QaIrTeXpOrT"}) {
+TEST(QnnEpContextSourceTests, RecognizesCanonicalAndLegacyNames) {
+  for (const char* source : {"QNNExecutionProvider", "QNN", "qnnexecutionprovider",
+                             "QnN", "qairtexport", "QaIrTeXpOrT"}) {
     EXPECT_TRUE(qnn::IsQnnEpContextSource(source)) << source;
   }
 }
 
 TEST(QnnEpContextSourceTests, RejectsOtherProvidersAndUnknownSuffixes) {
   for (const char* source : {"", "CPUExecutionProvider", "OtherExecutionProvider.virtual",
+                             "QNNExecutionProvider.virtual", "qnnexecutionprovider.virtual",
                              "QNNExecutionProvider.other", "QNNExecutionProvider.virtual.other", "Qairtexport.other", "Qairtexport.virtual",
                              "MyQNN", "MyQNN.virtual"}) {
     EXPECT_FALSE(qnn::IsQnnEpContextSource(source)) << source;
@@ -62,7 +63,7 @@ void UnregisterEpLibrary(Ort::Env& env, const char* name) {
 class QnnVirtualNpuAotTests : public QnnHTPBackendTests {
  protected:
   void RunRoundTrip(const char* compile_name, const char* load_name, bool embed,
-                    const char* source_override = nullptr) {
+                    const char* source_override = nullptr, bool expect_load_failure = false) {
     SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
     Ort::Env& env = *GetOrtEnv();
     QnnScopedTempDir temp_dir;
@@ -155,6 +156,10 @@ class QnnVirtualNpuAotTests : public QnnHTPBackendTests {
       options.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
       options.AddConfigEntry("session.disable_model_compile", "1");
       options.AppendExecutionProvider_V2(env, {Ort::ConstEpDevice(physical_npu)}, provider_options);
+      if (expect_load_failure) {
+        EXPECT_THROW({ Ort::Session session(env, context_path.c_str(), options); }, Ort::Exception);
+        return;
+      }
       Ort::Session session(env, context_path.c_str(), options);
       std::array<Ort::Float16_t, 4> input{Ort::Float16_t(-2.0f), Ort::Float16_t(-1.0f),
                                           Ort::Float16_t(0.0f), Ort::Float16_t(4.0f)};
@@ -204,8 +209,8 @@ TEST_F(QnnVirtualNpuAotTests, QairtExportSourceEmbeddedToCanonical) {
   RunRoundTrip("QNNExecutionProvider.virtual", "QNNExecutionProvider", true, "QaIrTeXpOrT");
 }
 
-TEST_F(QnnVirtualNpuAotTests, MixedCaseVirtualSourceToCanonical) {
-  RunRoundTrip("QNNExecutionProvider.virtual", "QNNExecutionProvider", false, "qnnexecutionprovider.virtual");
+TEST_F(QnnVirtualNpuAotTests, RejectsMixedCaseVirtualContextSource) {
+  RunRoundTrip("QNNExecutionProvider.virtual", "QNNExecutionProvider", false, "QnNeXeCuTiOnPrOvIdEr.ViRtUaL", true);
 }
 
 TEST_F(QnnVirtualNpuAotTests, CustomVirtualExternalToCanonical) {
@@ -232,12 +237,12 @@ TEST_F(QnnVirtualNpuAotTests, CustomRuntimeRegistrationEmbedded) {
   RunRoundTrip("QNNExecutionProvider.virtual", "MyQNN", true);
 }
 
-TEST_F(QnnVirtualNpuAotTests, LegacyVirtualSourceExternalToCanonical) {
-  RunRoundTrip("QNNExecutionProvider.virtual", "QNNExecutionProvider", false, "QNNExecutionProvider.virtual");
+TEST_F(QnnVirtualNpuAotTests, RejectsVirtualContextSourceExternal) {
+  RunRoundTrip("QNNExecutionProvider.virtual", "QNNExecutionProvider", false, "QNNExecutionProvider.virtual", true);
 }
 
-TEST_F(QnnVirtualNpuAotTests, LegacyVirtualSourceEmbeddedToCanonical) {
-  RunRoundTrip("QNNExecutionProvider.virtual", "QNNExecutionProvider", true, "QNNExecutionProvider.virtual");
+TEST_F(QnnVirtualNpuAotTests, RejectsVirtualContextSourceEmbedded) {
+  RunRoundTrip("QNNExecutionProvider.virtual", "QNNExecutionProvider", true, "QNNExecutionProvider.virtual", true);
 }
 
 }  // namespace
