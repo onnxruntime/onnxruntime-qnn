@@ -2959,6 +2959,604 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_EpContext_GenerateAndReload) {
   std::filesystem::remove(context_model_file);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Atanh tests.
+//
+// Atanh has no native QNN op. The EP lowers it two ways:
+//   - FP32/FP16: a Select between the series x*(1 + x^2/3 + x^4/5 + x^6/7) for |x| < 0.5 and 0.5*ln((1+x)/(1-x)) otherwise
+//   - 8-bit per-tensor QDQ: Cast + Gather over a 256-entry static lookup table
+// Everything else (16-bit QDQ, per-channel, dynamic encodings, rank > 4) must stay on CPU.
+//
+// Atanh is defined on (-1, 1). Float tests assert accuracy for |x| <= 0.9 with a tight bound and up to |x| = 0.99
+// with a looser one; |x| >= 1 and NaN/Inf inputs are only logged. FP16 cannot represent inputs between 0.99951 and 1,
+// so the output near 1 is limited by input rounding.
+//
+// QDQ and FP16 accuracy helpers (TestQDQModelAccuracy / TestFp16ModelAccuracy) skip Linux ARM64 v68 on their own.
+// Tests below that bypass those helpers call CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64 explicitly.
+// ---------------------------------------------------------------------------------------------------------------
+
+// Float tolerances. The float path is a ~16-node chain evaluated at FP16-class precision, so it is looser than the
+// 1e-5 default. RunOpTest only supports an absolute bound; RunAtanhFloatAgainstCpu applies atol + rtol * |expected|.
+// The near-one tolerance covers |x| up to 0.99, where atanh has slope up to 50 and FP16 input rounding dominates.
+constexpr float kAtanhFp32AbsTol = 1e-2f;
+constexpr float kAtanhFp32Atol = 1e-2f;
+constexpr float kAtanhFp32Rtol = 1e-2f;
+constexpr float kAtanhNearOneAtol = 2.5e-2f;
+
+// Float Atanh on HTP vs CPU EP. The float chain needs enable_htp_fp16_precision (v68 has no FP32). RunOpTest skips
+// Windows v68 in that case; Linux ARM64 v68 is skipped here.
+static void RunAtanhFp32OpTest(const std::vector<TestInputDef<float>>& input_defs,
+                               int opset_version,
+                               ExpectedEPNodeAssignment expected_ep_assignment) {
+  ProviderOptions provider_options;
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  RunOpTest("Atanh", input_defs, {}, opset_version, expected_ep_assignment, kOnnxDomain, kAtanhFp32AbsTol,
+            /*enable_htp_fp16_precision=*/true);
+}
+
+// Runs a float Atanh model on HTP and on CPU EP, then compares element by element. Elements where CPU EP returns NaN
+// are logged and skipped. With assert_accuracy = false the comparison is only logged (used for inputs outside the
+// domain or where FP16 input rounding saturates the output).
+static void RunAtanhFloatAgainstCpu(const std::vector<float>& input_data,
+                                    const std::vector<int64_t>& shape,
+                                    float atol,
+                                    float rtol,
+                                    float* out_max_abs_err = nullptr,
+                                    float* out_max_rel_err = nullptr,
+                                    bool assert_accuracy = true) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+
+  // v68 has no FP32 and does not support enable_htp_fp16_precision; skip as RunAtanhFp32OpTest does.
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  EnableHtpFp16Precision(provider_options);
+
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(
+      model, [&input_data, &shape](ModelTestBuilder& builder) {
+        builder.MakeInput<float>("X", shape, input_data);
+        builder.MakeOutput("Y");
+        builder.AddNode("Atanh_node", "Atanh", {"X"}, {"Y"});
+      },
+      13);
+
+  std::vector<Ort::Value> cpu_outputs;
+  InferenceModelCPU(model->model_data, "atanh_cpu_ref", model->builder.feeds_, cpu_outputs);
+  ASSERT_EQ(cpu_outputs.size(), 1u);
+
+  std::vector<Ort::Value> qnn_outputs;
+  ASSERT_NO_FATAL_FAILURE(InferenceModel(model->model_data, "atanh_qnn", provider_options,
+                                         ExpectedEPNodeAssignment::All, model->builder.feeds_, qnn_outputs));
+  ASSERT_EQ(qnn_outputs.size(), 1u);
+
+  const size_t num_elems = cpu_outputs[0].GetTensorTypeAndShapeInfo().GetElementCount();
+  ASSERT_EQ(num_elems, qnn_outputs[0].GetTensorTypeAndShapeInfo().GetElementCount());
+  ASSERT_EQ(num_elems, input_data.size());
+
+  const float* expected = cpu_outputs[0].GetTensorData<float>();
+  const float* actual = qnn_outputs[0].GetTensorData<float>();
+
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  for (size_t i = 0; i < num_elems; ++i) {
+    if (std::isnan(expected[i])) {
+      std::cout << "[  ATANH   ] NaN result atanh(" << input_data[i] << ") at index " << i << ": CPU EP NaN, QNN "
+                << actual[i] << " (not asserted)" << std::endl;
+      continue;
+    }
+
+    if (!assert_accuracy) {
+      std::cout << "[  ATANH   ] atanh(" << input_data[i] << ") at index " << i << ": expected " << expected[i]
+                << ", QNN " << actual[i] << " (not asserted)" << std::endl;
+      continue;
+    }
+
+    if (!std::isfinite(actual[i])) {
+      ADD_FAILURE() << "Non-finite QNN output " << actual[i] << " for atanh(" << input_data[i] << ") at index " << i
+                    << ", expected " << expected[i];
+      continue;
+    }
+
+    const float abs_err = std::abs(expected[i] - actual[i]);
+    max_abs_err = std::max(max_abs_err, abs_err);
+    if (std::abs(expected[i]) > 1e-3f) {
+      max_rel_err = std::max(max_rel_err, abs_err / std::abs(expected[i]));
+    }
+    EXPECT_LE(abs_err, atol + rtol * std::abs(expected[i]))
+        << "atanh(" << input_data[i] << ") at index " << i << ": expected " << expected[i] << ", got " << actual[i];
+  }
+
+  std::cout << "[  ATANH   ] max abs error = " << max_abs_err << ", max rel error = " << max_rel_err
+            << " over " << num_elems << " elements" << std::endl;
+
+  if (out_max_abs_err != nullptr) {
+    *out_max_abs_err = max_abs_err;
+  }
+  if (out_max_rel_err != nullptr) {
+    *out_max_rel_err = max_rel_err;
+  }
+}
+
+// Builds an input def that sweeps the 256 8-bit codes for a [rmin, rmax] quantization range.
+// Each element is scale * (code - zero_point) for an exact grid code. Callers pass ranges inside (-1, 1) so every
+// code is in the Atanh domain.
+template <typename QType>
+static TestInputDef<float> MakeAtanhAllCodesInput(float rmin, float rmax,
+                                                  std::vector<int64_t> shape = {1, 16, 16}) {
+  static_assert(sizeof(QType) == 1, "8-bit codes only");
+  constexpr int kMinCode = static_cast<int>(std::numeric_limits<QType>::min());
+  const QuantParams<QType> qparams = QuantParams<QType>::Compute(rmin, rmax);
+
+  std::vector<float> data(256);
+  for (size_t i = 0; i < data.size(); ++i) {
+    const int code = kMinCode + static_cast<int>(i);
+    data[i] = qparams.scale * (static_cast<float>(code) - static_cast<float>(qparams.zero_point));
+    EXPECT_LT(std::abs(data[i]), 1.0f) << "range [" << rmin << ", " << rmax << "]: code " << code << " is outside (-1, 1)";
+  }
+
+  const std::set<float> distinct_values(data.begin(), data.end());
+  EXPECT_EQ(distinct_values.size(), data.size())
+      << "range [" << rmin << ", " << rmax << "]: sweep must cover every code exactly once";
+
+  TestInputDef<float> input_def(std::move(shape), false, std::move(data));
+  // Force the test's quantization parameters to match the (rmin, rmax) used above.
+  input_def.OverrideValueRange(rmin, rmax);
+  return input_def;
+}
+
+// T1: float Atanh on HTP, rank 2, 3, and 4. Inputs lie in [-0.9, 0.9] and cross the series/log seam at |x| = 0.5.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_Rank2) {
+  RunAtanhFp32OpTest({TestInputDef<float>({4, 6}, false, GetFloatDataInRange(-0.9f, 0.9f, 24))},
+                     13,
+                     ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_Rank3) {
+  RunAtanhFp32OpTest({TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-0.9f, 0.9f, 6))},
+                     13,
+                     ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_Rank4) {
+  RunAtanhFp32OpTest({TestInputDef<float>({1, 3, 4, 4}, false, GetFloatDataInRange(-0.9f, 0.9f, 48))},
+                     13,
+                     ExpectedEPNodeAssignment::All);
+}
+
+// T1: opset 22 is the latest Atanh version (adds bfloat16); checks float still lowers at that opset.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_Opset22) {
+  RunAtanhFp32OpTest({TestInputDef<float>({1, 2, 3, 4}, false, GetFloatDataInRange(-0.9f, 0.9f, 24))},
+                     22,
+                     ExpectedEPNodeAssignment::All);
+}
+
+// T2: FP16 Atanh on HTP via TestFp16ModelAccuracy (skips Linux ARM64 v68).
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP16) {
+  RunFP16OpTest("Atanh",
+                {TestInputDef<float>({1, 2, 2, 4}, false, GetFloatDataInRange(-0.9f, 0.9f, 16))},
+                {},
+                13,
+                ExpectedEPNodeAssignment::All);
+}
+
+// T3: 8-bit QDQ Atanh (LUT lowering). Every one of the 256 input codes, for several (scale, zero_point) pairs.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_U8_AllCodes) {
+  const std::vector<std::pair<float, float>> ranges = {{-0.5f, 0.5f}, {-0.95f, 0.95f}, {-0.99f, 0.99f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<uint8_t>("Atanh",
+                          {MakeAtanhAllCodesInput<uint8_t>(rmin, rmax)},
+                          {},
+                          13,
+                          ExpectedEPNodeAssignment::All);
+  }
+}
+
+// T3: 8-bit QDQ Atanh with asymmetric and one-sided encodings (non-trivial zero-points).
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_U8_AsymmetricEncoding) {
+  const std::vector<std::pair<float, float>> ranges = {{-0.9f, 0.5f}, {0.1f, 0.9f}, {-0.99f, 0.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<uint8_t>("Atanh",
+                          {MakeAtanhAllCodesInput<uint8_t>(rmin, rmax)},
+                          {},
+                          13,
+                          ExpectedEPNodeAssignment::All);
+  }
+}
+
+// T3: 8-bit QDQ Atanh on a rank-4 input.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_U8_Rank4) {
+  RunQDQOpTest<uint8_t>("Atanh",
+                        {MakeAtanhAllCodesInput<uint8_t>(-0.9f, 0.9f, {1, 4, 8, 8})},
+                        {},
+                        13,
+                        ExpectedEPNodeAssignment::All);
+}
+
+// T3: signed 8-bit QDQ Atanh. Checks that every one of the 256 codes (-128..127) lands on the right table entry.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_S8_AllCodes) {
+  const std::vector<std::pair<float, float>> ranges = {{-0.5f, 0.5f}, {-0.95f, 0.95f}, {-0.99f, 0.99f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<int8_t>("Atanh",
+                         {MakeAtanhAllCodesInput<int8_t>(rmin, rmax)},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::All);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_S8_AsymmetricEncoding) {
+  const std::vector<std::pair<float, float>> ranges = {{-0.9f, 0.5f}, {0.1f, 0.9f}, {-0.99f, 0.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<int8_t>("Atanh",
+                         {MakeAtanhAllCodesInput<int8_t>(rmin, rmax)},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::All);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_S8_Rank4) {
+  RunQDQOpTest<int8_t>("Atanh",
+                       {MakeAtanhAllCodesInput<int8_t>(-0.9f, 0.9f, {1, 4, 8, 8})},
+                       {},
+                       13,
+                       ExpectedEPNodeAssignment::All);
+}
+
+// T8: 16-bit QDQ has no Atanh lowering; the unit stays on CPU EP and the output is still correct.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_U16_FallsBackToCpu) {
+  RunQDQOpTest<uint16_t>("Atanh",
+                         {TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-0.9f, 0.9f, 6))},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::None,
+                         kOnnxDomain,
+                         true);  // Q/DQ op domain is com.microsoft
+}
+
+// T5: float edge values: zero, the series/log seam at |x| = 0.5, and both signs, up to |x| = 0.9.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_EdgeValues) {
+  RunAtanhFloatAgainstCpu({0.0f, 1.0e-3f, -1.0e-3f, 0.1f, 0.4999f, 0.5f, 0.5001f, -0.4999f, -0.5f, -0.5001f, 0.9f,
+                           -0.9f},
+                          {1, 12},
+                          kAtanhFp32Atol,
+                          kAtanhFp32Rtol);
+}
+
+// T5: |x| = 0.99, asserted with the near-one tolerance. FP16 spacing near 0.99 is about 4.9e-4 and atanh has slope 50
+// there, so input rounding alone moves the result by up to about 1.2e-2.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_NearOne) {
+  RunAtanhFloatAgainstCpu({0.95f, -0.95f, 0.99f, -0.99f},
+                          {1, 4},
+                          kAtanhNearOneAtol,
+                          kAtanhFp32Rtol);
+}
+
+// T5: boundary and out-of-domain inputs; only logged. +/-1 gives +/-Inf, |x| > 1 and NaN give NaN on CPU EP, and FP32
+// values in (0.99951, 1) round to 1.0 in FP16, so the HTP result there is Inf.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_BoundaryAndOutOfDomain_Logged) {
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  RunAtanhFloatAgainstCpu({1.0f, -1.0f, 0.999f, -0.999f, 0.99999f, 1.5f, -1.5f, kNaN, kInf, -kInf},
+                          {1, 10},
+                          kAtanhFp32Atol,
+                          kAtanhFp32Rtol,
+                          nullptr,
+                          nullptr,
+                          /*assert_accuracy=*/false);
+}
+
+// T5: dense sweep of [-0.99, 0.99] (4096 points). Reports max abs/rel error against the near-one tolerance.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_FullRangeSweep) {
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunAtanhFloatAgainstCpu(GetFloatDataInRange(-0.99f, 0.99f, 4096),
+                          {1, 4, 32, 32},
+                          kAtanhNearOneAtol,
+                          kAtanhFp32Rtol,
+                          &max_abs_err,
+                          &max_rel_err);
+  RecordProperty("atanh_fp32_sweep_max_abs_err", std::to_string(max_abs_err));
+  RecordProperty("atanh_fp32_sweep_max_rel_err", std::to_string(max_rel_err));
+}
+
+// T5: dense sweep of [-0.1, 0.1], which stays on the series branch and covers zero.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_NearZeroSweep) {
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunAtanhFloatAgainstCpu(GetFloatDataInRange(-0.1f, 0.1f, 2048),
+                          {1, 2, 32, 32},
+                          kAtanhFp32Atol,
+                          kAtanhFp32Rtol,
+                          &max_abs_err,
+                          &max_rel_err);
+  RecordProperty("atanh_fp32_near_zero_max_abs_err", std::to_string(max_abs_err));
+  RecordProperty("atanh_fp32_near_zero_max_rel_err", std::to_string(max_rel_err));
+}
+
+// T5: inputs straddling the series/log seam at |x| = 0.5. The float path rounds the input to FP16 first (spacing
+// 2^-11 near 0.5), so a value just below the seam can land on the other branch. Both branches agree to within the
+// float tolerance there; the test asserts it and records the measured errors.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_SeamNeighborhood) {
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunAtanhFloatAgainstCpu({0.4990f, 0.4998f, 0.4999f, 0.5001f, 0.5002f, 0.5010f, -0.4990f, -0.4998f, -0.4999f,
+                           -0.5001f, -0.5002f, -0.5010f},
+                          {1, 12},
+                          kAtanhFp32Atol,
+                          kAtanhFp32Rtol,
+                          &max_abs_err,
+                          &max_rel_err);
+  RecordProperty("atanh_fp32_seam_max_abs_err", std::to_string(max_abs_err));
+  RecordProperty("atanh_fp32_seam_max_rel_err", std::to_string(max_rel_err));
+}
+
+// T8: rank 5 float input is rejected (shared unary lowerings support rank <= 4). Atanh stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_Rank5_FallsBackToCpu) {
+  RunAtanhFp32OpTest({TestInputDef<float>({1, 2, 3, 4, 5}, false, GetFloatDataInRange(-0.9f, 0.9f, 120))},
+                     13,
+                     ExpectedEPNodeAssignment::None);
+}
+
+enum class AtanhDynamicEncoding {
+  InputScale,
+  InputZeroPoint,
+  OutputScale,
+  OutputZeroPoint,
+};
+
+// DQ -> Atanh -> Q where one of the unit's encodings is a graph input instead of an initializer.
+static GetTestModelFn BuildAtanhDynamicEncodingModel(AtanhDynamicEncoding dynamic) {
+  return [dynamic](ModelTestBuilder& builder) {
+    constexpr float kInScale = 1.8f / 255.0f;
+    constexpr uint8_t kInZp = 128;
+    constexpr float kOutScale = 3.0f / 255.0f;
+    constexpr uint8_t kOutZp = 128;
+
+    builder.MakeInput<float>("X", {1, 2, 3}, GetFloatDataInRange(-0.9f, 0.9f, 6));
+    builder.AddQuantizeLinearNode<uint8_t>("q_in", "X", kInScale, kInZp, "q_in_out");
+
+    std::string dq_scale = "dq_in_scale";
+    std::string dq_zp = "dq_in_zp";
+    if (dynamic == AtanhDynamicEncoding::InputScale) {
+      builder.MakeInput<float>(dq_scale, std::vector<int64_t>{}, std::vector<float>{kInScale});
+    } else {
+      builder.MakeScalarInitializer<float>(dq_scale, kInScale);
+    }
+    if (dynamic == AtanhDynamicEncoding::InputZeroPoint) {
+      builder.MakeInput<uint8_t>(dq_zp, std::vector<int64_t>{}, std::vector<uint8_t>{kInZp});
+    } else {
+      builder.MakeScalarInitializer<uint8_t>(dq_zp, kInZp);
+    }
+    builder.AddNode("dq_in", "DequantizeLinear", {"q_in_out", dq_scale, dq_zp}, {"dq_in_out"});
+
+    builder.AddNode("Atanh_node", "Atanh", {"dq_in_out"}, {"atanh_out"});
+
+    std::string q_scale = "q_out_scale";
+    std::string q_zp = "q_out_zp";
+    if (dynamic == AtanhDynamicEncoding::OutputScale) {
+      builder.MakeInput<float>(q_scale, std::vector<int64_t>{}, std::vector<float>{kOutScale});
+    } else {
+      builder.MakeScalarInitializer<float>(q_scale, kOutScale);
+    }
+    if (dynamic == AtanhDynamicEncoding::OutputZeroPoint) {
+      builder.MakeInput<uint8_t>(q_zp, std::vector<int64_t>{}, std::vector<uint8_t>{kOutZp});
+    } else {
+      builder.MakeScalarInitializer<uint8_t>(q_zp, kOutZp);
+    }
+    builder.AddNode("q_out", "QuantizeLinear", {"atanh_out", q_scale, q_zp}, {"q_out_out"});
+
+    builder.AddDequantizeLinearNode<uint8_t>("dq_out", "q_out_out", kOutScale, kOutZp, "Y");
+    builder.MakeOutput("Y");
+  };
+}
+
+static void RunAtanhDynamicEncodingNegativeTest(AtanhDynamicEncoding dynamic) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  // The CPU EP runs the whole model, so the output matches the CPU reference exactly.
+  RunQnnModelTest(BuildAtanhDynamicEncodingModel(dynamic),
+                  provider_options,
+                  13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
+}
+
+// T8: dynamic (non-initializer) encodings on the input DQ or output Q are rejected; the unit stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_U8_DynamicInputScale_FallsBackToCpu) {
+  RunAtanhDynamicEncodingNegativeTest(AtanhDynamicEncoding::InputScale);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_U8_DynamicInputZeroPoint_FallsBackToCpu) {
+  RunAtanhDynamicEncodingNegativeTest(AtanhDynamicEncoding::InputZeroPoint);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_U8_DynamicOutputScale_FallsBackToCpu) {
+  RunAtanhDynamicEncodingNegativeTest(AtanhDynamicEncoding::OutputScale);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_U8_DynamicOutputZeroPoint_FallsBackToCpu) {
+  RunAtanhDynamicEncodingNegativeTest(AtanhDynamicEncoding::OutputZeroPoint);
+}
+
+// T8: per-channel quantization on the input and output (axis 1) is rejected; the unit stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_U8_PerChannel_FallsBackToCpu) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 3, 2, 2}, GetFloatDataInRange(-0.9f, 0.9f, 12));
+
+    const std::vector<ONNX_NAMESPACE::AttributeProto> axis_attrs = {
+        builder.MakeScalarAttribute("axis", static_cast<int64_t>(1))};
+
+    const std::string dq_in = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X",
+                                                      std::vector<float>{0.0071f, 0.0070f, 0.0072f},
+                                                      std::vector<uint8_t>{128, 128, 128},
+                                                      axis_attrs, axis_attrs);
+
+    builder.AddNode("Atanh_node", "Atanh", {dq_in}, {"atanh_out"});
+
+    const std::string dq_out = AddQDQNodePair<uint8_t>(builder, "qdq_out", "atanh_out",
+                                                       std::vector<float>{0.0118f, 0.0120f, 0.0122f},
+                                                       std::vector<uint8_t>{128, 128, 128},
+                                                       axis_attrs, axis_attrs);
+    builder.MakeOutput(dq_out);
+  };
+
+  RunQnnModelTest(build_model,
+                  provider_options,
+                  13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
+}
+
+// Asserts that the QNN EP owns exactly one compiled subgraph.
+static void CheckSingleQnnSubgraphForAtanh(const Ort::Session& session) {
+  size_t num_qnn_subgraphs = 0;
+  for (const auto& subgraph : session.GetEpGraphAssignmentInfo()) {
+    if (subgraph.GetEpName() == kQnnExecutionProvider) {
+      ++num_qnn_subgraphs;
+    }
+  }
+  EXPECT_EQ(num_qnn_subgraphs, 1u) << "Atanh should not split the QNN partition.";
+}
+
+// T11: Sigmoid -> Atanh -> Cos. Atanh sits between two supported ops, so the whole graph is a single QNN partition
+// instead of being split by a CPU fallback. Sigmoid of [-2, 2] keeps the Atanh input in [0.12, 0.88].
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_SigmoidAtanhCos_SinglePartition) {
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(-2.0f, 2.0f, 24));
+    builder.AddNode("Sigmoid_node", "Sigmoid", {"X"}, {"sigmoid_out"});
+    builder.AddNode("Atanh_node", "Atanh", {"sigmoid_out"}, {"atanh_out"});
+    builder.MakeOutput("Y");
+    builder.AddNode("Cos_node", "Cos", {"atanh_out"}, {"Y"});
+  };
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+
+  // Float HTP graph: needs enable_htp_fp16_precision and is skipped on v68 (see RunAtanhFp32OpTest).
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  EnableHtpFp16Precision(provider_options);
+
+  std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForAtanh;
+  EPVerificationParams verification{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(kAtanhFp32AbsTol)};
+  verification.graph_verifier = &check;
+  RunQnnModelTest(build_model, provider_options, 13, verification);
+}
+
+// T11: Same partition check for a QDQ unit: Q/DQ(x) -> Atanh -> Q/DQ -> Sigmoid -> Q/DQ, all in one QNN partition.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_U8_Between_Ops_SinglePartition) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  auto build_f32 = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(-0.5f, 0.5f, 24));
+    builder.AddNode("Atanh_node", "Atanh", {"X"}, {"atanh_out"});
+    builder.MakeOutput("Y");
+    builder.AddNode("Sigmoid_node", "Sigmoid", {"atanh_out"}, {"Y"});
+  };
+
+  auto build_qdq = [](ModelTestBuilder& builder, std::vector<QuantParams<uint8_t>>& output_qparams) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(-0.5f, 0.5f, 24));
+
+    const QuantParams<uint8_t> in_qparams = QuantParams<uint8_t>::Compute(-0.5f, 0.5f);
+    const std::string dq_in = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X", in_qparams.scale, in_qparams.zero_point);
+
+    builder.AddNode("Atanh_node", "Atanh", {dq_in}, {"atanh_out"});
+
+    // atanh([-0.5, 0.5]) lies in [-0.549, 0.549].
+    const QuantParams<uint8_t> atanh_qparams = QuantParams<uint8_t>::Compute(-0.6f, 0.6f);
+    const std::string dq_atanh = AddQDQNodePair<uint8_t>(builder, "qdq_atanh", "atanh_out",
+                                                         atanh_qparams.scale, atanh_qparams.zero_point);
+
+    builder.AddNode("Sigmoid_node", "Sigmoid", {dq_atanh}, {"sigmoid_out"});
+    AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "qdq_out", "sigmoid_out",
+                                                   output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+
+  std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForAtanh;
+  TestQDQModelAccuracy<uint8_t>(build_f32,
+                                build_qdq,
+                                provider_options,
+                                13,
+                                ExpectedEPNodeAssignment::All,
+                                QDQTolerance(),
+                                OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                                "",
+                                {},
+                                std::nullopt,
+                                &check);
+}
+
+// T12: EPContext generate and reload for an 8-bit QDQ Atanh (the LUT's static table must survive the context binary).
+// 1st run generates the context model, 2nd run loads and runs it. Modeled on QnnContextBinaryCacheEmbedModeTest.
+TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_U8_EpContext_GenerateAndReload) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  // Avoid thread creation/destruction overhead; see QnnContextBinaryCacheEmbedModeTest.
+  provider_options["num_graph_prepare_threads"] = "1";
+#endif
+
+  const std::string context_model_file = "./qnn_context_binary_atanh_test.onnx";
+  std::filesystem::remove(context_model_file);
+
+  std::unordered_map<std::string, std::string> session_option_pairs;
+  session_option_pairs.emplace(kOrtSessionOptionEpContextEnable, "1");
+  session_option_pairs.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+
+  const TestInputDef<float> input_def = MakeAtanhAllCodesInput<uint8_t>(-0.95f, 0.95f);
+  const std::string op_type = "Atanh";
+
+  // 1st run: generates the context model.
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       provider_options,
+                       13,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       "",  // context model file path, not required for this inference
+                       session_option_pairs);
+
+  ASSERT_TRUE(std::filesystem::exists(context_model_file));
+
+  // 2nd run: loads and runs from the context model.
+  std::unordered_map<std::string, std::string> session_option_pairs2;
+  session_option_pairs2.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       provider_options,
+                       13,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       context_model_file,
+                       session_option_pairs2);
+
+  std::filesystem::remove(context_model_file);
+}
+
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 }  // namespace test
