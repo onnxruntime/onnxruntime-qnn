@@ -36,7 +36,6 @@
 #include "core/providers/qnn/qnn_external_resource_importer.h"
 #endif
 
-#if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
 namespace {
 
 // Parses a serialized ORT hardware device ID from EP factory environment configuration.
@@ -51,7 +50,6 @@ bool ParseOrtHardwareDeviceId(std::string_view text, uint32_t& device_id) {
 }
 
 }  // namespace
-#endif  // QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
 
 // We allow `backend_type` (e.g., `htp`) or `backend_path` in relative path (e.g., `QnnHtp.dll`) for configurations,
 // and QnnBackendManager will later find the appropriate library and load it relative to the OnnxRuntime library.
@@ -161,21 +159,35 @@ QnnEpFactory::QnnEpFactory(const char* ep_name,
 QnnEpFactory::~QnnEpFactory() {
   // The manager owns its backend DLL references. Release it while the factory's
   // logger and other resources are still available for backend teardown.
-  compiler_backend_.reset();
+  htp_compiler_backend_.reset();
+  gpu_compiler_backend_.reset();
 }
 
-void QnnEpFactory::RetainCompilerBackend(const std::shared_ptr<qnn::QnnBackendManager>& manager) const {
+void QnnEpFactory::RetainHtpCompilerBackend(const std::shared_ptr<qnn::QnnBackendManager>& manager) const {
   std::lock_guard<std::mutex> lock(compiler_backend_mutex_);
-  if (!compiler_backend_) {
+  if (!htp_compiler_backend_) {
     // The warmup session's logger is destroyed before the factory.
     manager->ResetLogger(OrtLoggingManager::GetDefaultLogger());
-    compiler_backend_ = manager;
+    htp_compiler_backend_ = manager;
   }
 }
 
-std::shared_ptr<qnn::QnnBackendManager> QnnEpFactory::GetCompilerBackend() const {
+std::shared_ptr<qnn::QnnBackendManager> QnnEpFactory::GetHtpCompilerBackend() const {
   std::lock_guard<std::mutex> lock(compiler_backend_mutex_);
-  return compiler_backend_;
+  return htp_compiler_backend_;
+}
+
+void QnnEpFactory::RetainGpuCompilerBackend(const std::shared_ptr<qnn::QnnBackendManager>& manager) const {
+  std::lock_guard<std::mutex> lock(compiler_backend_mutex_);
+  if (!gpu_compiler_backend_) {
+    manager->ResetLogger(OrtLoggingManager::GetDefaultLogger());
+    gpu_compiler_backend_ = manager;
+  }
+}
+
+std::shared_ptr<qnn::QnnBackendManager> QnnEpFactory::GetGpuCompilerBackend() const {
+  std::lock_guard<std::mutex> lock(compiler_backend_mutex_);
+  return gpu_compiler_backend_;
 }
 
 // Returns the name for the EP. Each unique factory configuration must have a unique name.
@@ -226,65 +238,81 @@ OrtStatus* ORT_API_CALL QnnEpFactory::GetSupportedDevicesImpl(OrtEpFactory* this
     }
   });
 
-  // Read the environment before advertising devices. A compiler can describe its
-  // target here even when ORT's hardware discovery cannot access the NPU.
-#if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
+  // Check for keys related to Chromium's WebNN implementation. Graph compilation runs in a sandboxed process where hardware
+  // devices are not visible to the EP. Instead, we must create virtual devices based on the signaled architecture.
   bool allow_virtual_devices = false;
-  std::optional<uint32_t> configured_npu_device_id;
-  std::string configured_target;
+  std::optional<uint32_t> configured_hardware_device_id;
+  std::optional<uint32_t> configured_soc_model;
   {
     OrtKeyValuePairs* env_config = nullptr;
     RETURN_IF_NOT_NULL(factory->ep_api.GetEnvConfigEntries(&env_config));
     std::unique_ptr<OrtKeyValuePairs, decltype(factory->ort_api.ReleaseKeyValuePairs)> entries(
         env_config, factory->ort_api.ReleaseKeyValuePairs);
+    const char* allow = entries ? factory->ort_api.GetKeyValue(entries.get(), kOrtEnvAllowVirtualDevices) : nullptr;
+    allow_virtual_devices = allow != nullptr && std::string_view(allow) == "1";
+
+    const std::string hardware_device_id_key = "ep_factory." + factory->ep_name_ + ".qnn_hardware_device_id";
     if (entries) {
-      // ORT sets allow_virtual_devices="1" only in processes allowed to advertise
-      // compile-only devices. Other values leave virtual-device synthesis disabled.
-      const char* allow = factory->ort_api.GetKeyValue(entries.get(), "allow_virtual_devices");
-      allow_virtual_devices = allow != nullptr && std::string_view(allow) == "1";
-      const std::string key = "ep_factory." + factory->ep_name_ + ".qnn_hardware_device_id";
-      if (const char* value = factory->ort_api.GetKeyValue(entries.get(), key.c_str())) {
+      if (const char* value = factory->ort_api.GetKeyValue(entries.get(), hardware_device_id_key.c_str())) {
         uint32_t parsed = 0;
         if (!ParseOrtHardwareDeviceId(value, parsed)) {
           return factory->ort_api.CreateStatus(
-              ORT_INVALID_ARGUMENT, (key + " must be a hexadecimal uint32 hardware device ID.").c_str());
-        }
-        configured_npu_device_id = parsed;
-      }
-      const std::string qnn_target_arch_key = "ep_factory." + factory->ep_name_ + ".qnn_target_architecture";
-      if (const char* value = factory->ort_api.GetKeyValue(entries.get(), qnn_target_arch_key.c_str())) {
-        // This value is a numeric QNN SoC model, not an HTP architecture. The
-        // selected virtual device later maps it to the corresponding htp_arch.
-        if (!qnn::soc::ParseSocModelTarget(value)) {
-          return factory->ort_api.CreateStatus(
-              ORT_INVALID_ARGUMENT, (qnn_target_arch_key + " must be a nonzero decimal QNN SoC model, e.g. 60.").c_str());
-        }
-        if (!configured_npu_device_id.has_value()) {
-          return factory->ort_api.CreateStatus(
               ORT_INVALID_ARGUMENT,
-              "QNN target architecture requires qnn_hardware_device_id in the same environment.");
+              (hardware_device_id_key + " must be a hexadecimal uint32 hardware device ID.").c_str());
         }
-        configured_target = value;
+        configured_hardware_device_id = parsed;
+      }
+    }
+
+    const std::string qnn_target_arch_key = "ep_factory." + factory->ep_name_ + ".qnn_target_architecture";
+    const char* target_value = entries ? factory->ort_api.GetKeyValue(entries.get(), qnn_target_arch_key.c_str()) : nullptr;
+    configured_soc_model = target_value ? qnn::soc::ParseSocModelTarget(target_value) : std::nullopt;
+    if (target_value) {
+      if (!configured_soc_model) {
+        return factory->ort_api.CreateStatus(
+            ORT_INVALID_ARGUMENT,
+            (qnn_target_arch_key + " must be a nonzero decimal QNN SoC model, e.g. 60.").c_str());
+      }
+      if (!configured_hardware_device_id.has_value()) {
+        return factory->ort_api.CreateStatus(
+            ORT_INVALID_ARGUMENT,
+            "QNN target architecture requires qnn_hardware_device_id in the same environment.");
       }
     }
   }
-#endif
 
   auto create_ep_device = [&factory, &ep_devices, &num_ep_devices](
                               const OrtHardwareDevice* device,
                               const std::string& target = std::string{}) -> OrtStatus* {
+    const auto device_type = factory->ort_api.HardwareDevice_Type(device);
+    const OrtKeyValuePairs* hw_device_metadata = factory->ort_api.HardwareDevice_Metadata(device);
+    const char* is_virtual_value = factory->ort_api.GetKeyValue(hw_device_metadata, kOrtHardwareDevice_MetadataKey_IsVirtual);
+    const bool is_virtual = is_virtual_value != nullptr && std::strcmp(is_virtual_value, "1") == 0;
+
     OrtKeyValuePairs* metadata = nullptr;
     factory->ort_api.CreateKeyValuePairs(&metadata);
     std::unique_ptr<OrtKeyValuePairs, decltype(factory->ort_api.ReleaseKeyValuePairs)> owned_metadata(
         metadata, factory->ort_api.ReleaseKeyValuePairs);
-    if (!target.empty()) factory->ort_api.AddKeyValuePair(metadata, "target_architecture", target.c_str());
+    if ((device_type == OrtHardwareDeviceType_NPU || device_type == OrtHardwareDeviceType_GPU) &&
+        !target.empty()) {
+      factory->ort_api.AddKeyValuePair(metadata, "target_architecture", target.c_str());
+    }
+
+    OrtKeyValuePairs* ep_options = nullptr;
+    factory->ort_api.CreateKeyValuePairs(&ep_options);
+    std::unique_ptr<OrtKeyValuePairs, decltype(factory->ort_api.ReleaseKeyValuePairs)> owned_options(
+        ep_options, factory->ort_api.ReleaseKeyValuePairs);
+    if (device_type == OrtHardwareDeviceType_GPU && is_virtual &&
+        !target.empty() && target != "0") {
+      factory->ort_api.AddKeyValuePair(ep_options, "soc_model", target.c_str());
+    }
+
     OrtEpDevice* ep_device = nullptr;
-    RETURN_IF_NOT_NULL(factory->ep_api.CreateEpDevice(factory, device, metadata, nullptr, &ep_device));
+    RETURN_IF_NOT_NULL(factory->ep_api.CreateEpDevice(factory, device, metadata, ep_options, &ep_device));
 
     // Advertise HOST_ACCESSIBLE memory for NPU devices so OrtEnv can create a
     // QnnHtpShared allocator before a QNN session exists. Loading RPCMEM is deferred
     // until that allocator (or an opted-in session) actually needs it.
-    const auto device_type = factory->ort_api.HardwareDevice_Type(device);
     if (device_type == OrtHardwareDeviceType_NPU &&
         factory->host_accessible_memory_info_ != nullptr) {
       OrtStatus* status = factory->ep_api.EpDevice_AddAllocatorInfo(
@@ -307,8 +335,13 @@ OrtStatus* ORT_API_CALL QnnEpFactory::GetSupportedDevicesImpl(OrtEpFactory* this
                                      const uint32_t device_id = 0) {
     OrtKeyValuePairs* hw_metadata = nullptr;
     factory->ort_api.CreateKeyValuePairs(&hw_metadata);
-    factory->ort_api.AddKeyValuePair(hw_metadata, "Description",
-                                     is_virtual ? "Qualcomm(R) NPU - Virtual" : "Qualcomm NPU");
+    if (device_type == OrtHardwareDeviceType_NPU) {
+      factory->ort_api.AddKeyValuePair(hw_metadata, "Description",
+                                       is_virtual ? "Qualcomm(R) NPU - Virtual" : "Qualcomm NPU");
+    } else if (device_type == OrtHardwareDeviceType_GPU) {
+      factory->ort_api.AddKeyValuePair(hw_metadata, "Description",
+                                       is_virtual ? "Qualcomm(R) GPU - Virtual" : "Qualcomm GPU");
+    }
     if (is_virtual) {
       factory->ort_api.AddKeyValuePair(hw_metadata, kOrtHardwareDevice_MetadataKey_IsVirtual, "1");
     }
@@ -327,16 +360,17 @@ OrtStatus* ORT_API_CALL QnnEpFactory::GetSupportedDevicesImpl(OrtEpFactory* this
     return status;
   };
 
+  std::optional<uint32_t> discovered_soc_model;
   bool has_npu_hw_device = false;
   uint32_t npu_device_id = 0;  // DXCore device_id of the physical NPU, propagated to virtual NPU for WebNN matching.
-  std::string discovered_target;
-#if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
-  // Device discovery runs before the caller chooses the QNN GPU or NPU backend.
-  // Derive the common compiler target without loading either backend library.
-  if (configured_target.empty()) {
+  bool has_gpu_hw_device = false;
+  if (!configured_soc_model.has_value()) {
     const uint32_t soc_model = qnn::soc::MapSocModelFromSocId(qnn::soc::GetSocId());
-    if (soc_model != 0) discovered_target = std::to_string(soc_model);
+    if (soc_model != 0) discovered_soc_model = soc_model;
   }
+  std::optional<uint32_t> discovered_npu_soc_model;
+#if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
+  discovered_npu_soc_model = discovered_soc_model;
 #endif
 
   // Phase 1: Claim ORT Core hardware devices (from DXCore/SetupAPI).
@@ -347,12 +381,14 @@ OrtStatus* ORT_API_CALL QnnEpFactory::GetSupportedDevicesImpl(OrtEpFactory* this
 
     if ((kDefaultBackends.find(device_type) != kDefaultBackends.end() && vendor_id == factory->vendor_id_) ||
         (device_type == OrtHardwareDeviceType_CPU && QnnCpuBackendEnabled())) {
-      RETURN_IF_NOT_NULL(create_ep_device(
-          device, device_type == OrtHardwareDeviceType_NPU ? discovered_target : std::string{}));
+      const auto& device_soc_model = device_type == OrtHardwareDeviceType_NPU ? discovered_npu_soc_model : discovered_soc_model;
+      RETURN_IF_NOT_NULL(create_ep_device(device, device_soc_model ? std::to_string(*device_soc_model) : std::string{}));
 
       if (device_type == OrtHardwareDeviceType_NPU) {
         has_npu_hw_device = true;
         npu_device_id = factory->ort_api.HardwareDevice_DeviceId(device);
+      } else if (device_type == OrtHardwareDeviceType_GPU) {
+        has_gpu_hw_device = true;
       }
     }
   }
@@ -360,15 +396,15 @@ OrtStatus* ORT_API_CALL QnnEpFactory::GetSupportedDevicesImpl(OrtEpFactory* this
   // Explicit compiler target identity takes precedence over discovery. Zero is
   // a valid supplied identity, so presence is tracked separately from its value.
 #if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
-  if (configured_npu_device_id.has_value()) {
-    if (npu_device_id != *configured_npu_device_id) discovered_target.clear();
-    npu_device_id = *configured_npu_device_id;
+  if (configured_hardware_device_id.has_value()) {
+    if (npu_device_id != *configured_hardware_device_id) discovered_npu_soc_model.reset();
+    npu_device_id = *configured_hardware_device_id;
   }
 #endif
 
   bool use_supplied_virtual_device = false;
 #if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
-  use_supplied_virtual_device = allow_virtual_devices && configured_npu_device_id.has_value();
+  use_supplied_virtual_device = allow_virtual_devices && configured_hardware_device_id.has_value();
 #endif
 
   if (!has_npu_hw_device && num_ep_devices < max_ep_devices &&
@@ -412,7 +448,7 @@ OrtStatus* ORT_API_CALL QnnEpFactory::GetSupportedDevicesImpl(OrtEpFactory* this
   // Cross device prepare requires Windows ARM64 + QAIRT >= 2.51 (QNN API 2.40).
 #if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
   if (allow_virtual_devices && num_ep_devices < max_ep_devices &&
-      (has_npu_hw_device || configured_npu_device_id.has_value())) {
+      (has_npu_hw_device || configured_hardware_device_id.has_value())) {
     OrtHardwareDevice* virtual_npu = nullptr;
     RETURN_IF_NOT_NULL(create_hw_device(OrtHardwareDeviceType_NPU, virtual_npu, /*is_virtual=*/true,
                                         npu_device_id));
@@ -420,10 +456,26 @@ OrtStatus* ORT_API_CALL QnnEpFactory::GetSupportedDevicesImpl(OrtEpFactory* this
         virtual_npu,
         FuncDeleter<OrtHardwareDevice>{factory->ep_api.ReleaseHardwareDevice}));
 
+    const auto& target_soc_model = configured_soc_model ? configured_soc_model : discovered_npu_soc_model;
     RETURN_IF_NOT_NULL(create_ep_device(factory->synthesized_hw_devices_.back().get(),
-                                        configured_target.empty() ? discovered_target : configured_target));
+                                        target_soc_model ? std::to_string(*target_soc_model) : std::string{}));
   }
 #endif
+
+  if (allow_virtual_devices && num_ep_devices < max_ep_devices && !has_gpu_hw_device) {
+    OrtHardwareDevice* virtual_gpu_hw_device = nullptr;
+    RETURN_IF_NOT_NULL(create_hw_device(OrtHardwareDeviceType_GPU,
+                                        virtual_gpu_hw_device,
+                                        true,
+                                        configured_hardware_device_id.value_or(0)));
+    factory->synthesized_hw_devices_.push_back(HardwareDeviceUniquePtr(
+        virtual_gpu_hw_device,
+        FuncDeleter<OrtHardwareDevice>{factory->ep_api.ReleaseHardwareDevice}));
+
+    const auto device_soc_model = configured_soc_model.value_or(
+        qnn::soc::MapSocModelFromSocId(qnn::soc::GetSocId()));
+    RETURN_IF_NOT_NULL(create_ep_device(factory->synthesized_hw_devices_.back().get(), std::to_string(device_soc_model)));
+  }
 
   discovery_complete = true;
   return nullptr;
@@ -534,9 +586,12 @@ OrtStatus* ORT_API_CALL QnnEpFactory::CreateEpImpl(OrtEpFactory* this_ptr,
     session_options = autoep_session_options.get();
   }
 
+#if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
+  // TODO: Now that the `OrtHardwareDevice`s are passed through to the
+  // `QnnEp::CreateEpImpl`, we can avoid this session objected injection at the
+  // factory level. Move this into `CreateEpImpl`.
   // Auto-configure lockdown AOT when a virtual device is selected.
   // Injects cross_device_prepare, prepare_only, and context_enable as defaults (skipped if user already set them).
-#if defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
   {
     bool has_virtual_device = false;
     std::optional<uint32_t> target_soc;
@@ -652,11 +707,11 @@ OrtStatus* ORT_API_CALL QnnEpFactory::CreateEpImpl(OrtEpFactory* this_ptr,
       session_options = autoep_session_options.get();
     }
   }
-#endif
-
+#endif  // defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
   std::unique_ptr<QnnEp> qnn_ep;
   try {
-    qnn_ep = std::make_unique<QnnEp>(*factory, factory->ep_name_, *session_options, logger);
+    const std::vector<const OrtHardwareDevice*> v_devices(devices, devices + num_devices);
+    qnn_ep = std::make_unique<QnnEp>(*factory, factory->ep_name_, *session_options, v_devices, logger);
   } catch (const Ort::Exception& e) {
     return factory->ort_api.CreateStatus(e.GetOrtErrorCode(), e.what());
   } catch (const std::runtime_error& e) {
@@ -820,7 +875,8 @@ OrtStatus* ORT_API_CALL QnnEpFactory::ValidateCompiledModelCompatibilityInfoImpl
 
   std::unique_ptr<QnnEp> temp_qnn_ep;
   try {
-    temp_qnn_ep = std::make_unique<QnnEp>(*factory, factory->ep_name_, *session_options.get(), logger);
+    const std::vector<const OrtHardwareDevice*> v_devices(devices, devices + num_devices);
+    temp_qnn_ep = std::make_unique<QnnEp>(*factory, factory->ep_name_, *session_options.get(), v_devices, logger);
   } catch (const std::exception& e) {
     *model_compatibility = OrtCompiledModelCompatibility_EP_NOT_APPLICABLE;
     return factory->ort_api.CreateStatus(ORT_EP_FAIL, e.what());
@@ -880,7 +936,8 @@ OrtStatus* ORT_API_CALL QnnEpFactory::GetHardwareDeviceIncompatibilityDetailsImp
   // Try to create a temporary QNN EP to test backend setup
   std::unique_ptr<QnnEp> temp_qnn_ep;
   try {
-    temp_qnn_ep = std::make_unique<QnnEp>(*factory, factory->ep_name_, *session_options.get(), logger);
+    const std::vector<const OrtHardwareDevice*> v_devices{hw};
+    temp_qnn_ep = std::make_unique<QnnEp>(*factory, factory->ep_name_, *session_options.get(), v_devices, logger);
     RETURN_IF_NOT_NULL(temp_qnn_ep->GetHardwareDeviceIncompatibilityDetails(hw, details));
   } catch (...) {
     OrtDeviceEpIncompatibilityReason reasons = OrtDeviceEpIncompatibility_UNKNOWN;
