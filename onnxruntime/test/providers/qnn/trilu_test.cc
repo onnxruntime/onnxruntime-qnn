@@ -144,7 +144,7 @@ void CheckTriluOutput(const std::vector<Ort::Value>& outputs, const std::vector<
       // and positive zero for discarded NaN/Inf/negative zero.
       EXPECT_EQ(TriluBits(actual[i]), TriluBits(expected[i]));
     } else {
-      if (std::isinf(expected[i])) {
+      if (std::isinf(expected[i]) || expected[i] == 0.0f) {
         EXPECT_EQ(actual[i], expected[i]);
       } else {
         EXPECT_TRUE(std::isfinite(actual[i]));
@@ -239,6 +239,28 @@ void RunTriluSpecialValues() {
   std::vector<T> data;
   for (size_t i = 0; i < SizeOfShape(shape); ++i) {
     data.emplace_back(values[i % values.size()]);
+  }
+  if constexpr (std::is_same_v<T, float>) {
+    // HTP's reduced precision mode can change FP32 NaN and infinity before
+    // Select. Put them below the diagonal so the test checks that they are
+    // zeroed while finite values are retained. Native FP16 tests both paths.
+    const std::vector<float> masked_data{
+        1.0001f,
+        -0.0f,
+        2.0f,
+        values[0],
+        -0.0f,
+        3.0f,
+        values[1],
+        values[2],
+        4.0f,
+    };
+    ASSERT_NO_FATAL_FAILURE(RunTrilu({3, 3}, masked_data, 0, true));
+    for (float& value : data) {
+      if (!std::isfinite(value)) {
+        value = 1.0f;
+      }
+    }
   }
   for (bool upper : {false, true}) {
     SCOPED_TRACE(upper);
@@ -476,7 +498,7 @@ TEST_F(QnnHTPBackendTests, Trilu_Float16_NonunitRank5LeadingAxes) {
   RunTriluNonunitRank5<Ort::Float16_t>();
 }
 
-TEST_F(QnnHTPBackendTests, Trilu_Float32_NaNInfSignedZero) {
+TEST_F(QnnHTPBackendTests, Trilu_Float32_MaskedNonfiniteAndZero) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   RunTriluSpecialValues<float>();
 }
