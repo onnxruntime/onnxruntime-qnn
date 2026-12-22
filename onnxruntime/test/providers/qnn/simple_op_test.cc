@@ -2959,6 +2959,625 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_EpContext_GenerateAndReload) {
   std::filesystem::remove(context_model_file);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Acosh tests.
+//
+// Acosh has no native QNN op. The EP lowers it two ways:
+//   - FP32/FP16: ln(x + sqrt(x-1) * sqrt(x+1)), and ln(x) + ln(2) for x > 256 so the sum cannot overflow FP16
+//   - 8-bit per-tensor QDQ: Cast + Gather over a 256-entry static lookup table
+// Everything else (16-bit QDQ, per-channel, dynamic encodings, rank > 4) must stay on CPU.
+//
+// QDQ and FP16 accuracy helpers (TestQDQModelAccuracy / TestFp16ModelAccuracy) skip Linux ARM64 v68 on their own.
+// Tests below that bypass those helpers call CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64 explicitly.
+// ---------------------------------------------------------------------------------------------------------------
+
+// Float tolerances. The float path is a chain of 11 nodes evaluated at FP16-class precision, so it is looser than the 1e-5
+// default. RunOpTest only supports an absolute bound; RunAcoshFloatAgainstCpu applies atol + rtol * |expected|.
+// Near x = 1 the FP16 rounding of the input itself dominates (see kAcoshFp32NearOneAtol).
+constexpr float kAcoshFp32AbsTol = 2e-2f;
+constexpr float kAcoshFp32Atol = 6e-3f;
+constexpr float kAcoshFp32Rtol = 2e-3f;
+
+// The input is rounded to FP16 first (spacing 2^-10 above 1), so x within 2^-11 of 1 gives acosh(1) = 0
+// and acosh is steepest there (about sqrt(2(x-1))). Worst case is acosh(1 + 2^-11) = 0.031.
+constexpr float kAcoshFp32NearOneAtol = 4e-2f;
+
+// Float Acosh on HTP vs CPU EP. The float chain needs enable_htp_fp16_precision (v68 has no FP32). RunOpTest skips
+// Windows v68 in that case; Linux ARM64 v68 is skipped here.
+static void RunAcoshFp32OpTest(const std::vector<TestInputDef<float>>& input_defs,
+                               int opset_version,
+                               ExpectedEPNodeAssignment expected_ep_assignment) {
+  ProviderOptions provider_options;
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  RunOpTest("Acosh", input_defs, {}, opset_version, expected_ep_assignment, kOnnxDomain, kAcoshFp32AbsTol,
+            /*enable_htp_fp16_precision=*/true);
+}
+
+// Runs a float Acosh model on HTP and on CPU EP, then compares element by element. Elements where CPU EP returns NaN
+// (x < 1, NaN input) are logged and skipped: ONNX leaves the domain error undefined. With assert_accuracy = false the
+// comparison is only logged (used for inputs where the FP16-class chain is known to leave its range).
+static void RunAcoshFloatAgainstCpu(const std::vector<float>& input_data,
+                                    const std::vector<int64_t>& shape,
+                                    float atol,
+                                    float rtol,
+                                    float* out_max_abs_err = nullptr,
+                                    float* out_max_rel_err = nullptr,
+                                    bool assert_accuracy = true) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+
+  // v68 has no FP32 and does not support enable_htp_fp16_precision; skip as RunAcoshFp32OpTest does.
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  EnableHtpFp16Precision(provider_options);
+
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(
+      model, [&input_data, &shape](ModelTestBuilder& builder) {
+        builder.MakeInput<float>("X", shape, input_data);
+        builder.MakeOutput("Y");
+        builder.AddNode("Acosh_node", "Acosh", {"X"}, {"Y"});
+      },
+      13);
+
+  std::vector<Ort::Value> cpu_outputs;
+  InferenceModelCPU(model->model_data, "acosh_cpu_ref", model->builder.feeds_, cpu_outputs);
+  ASSERT_EQ(cpu_outputs.size(), 1u);
+
+  std::vector<Ort::Value> qnn_outputs;
+  ASSERT_NO_FATAL_FAILURE(InferenceModel(model->model_data, "acosh_qnn", provider_options,
+                                         ExpectedEPNodeAssignment::All, model->builder.feeds_, qnn_outputs));
+  ASSERT_EQ(qnn_outputs.size(), 1u);
+
+  const size_t num_elems = cpu_outputs[0].GetTensorTypeAndShapeInfo().GetElementCount();
+  ASSERT_EQ(num_elems, qnn_outputs[0].GetTensorTypeAndShapeInfo().GetElementCount());
+  ASSERT_EQ(num_elems, input_data.size());
+
+  const float* expected = cpu_outputs[0].GetTensorData<float>();
+  const float* actual = qnn_outputs[0].GetTensorData<float>();
+
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  for (size_t i = 0; i < num_elems; ++i) {
+    if (std::isnan(expected[i])) {
+      std::cout << "[  ACOSH   ] out-of-domain acosh(" << input_data[i] << ") at index " << i << ": CPU EP NaN, QNN "
+                << actual[i] << " (not asserted)" << std::endl;
+      continue;
+    }
+
+    if (!assert_accuracy) {
+      std::cout << "[  ACOSH   ] acosh(" << input_data[i] << ") at index " << i << ": expected " << expected[i]
+                << ", QNN " << actual[i] << " (not asserted)" << std::endl;
+      continue;
+    }
+
+    if (!std::isfinite(actual[i])) {
+      ADD_FAILURE() << "Non-finite QNN output " << actual[i] << " for acosh(" << input_data[i] << ") at index " << i
+                    << ", expected " << expected[i];
+      continue;
+    }
+
+    const float abs_err = std::abs(expected[i] - actual[i]);
+    max_abs_err = std::max(max_abs_err, abs_err);
+    if (std::abs(expected[i]) > 1e-3f) {
+      max_rel_err = std::max(max_rel_err, abs_err / std::abs(expected[i]));
+    }
+    EXPECT_LE(abs_err, atol + rtol * std::abs(expected[i]))
+        << "acosh(" << input_data[i] << ") at index " << i << ": expected " << expected[i] << ", got " << actual[i];
+  }
+
+  std::cout << "[  ACOSH   ] max abs error = " << max_abs_err << ", max rel error = " << max_rel_err
+            << " over " << num_elems << " elements" << std::endl;
+
+  if (out_max_abs_err != nullptr) {
+    *out_max_abs_err = max_abs_err;
+  }
+  if (out_max_rel_err != nullptr) {
+    *out_max_rel_err = max_rel_err;
+  }
+}
+
+// Builds an input def that sweeps the 256 8-bit codes for a [rmin, rmax] quantization range.
+// Each element is scale * (code - zero_point) for an exact grid code. Codes that dequantize below the Acosh domain
+// (x < 1) are replaced by the first in-domain code: they give NaN in the f32 reference and a platform-specific value
+// in the CPU EP's Q (NaN to an 8-bit integer), so the QDQ accuracy harness cannot compare them. Out-of-domain LUT
+// entries are covered on the host by QnnUnit_Acosh_ComponentTest.Lut_*.
+template <typename QType>
+static TestInputDef<float> MakeAcoshAllCodesInput(float rmin, float rmax) {
+  static_assert(sizeof(QType) == 1, "8-bit codes only");
+  constexpr int kMinCode = static_cast<int>(std::numeric_limits<QType>::min());
+  constexpr int kMaxCode = static_cast<int>(std::numeric_limits<QType>::max());
+  // Margin above 1 keeps float rounding of the dequantized value from landing just below the domain boundary.
+  constexpr float kMinInDomain = 1.0001f;
+  const QuantParams<QType> qparams = QuantParams<QType>::Compute(rmin, rmax);
+  auto dequantize = [&qparams](int c) {
+    return qparams.scale * (static_cast<float>(c) - static_cast<float>(qparams.zero_point));
+  };
+
+  std::vector<float> data(256);
+  for (size_t i = 0; i < data.size(); ++i) {
+    int code = kMinCode + static_cast<int>(i);
+    while (dequantize(code) < kMinInDomain && code < kMaxCode) {
+      ++code;
+    }
+    data[i] = dequantize(code);
+  }
+
+  // Coverage check: one distinct value per in-domain code. Out-of-domain codes are substituted by the first in-domain
+  // one, so a wide range has duplicates but never misses an in-domain code.
+  size_t in_domain_codes = 0;
+  for (int code = kMinCode; code <= kMaxCode; ++code) {
+    if (dequantize(code) >= kMinInDomain) {
+      ++in_domain_codes;
+    }
+  }
+  const std::set<float> distinct_values(data.begin(), data.end());
+  EXPECT_EQ(distinct_values.size(), in_domain_codes)
+      << "range [" << rmin << ", " << rmax << "]: sweep must cover every in-domain code exactly once";
+
+  TestInputDef<float> input_def({1, 16, 16}, false, std::move(data));
+  // Force the test's quantization parameters to match the (rmin, rmax) used above.
+  input_def.OverrideValueRange(rmin, rmax);
+  return input_def;
+}
+
+// T1: float Acosh on HTP, rank 2, 3, and 4. Inputs lie in [1, 100] and include the endpoint x = 1.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_Rank2) {
+  RunAcoshFp32OpTest({TestInputDef<float>({4, 6}, false, GetFloatDataInRange(1.0f, 100.0f, 24))},
+                     13,
+                     ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_Rank3) {
+  RunAcoshFp32OpTest({TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(1.0f, 100.0f, 6))},
+                     13,
+                     ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_Rank4) {
+  RunAcoshFp32OpTest({TestInputDef<float>({1, 3, 4, 4}, false, GetFloatDataInRange(1.0f, 100.0f, 48))},
+                     13,
+                     ExpectedEPNodeAssignment::All);
+}
+
+// T1: opset 22 is the latest Acosh version (adds bfloat16); checks float still lowers at that opset.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_Opset22) {
+  RunAcoshFp32OpTest({TestInputDef<float>({1, 2, 3, 4}, false, GetFloatDataInRange(1.0f, 100.0f, 24))},
+                     22,
+                     ExpectedEPNodeAssignment::All);
+}
+
+// T2: FP16 Acosh on HTP via TestFp16ModelAccuracy (skips Linux ARM64 v68). Stays off x = 1: the FP16 chain is not
+// exact there and any relative check against the zero reference fails. The endpoint is covered by the edge-value test.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP16) {
+  RunFP16OpTest("Acosh",
+                {TestInputDef<float>({1, 2, 2, 4}, false, GetFloatDataInRange(1.5f, 50.0f, 16))},
+                {},
+                13,
+                ExpectedEPNodeAssignment::All);
+}
+
+// T2: FP16 Acosh for large x. The sum x + sqrt(x-1) * sqrt(x+1) is about 2x and overflows FP16 above ~32752, though
+// acosh(x) is finite (about 11.3 at 4e4, 11.7 at 6e4). 1.5 and 100 keep the output range wide enough for the
+// range-relative tolerance; 255 and 257 straddle the switch to ln(x) + ln(2).
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP16_LargeInputs) {
+  RunFP16OpTest("Acosh",
+                {TestInputDef<float>({1, 8}, false, {1.5f, 100.0f, 255.0f, 257.0f, 3.0e4f, 4.0e4f, 6.0e4f, 65504.0f})},
+                {},
+                13,
+                ExpectedEPNodeAssignment::All);
+}
+
+// T3: 8-bit QDQ Acosh (LUT lowering). Every one of the 256 input codes, for several (scale, zero_point) pairs.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_AllCodes_InDomain) {
+  const std::vector<std::pair<float, float>> ranges = {{1.0f, 3.0f}, {1.0f, 10.0f}, {1.0f, 100.0f}, {1.0f, 256.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<uint8_t>("Acosh",
+                          {MakeAcoshAllCodesInput<uint8_t>(rmin, rmax)},
+                          {},
+                          13,
+                          ExpectedEPNodeAssignment::All);
+  }
+}
+
+// T3: 8-bit QDQ Acosh where the quantization range extends below x = 1, so some codes dequantize outside the domain.
+// The data uses in-domain codes only (see MakeAcoshAllCodesInput); this checks the LUT indexing for those encodings.
+// Out-of-domain entries are verified on the host.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_WideEncoding_InDomainCodes) {
+  const std::vector<std::pair<float, float>> ranges = {{-2.0f, 5.0f}, {0.5f, 5.0f}, {-1.0f, 20.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<uint8_t>("Acosh",
+                          {MakeAcoshAllCodesInput<uint8_t>(rmin, rmax)},
+                          {},
+                          13,
+                          ExpectedEPNodeAssignment::All);
+  }
+}
+
+// T3: 8-bit QDQ Acosh on a small rank-3 input.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_Rank3) {
+  RunQDQOpTest<uint8_t>("Acosh",
+                        {TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(1.0f, 10.0f, 6))},
+                        {},
+                        13,
+                        ExpectedEPNodeAssignment::All);
+}
+
+// T3: signed 8-bit QDQ Acosh. Checks that every one of the 256 codes (-128..127) lands on the right table entry.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_S8_AllCodes_InDomain) {
+  const std::vector<std::pair<float, float>> ranges = {{1.0f, 3.0f}, {1.0f, 10.0f}, {1.0f, 100.0f}, {1.0f, 256.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<int8_t>("Acosh",
+                         {MakeAcoshAllCodesInput<int8_t>(rmin, rmax)},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::All);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_S8_WideEncoding_InDomainCodes) {
+  const std::vector<std::pair<float, float>> ranges = {{-2.0f, 5.0f}, {0.5f, 5.0f}, {-1.0f, 20.0f}};
+  for (const auto& [rmin, rmax] : ranges) {
+    SCOPED_TRACE(testing::Message() << "input range [" << rmin << ", " << rmax << "]");
+    RunQDQOpTest<int8_t>("Acosh",
+                         {MakeAcoshAllCodesInput<int8_t>(rmin, rmax)},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::All);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_S8_Rank3) {
+  RunQDQOpTest<int8_t>("Acosh",
+                       {TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(1.0f, 10.0f, 6))},
+                       {},
+                       13,
+                       ExpectedEPNodeAssignment::All);
+}
+
+// T8: 16-bit QDQ has no Acosh lowering; the unit stays on CPU EP and the output is still correct.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U16_FallsBackToCpu) {
+  RunQDQOpTest<uint16_t>("Acosh",
+                         {TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(1.0f, 10.0f, 6))},
+                         {},
+                         13,
+                         ExpectedEPNodeAssignment::None,
+                         kOnnxDomain,
+                         true);  // Q/DQ op domain is com.microsoft
+}
+
+// T5: float edge values: acosh(1) = 0, values just above 1, and a spread up to 1e4.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_EdgeValues) {
+  RunAcoshFloatAgainstCpu({1.0f, 1.001f, 1.01f, 1.5f, 2.0f, 10.0f, 100.0f, 255.0f, 256.0f, 257.0f, 1000.0f, 1.0e4f},
+                          {1, 12},
+                          kAcoshFp32Atol,
+                          kAcoshFp32Rtol);
+}
+
+// T5: out-of-domain inputs. The CPU EP returns NaN for x < 1 and NaN input; the HTP result is only logged. The test
+// checks that such inputs run end to end without failing the session; the in-domain element (2.0) is asserted.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_OutOfDomain) {
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  RunAcoshFloatAgainstCpu({0.999f, 0.5f, 0.0f, -1.0f, -2.0f, -100.0f, kNaN, 2.0f},
+                          {1, 8},
+                          kAcoshFp32Atol,
+                          kAcoshFp32Rtol);
+}
+
+// T5: x for which the sum x + sqrt(x-1) * sqrt(x+1) (about 2x) exceeds the FP16 maximum (65504), i.e. x > ~32752, up
+// to the FP16 maximum itself. acosh(x) is finite there (about 11.3 at 4e4, 11.7 at 6e4), so the ln(x) + ln(2) branch
+// must keep the result finite and accurate.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_FP16OverflowRange) {
+  RunAcoshFloatAgainstCpu({3.0e4f, 3.3e4f, 4.0e4f, 6.0e4f, 65504.0f},
+                          {1, 5},
+                          kAcoshFp32Atol,
+                          kAcoshFp32Rtol);
+}
+
+// T5: x above the FP16 maximum (65504) is not representable in the FP16-class float path, so the result is only
+// logged.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_BeyondFp16Range_Logged) {
+  RunAcoshFloatAgainstCpu({1.0e5f, 1.0e6f},
+                          {1, 2},
+                          kAcoshFp32Atol,
+                          kAcoshFp32Rtol,
+                          nullptr,
+                          nullptr,
+                          /*assert_accuracy=*/false);
+}
+
+// T5: dense sweep of [1, 256] (4096 points, includes x = 1). Reports max abs/rel error.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_FullRangeSweep) {
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunAcoshFloatAgainstCpu(GetFloatDataInRange(1.0f, 256.0f, 4096),
+                          {1, 4, 32, 32},
+                          kAcoshFp32Atol,
+                          kAcoshFp32Rtol,
+                          &max_abs_err,
+                          &max_rel_err);
+  RecordProperty("acosh_fp32_sweep_max_abs_err", std::to_string(max_abs_err));
+  RecordProperty("acosh_fp32_sweep_max_rel_err", std::to_string(max_rel_err));
+}
+
+// T5: dense sweep just above x = 1, where acosh(x) ~ sqrt(2(x-1)) is steepest and the FP16 chain loses the most.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_NearOneSweep) {
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunAcoshFloatAgainstCpu(GetFloatDataInRange(1.0f, 1.1f, 1024),
+                          {1, 1, 32, 32},
+                          kAcoshFp32NearOneAtol,
+                          0.0f,
+                          &max_abs_err,
+                          &max_rel_err);
+  RecordProperty("acosh_fp32_near_one_max_abs_err", std::to_string(max_abs_err));
+}
+
+// T8: rank 5 float input is rejected (HTP SquareRoot/Log support rank <= 4). Acosh stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_Rank5_FallsBackToCpu) {
+  RunAcoshFp32OpTest({TestInputDef<float>({1, 2, 3, 4, 5}, false, GetFloatDataInRange(1.0f, 100.0f, 120))},
+                     13,
+                     ExpectedEPNodeAssignment::None);
+}
+
+// Which encoding of the QDQ unit around Acosh the negative tests below make non-constant.
+enum class AcoshDynamicEncoding {
+  InputScale,
+  InputZeroPoint,
+  OutputScale,
+  OutputZeroPoint,
+};
+
+// DQ -> Acosh -> Q where one of the unit's encodings is a graph input instead of an initializer.
+static GetTestModelFn BuildAcoshDynamicEncodingModel(AcoshDynamicEncoding dynamic) {
+  return [dynamic](ModelTestBuilder& builder) {
+    constexpr float kInScale = 10.0f / 255.0f;
+    constexpr uint8_t kInZp = 0;
+    constexpr float kOutScale = 3.0f / 255.0f;
+    constexpr uint8_t kOutZp = 0;
+
+    builder.MakeInput<float>("X", {1, 2, 3}, GetFloatDataInRange(1.0f, 10.0f, 6));
+    builder.AddQuantizeLinearNode<uint8_t>("q_in", "X", kInScale, kInZp, "q_in_out");
+
+    std::string dq_scale = "dq_in_scale";
+    std::string dq_zp = "dq_in_zp";
+    if (dynamic == AcoshDynamicEncoding::InputScale) {
+      builder.MakeInput<float>(dq_scale, std::vector<int64_t>{}, std::vector<float>{kInScale});
+    } else {
+      builder.MakeScalarInitializer<float>(dq_scale, kInScale);
+    }
+    if (dynamic == AcoshDynamicEncoding::InputZeroPoint) {
+      builder.MakeInput<uint8_t>(dq_zp, std::vector<int64_t>{}, std::vector<uint8_t>{kInZp});
+    } else {
+      builder.MakeScalarInitializer<uint8_t>(dq_zp, kInZp);
+    }
+    builder.AddNode("dq_in", "DequantizeLinear", {"q_in_out", dq_scale, dq_zp}, {"dq_in_out"});
+
+    builder.AddNode("Acosh_node", "Acosh", {"dq_in_out"}, {"acosh_out"});
+
+    std::string q_scale = "q_out_scale";
+    std::string q_zp = "q_out_zp";
+    if (dynamic == AcoshDynamicEncoding::OutputScale) {
+      builder.MakeInput<float>(q_scale, std::vector<int64_t>{}, std::vector<float>{kOutScale});
+    } else {
+      builder.MakeScalarInitializer<float>(q_scale, kOutScale);
+    }
+    if (dynamic == AcoshDynamicEncoding::OutputZeroPoint) {
+      builder.MakeInput<uint8_t>(q_zp, std::vector<int64_t>{}, std::vector<uint8_t>{kOutZp});
+    } else {
+      builder.MakeScalarInitializer<uint8_t>(q_zp, kOutZp);
+    }
+    builder.AddNode("q_out", "QuantizeLinear", {"acosh_out", q_scale, q_zp}, {"q_out_out"});
+
+    builder.AddDequantizeLinearNode<uint8_t>("dq_out", "q_out_out", kOutScale, kOutZp, "Y");
+    builder.MakeOutput("Y");
+  };
+}
+
+static void RunAcoshDynamicEncodingNegativeTest(AcoshDynamicEncoding dynamic) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  // The CPU EP runs the whole model, so the output matches the CPU reference exactly.
+  RunQnnModelTest(BuildAcoshDynamicEncodingModel(dynamic),
+                  provider_options,
+                  13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
+}
+
+// T8: dynamic (non-initializer) encodings on the input DQ or output Q are rejected; the unit stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_DynamicInputScale_FallsBackToCpu) {
+  RunAcoshDynamicEncodingNegativeTest(AcoshDynamicEncoding::InputScale);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_DynamicInputZeroPoint_FallsBackToCpu) {
+  RunAcoshDynamicEncodingNegativeTest(AcoshDynamicEncoding::InputZeroPoint);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_DynamicOutputScale_FallsBackToCpu) {
+  RunAcoshDynamicEncodingNegativeTest(AcoshDynamicEncoding::OutputScale);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_DynamicOutputZeroPoint_FallsBackToCpu) {
+  RunAcoshDynamicEncodingNegativeTest(AcoshDynamicEncoding::OutputZeroPoint);
+}
+
+// T8: per-channel quantization on the input and output (axis 1) is rejected; the unit stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_PerChannel_FallsBackToCpu) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 3, 2, 2}, GetFloatDataInRange(1.0f, 10.0f, 12));
+
+    const std::vector<ONNX_NAMESPACE::AttributeProto> axis_attrs = {
+        builder.MakeScalarAttribute("axis", static_cast<int64_t>(1))};
+
+    const std::string dq_in = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X",
+                                                      std::vector<float>{0.039f, 0.040f, 0.038f},
+                                                      std::vector<uint8_t>{0, 0, 0},
+                                                      axis_attrs, axis_attrs);
+
+    builder.AddNode("Acosh_node", "Acosh", {dq_in}, {"acosh_out"});
+
+    const std::string dq_out = AddQDQNodePair<uint8_t>(builder, "qdq_out", "acosh_out",
+                                                       std::vector<float>{0.0118f, 0.0120f, 0.0122f},
+                                                       std::vector<uint8_t>{0, 0, 0},
+                                                       axis_attrs, axis_attrs);
+    builder.MakeOutput(dq_out);
+  };
+
+  RunQnnModelTest(build_model,
+                  provider_options,
+                  13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
+}
+
+// Asserts that the QNN EP owns exactly one compiled subgraph.
+static void CheckSingleQnnSubgraphForAcosh(const Ort::Session& session) {
+  size_t num_qnn_subgraphs = 0;
+  for (const auto& subgraph : session.GetEpGraphAssignmentInfo()) {
+    if (subgraph.GetEpName() == kQnnExecutionProvider) {
+      ++num_qnn_subgraphs;
+    }
+  }
+  EXPECT_EQ(num_qnn_subgraphs, 1u) << "Acosh should not split the QNN partition.";
+}
+
+// T11: Exp -> Acosh -> Cos. Acosh sits between two supported ops, so the whole graph is a single QNN partition
+// instead of being split by a CPU fallback. Exp of [0.1, 2] keeps the Acosh input in [1.1, 7.4].
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_FP32_ExpAcoshCos_SinglePartition) {
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(0.1f, 2.0f, 24));
+    builder.AddNode("Exp_node", "Exp", {"X"}, {"exp_out"});
+    builder.AddNode("Acosh_node", "Acosh", {"exp_out"}, {"acosh_out"});
+    builder.MakeOutput("Y");
+    builder.AddNode("Cos_node", "Cos", {"acosh_out"}, {"Y"});
+  };
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+
+  // Float HTP graph: needs enable_htp_fp16_precision and is skipped on v68 (see RunAcoshFp32OpTest).
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  EnableHtpFp16Precision(provider_options);
+
+  std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForAcosh;
+  EPVerificationParams verification{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(kAcoshFp32AbsTol)};
+  verification.graph_verifier = &check;
+  RunQnnModelTest(build_model, provider_options, 13, verification);
+}
+
+// T11: Same partition check for a QDQ unit: Q/DQ(x) -> Acosh -> Q/DQ -> Sigmoid -> Q/DQ, all in one QNN partition.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_Between_Ops_SinglePartition) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  auto build_f32 = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(1.0f, 10.0f, 24));
+    builder.AddNode("Acosh_node", "Acosh", {"X"}, {"acosh_out"});
+    builder.MakeOutput("Y");
+    builder.AddNode("Sigmoid_node", "Sigmoid", {"acosh_out"}, {"Y"});
+  };
+
+  auto build_qdq = [](ModelTestBuilder& builder, std::vector<QuantParams<uint8_t>>& output_qparams) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(1.0f, 10.0f, 24));
+
+    const QuantParams<uint8_t> in_qparams = QuantParams<uint8_t>::Compute(1.0f, 10.0f);
+    const std::string dq_in = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X", in_qparams.scale, in_qparams.zero_point);
+
+    builder.AddNode("Acosh_node", "Acosh", {dq_in}, {"acosh_out"});
+
+    // acosh([1, 10]) lies in [0, 2.993].
+    const QuantParams<uint8_t> acosh_qparams = QuantParams<uint8_t>::Compute(0.0f, 3.0f);
+    const std::string dq_acosh = AddQDQNodePair<uint8_t>(builder, "qdq_acosh", "acosh_out",
+                                                         acosh_qparams.scale, acosh_qparams.zero_point);
+
+    builder.AddNode("Sigmoid_node", "Sigmoid", {dq_acosh}, {"sigmoid_out"});
+    AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "qdq_out", "sigmoid_out",
+                                                   output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+
+  std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForAcosh;
+  TestQDQModelAccuracy<uint8_t>(build_f32,
+                                build_qdq,
+                                provider_options,
+                                13,
+                                ExpectedEPNodeAssignment::All,
+                                QDQTolerance(),
+                                OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                                "",
+                                {},
+                                std::nullopt,
+                                &check);
+}
+
+// T12: EPContext generate and reload for an 8-bit QDQ Acosh (the LUT's static table must survive the context binary).
+// 1st run generates the context model, 2nd run loads and runs it. Modeled on QnnContextBinaryCacheEmbedModeTest.
+TEST_F(QnnHTPBackendTests, UnaryOp_Acosh_U8_EpContext_GenerateAndReload) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  // Avoid thread creation/destruction overhead; see QnnContextBinaryCacheEmbedModeTest.
+  provider_options["num_graph_prepare_threads"] = "1";
+#endif
+
+  const std::string context_model_file = "./qnn_context_binary_acosh_test.onnx";
+  std::filesystem::remove(context_model_file);
+
+  std::unordered_map<std::string, std::string> session_option_pairs;
+  session_option_pairs.emplace(kOrtSessionOptionEpContextEnable, "1");
+  session_option_pairs.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+
+  const TestInputDef<float> input_def = MakeAcoshAllCodesInput<uint8_t>(1.0f, 10.0f);
+  const std::string op_type = "Acosh";
+
+  // 1st run: generates the context model.
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       provider_options,
+                       13,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       "",  // context model file path, not required for this inference
+                       session_option_pairs);
+
+  ASSERT_TRUE(std::filesystem::exists(context_model_file));
+
+  // 2nd run: loads and runs from the context model.
+  std::unordered_map<std::string, std::string> session_option_pairs2;
+  session_option_pairs2.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def}, {}, {}),
+                       provider_options,
+                       13,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       context_model_file,
+                       session_option_pairs2);
+
+  std::filesystem::remove(context_model_file);
+}
+
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 }  // namespace test

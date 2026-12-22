@@ -1958,6 +1958,7 @@ void OrtSelectorManager::CreateSelectors() {
   OrtOpVersionsAndSelector::OpVersionsMap unary_ops = {
       {"Abs", {}},
       {"Acos", {}},
+      {"Acosh", {}},
       {"Asin", {}},
       {"Atan", {}},
       {"AveragePool", {}},

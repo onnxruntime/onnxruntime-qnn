@@ -735,6 +735,7 @@ Limitations:
 |---|---|
 |ai.onnx:Abs||
 |ai.onnx:Acos|HTP backend only. FP32/FP16 are decomposed to `2*Atan(Sqrt((1-x)/(1+x)))`. 8-bit (uint8/int8) QDQ uses a static lookup table (Cast + Gather). 16-bit (uint16) QDQ is lowered to `pi/2 - Asin(x)`. Rank > 4, per-channel or dynamic quantization encodings, and other data types fall back to CPU. Float inputs outside [-1, 1] (including NaN and Inf) return finite values rather than NaN as on the CPU EP. The float path runs at FP16-class precision (requires `enable_htp_fp16_precision`); absolute error is up to about 6e-3 in general (largest near x = -1), and up to about 2e-2 for |x| within about 2.4e-4 of 1, where the FP16 input rounds to +/-1.|
+|ai.onnx:Acosh|HTP backend only. FP32/FP16 are decomposed to `ln(x + sqrt(x-1)*sqrt(x+1))`, switching to `ln(x) + ln(2)` above x = 256 so the sum cannot overflow FP16. 8-bit (uint8/int8) QDQ uses a static lookup table (Cast + Gather). 16-bit (uint16) QDQ, rank > 4, per-channel or dynamic quantization encodings, and other data types fall back to CPU. Results for inputs outside the domain x >= 1 are unspecified, and x above the FP16 maximum (65504) is not supported. The float path runs at FP16-class precision (requires `enable_htp_fp16_precision`); the input is rounded to FP16 first, so absolute error is up to about 3e-2 for x within about 5e-4 of 1, where acosh is steepest, and much smaller elsewhere.|
 |ai.onnx:Add||
 |ai.onnx:And||
 |ai.onnx:ArgMax||
