@@ -19,6 +19,8 @@
 // The direct Snapshot uses internal QNN mock APIs. Only real-session
 // callers need the full ORT model construction APIs.
 #ifdef QNN_GROUPNORMALIZATION_ENABLE_SESSION_TEST_SUPPORT
+#include <memory>
+
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/unittest_util/qdq_test_utils.h"
 #endif
@@ -159,15 +161,34 @@ inline std::array<TestInputDef<float>, 3> MakeGroupNormalizationQDQU16Inputs() {
           TestInputDef<float>{affine_shape, true, kGroupNormalizationQDQU16BiasMin, kGroupNormalizationQDQU16BiasMax}};
 }
 
-inline std::vector<ONNX_NAMESPACE::AttributeProto> MakeGroupNormalizationQDQU16Attributes() {
-  return {MakeAttribute("num_groups", kGroupNormalizationQDQU16Groups),
-          MakeAttribute("epsilon", kGroupNormalizationDefaultEpsilon)};
+inline std::vector<ONNX_NAMESPACE::AttributeProto> MakeGroupNormalizationAttributes(int64_t groups, float epsilon) {
+  return {MakeAttribute("num_groups", groups), MakeAttribute("epsilon", epsilon)};
+}
+
+inline void AddGroupNormalizationNode(ModelTestBuilder& builder,
+                                      const std::vector<std::string>& inputs,
+                                      int64_t groups,
+                                      float epsilon) {
+  builder.AddNode("group_norm", "GroupNormalization", inputs, {"Y"}, "",
+                  MakeGroupNormalizationAttributes(groups, epsilon));
+}
+
+inline GetTestModelFn BuildGroupNormalizationFp32Model(const GroupNormalizationFloatSpec& spec) {
+  return [&spec](ModelTestBuilder& builder) {
+    MakeTestInput(builder, "X", TestInputDef<float>{spec.shape, false, spec.input});
+    const std::vector<int64_t> affine_shape{spec.shape[1]};
+    MakeTestInput(builder, "scale", TestInputDef<float>{affine_shape, true, spec.scale});
+    MakeTestInput(builder, "bias", TestInputDef<float>{affine_shape, true, spec.bias});
+    AddGroupNormalizationNode(builder, {"X", "scale", "bias"}, spec.groups, spec.epsilon);
+    builder.MakeOutput<float>("Y", spec.shape);
+  };
 }
 
 inline GetTestModelFn BuildGroupNormalizationFp32ReferenceModel() {
   const auto inputs = MakeGroupNormalizationQDQU16Inputs();
+  const auto attrs = MakeGroupNormalizationAttributes(kGroupNormalizationQDQU16Groups, kGroupNormalizationDefaultEpsilon);
   return BuildOpTestCase<float>("group_norm", "GroupNormalization",
-                                {inputs[0], inputs[1], inputs[2]}, {}, MakeGroupNormalizationQDQU16Attributes());
+                                {inputs[0], inputs[1], inputs[2]}, {}, attrs);
 }
 
 inline GetTestQDQModelFn<uint16_t> BuildGroupNormalizationQDQU16Model(
@@ -199,10 +220,27 @@ inline GetTestQDQModelFn<uint16_t> BuildGroupNormalizationQDQU16Model(
       type->mutable_shape()->add_dim()->set_dim_value(dim);
     }
 
-    builder.AddNode("group_norm", "GroupNormalization", {input_dq, scale_dq, bias_dq}, {"Y"}, "",
-                    MakeGroupNormalizationQDQU16Attributes());
+    AddGroupNormalizationNode(builder, {input_dq, scale_dq, bias_dq},
+                              kGroupNormalizationQDQU16Groups, kGroupNormalizationDefaultEpsilon);
     AddQDQNodePairWithOutputAsGraphOutput<uint16_t>(builder, "qdq_output", "Y", output_qparams[0].scale,
                                                     output_qparams[0].zero_point, /*use_ms_domain=*/false);
+  };
+}
+
+inline GetTestModelFn BuildGroupNormalizationQDQU16SessionModel(std::vector<QuantParams<uint16_t>>& output_params) {
+  return [&output_params](ModelTestBuilder& qdq_builder) {
+    // Run only the legacy CPU FP32 reference here. The Session Snapshot
+    // constructs the real QNN session but does not run QNN inference.
+    std::unique_ptr<ModelAndBuilder> reference;
+    CreateModelInMemory(reference, BuildGroupNormalizationFp32ReferenceModel(), kGroupNormalizationOpset);
+    std::vector<Ort::Value> outputs;
+    InferenceModelCPU(reference->model_data, "groupnormalization_snapshot_f32", reference->builder.feeds_, outputs);
+    ASSERT_EQ(outputs.size(), 1u);
+    const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+    ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+    ASSERT_EQ(info.GetShape(), kGroupNormalizationQDQU16Shape);
+    output_params = {GetDataQuantParams<uint16_t>({outputs[0].GetTensorData<float>(), info.GetElementCount()})};
+    BuildGroupNormalizationQDQU16Model()(qdq_builder, output_params);
   };
 }
 

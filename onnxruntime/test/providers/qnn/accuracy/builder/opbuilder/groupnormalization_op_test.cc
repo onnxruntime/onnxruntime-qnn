@@ -16,19 +16,6 @@
 namespace onnxruntime::test {
 namespace {
 
-GetTestModelFn BuildGroupNormalizationFp32Model(const GroupNormalizationFloatSpec& spec) {
-  return [&spec](ModelTestBuilder& builder) {
-    MakeTestInput(builder, "X", TestInputDef<float>{spec.shape, false, spec.input});
-    const std::vector<int64_t> affine_shape{spec.shape[1]};
-    MakeTestInput(builder, "scale", TestInputDef<float>{affine_shape, true, spec.scale});
-    MakeTestInput(builder, "bias", TestInputDef<float>{affine_shape, true, spec.bias});
-    builder.AddNode("group_norm", "GroupNormalization", {"X", "scale", "bias"}, {"Y"}, "",
-                    {builder.MakeScalarAttribute("num_groups", spec.groups),
-                     builder.MakeScalarAttribute("epsilon", spec.epsilon)});
-    builder.MakeOutput<float>("Y", spec.shape);
-  };
-}
-
 void SetupGroupNormalizationGraphDump(ProviderOptions& options,
                                       const QnnScopedTempDir& temporary_dir,
                                       std::filesystem::path& graph_dir) {

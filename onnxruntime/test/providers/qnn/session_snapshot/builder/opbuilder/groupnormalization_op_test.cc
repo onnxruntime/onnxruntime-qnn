@@ -4,7 +4,6 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS && \
     (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
 
-#include <memory>
 #include <vector>
 
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
@@ -14,26 +13,6 @@
 #undef QNN_GROUPNORMALIZATION_ENABLE_SESSION_TEST_SUPPORT
 
 namespace onnxruntime::test {
-namespace {
-
-GetTestModelFn BuildGroupNormalizationQDQU16SessionModel(std::vector<QuantParams<uint16_t>>& output_params) {
-  return [&output_params](ModelTestBuilder& qdq_builder) {
-    // Run only the legacy CPU FP32 reference here. The Session Snapshot
-    // constructs the real QNN session but does not run QNN inference.
-    std::unique_ptr<ModelAndBuilder> reference;
-    CreateModelInMemory(reference, BuildGroupNormalizationFp32ReferenceModel(), kGroupNormalizationOpset);
-    std::vector<Ort::Value> outputs;
-    InferenceModelCPU(reference->model_data, "groupnormalization_snapshot_f32", reference->builder.feeds_, outputs);
-    ASSERT_EQ(outputs.size(), 1u);
-    const auto info = outputs[0].GetTensorTypeAndShapeInfo();
-    ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
-    ASSERT_EQ(info.GetShape(), kGroupNormalizationQDQU16Shape);
-    output_params = {GetDataQuantParams<uint16_t>({outputs[0].GetTensorData<float>(), info.GetElementCount()})};
-    BuildGroupNormalizationQDQU16Model()(qdq_builder, output_params);
-  };
-}
-
-}  // namespace
 
 class QnnSnapshot_GroupNormalization_Session_QDQU16Test : public QnnHTPBackendTests {};
 
