@@ -10,15 +10,19 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <limits>
 #include <random>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
+#include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #include "core/providers/qnn/builder/qnn_node_group/udo_fusion.h"
+#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 #include "test/providers/qnn/infra/qnn_fake_ort_graph.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
@@ -418,7 +422,11 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
     }
     if (grouped_target_) {
       const size_t q_index = extra_group_op_ ? 3 : 2;
-      QDQ::OrtNodeGroup qdq_group{{graph_.nodes[0].AsNode()}, {graph_.nodes[q_index].AsNode()}, graph_.nodes[1].AsNode()};
+      std::vector<const OrtNode*> dq_nodes;
+      for (const auto& node : graph_.nodes) {
+        if (node.op_type == "DequantizeLinear") dq_nodes.push_back(node.AsNode());
+      }
+      QDQ::OrtNodeGroup qdq_group{dq_nodes, {graph_.nodes[q_index].AsNode()}, graph_.nodes[1].AsNode()};
       if (extra_group_op_) {
         if (std::string(extra_group_op_) == "Clip") {
           qdq_group.redundant_clip_node = graph_.nodes[2].AsNode();
@@ -439,8 +447,8 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
     }
     observer_unit_ = std::make_unique<OrtNodeUnit>(observer_.AsNode(), ctx_.stub_ort_api);
     node_unit_map_.emplace(observer_.AsNode(), observer_unit_.get());
-    qnn::GraphInputOutputInfo inputs;
-    qnn::GraphInputOutputInfo outputs;
+    auto& inputs = input_info_;
+    auto& outputs = output_info_;
     for (const auto* value : graph_.inputs) {
       inputs.indices.emplace(value->name, inputs.names.size());
       inputs.names.push_back(value->name);
@@ -476,6 +484,8 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
   std::vector<std::unique_ptr<OrtNodeUnit>> node_units_;
   std::unique_ptr<OrtNodeUnit> observer_unit_;
   std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_unit_map_;
+  qnn::GraphInputOutputInfo input_info_;
+  qnn::GraphInputOutputInfo output_info_;
   std::unique_ptr<qnn::QnnModelWrapper> wrapper_;
   qnn::ModelSettings settings_;
   bool grouped_target_ = false;
@@ -763,6 +773,221 @@ TEST_F(QnnUnit_UdoTest, RepeatedInputUseFusesOneDqNodeAndKeepsBothInputPositions
   ASSERT_EQ(groups_.size(), 1u);
   EXPECT_EQ(groups_[0]->GetNodeUnits().size(), 3u);
 }
+
+class QnnUnit_UdoAttributeWidthTest : public QnnUnit_UdoTest,
+                                      public ::testing::WithParamInterface<std::tuple<bool, int64_t>> {
+ protected:
+  void SetUp() override {
+    QnnUnit_UdoTest::SetUp();
+    ctx_.stub_ort_api.Node_GetNumAttributes = [](const OrtNode* node, size_t* count) noexcept -> OrtStatus* {
+      *count = reinterpret_cast<const FakeNode*>(node)->attrs.size();
+      return nullptr;
+    };
+    ctx_.stub_ort_api.Node_GetAttributes = [](const OrtNode* node, const OrtOpAttr** attrs, size_t) noexcept -> OrtStatus* {
+      size_t i = 0;
+      for (const auto& entry : reinterpret_cast<const FakeNode*>(node)->attrs) attrs[i++] = entry.second->AsOpAttr();
+      return nullptr;
+    };
+    ctx_.stub_ort_api.OpAttr_GetName = [](const OrtOpAttr* attr, const char** name) noexcept -> OrtStatus* {
+      *name = reinterpret_cast<const FakeOpAttr*>(attr)->name.c_str();
+      return nullptr;
+    };
+  }
+};
+
+TEST_P(QnnUnit_UdoAttributeWidthTest, Int32AbiRejectsOutOfRangeWithoutThrowing) {
+  const auto [is_list, value] = GetParam();
+  FakeOpAttr attr = is_list ? FakeOpAttr::MakeInt64s("ends", {1, value}) : FakeOpAttr::MakeInt64("axis", value);
+  graph_.nodes[1].attrs.emplace(attr.name, &attr);
+  ASSERT_NO_THROW(GetGroups());
+  const bool fits = value >= std::numeric_limits<int32_t>::min() && value <= std::numeric_limits<int32_t>::max();
+  EXPECT_EQ(udo_validation_state.attempts.size(), fits ? 1u : 0u);
+  ASSERT_EQ(groups_.size(), fits ? 1u : 3u);
+  if (!fits) {
+    EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+    for (const auto& group : groups_) EXPECT_EQ(group->Type(), "OrtNodeUnit");
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(QnnUnit_UdoAttributeWidth, QnnUnit_UdoAttributeWidthTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Values(
+                                                                   static_cast<int64_t>(std::numeric_limits<int32_t>::min()),
+                                                                   static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+                                                                   std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max())));
+
+class QnnUnit_UdoEncodingTest : public QnnUnit_UdoTest,
+                                public ::testing::WithParamInterface<std::tuple<bool, int>> {};
+
+TEST_P(QnnUnit_UdoEncodingTest, DistinctDqsOfOneTensorRequireEqualEncoding) {
+  const auto [grouped, difference] = GetParam();
+  const bool same_encoding = difference == 0;
+  grouped_target_ = grouped;
+  FakeValueInfo scale2{"scale2", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
+  FakeOrtValue scale2_value = FakeOrtValue::MakeFloat(difference == 1 ? 0.25f : 0.5f);
+  scale2.initializer_value = &scale2_value;
+  graph_.initializers.push_back(&scale2);
+  graph_.nodes.push_back({"dq2", "DequantizeLinear", "", 13, {&x_, &scale2}, {&extra_}, {}, 3});
+  FakeValueInfo zp2{"zp2", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {}};
+  FakeOrtValue zp2_value;
+  FakeOpAttr axis2 = FakeOpAttr::MakeInt64("axis", 0);
+  if (difference == 2) {
+    zp2_value.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+    const uint32_t one = 1;
+    std::memcpy(&zp2_value.float_data, &one, sizeof(one));
+    zp2.initializer_value = &zp2_value;
+    graph_.initializers.push_back(&zp2);
+    graph_.nodes[3].inputs.push_back(&zp2);
+  } else if (difference == 3) {
+    for (auto* value : {&x_, &dq_x_, &extra_, &udo_y_, &y_}) value->shape = {2, 2};
+    scale_.shape = scale2.shape = scale_value_.shape = scale2_value.shape = {2};
+    scale_value_.dummy_name = scale2_value.dummy_name = "channels";
+    graph_.nodes[3].attrs.emplace("axis", &axis2);
+    static const auto original_data = ctx_.stub_ort_api.GetTensorData;
+    ctx_.stub_ort_api.GetTensorData = [](const OrtValue* value, const void** out) noexcept -> OrtStatus* {
+      if (value != nullptr && reinterpret_cast<const FakeOrtValue*>(value)->dummy_name == "channels") {
+        static constexpr std::array<float, 2> scales{0.5f, 0.5f};
+        *out = scales.data();
+        return nullptr;
+      }
+      return original_data(value, out);
+    };
+  }
+  graph_.nodes[1].inputs = {&dq_x_, &extra_};
+  x_.consumers = {&graph_.nodes[0], &graph_.nodes[3]};
+  dq_x_.producer = &graph_.nodes[0];
+  dq_x_.consumers = {&graph_.nodes[1]};
+  extra_.producer = &graph_.nodes[3];
+  extra_.consumers = {&graph_.nodes[1]};
+  udo_y_.producer = &graph_.nodes[1];
+  udo_y_.consumers = {&graph_.nodes[2]};
+  y_.producer = &graph_.nodes[2];
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  if (same_encoding) {
+    ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+    EXPECT_EQ(udo_validation_state.attempts[0].input_names, (std::vector<std::string>{"x", "x"}));
+    ASSERT_EQ(groups_.size(), 1u);
+    EXPECT_EQ(groups_[0]->Type(), "UDOQDQFusion");
+  } else if (grouped) {
+    EXPECT_TRUE(udo_validation_state.attempts.empty());
+    EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+    ASSERT_EQ(groups_.size(), 1u);
+    EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
+    EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), original_group_);
+  } else {
+    ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+    EXPECT_EQ(udo_validation_state.attempts[0].input_names, (std::vector<std::string>{"dq_x", "extra"}));
+    EXPECT_FALSE(wrapper_->IsQnnTensorWrapperExist("x"));
+    ASSERT_EQ(groups_.size(), 4u);
+    EXPECT_EQ(groups_[1]->Type(), "UDOQDQFusion");
+    EXPECT_EQ(groups_[1]->GetNodeUnits().size(), 1u);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(QnnUnit_UdoEncoding, QnnUnit_UdoEncodingTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Range(0, 4)));
+
+class QnnUnit_UdoInvalidSlotTest : public QnnUnit_UdoTest,
+                                   public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
+
+TEST_P(QnnUnit_UdoInvalidSlotTest, PresentUnparseableTensorCannotBecomeAnOptionalSlot) {
+  const auto [grouped, is_output] = GetParam();
+  grouped_target_ = grouped;
+  extra_.name = "unparseable";
+  if (is_output) {
+    graph_.nodes[1].outputs.push_back(&extra_);
+    graph_.outputs.push_back(&extra_);
+  } else {
+    graph_.nodes[1].inputs.push_back(&extra_);
+    graph_.inputs.push_back(&extra_);
+  }
+  static const auto original = ctx_.stub_ort_api.CastTypeInfoToTensorInfo;
+  ctx_.stub_ort_api.CastTypeInfoToTensorInfo = [](const OrtTypeInfo* info, const OrtTensorTypeAndShapeInfo** out) noexcept -> OrtStatus* {
+    if (reinterpret_cast<const FakeValueInfo*>(info)->name == "unparseable") {
+      *out = nullptr;
+      return nullptr;
+    }
+    return original(info, out);
+  };
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  EXPECT_TRUE(udo_validation_state.attempts.empty());
+  EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+  ASSERT_EQ(groups_.size(), grouped ? 1u : 3u);
+  for (const auto& group : groups_) EXPECT_EQ(group->Type(), "OrtNodeUnit");
+}
+
+INSTANTIATE_TEST_SUITE_P(QnnUnit_UdoInvalidSlot, QnnUnit_UdoInvalidSlotTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+
+class QnnUnit_UdoSlotBindingTest : public QnnUnit_UdoTest,
+                                   public ::testing::WithParamInterface<bool> {};
+
+TEST_P(QnnUnit_UdoSlotBindingTest, ValidationAndCompositionUseTheSameGraphSafeNullSlots) {
+  grouped_target_ = GetParam();
+  x_.name = "attention_null_input_1_2";
+  y_.name = "attention_null_output_1_2";
+  FakeValueInfo input_collision{"attention_null_input_1", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
+  FakeValueInfo output_collision{"attention_null_output_1", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
+  FakeValueInfo input_collision1{"attention_null_input_1_1", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
+  FakeValueInfo output_collision1{"attention_null_output_1_1", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
+  graph_.initializers.insert(graph_.initializers.end(), {&input_collision, &output_collision, &input_collision1, &output_collision1});
+  graph_.nodes[1].inputs.push_back(nullptr);
+  graph_.nodes[1].outputs.push_back(nullptr);
+  qnn::utils::UniqueNameGenerator().Reset();
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  ASSERT_EQ(groups_.size(), 1u);
+  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  const auto validated = udo_validation_state.attempts[0];
+  EXPECT_EQ(validated.input_names[1], "attention_null_input_1_3");
+  EXPECT_EQ(validated.output_names[1], "attention_null_output_1_3");
+  qnn::utils::UniqueNameGenerator().Reset();
+  qnn::utils::UniqueNameGenerator().New("attention", "_null_input_1");
+  qnn::utils::UniqueNameGenerator().New("attention", "_null_output_1");
+  ASSERT_TRUE(groups_[0]->AddToModelBuilder(*wrapper_, logger_).IsOK());
+  auto& api = backend_->QnnInterface();
+  api.graphCreate = [](Qnn_ContextHandle_t context, const char*, const QnnGraph_Config_t**, Qnn_GraphHandle_t* graph) -> Qnn_ErrorHandle_t {
+    *graph = reinterpret_cast<Qnn_GraphHandle_t>(context);
+    return QNN_SUCCESS;
+  };
+  api.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) -> Qnn_ErrorHandle_t { return QNN_SUCCESS; };
+  api.graphAddNode = [](Qnn_GraphHandle_t, Qnn_OpConfig_t op) { return ValidateUdoOp(nullptr, op); };
+  qnn::QnnGraphEmitter emitter(api, [](const Qnn_OpConfig_t&) { return Ort::Status(); });
+  ASSERT_TRUE(wrapper_->CreateQnnGraph(emitter, reinterpret_cast<Qnn_ContextHandle_t>(1), "test", nullptr));
+  ASSERT_TRUE(wrapper_->ComposeQnnGraph());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 2u);
+  const auto& emitted = udo_validation_state.attempts[1];
+  EXPECT_EQ(emitted.input_names, validated.input_names);
+  EXPECT_EQ(emitted.output_names, validated.output_names);
+  EXPECT_EQ(emitted.input_types[1], QNN_TENSOR_TYPE_NULL);
+  EXPECT_EQ(emitted.output_types[1], QNN_TENSOR_TYPE_NULL);
+  EXPECT_NE(emitted.input_types[0], QNN_TENSOR_TYPE_NULL);
+  EXPECT_NE(emitted.output_types[0], QNN_TENSOR_TYPE_NULL);
+}
+
+INSTANTIATE_TEST_SUITE_P(QnnUnit_UdoSlotBinding, QnnUnit_UdoSlotBindingTest, ::testing::Bool());
+
+class QnnUnit_UdoInvalidGroupBoundaryTest : public QnnUnit_UdoTest,
+                                            public ::testing::WithParamInterface<bool> {};
+
+TEST_P(QnnUnit_UdoInvalidGroupBoundaryTest, FailedBoundaryParseCannotValidateFloatIoForAGroup) {
+  grouped_target_ = true;
+  (GetParam() ? x_ : y_).name = "unparseable_boundary";
+  static const auto original = ctx_.stub_ort_api.CastTypeInfoToTensorInfo;
+  ctx_.stub_ort_api.CastTypeInfoToTensorInfo = [](const OrtTypeInfo* info, const OrtTensorTypeAndShapeInfo** out) noexcept -> OrtStatus* {
+    if (reinterpret_cast<const FakeValueInfo*>(info)->name == "unparseable_boundary") {
+      *out = nullptr;
+      return nullptr;
+    }
+    return original(info, out);
+  };
+  ASSERT_NO_FATAL_FAILURE(GetGroups());
+  EXPECT_TRUE(udo_validation_state.attempts.empty());
+  EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+  ASSERT_EQ(groups_.size(), 1u);
+  EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
+  EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), original_group_);
+}
+
+INSTANTIATE_TEST_SUITE_P(QnnUnit_UdoInvalidGroupBoundary, QnnUnit_UdoInvalidGroupBoundaryTest, ::testing::Bool());
 
 class QnnUnit_UdoExtraGroupNodeTest : public QnnUnit_UdoTest,
                                       public ::testing::WithParamInterface<const char*> {};

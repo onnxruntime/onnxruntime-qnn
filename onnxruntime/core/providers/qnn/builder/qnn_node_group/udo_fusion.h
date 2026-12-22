@@ -25,12 +25,19 @@ class UDOQDQFusion : public IQnnNodeGroup {
                     Fused,
                     Unfused };
 
+  struct IoSlot {
+    const OrtNodeUnitIODef* definition;  // nullptr only for an absent ONNX slot.
+    std::string name;
+  };
+
   UDOQDQFusion(
       const std::string& op_type,
       const std::string& op_package,
       const std::map<size_t, const OrtNodeUnit*>& input_dq_units,
       const OrtNodeUnit& node_unit,
-      const std::map<size_t, const OrtNodeUnit*>& output_q_units);
+      const std::map<size_t, const OrtNodeUnit*>& output_q_units,
+      std::vector<IoSlot> input_slots,
+      std::vector<IoSlot> output_slots);
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(UDOQDQFusion);
 
   Ort::Status IsSupported(QnnModelWrapper& qmw, const Ort::Logger& logger) const override;
@@ -62,9 +69,9 @@ class UDOQDQFusion : public IQnnNodeGroup {
  private:
   const std::string op_type_;
   const std::string op_package_;
-  const std::map<size_t, const OrtNodeUnit*> input_node_units_;
   const OrtNodeUnit* node_unit_;
-  const std::map<size_t, const OrtNodeUnit*> output_node_units_;
+  const std::vector<IoSlot> input_slots_;
+  const std::vector<IoSlot> output_slots_;
   std::vector<const OrtNodeUnit*> all_nodes_;
 };
 
