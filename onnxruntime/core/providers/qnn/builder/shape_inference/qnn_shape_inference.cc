@@ -197,6 +197,14 @@ const TensorFact* RuleContext::Input(size_t index) const {
   return ctx_.GetFact({graph_.scope, node_.inputs[index]});
 }
 
+const TensorFact* RuleContext::OutputDeclaration(size_t index) const {
+  if (index >= node_.outputs.size()) {
+    return nullptr;
+  }
+  auto it = graph_.declared.find(node_.outputs[index]);
+  return it == graph_.declared.end() ? nullptr : &it->second;
+}
+
 std::optional<int64_t> RuleContext::GetInt(const std::string& name) const {
   auto it = node_.attributes.find(name);
   return it == node_.attributes.end() ? std::nullopt : it->second.i;
@@ -210,6 +218,34 @@ std::optional<std::vector<int64_t>> RuleContext::GetInts(const std::string& name
 void RuleContext::Diagnose(InferenceSeverity severity, const std::string& message) {
   ctx_.AddDiagnostic(severity, node_.name, node_.op_type + ": " + message);
 }
+
+namespace {
+
+Ort::Status NonZeroRule(RuleContext& ctx, std::vector<std::optional<TensorFact>>& outputs) {
+  const TensorFact* in = ctx.Input(0);
+  const TensorFact* declared = ctx.OutputDeclaration(0);
+  if (in == nullptr || !in->rank_known || outputs.empty() || (declared && declared->HasExactShape())) {
+    return Ort::Status();
+  }
+  TensorFact out;
+  out.dtype = kDtypeInt64;
+  out.rank_known = true;
+  out.dims = {Dim::Exact(static_cast<int64_t>(in->dims.size()))};
+  const auto capacity = in->HasExactShape() && in->capacity_qualification == CapacityQualification::kNone
+                            ? in->CapacityElementCount()
+                            : std::nullopt;
+  if (capacity) {
+    out.dims.push_back(Dim::Capacity(*capacity));
+    out.capacity_qualification = CapacityQualification::kQualified;
+  } else {
+    ctx.Diagnose(InferenceSeverity::kUnresolved, "NonZero capacity is not proven");
+    out.dims.push_back(Dim::Unknown());
+  }
+  outputs[0] = std::move(out);
+  return Ort::Status();
+}
+
+}  // namespace
 
 void RuleRegistry::Register(const std::string& domain, const std::string& op_type, int since_min, int since_max,
                             InferenceRule rule) {
@@ -229,6 +265,12 @@ const InferenceRule* RuleRegistry::Find(const std::string& domain, const std::st
     }
   }
   return nullptr;
+}
+
+RuleRegistry RuleRegistry::CreateDefault() {
+  RuleRegistry registry;
+  registry.Register("", "NonZero", 9, std::numeric_limits<int>::max(), NonZeroRule);
+  return registry;
 }
 
 // InferenceContext

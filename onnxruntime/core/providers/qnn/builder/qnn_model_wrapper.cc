@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -973,6 +974,44 @@ const shape::TensorFact* QnnModelWrapper::GetCompileTensorFact(const std::string
     return nullptr;
   }
   return fact;
+}
+
+Ort::Status QnnModelWrapper::GetPhysicalTensorShape(const OrtNodeUnitIODef& tensor,
+                                                    std::vector<uint32_t>& physical_shape) const {
+  const shape::TensorFact* fact = GetCompileTensorFact(tensor.name);
+  OrtNodeUnitIODef resolved = tensor;
+  if (fact != nullptr) {
+    RETURN_IF(fact->HasUnqualifiedCapacity(), "[shape capacity] physical query has unqualified capacity");
+    RETURN_IF(tensor.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED && fact->dtype != shape::kDtypeUndefined &&
+                  static_cast<int32_t>(tensor.type) != fact->dtype,
+              "[shape binding] physical query dtype disagrees with compile facts");
+    RefineCompileShape(resolved, *shape_inference_context_);
+  }
+
+  const bool exact = resolved.shape &&
+                     std::all_of(resolved.shape->begin(), resolved.shape->end(), [](int64_t dim) { return dim >= 0; });
+  std::vector<int64_t> dims;
+  if (exact) {
+    dims = *resolved.shape;
+  } else {
+    RETURN_IF(fact == nullptr || !fact->rank_known, "[shape capacity] physical query has no proven rank");
+    dims = shape::FixedShape(fact->dims);
+    if (tensor.shape) {
+      RETURN_IF(tensor.shape->size() != dims.size(), "[shape binding] physical query rank disagrees with declaration");
+      for (size_t axis = 0; axis < dims.size(); ++axis) {
+        RETURN_IF((*tensor.shape)[axis] >= 0 && (*tensor.shape)[axis] != dims[axis],
+                  "[shape binding] physical query dimension disagrees with declaration");
+      }
+    }
+  }
+  for (int64_t dim : dims) {
+    RETURN_IF(dim < 0, "[shape capacity] physical query dimension has no exact value or proven capacity");
+    RETURN_IF(dim > std::numeric_limits<uint32_t>::max(), "[shape capacity] physical query dimension exceeds QNN range");
+  }
+  std::vector<uint32_t> result;
+  RETURN_IF_NOT(GetOnnxShape(dims, result), "[shape capacity] cannot convert physical shape");
+  physical_shape = std::move(result);
+  return Ort::Status();
 }
 
 Ort::Status QnnModelWrapper::GetTensorInfo(const OrtNodeUnitIODef& tensor, TensorInfo& tensor_info) const {

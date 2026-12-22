@@ -50,6 +50,8 @@ struct ModelSettings {
   bool use_native_matmul = false;
   bool force_symmetric_uint16_on_matmul = false;
   bool enable_htp_monolithic_lstm = false;
+  // Opt-in: lower dynamically declared outputs with their inferred capacity and publish them padded.
+  bool enable_padded_dynamic_outputs = false;
   OpAffinityMap op_affinity;  // default-constructed = unconfigured; always safe to query.
 };
 
@@ -225,6 +227,9 @@ class QnnModelWrapper {
 
   // Effective compile facts, including explicit capacity and padding markers.
   const shape::TensorFact* GetCompileTensorFact(const std::string& tensor_name) const;
+
+  // Fixed shape in ONNX axis order, including qualified capacity dimensions.
+  Ort::Status GetPhysicalTensorShape(const OrtNodeUnitIODef& tensor, std::vector<uint32_t>& shape) const;
 
   // static bool GetOnnxShape(const NodeArg& node_arg, std::vector<uint32_t>& shape);
   static bool GetOnnxShape(const std::optional<std::vector<int64_t>>& onnx_shape, std::vector<uint32_t>& shape);

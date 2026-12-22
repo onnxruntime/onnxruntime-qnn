@@ -1,6 +1,8 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#include <algorithm>
+#include <limits>
 #include <unordered_set>
 
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
@@ -45,29 +47,37 @@ Ort::Status NonZeroOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
   RETURN_IF_NOT(qnn_model_wrapper.GetQnnBackendType() == QnnBackendType::HTP,
                 "NonZero is only supported on HTP backend.");
 
-  // NonZero output must have a static shape (no dynamic dims).
-  // The ONNX model should set the output shape to [rank, num_elements] where num_elements
-  // is the total number of elements in the input.
   const auto& output = node_unit.Outputs()[0];
-  std::vector<uint32_t> output_shape;
-  RETURN_IF_NOT(QnnModelWrapper::GetOnnxShape(output.shape, output_shape),
-                "NonZero output shape must be static. Set shape to [rank, num_elements].");
-
   const std::string& output_name = output.name;
-  if (qnn_model_wrapper.IsGraphOutput(output_name)) {
-    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
-                "NonZero output is a graph output. QNN HTP pads unused elements with -1.");
-  }
-
-  // QNN HTP NonZero pads unused output elements with -1. Only these consumer ops handle -1 indices correctly.
-  static const std::unordered_set<std::string> allowed_consumers = {
-      "Gather", "GatherElements", "GatherND", "ScatterElements", "ScatterND", "Reshape", "Transpose"};
-
   const OrtApi& ort_api = qnn_model_wrapper.GetOrtApi();
-  for (const OrtNode* consumer : node_unit.GetOutputNodes(ort_api)) {
-    std::string op = Ort::ConstNode(consumer).GetOperatorType();
-    RETURN_IF_NOT(allowed_consumers.count(op) == 1,
-                  ("NonZero consumer op '" + op + "' does not support -1 padded indices.").c_str());
+  const shape::TensorFact* fact = qnn_model_wrapper.GetCompileTensorFact(output_name);
+  const bool declared_static = (!fact || !fact->HasCapacityDims()) && output.shape &&
+                               std::all_of(output.shape->begin(), output.shape->end(), [](int64_t dim) { return dim >= 0; });
+  if (declared_static) {
+    // Legacy convention: the model declares the padded [rank, num_elements] output itself.
+    if (qnn_model_wrapper.IsGraphOutput(output_name)) {
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                  "NonZero output is a graph output. QNN HTP pads unused elements with -1.");
+    }
+
+    // QNN HTP NonZero pads unused output elements with -1. Only these consumer ops handle -1 indices correctly.
+    static const std::unordered_set<std::string> allowed_consumers = {
+        "Gather", "GatherElements", "GatherND", "ScatterElements", "ScatterND", "Reshape", "Transpose"};
+    for (const OrtNode* consumer : node_unit.GetOutputNodes(ort_api)) {
+      std::string op = Ort::ConstNode(consumer).GetOperatorType();
+      RETURN_IF_NOT(allowed_consumers.count(op) == 1,
+                    ("NonZero consumer op '" + op + "' does not support -1 padded indices.").c_str());
+    }
+  } else {
+    // Publish inferred capacity only at an application output with no graph consumers.
+    RETURN_IF_NOT(qnn_model_wrapper.GetModelSettings().enable_padded_dynamic_outputs,
+                  "NonZero output shape must be static ([rank, num_elements]) unless "
+                  "enable_padded_dynamic_outputs is set.");
+    RETURN_IF_NOT(fact != nullptr && fact->rank_known && fact->dims.size() == 2 && fact->dims[0].IsExact() &&
+                      fact->dims[1].IsCapacity() && fact->HasFixedShape() && !fact->HasUnqualifiedCapacity(),
+                  "NonZero output has a dynamic shape and no proven capacity.");
+    RETURN_IF_NOT(qnn_model_wrapper.IsGraphOutput(output_name) && node_unit.GetOutputNodes(ort_api).empty(),
+                  "NonZero output with an inferred capacity must be a graph output without consumers.");
   }
 
   // QNN HTP NonZero supported input types:
@@ -84,6 +94,8 @@ Ort::Status NonZeroOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
   ORT_UNUSED_PARAMETER(do_op_validation);
 
   const auto& inputs = node_unit.Inputs();
+  std::vector<uint32_t> input_shape;
+  RETURN_IF_ERROR(qnn_model_wrapper.GetPhysicalTensorShape(inputs[0], input_shape));
   TensorInfo input_info = {};
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[0], input_info));
 
@@ -116,25 +128,49 @@ Ort::Status NonZeroOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_m
                                                           bool do_op_validation) const {
   ORT_UNUSED_PARAMETER(logger);
 
-  // Get input shape to compute maximum output size.
   const auto& inputs = node_unit.Inputs();
+  const shape::TensorFact* input_fact = qnn_model_wrapper.GetCompileTensorFact(inputs[0].name);
+  RETURN_IF((inputs[0].shape && inputs[0].shape->empty()) ||
+                (input_fact != nullptr && input_fact->rank_known && input_fact->dims.empty()),
+            "NonZero scalar inputs are not supported by QNN.");
+  std::vector<uint32_t> input_shape;
+  RETURN_IF_ERROR(qnn_model_wrapper.GetPhysicalTensorShape(inputs[0], input_shape));
+  // HtpOpDefSupplement: input rank <= 4; MasterOpDef: rank > 0 and native output [M, rank].
+  RETURN_IF(input_shape.size() > 4, "NonZero HTP input rank must be between 1 and 4.");
+  RETURN_IF(input_fact != nullptr && (!input_fact->HasExactShape() ||
+                                      input_fact->capacity_qualification != shape::CapacityQualification::kNone),
+            "NonZero capacity-backed inputs require qualified padding handling.");
   TensorInfo input_info = {};
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[0], input_info));
-
-  const auto& input_shape = input_info.shape;
+  RETURN_IF_NOT(input_info.qnn_data_type == QNN_DATATYPE_FLOAT_32 || input_info.qnn_data_type == QNN_DATATYPE_FLOAT_16 ||
+                    input_info.qnn_data_type == QNN_DATATYPE_UFIXED_POINT_8 ||
+                    input_info.qnn_data_type == QNN_DATATYPE_UFIXED_POINT_16 || input_info.qnn_data_type == QNN_DATATYPE_BOOL_8,
+                "NonZero HTP input dtype is not supported.");
   uint32_t input_rank = static_cast<uint32_t>(input_shape.size());
-  SafeInt<uint32_t> num_elements = 1;
+  int64_t num_elements = 1;
   for (uint32_t dim : input_shape) {
-    num_elements *= dim;
+    RETURN_IF(dim == 0, "NonZero empty inputs are not supported by this lowering.");
+    const auto product = shape::CheckedMul(num_elements, dim);
+    RETURN_IF(!product || *product > std::numeric_limits<uint32_t>::max(),
+              "[shape capacity] NonZero input element count exceeds QNN range.");
+    num_elements = *product;
   }
+
+  const auto& outputs = node_unit.Outputs();
+  std::vector<uint32_t> onnx_output_shape;
+  RETURN_IF_ERROR(qnn_model_wrapper.GetPhysicalTensorShape(outputs[0], onnx_output_shape));
+  RETURN_IF(onnx_output_shape != std::vector<uint32_t>({input_rank, static_cast<uint32_t>(num_elements)}),
+            "[shape capacity] NonZero output must match the input rank and element capacity.");
+  const auto output_elements = shape::CheckedMul(num_elements, input_rank);
+  const auto output_bytes = output_elements ? shape::CheckedMul(*output_elements, sizeof(int64_t)) : std::nullopt;
+  RETURN_IF(!output_bytes || *output_bytes > std::numeric_limits<uint32_t>::max(),
+            "[shape capacity] NonZero output byte size exceeds QNN range.");
 
   // QNN NonZero output shape: [num_nonzero_elements, rank_of_input] (transposed vs ONNX).
   // ONNX NonZero output shape: [rank_of_input, num_nonzero_elements].
   // Set num_nonzero_elements to max possible (total elements in input).
-  std::vector<uint32_t> qnn_nonzero_shape = {num_elements, input_rank};
-  std::vector<uint32_t> onnx_output_shape = {input_rank, num_elements};
+  std::vector<uint32_t> qnn_nonzero_shape = {onnx_output_shape[1], onnx_output_shape[0]};
 
-  const auto& outputs = node_unit.Outputs();
   const std::string& output_name = outputs[0].name;
   bool is_graph_output = qnn_model_wrapper.IsGraphOutput(output_name);
 

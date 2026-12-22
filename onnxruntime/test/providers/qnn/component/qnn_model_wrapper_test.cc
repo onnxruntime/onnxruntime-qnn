@@ -18,6 +18,7 @@
 #include "QnnTypes.h"
 
 #include "core/providers/qnn/builder/qnn_def.h"
+#include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/shape_inference/qnn_shape_ort_adapter.h"
 #include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
@@ -1982,6 +1983,130 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_UsesExactAndQualifiedCapacityFacts)
   EXPECT_FALSE(wrapper->GetTensorInfo(tensor, info).IsOK());
 }
 
+TEST(QnnUnit_ModelWrapperTest, GetPhysicalTensorShape_PreservesDeclarationAndRebuildsCapacity) {
+  using namespace qnn::shape;
+  const RuleRegistry registry = RuleRegistry::CreateDefault();
+  InferenceGraph graph;
+  graph.scope = "main";
+  graph.input_names = {"X"};
+  TensorFact input;
+  input.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  input.rank_known = true;
+  input.dims = {Dim::Exact(2), Dim::Exact(3)};
+  graph.declared["X"] = input;
+  InferenceNode node;
+  node.op_type = "NonZero";
+  node.since_version = 13;
+  node.inputs = {"X"};
+  node.outputs = {"Y"};
+  graph.nodes.push_back(node);
+  InferenceContext inference(registry);
+  ASSERT_TRUE(inference.Build(graph).IsOK());
+
+  QnnModelWrapperTestContext ctx;
+  const qnn::ModelSettings settings;
+  auto wrapper = ctx.CreateWrapper(settings, qnn::QnnBackendType::HTP, nullptr, &inference);
+  for (const auto& declared : {std::optional<std::vector<int64_t>>{},
+                               std::optional<std::vector<int64_t>>{{2, -1}}}) {
+    OrtNodeUnitIODef tensor{"Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, declared, std::nullopt};
+    std::vector<uint32_t> physical;
+    ASSERT_TRUE(wrapper->GetPhysicalTensorShape(tensor, physical).IsOK());
+    EXPECT_EQ(physical, std::vector<uint32_t>({2, 6}));
+    EXPECT_EQ(tensor.shape, declared);
+    EXPECT_EQ(wrapper->GetCompileTensorFact("Y")->dims[1], Dim::Capacity(6));
+    qnn::TensorInfo info;
+    ASSERT_TRUE(wrapper->GetTensorInfo(tensor, info).IsOK());
+    EXPECT_EQ(info.shape, physical);
+  }
+
+  graph.declared["X"].dims[0] = Dim::Exact(4);
+  ASSERT_TRUE(inference.Build(graph).IsOK());
+  OrtNodeUnitIODef tensor{"Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, std::vector<int64_t>{2, -1}, std::nullopt};
+  std::vector<uint32_t> physical;
+  ASSERT_TRUE(wrapper->GetPhysicalTensorShape(tensor, physical).IsOK());
+  EXPECT_EQ(physical, std::vector<uint32_t>({2, 12}));
+  EXPECT_EQ(wrapper->GetCompileTensorFact("Y")->dims[1], Dim::Capacity(12));
+}
+
+TEST(QnnUnit_ModelWrapperTest, GetPhysicalTensorShape_RejectsUnprovenBoundsAndDeclarationConflicts) {
+  using namespace qnn::shape;
+  const RuleRegistry registry;
+  InferenceGraph graph;
+  graph.scope = "main";
+  graph.input_names = {"Y"};
+  TensorFact fact;
+  fact.dtype = kDtypeInt64;
+  fact.rank_known = true;
+  fact.dims = {Dim::Exact(2), Dim::Capacity(6)};
+  fact.capacity_qualification = CapacityQualification::kQualified;
+  graph.declared["Y"] = fact;
+  InferenceContext inference(registry);
+  QnnModelWrapperTestContext ctx;
+  const qnn::ModelSettings settings;
+  auto wrapper = ctx.CreateWrapper(settings, qnn::QnnBackendType::HTP, nullptr, &inference);
+  OrtNodeUnitIODef tensor{"Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, std::nullopt, std::nullopt};
+  const int64_t too_large = static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) + 1;
+  for (const Dim& invalid : {Dim::Unknown(), Dim::Capacity(-1), Dim::Capacity(too_large)}) {
+    graph.declared["Y"].dims[1] = invalid;
+    ASSERT_TRUE(inference.Build(graph).IsOK());
+    std::vector<uint32_t> physical{99};
+    EXPECT_FALSE(wrapper->GetPhysicalTensorShape(tensor, physical).IsOK());
+    EXPECT_EQ(physical, std::vector<uint32_t>({99}));
+  }
+  graph.declared["Y"] = fact;
+  ASSERT_TRUE(inference.Build(graph).IsOK());
+  std::vector<uint32_t> physical;
+  tensor.shape = std::vector<int64_t>{3, -1};
+  EXPECT_FALSE(wrapper->GetPhysicalTensorShape(tensor, physical).IsOK());
+  tensor.shape = std::vector<int64_t>{-1};
+  EXPECT_FALSE(wrapper->GetPhysicalTensorShape(tensor, physical).IsOK());
+  tensor.shape = std::nullopt;
+  tensor.type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  EXPECT_FALSE(wrapper->GetPhysicalTensorShape(tensor, physical).IsOK());
+  wrapper = ctx.CreateWrapper(settings);
+  tensor.shape = std::vector<int64_t>{2, 3};
+  ASSERT_TRUE(wrapper->GetPhysicalTensorShape(tensor, physical).IsOK());
+  EXPECT_EQ(physical, std::vector<uint32_t>({2, 3}));
+  tensor.shape = std::vector<int64_t>{too_large};
+  EXPECT_FALSE(wrapper->GetPhysicalTensorShape(tensor, physical).IsOK());
+}
+
+TEST(QnnUnit_ModelWrapperTest, NonZero_RejectsInvalidShapesBeforeCreatingQnnNodes) {
+  const qnn::IOpBuilder* builder = qnn::GetOpBuilder("NonZero");
+  ASSERT_NE(builder, nullptr);
+  struct Case {
+    std::vector<int64_t> input;
+    std::vector<int64_t> output;
+    const char* error;
+  };
+  const int64_t max_dim = std::numeric_limits<uint32_t>::max();
+  const std::vector<Case> cases = {
+      {{}, {0, 1}, "scalar inputs"},
+      {{2, 0}, {2, 0}, "empty inputs"},
+      {{1, 1, 1, 1, 1}, {5, 1}, "input rank"},
+      {{65536, 65536}, {2, 1}, "input element count"},
+      {{max_dim + 1}, {1, 1}, "dimension exceeds QNN range"},
+      {{1, max_dim}, {2, max_dim}, "output byte size"},
+      {{2, 3}, {2, 5}, "output must match"},
+  };
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.error);
+    QnnModelWrapperTestContext ctx;
+    InstallFakeGraphApiStubs(ctx.stub_ort_api);
+    ctx.output_info.indices = {{"Y", 0}};
+    FakeGraph graph;
+    auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::HTP, graph.AsGraph());
+    auto node_unit = MakeMockNodeUnit("NonZero",
+                                      {MakeMockIODef("X", ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, test_case.input)},
+                                      {MakeMockIODef("Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, test_case.output)},
+                                      "nonzero", "", 13);
+    const auto status = builder->AddToModelBuilder(*wrapper, node_unit, ctx.null_logger_, true);
+    ASSERT_FALSE(status.IsOK());
+    EXPECT_NE(status.GetErrorMessage().find(test_case.error), std::string::npos) << status.GetErrorMessage();
+    EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("Y_nonzero_out"));
+  }
+}
+
 TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchDefinitionsDoNotUseMainFacts) {
   using namespace qnn::shape;
   const RuleRegistry registry;
@@ -2026,6 +2151,8 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchDefinitionsDoNotUseMainFacts)
     wrapper->PushBranchGraphScope(inner_branch.AsGraph());
     EXPECT_EQ(wrapper->GetCompileTensorFact("shared"), nullptr);
     OrtNodeUnitIODef tensor{"shared", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, local.shape, std::nullopt};
+    std::vector<uint32_t> physical;
+    EXPECT_FALSE(wrapper->GetPhysicalTensorShape(tensor, physical).IsOK());
     qnn::TensorInfo info{};
     EXPECT_FALSE(wrapper->GetTensorInfo(tensor, info).IsOK());
     EXPECT_EQ(tensor.shape, std::optional<std::vector<int64_t>>({-1, 4}));
@@ -2063,6 +2190,9 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchCapturesUseMainFacts) {
   wrapper->PushBranchGraphScope(branch.AsGraph());
   EXPECT_NE(wrapper->GetCompileTensorFact("captured"), nullptr);
   OrtNodeUnitIODef tensor{"captured", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, captured.shape, std::nullopt};
+  std::vector<uint32_t> physical;
+  ASSERT_TRUE(wrapper->GetPhysicalTensorShape(tensor, physical).IsOK());
+  EXPECT_EQ(physical, std::vector<uint32_t>({2, 4}));
   qnn::TensorInfo info{};
   ASSERT_TRUE(wrapper->GetTensorInfo(tensor, info).IsOK());
   EXPECT_EQ(info.shape, std::vector<uint32_t>({2, 4}));

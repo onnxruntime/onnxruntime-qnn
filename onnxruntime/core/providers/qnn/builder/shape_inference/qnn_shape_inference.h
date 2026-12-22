@@ -163,6 +163,7 @@ class RuleContext {
 
   const InferenceNode& Node() const { return node_; }
   const TensorFact* Input(size_t index) const;
+  const TensorFact* OutputDeclaration(size_t index) const;
   size_t NumInputs() const { return node_.inputs.size(); }
   std::optional<int64_t> GetInt(const std::string& name) const;
   std::optional<std::vector<int64_t>> GetInts(const std::string& name) const;
@@ -193,6 +194,8 @@ class RuleRegistry {
   void Register(const std::string& domain, const std::string& op_type, int since_min, int since_max,
                 InferenceRule rule);
   const InferenceRule* Find(const std::string& domain, const std::string& op_type, int since_version) const;
+
+  static RuleRegistry CreateDefault();
 
  private:
   struct Entry {

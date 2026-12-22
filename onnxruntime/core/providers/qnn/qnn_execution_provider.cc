@@ -1292,6 +1292,12 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                     false,
                                                     logger_);
 
+  model_settings_.enable_padded_dynamic_outputs = ParseBoolOption(ort_api,
+                                                                  session_options_,
+                                                                  FormatEPConfigKey("enable_padded_dynamic_outputs"),
+                                                                  false,
+                                                                  logger_);
+
   // op_affinity: path to a JSON config gating which backend claims specific op types
   std::string op_affinity_path;
   GetSessionConfigEntryOrDefault(ort_api, session_options_,
