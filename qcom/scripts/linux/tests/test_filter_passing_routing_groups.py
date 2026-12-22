@@ -4,12 +4,15 @@
 """Tests for selecting accuracy-verified QNN EP golden groups."""
 
 import importlib.util
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parent.parent / "filter_accuracy_pass_groups.py"
-SPEC = importlib.util.spec_from_file_location("filter_accuracy_pass_groups", SCRIPT)
+SCRIPT = Path(__file__).resolve().parent.parent / "filter_passing_routing_groups.py"
+SPEC = importlib.util.spec_from_file_location("filter_passing_routing_groups", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(MODULE)
@@ -104,3 +107,24 @@ def test_ambiguous_accuracy_blocks_its_possible_integration_group():
         ]
     }
     assert MODULE.filter_pass_groups(report) == []
+
+
+@pytest.mark.parametrize(
+    "input_text,expected",
+    [
+        (json.dumps({"testsuites": [suite("QnnInteg_Foo_IntegrationTest", completed_case())]}), 0),
+        (json.dumps({"testsuites": [suite("QnnInteg_Foo_IntegrationTest", completed_case(status="NOTRUN"))]}), 1),
+        ("{", 2),
+    ],
+)
+def test_legacy_passing_group_entry_preserves_stdout_and_exit_code(tmp_path, input_text, expected):
+    source = tmp_path / "targets.json"
+    source.write_text(input_text)
+    results = []
+    for script in (SCRIPT, SCRIPT.with_name("filter_accuracy_pass_groups.py")):
+        result = subprocess.run(
+            [sys.executable, str(script), str(source)], cwd=tmp_path, capture_output=True, text=True, check=False
+        )
+        assert result.returncode == expected, result.stderr
+        results.append(result.stdout)
+    assert results[0] == results[1]

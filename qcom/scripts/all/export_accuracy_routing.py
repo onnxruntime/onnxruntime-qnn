@@ -3,6 +3,9 @@
 
 """Export observed two-pass runner selection for future target consumers."""
 
+# Keep the implementation at this path: migration validators fingerprint its bytes.
+# New callers should use export_snapshot_routing.py.
+
 from __future__ import annotations
 
 import argparse
@@ -113,29 +116,33 @@ def snapshot_status(case: dict) -> str:
     return "untrusted" if failures else "match"
 
 
-def read_snapshot_report(path: Path) -> dict:
-    """Validate report health before its cases can authorize Accuracy skips."""
+def read_gtest_report(path: Path) -> dict:
+    """Validate report health before its cases can authorize target skips."""
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("testsuites"), list):
-        raise ValueError("Malformed Snapshot report")
+        raise ValueError("Malformed GTest report")
     errors = data.get("errors", 0)
     if type(errors) is not int or errors != 0:
-        raise ValueError("Snapshot report contains invalid or nonzero errors")
+        raise ValueError("GTest report contains invalid or nonzero errors")
     for suite in data["testsuites"]:
         if not isinstance(suite, dict) or not isinstance(suite.get("testsuite", []), list):
-            raise ValueError("Malformed Snapshot suite")
+            raise ValueError("Malformed GTest suite")
         errors = suite.get("errors", 0)
         if type(errors) is not int or errors != 0:
-            raise ValueError("Snapshot suite contains errors")
+            raise ValueError("GTest suite contains errors")
         for case in suite.get("testsuite", []):
             if not isinstance(case, dict) or case.get("errors") not in (None, [], 0):
-                raise ValueError("Snapshot testcase contains errors")
+                raise ValueError("GTest testcase contains errors")
     return data
+
+
+# Legacy Python consumers import this name.
+read_snapshot_report = read_gtest_report
 
 
 def load_snapshot_cases(path: Path) -> dict[tuple[str, str], str]:
     result = {}
-    data = read_snapshot_report(path)
+    data = read_gtest_report(path)
     for suite in data["testsuites"]:
         for case in suite.get("testsuite", []):
             identity = (suite["name"], case["name"])
@@ -164,7 +171,8 @@ def read_manifest(path: Path) -> dict:
 
 def export_result(args: argparse.Namespace) -> dict:
     snapshot_cases = parse_test_list(args.snapshot_list.read_text(encoding="utf-8"))
-    target_cases = parse_test_list(args.accuracy_list.read_text(encoding="utf-8"))
+    target_list = getattr(args, "target_list", None) or args.accuracy_list
+    target_cases = parse_test_list(target_list.read_text(encoding="utf-8"))
     if getattr(args, "integration_list", None) is not None:
         target_cases += parse_test_list(args.integration_list.read_text(encoding="utf-8"))
     if len(target_cases) != len(set(target_cases)):
@@ -271,8 +279,9 @@ def write_routing_result(result: dict, output: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("snapshot-json", "snapshot-list", "accuracy-list", "manifest", "output"):
+    for name in ("snapshot-json", "snapshot-list", "manifest", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--target-list", "--accuracy-list", dest="target_list", type=Path, required=True)
     parser.add_argument("--integration-list", type=Path)
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--qairt-version", default="")

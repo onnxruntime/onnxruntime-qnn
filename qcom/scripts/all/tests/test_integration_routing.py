@@ -4,6 +4,7 @@
 """Regression coverage for exact Snapshot-to-Integration routing."""
 
 import argparse
+import importlib.util
 import json
 import subprocess
 import sys
@@ -11,9 +12,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
-from export_accuracy_routing import export_result, partition_targets, routing_identity, routing_payload_sha256
+from export_snapshot_routing import export_result, partition_targets, routing_identity, routing_payload_sha256
 from gtest_json_to_junit_xml import convert_report
-from select_accuracy_from_routing import check_accuracy_completeness, select_cases
+from select_tests_from_routing import check_graph_partners, select_cases
 
 GRAPH = "QnnSnapshot_Foo_Session_HTPTest"
 TARGET = "QnnInteg_Foo_Integration_HTPTest"
@@ -26,7 +27,7 @@ def make_verdict(tmp_path, *, graphs=None, accuracy=None, integration=None, repo
     accuracy = accuracy if accuracy is not None else []
     integration = integration if integration is not None else [(TARGET, CASE)]
     paths = {}
-    for key, cases in (("snapshot_list", graphs), ("accuracy_list", accuracy), ("integration_list", integration)):
+    for key, cases in (("snapshot_list", graphs), ("target_list", accuracy), ("integration_list", integration)):
         paths[key] = tmp_path / key
         paths[key].write_text("".join(f"{suite}.\n  {case}\n" for suite, case in cases))
     paths["snapshot_json"] = tmp_path / "snapshot.json"
@@ -65,7 +66,7 @@ def selected(result, cases):
 
 def test_trusted_integration_partner_skips_without_artificial_accuracy(tmp_path):
     result, paths, cases = make_verdict(tmp_path)
-    check_accuracy_completeness(paths["snapshot_list"], paths["accuracy_list"], paths["integration_list"])
+    check_graph_partners(paths["snapshot_list"], paths["target_list"], paths["integration_list"])
     assert result["accuracy_decisions"] == []
     assert result["integration_decisions"] == [
         {
@@ -190,7 +191,7 @@ def test_partition_keeps_unpaired_and_competing_integration_in_ordinary_flow():
 
 def test_general_integration_is_not_a_pairing_count_requirement(tmp_path):
     result, paths, cases = make_verdict(tmp_path, integration=[(TARGET, CASE), ("QnnInteg_OrtApiTest", "Public")])
-    check_accuracy_completeness(paths["snapshot_list"], paths["accuracy_list"], paths["integration_list"])
+    check_graph_partners(paths["snapshot_list"], paths["target_list"], paths["integration_list"])
     assert selected(result, cases) == ["QnnInteg_OrtApiTest.Public"]
 
 
@@ -301,14 +302,14 @@ def test_cli_cannot_reassign_ordinary_ownership_from_incomplete_artifact(tmp_pat
     verdict = tmp_path / "routing.json"
     verdict.write_text(json.dumps(result))
     output = tmp_path / "filter.txt"
-    script = Path(__file__).resolve().parents[1] / "select_accuracy_from_routing.py"
+    script = Path(__file__).resolve().parents[1] / "select_tests_from_routing.py"
     actual = subprocess.run(
         [
             sys.executable,
             str(script),
             f"--verdict={verdict}",
             f"--snapshot-list={paths['snapshot_list']}",
-            f"--accuracy-list={paths['accuracy_list']}",
+            f"--target-list={paths['target_list']}",
             f"--integration-list={paths['integration_list']}",
             f"--output={output}",
             "--routed-only",
@@ -323,3 +324,38 @@ def test_cli_cannot_reassign_ordinary_ownership_from_incomplete_artifact(tmp_pat
     assert actual.returncode != 0
     assert "registered Snapshot universe" in actual.stderr
     assert not output.exists()
+
+
+def test_legacy_exporter_can_be_loaded_by_file_path_outside_the_repo(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "export_accuracy_routing.py"
+    code = """
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("migration_pairing_routing", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+assert module.read_snapshot_report is module.read_gtest_report
+match = module.SNAPSHOT_GROUP.fullmatch("QnnSnapshot_Foo_Session_HTPTest")
+assert match[1] == "Foo" and match[2] == "_HTP"
+assert module.routing_identity("Cases/QnnInteg_Foo_Integration_HTPTest", "Case/U8") == ("Cases", "Foo", "_HTP", "Case/U8")
+assert module.parse_test_list("QnnAcc_Foo_AccuracyTest.\\n  Case/U8\\n") == [("QnnAcc_Foo_AccuracyTest", "Case/U8")]
+from pathlib import Path
+assert Path(module.export_result.__code__.co_filename).resolve() == Path(sys.argv[1]).resolve()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(script)], cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_legacy_graph_partner_function_preserves_keyword_arguments(tmp_path):
+    _, paths, _ = make_verdict(tmp_path)
+
+    script = Path(__file__).resolve().parents[1] / "select_accuracy_from_routing.py"
+    spec = importlib.util.spec_from_file_location("legacy_selector", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.check_accuracy_completeness(
+        snapshot_list=paths["snapshot_list"],
+        accuracy_list=paths["target_list"],
+        integration_list=paths["integration_list"],
+    )

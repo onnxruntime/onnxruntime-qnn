@@ -1,7 +1,7 @@
-# Accuracy Routing Result
+# Snapshot Routing Result
 
 The standalone internal-symbol Snapshot runner exports `accuracy_routing.json` by passing
-`--emit-routing-result=<path>` to `run_snapshot_accuracy.sh`. The runner exports
+`--emit-routing-result=<path>` to `run_snapshot_routing.sh`. The runner exports
 its testcase-level selection on exit. Exporting does not change its
 test filter or exit code. Output preparation and export failures log a warning
 and retain the original test execution. Reused local output files are cleared
@@ -31,13 +31,13 @@ binary, without resetting counters between stages; coverage collection follows
 all test phases. The baseline scopes differ intentionally, while both use the
 same tier exclusions and the same selector.
 
-`export_accuracy_routing.py` builds evidence and `select_accuracy_from_routing.py`
+`export_snapshot_routing.py` builds evidence and `select_tests_from_routing.py`
 validates the current invocation's verdict, full registered target inventory,
 versions, source SHA, and required Snapshot pairs before emitting a filter.
 Both report loading and routing-only failure classification use the same
 report-health checks, including root/suite error counts and testcase errors,
 even when the provider process exits zero. An unsuccessful or missing runner
-outcome, or a crash/timeout Snapshot exit, cannot authorize Accuracy skips.
+outcome, or a crash/timeout Snapshot exit, cannot authorize target skips.
 Neither job routes from operator groups or copies `runner_action` blindly.
 The previous XML-only observation publisher and coverage-specific gate have been
 replaced by this shared flow. Windows jobs and production artifact validation
@@ -135,15 +135,15 @@ The shared runner starts from all registered Accuracy and Integration cases in
 the requested scope. Compare mode skips a case only when its single registered
 exact Snapshot partner is a trusted match and the golden versions/profile are valid.
 Missing, skipped, malformed, or unmapped evidence retains execution. Selection
-failure falls back to the full scoped Accuracy filter. Artifact publication
-failure does not change selection. `--force-accuracy` and `--generate-goldens`
+failure falls back to the remaining scoped target filter. Artifact publication
+failure does not change selection. `--force-targets` and `--generate-goldens`
 always run the full scoped Accuracy and Integration universe.
 
 Coverage uses the same exporter and selector as the ordinary runner. Its
-`generate_coverage.sh --force-accuracy` option retains Snapshot execution and
-runs the full Accuracy universe for coverage baselines. Explicit skip and
+`generate_coverage.sh --force-targets` option retains Snapshot execution and
+runs the full target universe for coverage baselines. Explicit skip and
 single-filter diagnostic modes remain available. Golden drift is a routing
-signal; genuine Snapshot failures retain full Accuracy fallback and fail the
+signal; genuine Snapshot failures retain full target fallback and fail the
 job after the coverage report is generated. Operator filters remain scope
 selectors.
 
@@ -171,12 +171,12 @@ an additional CI failure gate; the runner retains its existing exit-code rules.
 Only successfully generated fresh XML paths are exposed as step outputs. Report
 conversion failures warn and preserve the original test verdict.
 
-## Missing Accuracy partners
+## Missing graph partners
 
 Both Linux entry points validate reverse completeness against the registered,
 scoped testcase inventory. Every unambiguous Snapshot requires an executable Accuracy or Integration
 partner with the same testcase name and variant, including trusted matches.
-Missing partners (including an empty Accuracy inventory) are setup failures;
+Missing partners (including an empty target inventory) are setup failures;
 passing unrelated Accuracy cases or running zero cases cannot clear them.
 Coverage still collects its report before returning failure.
 
@@ -230,7 +230,7 @@ Naming alone cannot authorize a skip. Digest, invocation/source identity,
 successful complete selection, compare mode, QAIRT/ORT versions, golden profile,
 and trusted matching graph evidence still have to pass the existing checks.
 Drift, absent, untrusted, incompatible, or ambiguous evidence retains execution.
-Both full-execution modes also retain Integration: `--force-accuracy` and
+Both full-execution modes also retain Integration: `--force-targets` and
 `--generate-goldens` keep every target in the requested scope.
 
 The runner inventories targets before execution. Unpaired Integration (including
@@ -258,7 +258,7 @@ using its decisions. Existing Accuracy-only consumers must not interpret them as
 Accuracy authorization.
 
 The golden publisher retains its passing-group policy and reads the existing
-post-Snapshot `accuracy_results.json`. `filter_accuracy_pass_groups.py` uses the
+post-Snapshot `accuracy_results.json`. `filter_passing_routing_groups.py` uses the
 same suite parser for Accuracy and paired Integration. A failed or unexecuted
 paired Integration blocks its group even if Accuracy passes; an Integration-only
 group can supply passing evidence. General Integration is not publication evidence.
@@ -272,3 +272,26 @@ Missing run observations are not invented. Conversion remains non-gating and
 does not block raw JSON publication. This change adds infrastructure only; it
 does not migrate legacy tests, create graph tests, change EP contracts, or update
 the migration skill.
+
+## Naming compatibility
+
+Primary entry points use Snapshot/target names. The former selector, runner and
+passing-group script paths remain small compatibility entry points.
+The exporter keeps its implementation in `export_accuracy_routing.py` because
+migration validators fingerprint that file's bytes; `export_snapshot_routing.py`
+is its neutral entry point. There is one implementation.
+Python aliases `read_snapshot_report` and `check_accuracy_completeness` remain
+available for existing imports, including the migration validator's exporter path.
+The migration skill and its validators are unchanged.
+
+Use `--target-list`, `--check-graph-partners` and `--force-targets` in new commands.
+Their former Accuracy options remain accepted aliases. The force-run artifact
+mode stays `force_accuracy` for consumer compatibility. `--skip-accuracy` continues
+to skip only Accuracy, while Integration executes.
+
+Linux CI uses `QNN_UT_SNAPSHOT_ROUTING`; the old
+`QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY` environment variable is still supported.
+The shared target scope is `QNN_TARGET_SCOPE`; `QNN_ACCURACY_SCOPE` remains an alias.
+JUnit publishes `target_junit_path` and the former `accuracy_junit_path` alias.
+Existing JSON/XML filenames, report directories, Actions check names,
+`accuracy_decisions`, and `accuracy_test_id` retain their contracts.

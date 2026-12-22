@@ -159,7 +159,7 @@ variant, full case name and instantiation prefix as its single Snapshot partner.
 General Integration suites keep their names and run normally; an opt-in name
 without an exact partner also runs. A trusted Snapshot match and compatible
 golden/version metadata are required to skip. See the
-[routing contract](../../../../../qcom/scripts/all/accuracy_routing_result.md#integration-routing-opt-in)
+[routing contract](../../../../../qcom/scripts/all/snapshot_routing_result.md#integration-routing-opt-in)
 for exact pairing, ambiguous names, platform scope and full-run options.
 
 ## Running the tests

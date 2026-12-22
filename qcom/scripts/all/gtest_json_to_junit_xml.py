@@ -8,7 +8,7 @@ import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from export_accuracy_routing import read_snapshot_report
+from export_snapshot_routing import read_gtest_report
 
 
 def convert_report(
@@ -19,7 +19,7 @@ def convert_report(
     for input_path in (source, additional_input):
         if input_path is None or not input_path.exists():
             continue
-        for suite in read_snapshot_report(input_path)["testsuites"]:
+        for suite in read_gtest_report(input_path)["testsuites"]:
             name = suite["name"]
             cases = suites.setdefault(name, {})
             for case in suite.get("testsuite", []):

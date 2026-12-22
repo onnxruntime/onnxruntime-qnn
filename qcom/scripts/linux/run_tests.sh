@@ -143,7 +143,7 @@ elif [[ -f "${build_dir}/custom_op/run_custom_op_tests.sh" &&
           "$(cat "${build_dir}/custom_op_policy.txt")" != OFF ) ]]; then
     count_errors sh "${build_dir}/custom_op/run_custom_op_tests.sh"
 fi
-if [ -n "${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}" ]; then
+if [ -n "${QNN_UT_SNAPSHOT_ROUTING:-${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}}" ]; then
     source "${REPO_ROOT}/qcom/scripts/linux/qnn_test_stages.sh"
     log_info "-=-=-=- Running provider baseline -=-=-=-"
     # This build registers only the provider test with CTest. Run its baseline

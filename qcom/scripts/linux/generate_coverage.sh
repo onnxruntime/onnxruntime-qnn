@@ -34,26 +34,27 @@ config="RelWithDebInfo"
 output_dir=""
 test_filter=""
 skip_snapshot=false
-force_accuracy=false
+force_targets=false
 skip_accuracy=false
 
-# Three-phase split for COVERAGE. All three phases run the same instrumented
+# Staged coverage execution uses the same instrumented
 # binary back-to-back; their .gcda counters accumulate, so the single lcov
 # --capture at the end sees the union. The phases are ordered by a DATA
-# dependency, not preference: component -> snapshot -> accuracy.
-#   - component phase (GATING): element/component-level UT + old integration
-#     tests + any other Qnn suite. Defined by EXCLUSION so new suites land here
+# dependency: provider baseline -> ordinary Integration -> snapshot -> routed targets.
+#   - provider baseline (GATING): legacy, Component and other non-routed Qnn suites.
+#     Defined by EXCLUSION so new non-routed suites land here
 #     automatically. Non-zero exit fails this script.
 #   - snapshot phase (drift is NON-gating): re-runs the migrated ops through the builder and
 #     compares the emitted graph against goldens (the QnnSnapshot_* suites). It re-exercises the full builder path so
 #     it contributes builder coverage. A golden byte-mismatch (graph-structure
 #     drift) logs a warning but does NOT fail this script: structure drift is a
-#     routing signal for the accuracy tier, not a build failure. Writes a gtest
+#     routing signal for target selection. Writes a gtest
 #     JSON report that the shared verdict exporter reads
-#     per-case to decide which accuracy tests to route. It MUST run before
-#     accuracy.
-#   - accuracy phase (GATING): a subset of QnnAcc_* — the
-#     numerical-correctness gate. Non-zero exit fails this script. The run-set is
+#     per-case to decide which Accuracy/Integration targets to route.
+#     It MUST run before routed targets.
+#   - ordinary Integration (GATING): registered cases without a unique graph pair.
+#   - routed target phase (GATING): selected Accuracy and paired Integration.
+#     Non-zero exit fails this script. The run-set is
 #     computed by the shared verdict selector from the Snapshot evidence + the golden
 #     store's version manifest ($QNN_UT_SNAPSHOT_GOLDEN_DIR/manifest.json): skip
 #     a case only when its paired snapshot passed AND the manifest version
@@ -74,10 +75,10 @@ skip_accuracy=false
 # prefix each with its own '-', or they become literal, never-matching patterns).
 component_filter="*Qnn*:-${QNN_NON_ROUTED_EXCLUSIONS}"
 snapshot_filter="${QNN_SNAPSHOT_SCOPE}"
-# Default accuracy filter: the safe baseline (run every accuracy test). Replaced
+# Default target filter: the safe baseline (run every scoped target). Replaced
 # at runtime by the shared verdict selector when a snapshot JSON exists;
 # retained verbatim as the fallback whenever the gate cannot decide.
-accuracy_filter="${QNN_ACCURACY_SCOPE}"
+selected_target_filter="${QNN_TARGET_SCOPE}"
 
 for arg in "$@"; do
     case "${arg}" in
@@ -96,38 +97,37 @@ for arg in "$@"; do
         --skip-snapshot)
             skip_snapshot=true
             ;;
-        --force-accuracy)
-            force_accuracy=true
+        --force-targets|--force-accuracy)
+            force_targets=true
             ;;
         --skip-accuracy)
             skip_accuracy=true
             ;;
         -h|--help)
             cat <<EOF
-Usage: $(basename "${BASH_SOURCE[0]}") --build-dir=<path> [--config=<cfg>] [--output-dir=<path>] [--test-filter=<str>] [--skip-snapshot] [--skip-accuracy] [--force-accuracy]
+Usage: $(basename "${BASH_SOURCE[0]}") --build-dir=<path> [--config=<cfg>] [--output-dir=<path>] [--test-filter=<str>] [--skip-snapshot] [--skip-accuracy] [--force-targets]
 
   --build-dir=<path>    Required. Build root (e.g. build/linux-x86_64).
   --config=<cfg>        Optional. Build configuration subdirectory.  Default: RelWithDebInfo
   --output-dir=<path>   Optional. Output directory for HTML report.  Default: <build-dir>/<config>/coverage
-  --test-filter=<str>   Optional. Override the three-phase split with a single GTest
+  --test-filter=<str>   Optional. Override the staged split with a single GTest
                         filter run (legacy behavior). When set, --skip-snapshot and
                         --skip-accuracy are ignored.
-  --force-accuracy      Optional. Run full Accuracy even when Snapshots match.
+  --force-targets       Optional. Run all scoped Accuracy/Integration targets.
+  --force-accuracy      Legacy alias for --force-targets.
   --skip-snapshot       Optional. Skip the snapshot phase (re-run builder +
                         golden compare).
-  --skip-accuracy       Optional. Skip the numerical accuracy phase.
+  --skip-accuracy       Optional. Skip only Accuracy; Integration still runs.
 
-Default (no --test-filter): tests run in three separately-tracked phases whose
-.gcda counters accumulate into a single coverage capture —
+Default (no --test-filter): provider baseline, ordinary Integration, Snapshot and
+routed target stages accumulate .gcda counters into a single coverage capture —
   component: ${component_filter}
   snapshot : ${snapshot_filter}
-  accuracy : ${accuracy_filter}
-The phases are ordered by a data dependency (component -> snapshot -> accuracy):
-the shared exporter and selector read the snapshot evidence to route
-accuracy, so snapshot must precede it. Coverage is captured once after all phases. The component and
-accuracy phases GATE (non-zero exit on failure); the snapshot phase is NON-gating
-(a golden mismatch only logs a warning — drift is a routing signal, not a build
-failure).
+  targets  : ${selected_target_filter}
+The shared exporter and selector read Snapshot evidence to select Accuracy and
+paired Integration, so Snapshot must precede routed execution. Baseline,
+ordinary Integration and routed targets gate the result. Golden drift retains
+target execution; genuine Snapshot failures propagate after coverage capture.
 EOF
             exit 0
             ;;
@@ -163,7 +163,7 @@ if [ -n "${test_filter}" ]; then
     log_info "mode        : single-phase (--test-filter override)"
     log_info "test_filter : ${test_filter}"
 else
-    log_info "mode        : three-phase (component + snapshot + accuracy)"
+    log_info "mode        : baseline + ordinary Integration + snapshot + routed targets"
     log_info "component   : ${component_filter}"
     if [ "${skip_snapshot}" = true ]; then
         log_info "snapshot    : SKIPPED (--skip-snapshot)"
@@ -171,9 +171,9 @@ else
         log_info "snapshot    : ${snapshot_filter}"
     fi
     if [ "${skip_accuracy}" = true ]; then
-        log_info "accuracy    : SKIPPED (--skip-accuracy)"
+        log_info "accuracy    : SKIPPED (--skip-accuracy); Integration still runs"
     else
-        log_info "accuracy    : ${accuracy_filter}"
+        log_info "targets     : ${selected_target_filter}"
     fi
 fi
 
@@ -227,7 +227,7 @@ rm -f "${build_dir}/${config}/coverage_lcov.info" \
 # lcov --capture below sees all of them. Each phase's exit code is tracked
 # separately so we can report which phase failed while still emitting one merged
 # report. An optional third arg to run_test_phase requests a gtest JSON report
-# (the snapshot phase writes one so the accuracy-routing gate can route accuracy per-case).
+# (the Snapshot report supplies testcase evidence for target selection).
 # ---------------------------------------------------------------------------
 run_test_phase() {
     local phase_name="$1"
@@ -240,7 +240,7 @@ run_test_phase() {
         export LD_LIBRARY_PATH="${build_dir}/${config}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
         if [ "${phase_name}" = "snapshot" ]; then
             if [ -z "${QNN_UT_SNAPSHOT_GOLDEN_DIR:-}" ]; then
-                log_warn "Snapshot tests have no golden store configured; accuracy will use the full-run fallback."
+                log_warn "Snapshot tests have no golden store configured; targets will use the full-run fallback."
             elif [ ! -f "${QNN_UT_SNAPSHOT_GOLDEN_DIR}/manifest.json" ]; then
                 log_warn "Snapshot golden manifest is unavailable from test working directory $(pwd): ${QNN_UT_SNAPSHOT_GOLDEN_DIR}/manifest.json"
             else
@@ -263,75 +263,75 @@ run_test_phase() {
     return "${rc}"
 }
 
-# Snapshot-phase JSON report path. The accuracy-routing gate reads it per-case to
-# decide which accuracy tests to run. Holds QnnSnapshot_* per-case results.
+# Snapshot-phase JSON report path. The Snapshot routing selector reads it per-case to
+# decide which targets to run. Holds QnnSnapshot_* per-case results.
 snapshot_json="${build_dir}/${config}/snapshot_results.json"
-accuracy_json="${build_dir}/${config}/accuracy_results.json"
+target_json="${build_dir}/${config}/accuracy_results.json"
 integration_json="${build_dir}/${config}/integration_results.json"
 
-# Accuracy-routing gate artifacts.
+# Snapshot routing artifacts.
 snapshot_list_file="${build_dir}/${config}/routing_snapshot_tests.txt"
 verdict_file="${build_dir}/${config}/accuracy_routing.json"
-accuracy_list_file="${build_dir}/${config}/accuracy_list.txt"
-accuracy_filter_file="${build_dir}/${config}/accuracy_filter.txt"
+target_list_file="${build_dir}/${config}/accuracy_list.txt"
+selected_filter_file="${build_dir}/${config}/accuracy_filter.txt"
 gate_summary_file="${build_dir}/${config}/accuracy_gate_summary.txt"
 ordinary_filter_file="${build_dir}/${config}/ordinary_integration_filter.txt"
 routed_filter_file="${build_dir}/${config}/routed_target_filter.txt"
 
 # These are routing inputs, not durable reports. Remove all prior-run data before
 # snapshot starts: if snapshot fails before producing fresh JSON, the gate must
-# see the missing file and select the full-accuracy fallback.
-rm -f "${snapshot_json}" "${accuracy_json}" "${integration_json}" \
+# see the missing file and select the full target fallback.
+rm -f "${snapshot_json}" "${target_json}" "${integration_json}" \
       "${snapshot_list_file}" "${verdict_file}" \
-      "${accuracy_list_file}" \
-      "${accuracy_filter_file}" \
+      "${target_list_file}" \
+      "${selected_filter_file}" \
       "${gate_summary_file}" "${ordinary_filter_file}" "${routed_filter_file}"
 
 inventory_complete=false
 ordinary_filter="QnnAcc_ZZZ_NoCasesSelected.None"
-routed_scope="${QNN_ACCURACY_SCOPE}"
+routed_scope="${QNN_TARGET_SCOPE}"
 if [ -z "${test_filter}" ]; then
     if qnn_run_provider "${build_dir}/${config}/onnxruntime_provider_test" "${build_dir}/${config}" \
            --gtest_filter="${QNN_SNAPSHOT_SCOPE}" --gtest_list_tests > "${snapshot_list_file}" &&
        qnn_run_provider "${build_dir}/${config}/onnxruntime_provider_test" "${build_dir}/${config}" \
-           --gtest_filter="${QNN_ACCURACY_SCOPE}" --gtest_list_tests > "${accuracy_list_file}" &&
-       qnn_partition_target_filters "${snapshot_list_file}" "${accuracy_list_file}" "${ordinary_filter_file}" "${routed_filter_file}"; then
+           --gtest_filter="${QNN_TARGET_SCOPE}" --gtest_list_tests > "${target_list_file}" &&
+       qnn_partition_target_filters "${snapshot_list_file}" "${target_list_file}" "${ordinary_filter_file}" "${routed_filter_file}"; then
         inventory_complete=true
         ordinary_filter="$(cat "${ordinary_filter_file}")"
         routed_scope="$(cat "${routed_filter_file}")"
     fi
-    accuracy_filter="${routed_scope}"
+    selected_target_filter="${routed_scope}"
     # This diagnostic option skips Accuracy, not ordinary Integration coverage.
     [ "${skip_accuracy}" != true ] || ordinary_filter="${QNN_INTEGRATION_SCOPE}"
 fi
 
-# Compute the accuracy run-set from the snapshot JSON + golden manifest and echo
+# Compute the target run-set from the snapshot JSON + golden manifest and echo
 # the resulting gtest filter to stdout. The golden store root is $QNN_UT_SNAPSHOT_GOLDEN_DIR
 # (same var the snapshot tests read); an empty/absent manifest there means
 # version-mismatch => full run. On ANY failure (no snapshot JSON, list-tests
 # error, gate error, empty filter) this echoes the safe baseline "QnnAcc_*"
-# so a gate malfunction never silently drops accuracy coverage. All diagnostics go
+# so a gate malfunction never silently drops target coverage. All diagnostics go
 # to stderr (log_* write to fd 2) so they never contaminate the captured filter.
-compute_accuracy_filter() {
+compute_target_filter() {
     local fallback="${routed_scope}"
     if [ "${inventory_complete}" != true ]; then
-        log_warn "Accuracy gate: --gtest_list_tests failed — running all accuracy tests."
+        log_warn "Target routing: --gtest_list_tests failed — running remaining scoped targets."
         echo "${fallback}"
         return 0
     fi
     local mode="compare"
-    [ "${force_accuracy}" != true ] || mode="force_accuracy"
+    [ "${force_targets}" != true ] || mode="force_accuracy"
     if ! qnn_export_and_select "${build_dir}/${config}" "${snapshot_json}" "${snapshot_list_file}" \
-            "${accuracy_list_file}" "${verdict_file}" "${accuracy_filter_file}" "${snapshot_exit}" "${mode}" \
+            "${target_list_file}" "${verdict_file}" "${selected_filter_file}" "${snapshot_exit}" "${mode}" \
             "${gate_summary_file}"; then
-        log_warn "Accuracy gate: shared verdict selection failed — running all accuracy tests."
+        log_warn "Target routing: shared verdict selection failed — running remaining scoped targets."
         echo "${fallback}"
         return 0
     fi
     local computed
-    computed="$(head -1 "${accuracy_filter_file}" 2>/dev/null || true)"
+    computed="$(head -1 "${selected_filter_file}" 2>/dev/null || true)"
     if [ -z "${computed}" ]; then
-        log_warn "Accuracy gate: empty filter produced — running all accuracy tests."
+        log_warn "Target routing: empty filter produced — running remaining scoped targets."
         echo "${fallback}"
         return 0
     fi
@@ -340,8 +340,8 @@ compute_accuracy_filter() {
 
 comp_exit=0
 snapshot_exit=0
-accuracy_exit=0
-accuracy_setup_exit=0
+target_exit=0
+routing_setup_exit=0
 selection_complete=false
 
 if [ -n "${test_filter}" ]; then
@@ -355,28 +355,28 @@ else
     if [ "${skip_snapshot}" = true ]; then
         log_info "--- Skipping snapshot phase (--skip-snapshot) ---"
     else
-        # Snapshot MUST run before accuracy: the accuracy-routing gate reads
-        # this JSON to decide which accuracy cases to route.
+        # Snapshot MUST run before routed targets: the Snapshot routing selector reads
+        # this JSON to decide which targets to route.
         run_test_phase "snapshot" "${snapshot_filter}" "${snapshot_json}" || snapshot_exit=$?
     fi
     if [ "${skip_accuracy}" = true ]; then
         log_info "--- Skipping accuracy phase (--skip-accuracy) ---"
     else
-        # Route accuracy per-case from the snapshot results + golden manifest. Only
+        # Route targets per-case from the snapshot results + golden manifest. Only
         # when snapshot actually ran this invocation; if it was skipped the JSON may
         # be stale/absent, so keep the safe full-run baseline.
         if [ "${skip_snapshot}" != true ]; then
-            accuracy_filter="$(compute_accuracy_filter)"
-            log_info "--- Accuracy gate selected filter: ${accuracy_filter} ---"
-            qnn_check_accuracy_completeness "${snapshot_list_file}" "${accuracy_list_file}" || accuracy_setup_exit=1
-            if [ "${accuracy_setup_exit}" -eq 0 ] && [ -f "${verdict_file}" ] && [ -s "${accuracy_filter_file}" ]; then
+            selected_target_filter="$(compute_target_filter)"
+            log_info "--- Target routing selected filter: ${selected_target_filter} ---"
+            qnn_check_graph_partners "${snapshot_list_file}" "${target_list_file}" || routing_setup_exit=1
+            if [ "${routing_setup_exit}" -eq 0 ] && [ -f "${verdict_file}" ] && [ -s "${selected_filter_file}" ]; then
                 selection_complete=true
             fi
         fi
-        if [ "${accuracy_filter}" = "QnnAcc_ZZZ_NoCasesSelected.None" ]; then
+        if [ "${selected_target_filter}" = "QnnAcc_ZZZ_NoCasesSelected.None" ]; then
             log_info "All routed targets have trusted matching evidence; skipping target execution."
         else
-            run_test_phase "accuracy" "${accuracy_filter}" "${accuracy_json}" || accuracy_exit=$?
+            run_test_phase "routed targets" "${selected_target_filter}" "${target_json}" || target_exit=$?
         fi
     fi
 fi
@@ -385,17 +385,17 @@ snapshot_fatal_exit=0
 qnn_snapshot_failure_is_routing_only "${snapshot_json}" "${snapshot_exit}" || snapshot_fatal_exit=${snapshot_exit}
 # Finalize fallback evidence too: selection can fail before creating a verdict.
 # Inventories describe the attempted scope; incomplete selection stays untrusted.
-if [ -s "${snapshot_list_file}" ] && [ -s "${accuracy_list_file}" ]; then
+if [ -s "${snapshot_list_file}" ] && [ -s "${target_list_file}" ]; then
     mode="compare"
-    [ "${force_accuracy}" != true ] || mode="force_accuracy"
+    [ "${force_targets}" != true ] || mode="force_accuracy"
     validation_exit=0
-    [ "${comp_exit}" -eq 0 ] && [ "${accuracy_exit}" -eq 0 ] && [ "${snapshot_fatal_exit}" -eq 0 ] && [ "${accuracy_setup_exit}" -eq 0 ] || validation_exit=1
+    [ "${comp_exit}" -eq 0 ] && [ "${target_exit}" -eq 0 ] && [ "${snapshot_fatal_exit}" -eq 0 ] && [ "${routing_setup_exit}" -eq 0 ] || validation_exit=1
     qnn_export_verdict "${build_dir}/${config}" "${snapshot_json}" "${snapshot_list_file}" \
-        "${accuracy_list_file}" "${verdict_file}" "${snapshot_exit}" "${mode}" "${validation_exit}" "${selection_complete}" ||
+        "${target_list_file}" "${verdict_file}" "${snapshot_exit}" "${mode}" "${validation_exit}" "${selection_complete}" ||
         log_warn "Could not finalize coverage routing verdict; coverage collection continues."
 fi
 
-qnn_write_junit_reports "${build_dir}/${config}" "${snapshot_json}" "${accuracy_json}" "${verdict_file}"
+qnn_write_junit_reports "${build_dir}/${config}" "${snapshot_json}" "${target_json}" "${verdict_file}"
 
 gcda_count=$(find "${build_dir}" -name '*.gcda' | wc -l)
 if [ "${gcda_count}" -eq 0 ]; then
@@ -479,7 +479,7 @@ cp "${REPO_ROOT}/qcom/scripts/linux/coverage_artifact_README.md" \
 log_info "README       : ${output_dir}/README.md"
 
 # ---------------------------------------------------------------------------
-# Accuracy-routing gate summary (developer-facing). Printed after the report so
+# Snapshot routing summary (developer-facing). Printed after the report so
 # it is the last actionable thing in the log; also appended to
 # $GITHUB_STEP_SUMMARY on CI. Absent when the gate fell back to a full run.
 # ---------------------------------------------------------------------------
@@ -497,17 +497,17 @@ fi
 # ---------------------------------------------------------------------------
 # Propagate test failure after coverage report has been generated.
 #
-# The component and accuracy phases GATE (non-zero exit fails this script). The
+# The baseline, ordinary Integration and routed target phases GATE (non-zero exit fails this script). The
 # golden byte-mismatch is NON-gating: it means the graph
 # structure drifted, which is allowed to land (goldens may go stale on main; a
-# nightly job reconciles them). Drift is a routing signal for accuracy, and
-# numerical correctness is enforced by the accuracy phase above.
+# nightly job reconciles them). Drift is a routing signal for target selection, and
+# target contracts are checked by the routed phase above.
 # ---------------------------------------------------------------------------
 if [ "${snapshot_exit}" -ne 0 ]; then
     if [ "${snapshot_fatal_exit}" -ne 0 ]; then
         log_warn "Snapshot execution failed (exit ${snapshot_exit}); the failure is propagated after coverage collection."
     else
-        log_warn "Snapshot golden drift or absence (exit ${snapshot_exit}); Accuracy verifies numerical correctness."
+        log_warn "Snapshot golden drift or absence (exit ${snapshot_exit}); selected targets verify their contracts."
         log_warn "Run with --generate-goldens once the new graph structure is accepted."
     fi
     if [ "${skip_accuracy}" = true ]; then
@@ -515,18 +515,18 @@ if [ "${snapshot_exit}" -ne 0 ]; then
     fi
 fi
 
-if [ "${comp_exit}" -ne 0 ] && [ "${accuracy_exit}" -ne 0 ]; then
-    die "Component (exit ${comp_exit}) and accuracy (exit ${accuracy_exit}) phases failed. Coverage report was still generated at ${output_dir}."
+if [ "${comp_exit}" -ne 0 ] && [ "${target_exit}" -ne 0 ]; then
+    die "Component (exit ${comp_exit}) and routed targets (exit ${target_exit}) phases failed. Coverage report was still generated at ${output_dir}."
 fi
-if [ "${accuracy_setup_exit}" -ne 0 ]; then
-    die "Accuracy setup failed: Snapshot cases lack executable Accuracy or Integration partners, or inventory is unavailable. Coverage report was still generated at ${output_dir}."
+if [ "${routing_setup_exit}" -ne 0 ]; then
+    die "Routing setup failed: Snapshot cases lack executable Accuracy or Integration partners, or inventory is unavailable. Coverage report was still generated at ${output_dir}."
 fi
 if [ "${comp_exit}" -ne 0 ]; then
     die "Component test phase failed (exit ${comp_exit}). Coverage report was still generated at ${output_dir}."
 fi
 if [ "${snapshot_fatal_exit}" -ne 0 ]; then
-    die "Snapshot test phase failed (exit ${snapshot_fatal_exit}); full Accuracy fallback ran and the coverage report was still generated at ${output_dir}."
+    die "Snapshot test phase failed (exit ${snapshot_fatal_exit}); full target fallback ran and the coverage report was still generated at ${output_dir}."
 fi
-if [ "${accuracy_exit}" -ne 0 ]; then
-    die "Accuracy test phase failed (exit ${accuracy_exit}) — numerical regression. Coverage report was still generated at ${output_dir}."
+if [ "${target_exit}" -ne 0 ]; then
+    die "Routed target phase failed (exit ${target_exit}) — Accuracy or Integration regression. Coverage report was still generated at ${output_dir}."
 fi
