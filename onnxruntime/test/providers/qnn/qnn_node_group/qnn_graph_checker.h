@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include "test/providers/qnn/qnn_test_utils.h"
+
 namespace onnxruntime {
 namespace test {
 
@@ -20,6 +22,9 @@ namespace test {
 void AssertOpInQnnGraph(const std::filesystem::path& dump_dir,
                         const std::string& op,
                         size_t count = 1);
+
+// Run an HTP model with one-output-LSB tolerance and check its explicit Convert count.
+void RunRequantizationTest(const GetTestModelFn& build_model, float output_scale, size_t expected_converts);
 
 // Asserts that a node of type `op` has a name containing `name_substring`.
 void AssertOpWithNameInQnnGraph(const std::filesystem::path& dump_dir,

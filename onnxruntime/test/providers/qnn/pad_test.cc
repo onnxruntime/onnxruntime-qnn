@@ -3,9 +3,11 @@
 
 #if !defined(ORT_MINIMAL_BUILD)
 
+#include <limits>
 #include <string>
 #include <unordered_map>
 
+#include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
@@ -841,6 +843,73 @@ TEST_F(QnnGPUBackendTests, Pad6d) {
 }
 
 #endif  // (defined(_M_ARM64) || defined(_M_ARM64EC)) GPU tests
+
+namespace {
+
+template <typename QuantType = uint8_t>
+void RunPadRequantization(const std::string& mode,
+                          const std::vector<int64_t>& pads,
+                          float input_scale, QuantType input_zero,
+                          float output_scale, QuantType output_zero, bool explicit_constant = true) {
+  GetTestModelFn build = [=](ModelTestBuilder& b) {
+    std::vector<QuantType> data(144);
+    const uint64_t code_count = static_cast<uint64_t>(std::numeric_limits<QuantType>::max()) + 1;
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<QuantType>((i * 37 + 11) % code_count);
+    MakeTestInput<QuantType>(b, "x", TestInputDef<QuantType>({1, 4, 6, 6}, false, data));
+    b.AddDequantizeLinearNode<QuantType>("x_dq", "x", input_scale, input_zero, "xf");
+    b.Make1DInitializer<int64_t>("pads", pads);
+    std::vector<std::string> inputs{"xf", "pads"};
+    if (mode == "constant" && explicit_constant) {
+      b.MakeScalarInitializer<float>("value", 0.7f);
+      inputs.push_back("value");
+    }
+    b.AddNode("pad", "Pad", inputs, {"mid"}, "", {b.MakeStringAttribute("mode", mode)});
+    b.AddQuantizeLinearNode<QuantType>("y_q", "mid", output_scale, output_zero, "y");
+    b.AddDequantizeLinearNode<QuantType>("y_dq", "y", output_scale, output_zero, "yf");
+    b.MakeOutput("yf");
+  };
+  const size_t conversions = (input_scale != output_scale || input_zero != output_zero) ? 1 : 0;
+  RunRequantizationTest(build, output_scale, conversions);
+}
+
+}  // namespace
+
+TEST_F(QnnHTPBackendTests, PadEqualEncodingHasNoConvert) {
+  RunPadRequantization<uint8_t>("edge", {0, 0, 1, 1, 0, 0, 1, 1}, 0.02f, 128, 0.02f, 128);
+}
+
+TEST_F(QnnHTPBackendTests, PadRequantizationUint16) {
+  RunPadRequantization<uint16_t>("edge", {0, 0, 1, 1, 0, 0, 1, 1},
+                                 0.02f, 2000, 0.05f, 3000);
+  RunPadRequantization<uint16_t>("edge", {0, 0, 1, 1, 0, 0, 1, 1},
+                                 0.02f, 2000, 0.02f, 2000);
+}
+
+TEST_F(QnnHTPBackendTests, PadRequantizationModes) {
+  for (const std::string mode : {"edge", "reflect", "constant"}) {
+    SCOPED_TRACE(mode);
+    RunPadRequantization<uint8_t>(mode, {0, 0, 1, 1, 0, 0, 1, 1}, 0.02f, 200, 0.05f, 30);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, PadRequantizationDefaultConstant) {
+  RunPadRequantization<uint8_t>("constant", {0, 0, 1, 1, 0, 0, 1, 1},
+                       0.02f, 200, 0.05f, 30, false);
+}
+
+TEST_F(QnnHTPBackendTests, PadRequantizationScaleOrZeroPoint) {
+  RunPadRequantization<uint8_t>("edge", {0, 0, 1, 1, 0, 0, 1, 1},
+                       0.02819487f, 255, 0.02819487f, 88);
+  RunPadRequantization<uint8_t>("edge", {0, 0, 1, 1, 0, 0, 1, 1}, 0.02f, 128, 0.04f, 128);
+}
+
+TEST_F(QnnHTPBackendTests, PadRequantizationNegativeAndMixedPads) {
+  for (const auto& pads : {std::vector<int64_t>{0, 0, -1, -1, 0, 0, -1, -1},
+                           std::vector<int64_t>{0, 0, -1, 2, 0, 0, 2, -1}}) {
+    RunPadRequantization<uint8_t>("edge", pads, 0.02f, 200, 0.05f, 30);
+    RunPadRequantization<uint8_t>("constant", pads, 0.02f, 200, 0.05f, 30);
+  }
+}
 
 }  // namespace test
 }  // namespace onnxruntime

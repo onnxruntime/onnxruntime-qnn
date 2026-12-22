@@ -5,6 +5,7 @@
 
 #include <string>
 
+#include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 
 #include "gtest/gtest.h"
@@ -399,6 +400,43 @@ TEST_F(QnnHTPBackendTests, Expand_6D) {
 }
 
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
+namespace {
+
+void RunReshapeRequantization(float input_scale, uint8_t input_zero,
+                              float output_scale, uint8_t output_zero) {
+  GetTestModelFn build = [=](ModelTestBuilder& b) {
+    std::vector<uint8_t> data(144);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 37 + 11) % 256);
+    MakeTestInput<uint8_t>(b, "x", TestInputDef<uint8_t>({1, 4, 6, 6}, false, data));
+    b.AddDequantizeLinearNode<uint8_t>("x_dq", "x", input_scale, input_zero, "xf");
+    b.Make1DInitializer<int64_t>("shape", {1, 8, 3, 6});
+    b.AddNode("reshape", "Reshape", {"xf", "shape"}, {"mid"});
+    b.AddQuantizeLinearNode<uint8_t>("y_q", "mid", output_scale, output_zero, "y");
+    b.AddDequantizeLinearNode<uint8_t>("y_dq", "y", output_scale, output_zero, "yf");
+    b.MakeOutput("yf");
+  };
+  const size_t converts = input_scale == output_scale && input_zero != output_zero ? 1 : 0;
+  RunRequantizationTest(build, output_scale, converts);
+}
+
+}  // namespace
+
+TEST_F(QnnHTPBackendTests, ReshapeRequantizationZeroPointOnly) {
+  RunReshapeRequantization(0.02819487f, 255, 0.02819487f, 88);
+}
+
+TEST_F(QnnHTPBackendTests, ReshapeRequantizationScaleOnly) {
+  RunReshapeRequantization(0.02f, 128, 0.04f, 128);
+}
+
+TEST_F(QnnHTPBackendTests, ReshapeRequantizationScaleAndZeroPoint) {
+  RunReshapeRequantization(0.02f, 200, 0.05f, 30);
+}
+
+TEST_F(QnnHTPBackendTests, ReshapeEqualEncodingHasNoConvert) {
+  RunReshapeRequantization(0.02f, 128, 0.02f, 128);
+}
+
 }  // namespace test
 }  // namespace onnxruntime
 #endif  // !defined(ORT_MINIMAL_BUILD)
