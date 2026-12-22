@@ -1,8 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS && \
-    (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <string>
 
@@ -15,6 +14,10 @@ namespace test {
 class QnnSnapshot_RandomNormalLike_SessionTest : public QnnHTPBackendTests,
                                                  public ::testing::WithParamInterface<RandomNormalLikeSpec> {};
 
+// Only QDQ scenarios need an ORT session: constructing a mock QDQ NodeUnit
+// would assume the selector's result for optional input DQ, signed/mixed Q,
+// observable float outputs and multiple consumers. Float-only generator/Cast/
+// Add contracts use the cheaper OpBuilder Snapshot tier instead.
 TEST_P(QnnSnapshot_RandomNormalLike_SessionTest, Case) {
   const auto& spec = GetParam();
   ProviderOptions options{{"backend_type", "htp"}};
@@ -30,10 +33,10 @@ TEST_P(QnnSnapshot_RandomNormalLike_SessionTest, Case) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_RandomNormalLike_SessionTest, ::testing::ValuesIn(kRandomNormalLikeSpecs),
+    , QnnSnapshot_RandomNormalLike_SessionTest, ::testing::ValuesIn(kRandomNormalLikeQDQSpecs),
     [](const ::testing::TestParamInfo<RandomNormalLikeSpec>& info) { return std::string(info.param.name); });
 
 }  // namespace test
 }  // namespace onnxruntime
 
-#endif  // non-minimal internal-symbol build on legacy HTP platforms
+#endif  // non-minimal internal-symbol build

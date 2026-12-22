@@ -38,6 +38,25 @@ namespace onnxruntime {
 namespace test {
 
 // ============================================================
+// Typed attributes through the maintained fake graph API
+// ============================================================
+
+TEST(QnnUnit_OrtApiTest, FakeFloatAttribute_PreservesValueAndTypedDefaults) {
+  auto node = MakeMockNodeUnit("Identity", {}, {}, "attribute_test", "", 13, 0,
+                               {FakeOpAttr::MakeFloat("fraction", 0.375f), FakeOpAttr::MakeInt64("integer", 7)});
+  OrtNodeAttrHelper helper(node.Get());
+  ASSERT_TRUE(helper.HasAttr("fraction"));
+  const auto fraction = helper.GetFloat("fraction");
+  ASSERT_TRUE(fraction.has_value());
+  EXPECT_FLOAT_EQ(*fraction, 0.375f);
+  EXPECT_FLOAT_EQ(helper.Get("fraction", 99.0f), 0.375f);
+  EXPECT_FLOAT_EQ(helper.Get("missing", 99.0f), 99.0f);
+  EXPECT_FLOAT_EQ(helper.Get("integer", 99.0f), 99.0f);
+  EXPECT_FALSE(helper.GetFloat("missing").has_value());
+  EXPECT_EQ(helper.Get("integer", int64_t{-1}), 7);
+}
+
+// ============================================================
 // GetProviderOptionPrefix
 // ============================================================
 

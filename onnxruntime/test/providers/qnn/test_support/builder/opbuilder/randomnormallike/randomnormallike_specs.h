@@ -62,5 +62,15 @@ inline const std::vector<RandomNormalLikeSpec> kRandomNormalLikeSpecs{
     {"AddDownstream", false, false, true, false, RandomNormalLikeOutputUse::QuantizedOnly, 0, 1, RandomNormalLikeQuantType::None, RandomNormalLikeQuantType::None, 0, 0, {1, 4, 3}},
 };
 
+// Float-only translation needs no ORT selector/partition; QDQ grouping does.
+// These subsets preserve the original scenario definitions and Accuracy IDs.
+inline const std::vector<RandomNormalLikeSpec> kRandomNormalLikeFloatSpecs{
+    kRandomNormalLikeSpecs[0], kRandomNormalLikeSpecs[1], kRandomNormalLikeSpecs[2], kRandomNormalLikeSpecs[3],
+    kRandomNormalLikeSpecs[4], kRandomNormalLikeSpecs[5], kRandomNormalLikeSpecs[6], kRandomNormalLikeSpecs[19]};
+inline const std::vector<RandomNormalLikeSpec> kRandomNormalLikeQDQSpecs{
+    kRandomNormalLikeSpecs[7], kRandomNormalLikeSpecs[8], kRandomNormalLikeSpecs[9], kRandomNormalLikeSpecs[10],
+    kRandomNormalLikeSpecs[11], kRandomNormalLikeSpecs[12], kRandomNormalLikeSpecs[13], kRandomNormalLikeSpecs[14],
+    kRandomNormalLikeSpecs[15], kRandomNormalLikeSpecs[16], kRandomNormalLikeSpecs[17], kRandomNormalLikeSpecs[18]};
+
 }  // namespace test
 }  // namespace onnxruntime
