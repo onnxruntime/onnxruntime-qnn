@@ -12,6 +12,7 @@ namespace qnn {
 
 OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateAcosOpBuilder("Acos", *this);
+  CreateAsinhOpBuilder("Asinh", *this);
   CreateArgMaxMinOpBuilder("ArgMax", *this);
   CreateArgMaxMinOpBuilder("ArgMin", *this);
   CreateArrayFeatureExtractorOpBuilder("ArrayFeatureExtractor", *this);
