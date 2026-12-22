@@ -847,6 +847,21 @@ Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
   auto profile_backend_handle = profiling_scope.Handle();
 
   auto thread_id = std::this_thread::get_id();
+
+  // The pre-run vote counts this run as in flight; pair it with the post-run vote on every exit
+  // path, or a leaked count blocks the burst/SHP release and pins the HTP boosted.
+  bool post_run_handled = false;
+  auto post_run_on_exit = gsl::finally([&]() {
+    if (post_run_handled) {
+      return;
+    }
+    Ort::Status post_run_status = qnn_backend_manager_->SetPerThreadHtpPowerConfigs(thread_id, false);
+    if (!post_run_status.IsOK()) {
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                  ("Post-run HTP power vote failed on scope exit: " + post_run_status.GetErrorMessage()).c_str());
+    }
+  });
+
   RETURN_IF_ERROR(qnn_backend_manager_->SetPerThreadHtpPowerConfigs(thread_id, true));
 
   const QnnGraphProfile graph_profile(profile_backend_handle);
@@ -861,7 +876,14 @@ Ort::Status QnnModel::BindAndExecuteGraph(OrtKernelContext* context,
 
   profiling_scope.Complete(profiling_info);
 
-  RETURN_IF_ERROR(qnn_backend_manager_->SetPerThreadHtpPowerConfigs(thread_id, false));
+  {
+    Ort::Status post_run_status = qnn_backend_manager_->SetPerThreadHtpPowerConfigs(thread_id, false);
+    post_run_handled = true;
+    if (!post_run_status.IsOK()) {
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                  ("Post-run HTP power vote failed: " + post_run_status.GetErrorMessage()).c_str());
+    }
+  }
 
   bool queued_for_ort = false;
 #if QNN_ORT_EP_PROFILING_API_ENABLED

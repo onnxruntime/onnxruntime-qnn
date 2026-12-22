@@ -81,6 +81,67 @@ constexpr std::string_view kGenieBackendTypeName{"genie"};
 
 constexpr const char* kQnnOpAffinityKey = "op_affinity";
 
+namespace {
+
+// Votes the session perf mode around a compile. Begin()/End() return the vote status so the
+// compile fails on error; the destructor applies the end vote on any exit that skipped End().
+class ScopedHtpCompilePowerVote {
+ public:
+  ScopedHtpCompilePowerVote(qnn::QnnBackendManager& backend_manager,
+                            std::optional<uint32_t> htp_power_config_id,
+                            qnn::HtpPerformanceMode perf_mode,
+                            uint32_t rpc_polling_time,
+                            uint32_t rpc_control_latency)
+      : backend_manager_(backend_manager),
+        htp_power_config_id_(htp_power_config_id),
+        perf_mode_(perf_mode),
+        rpc_polling_time_(rpc_polling_time),
+        rpc_control_latency_(rpc_control_latency) {}
+
+  ~ScopedHtpCompilePowerVote() {
+    if (begin_called_ && !finalized_ && htp_power_config_id_.has_value()) {
+      // A destructor cannot propagate the error; ignore it.
+      static_cast<void>(backend_manager_.EndHtpCompilePowerVote(*htp_power_config_id_, perf_mode_,
+                                                                rpc_polling_time_, rpc_control_latency_));
+    }
+  }
+
+  Ort::Status Begin() {
+    begin_called_ = true;
+    if (!htp_power_config_id_.has_value()) {
+      return Ort::Status();
+    }
+    return backend_manager_.BeginHtpCompilePowerVote(*htp_power_config_id_, perf_mode_, rpc_polling_time_,
+                                                     rpc_control_latency_);
+  }
+
+  Ort::Status End() {
+    if (!htp_power_config_id_.has_value()) {
+      finalized_ = true;
+      return Ort::Status();
+    }
+    Ort::Status status = backend_manager_.EndHtpCompilePowerVote(*htp_power_config_id_, perf_mode_,
+                                                                 rpc_polling_time_, rpc_control_latency_);
+    // On failure the destructor retries so the idle vote is still applied.
+    finalized_ = status.IsOK();
+    return status;
+  }
+
+  ScopedHtpCompilePowerVote(const ScopedHtpCompilePowerVote&) = delete;
+  ScopedHtpCompilePowerVote& operator=(const ScopedHtpCompilePowerVote&) = delete;
+
+ private:
+  qnn::QnnBackendManager& backend_manager_;
+  std::optional<uint32_t> htp_power_config_id_;
+  qnn::HtpPerformanceMode perf_mode_;
+  uint32_t rpc_polling_time_;
+  uint32_t rpc_control_latency_;
+  bool begin_called_ = false;
+  bool finalized_ = false;
+};
+
+}  // namespace
+
 // Best-effort mapping from a resolved backend library path to the QnnBackendType it will load.
 // Both the 'backend_type' and 'backend_path' provider options funnel into a single backend_path
 // string (ParseBackendTypeName turns the former into the latter).
@@ -1862,6 +1923,8 @@ QnnEp::~QnnEp() {
 
     std::lock_guard<std::mutex> lock(config_id_mutex_);
     if (htp_power_config_id_.has_value()) {
+      // Release the vote first so no elevated vote outlives the session.
+      qnn_backend_manager_->ReleaseHtpPowerVote(*htp_power_config_id_);
       qnn_backend_manager_->DestroyHTPPowerConfigID(*htp_power_config_id_);
     }
   }
@@ -2837,7 +2900,15 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
     } else {
       finalize_start = std::chrono::steady_clock::now();
 #endif
-      RETURN_IF_NOT_OK(qnn_model->FinalizeGraphs(logger_));
+      {
+        // Boost only around graphFinalize(); ComposeGraph is host-side and stays on the idle vote.
+        ScopedHtpCompilePowerVote power_vote(*qnn_backend_manager_, GetOptionalHtpPowerConfigId(),
+                                             default_htp_performance_mode_, default_rpc_polling_time_,
+                                             default_rpc_control_latency_);
+        RETURN_IF_NOT_OK(power_vote.Begin());
+        RETURN_IF_NOT_OK(qnn_model->FinalizeGraphs(logger_));
+        RETURN_IF_NOT_OK(power_vote.End());
+      }
 #if defined(_WIN32) && QNN_ARCH_ARM64
       end = std::chrono::steady_clock::now();
       total_finalize_time += std::chrono::duration_cast<std::chrono::milliseconds>(end - finalize_start);
@@ -2864,12 +2935,20 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
     qnn::thread::QnnJobThreadPool tp(num_graph_prepare_threads_);
     tp.Start();
     finalize_start = std::chrono::steady_clock::now();
-    for (auto& model_info : model_infos) {
-      tp.SubmitJob([qnn_model = model_info.model.get(), &logger = logger_, res = &model_info.result] {
-        *res = qnn_model->FinalizeGraphs(logger);
-      });
+    {
+      // One vote for the whole batch; do not vote from inside the per-thread jobs.
+      ScopedHtpCompilePowerVote power_vote(*qnn_backend_manager_, GetOptionalHtpPowerConfigId(),
+                                           default_htp_performance_mode_, default_rpc_polling_time_,
+                                           default_rpc_control_latency_);
+      RETURN_IF_NOT_OK(power_vote.Begin());
+      for (auto& model_info : model_infos) {
+        tp.SubmitJob([qnn_model = model_info.model.get(), &logger = logger_, res = &model_info.result] {
+          *res = qnn_model->FinalizeGraphs(logger);
+        });
+      }
+      tp.WaitForQueuedJobsToFinish();
+      RETURN_IF_NOT_OK(power_vote.End());
     }
-    tp.WaitForQueuedJobsToFinish();
     end = std::chrono::steady_clock::now();
     total_finalize_time = std::chrono::duration_cast<std::chrono::milliseconds>(end - finalize_start);
 
@@ -3408,9 +3487,21 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
                   "enable_htp_graph_splitting=1 has no effect because the input model is already a pre-compiled "
                   "context binary. Graph splitting is applied at context creation time, not at load time.");
     }
-    return ep->CompileContextModel(graphs, fused_nodes, count, node_compute_infos);
+    ScopedHtpCompilePowerVote power_vote(*ep->qnn_backend_manager_, ep->GetOptionalHtpPowerConfigId(),
+                                         ep->default_htp_performance_mode_, ep->default_rpc_polling_time_,
+                                         ep->default_rpc_control_latency_);
+    RETURN_IF_NOT_OK(power_vote.Begin());
+    OrtStatus* status = ep->CompileContextModel(graphs, fused_nodes, count, node_compute_infos);
+    RETURN_IF_NOT_OK(power_vote.End());
+    return status;
   } else if (qnn::IsOrtGraphHasDlcCtxNode(graphs, count, ep->ort_api)) {
-    return ep->CompileDlcContextModel(this_ptr, graphs, fused_nodes, count, node_compute_infos);
+    ScopedHtpCompilePowerVote power_vote(*ep->qnn_backend_manager_, ep->GetOptionalHtpPowerConfigId(),
+                                         ep->default_htp_performance_mode_, ep->default_rpc_polling_time_,
+                                         ep->default_rpc_control_latency_);
+    RETURN_IF_NOT_OK(power_vote.Begin());
+    OrtStatus* status = ep->CompileDlcContextModel(this_ptr, graphs, fused_nodes, count, node_compute_infos);
+    RETURN_IF_NOT_OK(power_vote.End());
+    return status;
   }
 
 #if defined(_WIN32) && QNN_ARCH_ARM64
@@ -3711,15 +3802,25 @@ bool QnnEp::GetPerThreadHtpPowerConfigs(qnn::PerThreadHtpPowerConfigs_t& per_thr
     per_thread_htp_power_configs.rpc_control_latency = default_rpc_control_latency_;
   }
 
-  uint32_t rpc_polling_time = 0;
-  if (qnn::HtpPerformanceMode::kHtpBurst == pre_run_htp_performance_mode) {
-    rpc_polling_time = 9999;
+  // Runs without a run-option mode still vote the dynamic/session mode, so each run end can
+  // release it to the idle vote.
+  per_thread_htp_power_configs.rpc_polling_time = qnn::kDisableRpcPolling;
+  if (qnn::HtpPerformanceMode::kHtpDefault != dynamic_htp_performance_mode_) {
+    per_thread_htp_power_configs.default_perf_mode = dynamic_htp_performance_mode_;
+    per_thread_htp_power_configs.rpc_polling_time = dynamic_rpc_polling_time_;
+    configs_set = true;
+  } else if (qnn::HtpPerformanceMode::kHtpDefault != default_htp_performance_mode_) {
+    per_thread_htp_power_configs.default_perf_mode = default_htp_performance_mode_;
+    per_thread_htp_power_configs.rpc_polling_time = default_rpc_polling_time_;
+    configs_set = true;
   }
 
   if (qnn::HtpPerformanceMode::kHtpDefault != pre_run_htp_performance_mode) {
     per_thread_htp_power_configs.pre_run_perf_mode = pre_run_htp_performance_mode;
     // rpc polling time will only be updated with perf mode changes
-    per_thread_htp_power_configs.rpc_polling_time = rpc_polling_time;
+    if (qnn::HtpPerformanceMode::kHtpBurst == pre_run_htp_performance_mode) {
+      per_thread_htp_power_configs.rpc_polling_time = qnn::kMaxRpcPolling;
+    }
     configs_set = true;
   }
 
@@ -3912,18 +4013,11 @@ OrtStatus* ORT_API_CALL QnnEp::SetDynamicOptionsImpl(_In_ OrtEp* this_ptr,
       qnn::HtpPerformanceMode htp_performance_mode = qnn::HtpPerformanceMode::kHtpDefault;
       ParseHtpPerformanceMode(value, htp_performance_mode, ep->logger_);
 
-      uint32_t rpc_polling_time = 0;
-      if (htp_performance_mode == qnn::HtpPerformanceMode::kHtpBurst) {
-        rpc_polling_time = 9999;
-      }
-
-      uint32_t htp_power_config_id = 0;
-      if (ep->GetHtpPowerConfigId(htp_power_config_id)) {
-        RETURN_IF_NOT_OK(ep->qnn_backend_manager_->SetHtpPowerConfigs(htp_power_config_id,
-                                                                      htp_performance_mode,
-                                                                      rpc_polling_time,
-                                                                      ep->default_rpc_control_latency_));
-      }
+      // Applied at each run start and released at run end, so an idle session holds no vote.
+      // Setting "default" clears the override and falls back to the session mode.
+      ep->dynamic_htp_performance_mode_ = htp_performance_mode;
+      ep->dynamic_rpc_polling_time_ =
+          htp_performance_mode == qnn::HtpPerformanceMode::kHtpBurst ? qnn::kMaxRpcPolling : qnn::kDisableRpcPolling;
     } else {
       ORT_CXX_LOG(ep->logger_,
                   ORT_LOGGING_LEVEL_ERROR,
@@ -4144,6 +4238,14 @@ bool QnnEp::GetHtpPowerConfigId(uint32_t& htp_power_config_id) {
   return true;
 }
 
+std::optional<uint32_t> QnnEp::GetOptionalHtpPowerConfigId() {
+  uint32_t htp_power_config_id = 0;
+  if (!GetHtpPowerConfigId(htp_power_config_id)) {
+    return std::nullopt;
+  }
+  return htp_power_config_id;
+}
+
 void QnnEp::CreateHtpPowerConfigId() const {
   std::lock_guard<std::mutex> lock(config_id_mutex_);
   if (htp_power_config_id_.has_value()) {
@@ -4153,19 +4255,11 @@ void QnnEp::CreateHtpPowerConfigId() const {
   constexpr uint32_t core_id = 0;
   uint32_t htp_power_config_id;
 
-  Ort::Status rt = qnn_backend_manager_->CreateHtpPowerCfgId(device_id_, core_id, htp_power_config_id);
+  // Creating the id does not vote; compile and run guards vote around the HTP work only.
+  Ort::Status rt = qnn_backend_manager_->InitializePowerCfgId(device_id_, core_id, htp_power_config_id);
 
   if (rt.IsOK()) {
     htp_power_config_id_ = htp_power_config_id;
-
-    rt = qnn_backend_manager_->SetHtpPowerConfigs(htp_power_config_id,
-                                                  default_htp_performance_mode_,
-                                                  default_rpc_polling_time_,
-                                                  default_rpc_control_latency_);
-
-    if (!rt.IsOK()) {
-      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, "Unable to set HTP power configurations.");
-    }
   } else {
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, "Failed to create HTP power config id.");
   }
@@ -4301,6 +4395,7 @@ QnnEp::ScopedPerSocQnnBackendSetup::~ScopedPerSocQnnBackendSetup() {
     }
   } else {
     if (qnn::IsNpuBackend(ep_.qnn_backend_manager_->GetQnnBackendType()) && ep_.htp_power_config_id_.has_value()) {
+      ep_.qnn_backend_manager_->ReleaseHtpPowerVote(*ep_.htp_power_config_id_);
       ep_.qnn_backend_manager_->DestroyHTPPowerConfigID(*ep_.htp_power_config_id_);
       ep_.htp_power_config_id_.reset();
     }

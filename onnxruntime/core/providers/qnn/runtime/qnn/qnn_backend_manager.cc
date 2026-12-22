@@ -2646,23 +2646,11 @@ Ort::Status QnnBackendManager::CreateHtpPowerCfgId(uint32_t device_id,
   return Ort::Status();
 }
 
-Ort::Status QnnBackendManager::SetHtpPowerConfigs(uint32_t htp_power_config_client_id,
-                                                  HtpPerformanceMode htp_performance_mode,
-                                                  uint32_t rpc_polling_time,
-                                                  uint32_t rpc_control_latency) {
-  // This function is called in QNN EP's OnRunStart() even if QNN backend setup failed and the model is assigned
-  // to a different EP. Therefore, we have to check that backend setup actually completed before trying to
-  // set an HTP power config ID. Otherwise, this causes a segfault because the QNN backend lib is unloaded.
-  RETURN_IF_NOT(backend_setup_completed_, "Cannot set HTP power config ID if backend setup is not complete.");
-  RETURN_IF_ERROR(htp_power_config_manager_.AddRpcPollingTime(rpc_polling_time, *logger_ptr_));
-  RETURN_IF_ERROR(htp_power_config_manager_.AddRpcControlLatency(rpc_control_latency, *logger_ptr_));
-  RETURN_IF_ERROR(htp_power_config_manager_.AddHtpPerformanceMode(htp_performance_mode,
-                                                                  htp_power_config_client_id,
-                                                                  *logger_ptr_));
-  RETURN_IF_ERROR(htp_power_config_manager_.SetPowerConfig(htp_power_config_client_id,
-                                                           GetQnnInterface(),
-                                                           *logger_ptr_));
-
+Ort::Status QnnBackendManager::InitializePowerCfgId(uint32_t device_id,
+                                                    uint32_t core_id,
+                                                    uint32_t& htp_power_config_id) {
+  RETURN_IF_ERROR(CreateHtpPowerCfgId(device_id, core_id, htp_power_config_id));
+  htp_power_config_manager_.StartReleaseWorker(GetQnnInterface(), *logger_ptr_);
   return Ort::Status();
 }
 
@@ -2672,32 +2660,53 @@ Ort::Status QnnBackendManager::SetPerThreadHtpPowerConfigs(const std::thread::id
     return Ort::Status();
   }
 
-  auto htp_power_config_id = htp_power_configs.power_config_id;
-  if (pre_run) {
-    if (htp_power_configs.pre_run_perf_mode.has_value()) {
-      RETURN_IF_ERROR(htp_power_config_manager_.AddHtpPerformanceMode(*htp_power_configs.pre_run_perf_mode,
-                                                                      htp_power_config_id,
-                                                                      *logger_ptr_));
-    }
+  // The run-specific mode wins over the session/dynamic default; with neither set, nothing votes.
+  const auto& run_mode = pre_run ? htp_power_configs.pre_run_perf_mode : htp_power_configs.post_run_perf_mode;
+  std::optional<HtpPerformanceMode> perf_mode = run_mode.has_value() ? run_mode
+                                                                     : htp_power_configs.default_perf_mode;
 
-    if (htp_power_configs.rpc_control_latency.has_value()) {
-      RETURN_IF_ERROR(htp_power_config_manager_.AddRpcControlLatency(*htp_power_configs.rpc_control_latency,
-                                                                     *logger_ptr_));
-    }
-
-    if (htp_power_configs.rpc_polling_time.has_value()) {
-      RETURN_IF_ERROR(htp_power_config_manager_.AddRpcPollingTime(*htp_power_configs.rpc_polling_time,
-                                                                  *logger_ptr_));
-    }
-  } else if (htp_power_configs.post_run_perf_mode.has_value()) {
-    RETURN_IF_ERROR(htp_power_config_manager_.AddHtpPerformanceMode(*htp_power_configs.post_run_perf_mode,
-                                                                    htp_power_config_id,
-                                                                    *logger_ptr_));
+  // A pre-run vote must always get its end, or the in-flight count leaks and the vote stays held.
+  if (!pre_run && !perf_mode.has_value()) {
+    perf_mode = htp_power_configs.pre_run_perf_mode;
+  }
+  if (!perf_mode.has_value()) {
+    return Ort::Status();
   }
 
-  RETURN_IF_ERROR(htp_power_config_manager_.SetPowerConfig(htp_power_config_id, GetQnnInterface(), *logger_ptr_));
+  const uint32_t rpc_polling_time = htp_power_configs.rpc_polling_time.value_or(kDisableRpcPolling);
+  const uint32_t rpc_control_latency = htp_power_configs.rpc_control_latency.value_or(kDisableRpcControlLatency);
+  if (pre_run) {
+    return htp_power_config_manager_.BeginVote(htp_power_configs.power_config_id, *perf_mode, rpc_polling_time,
+                                               rpc_control_latency, true, GetQnnInterface(), *logger_ptr_);
+  }
 
-  return Ort::Status();
+  return htp_power_config_manager_.EndVote(htp_power_configs.power_config_id, *perf_mode, rpc_polling_time,
+                                           rpc_control_latency, true, GetQnnInterface(), *logger_ptr_);
+}
+
+Ort::Status QnnBackendManager::BeginHtpCompilePowerVote(uint32_t htp_power_config_client_id,
+                                                        HtpPerformanceMode htp_performance_mode,
+                                                        uint32_t rpc_polling_time,
+                                                        uint32_t rpc_control_latency) {
+  RETURN_IF_NOT(backend_setup_completed_, "Cannot set HTP power config if backend setup is not complete.");
+  return htp_power_config_manager_.BeginVote(htp_power_config_client_id, htp_performance_mode, rpc_polling_time,
+                                             rpc_control_latency, false, GetQnnInterface(), *logger_ptr_);
+}
+
+Ort::Status QnnBackendManager::EndHtpCompilePowerVote(uint32_t htp_power_config_client_id,
+                                                      HtpPerformanceMode htp_performance_mode,
+                                                      uint32_t rpc_polling_time,
+                                                      uint32_t rpc_control_latency) {
+  RETURN_IF_NOT(backend_setup_completed_, "Cannot set HTP power config if backend setup is not complete.");
+  return htp_power_config_manager_.EndVote(htp_power_config_client_id, htp_performance_mode, rpc_polling_time,
+                                           rpc_control_latency, false, GetQnnInterface(), *logger_ptr_);
+}
+
+void QnnBackendManager::ReleaseHtpPowerVote(uint32_t htp_power_config_client_id) {
+  if (!backend_setup_completed_) {
+    return;
+  }
+  htp_power_config_manager_.ReleaseVote(htp_power_config_client_id, GetQnnInterface(), *logger_ptr_);
 }
 
 Ort::Status QnnBackendManager::AddPerThreadHtpPowerConfigMapping(const std::thread::id& thread_id,
@@ -2776,6 +2785,9 @@ Ort::Status QnnBackendManager::TerminateQnnLog() {
 }
 
 void QnnBackendManager::ReleaseResources() {
+  // The deferred-release worker calls into the backend library, so stop it before unloading.
+  htp_power_config_manager_.StopReleaseWorker();
+
   // Each sub-function guards against releasing resources that were never created,
   // so all calls are safe regardless of how far setup progressed.
   auto result = ReleaseContext();
