@@ -176,6 +176,8 @@ typedef struct PerThreadHtpPowerConfigs {
   std::optional<HtpPerformanceMode> post_run_perf_mode;
   std::optional<uint32_t> rpc_control_latency;
   std::optional<uint32_t> rpc_polling_time;
+  // Session (or dynamic) mode, used when pre_run_perf_mode/post_run_perf_mode is not set.
+  std::optional<HtpPerformanceMode> default_perf_mode;
 
   uint32_t power_config_id = 0;
 } PerThreadHtpPowerConfigs_t;
@@ -229,6 +231,9 @@ constexpr const int kSleepMinLatency = 40;
 constexpr const int kSleepLowLatency = 100;
 constexpr const int kSleepMediumLatency = 1000;
 constexpr const int kSleepHighLatency = 2000;
+constexpr const int kSleepHigherLatency = 65535;
+// Burst/SHP votes are held this long after a run before the idle vote is applied.
+constexpr const uint64_t kDefaultTimerTimeoutUs = 300000;
 constexpr const int kDcvsDisable = 0;
 constexpr const int kDcvsEnable = 1;
 constexpr const uint32_t kDisableRpcPolling = 0;

@@ -232,6 +232,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
   void CreateHtpPowerConfigId() const;
   // Will return false if htp_power_config_id_ has no value
   bool GetHtpPowerConfigId(uint32_t& htp_power_config_id);
+  std::optional<uint32_t> GetOptionalHtpPowerConfigId();
 
   // htp_power_config_id_ must be created during GetCapability() as it is the only
   // step during setup/initialization in which QNNBackendManager is setup and ready.
@@ -283,6 +284,9 @@ class QnnEp : public OrtEp, public ApiPtrs {
   qnn::HtpPerformanceMode default_htp_performance_mode_{qnn::HtpPerformanceMode::kHtpDefault};
   uint32_t default_rpc_control_latency_ = 0;
   uint32_t default_rpc_polling_time_ = 0;
+  // Set by the htp_performance_mode dynamic option; overrides the session mode at each run start.
+  qnn::HtpPerformanceMode dynamic_htp_performance_mode_{qnn::HtpPerformanceMode::kHtpDefault};
+  uint32_t dynamic_rpc_polling_time_ = 0;
   qnn::ModelSettings model_settings_ = {};
   qnn::HtpGraphConfigs_t htp_graph_configs_;
 
