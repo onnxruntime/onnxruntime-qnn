@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -14,12 +15,48 @@
 #include <vector>
 
 #include "core/providers/qnn/ort_api.h"
+#include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 
 namespace onnxruntime {
 namespace qnn {
 namespace utils {
+
+int GetQnnLayoutConversionDecision(std::string_view domain, std::string_view op_type) {
+  if (domain == kOnnxDomain) {
+    // These native builders require ORT to convert their data layout.
+    if (op_type == "Upsample" || op_type == "GroupNormalization" || op_type == "RoiAlign" ||
+        op_type == "MaxRoiPool" || op_type == "LpPool") {
+      return 1;
+    }
+    // These builders handle quantized NCHW/NHWC transposes internally.
+    if (op_type == "QLinearConv" || op_type == "ConvInteger") {
+      return 0;
+    }
+  }
+  return -1;
+}
+
+bool RequiresOrtNhwcRewrite(std::string_view domain, std::string_view op_type) {
+  const int decision = GetQnnLayoutConversionDecision(domain, op_type);
+  if (decision >= 0) {
+    return decision != 0;
+  }
+  // shortcut: mirrors ORT 1.30's layout-sensitive set; update it when the ORT dependency changes.
+  if (domain == kOnnxDomain) {
+    static constexpr std::string_view ops[]{
+        "BatchNormalization", "InstanceNormalization", "Conv", "ConvTranspose",
+        "AveragePool", "MaxPool", "MaxUnpool", "GlobalAveragePool", "GlobalLpPool", "GlobalMaxPool",
+        "LRN", "GridSample", "DepthToSpace", "SpaceToDepth", "Resize"};
+    return std::find(std::begin(ops), std::end(ops), op_type) != std::end(ops);
+  }
+  if (domain == kMSDomain) {
+    return op_type == "FusedConv" || op_type == "GridSample" ||
+           op_type == "QLinearAveragePool" || op_type == "QLinearGlobalAveragePool";
+  }
+  return false;
+}
 
 void UniqueNameGeneratorImpl::Reset() {
   std::lock_guard<std::mutex> lock(mutex_);

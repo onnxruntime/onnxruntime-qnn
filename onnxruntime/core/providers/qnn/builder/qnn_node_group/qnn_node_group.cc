@@ -144,9 +144,10 @@ static std::unique_ptr<IQnnNodeGroup> TryUdoFusions(
   if (registered == udo_packages.end()) {
     return nullptr;
   }
-  if (target.Domain() == kMSInternalNHWCDomain) {
+  if (target.Domain() == kMSInternalNHWCDomain ||
+      utils::RequiresOrtNhwcRewrite(target.Domain(), target.OpType())) {
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
-                ("Custom op mapping does not support internal NHWC layout for node " + target.Name() +
+                ("Custom op mapping does not support ORT NHWC layout conversion for node " + target.Name() +
                  " (" + target.OpType() + "); continuing with native support checks.")
                     .c_str());
     return nullptr;

@@ -3706,51 +3706,7 @@ OrtStatus* ORT_API_CALL QnnEp::ShouldConvertDataLayoutForOpImpl(_In_ OrtEp* this
   ORT_UNUSED_PARAMETER(this_ptr);
   ORT_UNUSED_PARAMETER(target_data_layout);
 
-  *should_convert = -1;
-
-  if (std::string(domain) == kOnnxDomain && std::string(op_type) == "Upsample") {
-    // Upsample is translated to QNN's Resize, which requires the NHWC layout for processing.
-    *should_convert = 1;
-  }
-
-  if (std::string(domain) == kOnnxDomain && std::string(op_type) == "GroupNormalization") {
-    // GroupNormalization is translated to QNN's GroupNorm, which requires the NHWC layout for processing.
-    *should_convert = 1;
-  }
-
-  if (std::string(domain) == kOnnxDomain && std::string(op_type) == "RoiAlign") {
-    // RoiAlign is translated to QNN's RoiAlign, which requires the NHWC layout for processing.
-    *should_convert = 1;
-  }
-
-  if (std::string(domain) == kOnnxDomain && std::string(op_type) == "MaxRoiPool") {
-    // MaxRoiPool is decomposed into StridedSlice/ReduceMax/Concat, which require the NHWC layout
-    // for processing.
-    *should_convert = 1;
-  }
-
-  if (std::string(domain) == kOnnxDomain && std::string(op_type) == "LpPool") {
-    // LpPool is translated to a QNN AvgPool-based decomposition, which requires the NHWC layout
-    // for processing.
-    *should_convert = 1;
-  }
-
-  if (std::string(domain) == kOnnxDomain && std::string(op_type) == "QLinearConv") {
-    // QLinearConv's activation is a bare quantized integer graph input whose quant params live in
-    // the x_scale/x_zero_point op inputs, not as tensor metadata. If ORT's layout transformer were
-    // allowed to insert a Transpose on that activation, the Transpose would be a plain uint8/int8
-    // node with no quant params, which HTP rejects. So suppress ORT's layout transform here; the
-    // QLinearConv builder performs the NCHW<->NHWC transposition internally with quant params
-    // attached to every tensor (same strategy as DQConvIntegerFusion for ConvInteger).
-    *should_convert = 0;
-  }
-
-  if (std::string(domain) == kOnnxDomain && std::string(op_type) == "ConvInteger") {
-    // DQConvIntegerFusion handles NCHW->NHWC transposition internally via QNN Transpose ops.
-    // Suppress ORT's layout transformer so it does not rewrite ConvInteger to kMSInternalNHWCDomain,
-    // which would break the fusion's pattern-matching on the second GetCapability pass.
-    *should_convert = 0;
-  }
+  *should_convert = qnn::utils::GetQnnLayoutConversionDecision(domain, op_type);
 
   return nullptr;
 }

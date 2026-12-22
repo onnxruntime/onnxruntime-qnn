@@ -43,6 +43,12 @@ class QnnQuantParamsWrapper;
 
 namespace utils {
 
+// Returns 1/0 for explicit QNN layout conversion policy, or -1 to defer to ORT.
+int GetQnnLayoutConversionDecision(std::string_view domain, std::string_view op_type);
+
+// Resolves explicit QNN policy and ORT's default layout-sensitive operator set.
+bool RequiresOrtNhwcRewrite(std::string_view domain, std::string_view op_type);
+
 template <typename T>
 inline bool IsCompatibleFcBiasShape(const std::vector<T>& bias_shape, T output_channels) {
   return (bias_shape.empty() && output_channels == 1) ||
