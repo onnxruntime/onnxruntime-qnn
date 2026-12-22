@@ -84,6 +84,47 @@ class ConvOpBuilder : public BaseOpBuilder {
                               std::vector<std::string>& input_names) const ORT_MUST_USE_RESULT;
 };
 
+namespace {
+Ort::Status ConvertMixedPrecisionActivation(QnnModelWrapper& qnn_model_wrapper,
+                                            const OrtNodeUnit& node_unit,
+                                            const std::vector<OrtNodeUnitIODef>& inputs,
+                                            std::vector<std::string>& input_names,
+                                            bool do_op_validation) {
+  // Convert a mixed-precision activation/output pair before Conv runs.
+  if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType())) {
+    // 1. Read the Conv's own declared (Q-node) output precision.
+    const auto& conv_output = node_unit.Outputs()[0];
+    Qnn_DataType_t declared_output_dtype = QNN_DATATYPE_FLOAT_32;
+    RETURN_IF_ERROR(utils::GetQnnDataType(conv_output.quant_param.has_value(), conv_output.type,
+                                          declared_output_dtype));
+    Qnn_DataType_t act_dtype = QNN_DATATYPE_FLOAT_32;
+    RETURN_IF_ERROR(utils::GetQnnDataType(inputs[0].quant_param.has_value(), inputs[0].type, act_dtype));
+    // 2. Convert the activation to the declared output's precision before Conv consumes it, or to UFIXED_16 when
+    // the weight is 16-bit and wider than both the activation and the output (HTP needs activation bitwidth >=
+    // weight bitwidth). When the Conv then computes wider than the declared output (e.g. a8w16 -> out8), the
+    // narrowing is left to AddOpWithQuantizedOutput, which emits Conv at the wide precision and converts only
+    // the output.
+    Qnn_DataType_t weight_dtype = QNN_DATATYPE_FLOAT_32;
+    RETURN_IF_ERROR(utils::GetQnnDataType(inputs[1].quant_param.has_value(), inputs[1].type, weight_dtype));
+    // Only widen when the weight is wider than both the output and the activation; a 16-bit activation that is
+    // already wide enough is left untouched. The wide type is always UFIXED_16, regardless of the output's or
+    // weight's signedness: HTP pairs a 16-bit weight (U16 or S16) only with a UFIXED_16 activation and output
+    // (SFIXED_16 activations are only allowed with an 8-bit weight).
+    const int out_bits = utils::FixedPointBitWidth(declared_output_dtype);
+    const int act_bits = utils::FixedPointBitWidth(act_dtype);
+    const int wgt_bits = utils::FixedPointBitWidth(weight_dtype);
+    Qnn_DataType_t target_act_dtype = declared_output_dtype;
+    if (out_bits > 0 && act_bits > 0 && wgt_bits > out_bits && wgt_bits > act_bits) {
+      RETURN_IF_NOT(utils::IsQuant16bit(weight_dtype), "QNN EP: Conv weight wider than output must be 16-bit.");
+      target_act_dtype = QNN_DATATYPE_UFIXED_POINT_16;
+    }
+    RETURN_IF_ERROR(utils::ConvertInputToPrecision(qnn_model_wrapper, node_unit, input_names[0], target_act_dtype,
+                                                   do_op_validation));
+  }
+  return Ort::Status();
+}
+}  // namespace
+
 // Conv/ConvTranspose ops are sensitive with data layout, no special validation so far
 // The nodes from 1st call of GetCapability do not get layout transformer applied, it's still NCHW
 // The nodes from 2nd call of GetCapability get layout transformer applied, it's NHWC
@@ -164,9 +205,10 @@ Ort::Status ConvOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
 
     // HTP requires activation bitwidth >= weight bitwidth (a16w16, a16w8, a16w4, a8w8, a8w4). Checked
     // here, not in ProcessInputs, so an unsatisfiable combo is rejected before layout transform runs.
-    // Conv's actual compute bitwidth is always the wider of the activation's and the output's: when
-    // the activation is wider, it's Converted down only after Conv (AddOpWithQuantizedOutput);
-    // otherwise the activation is Converted up to the output's precision before Conv runs.
+    // Conv's compute bitwidth is the wider of the activation's and the output's: when the activation is
+    // wider, it's Converted down only after Conv (AddOpWithQuantizedOutput); otherwise the activation is
+    // Converted up to the output's precision before Conv runs. A 16-bit weight wider than both is also
+    // satisfied by Converting the activation up to 16 bits (see ConvertMixedPrecisionActivation).
     // See utils::ConvertInputToPrecision.
     Qnn_DataType_t declared_output_dtype = QNN_DATATYPE_FLOAT_32;
     RETURN_IF_ERROR(utils::GetQnnDataType(node_unit.Outputs()[0].quant_param.has_value(),
@@ -178,19 +220,37 @@ Ort::Status ConvOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
     const int weight_bitwidth = utils::FixedPointBitWidth(weight_dtype);
     const int compute_bitwidth = std::max(utils::FixedPointBitWidth(act_dtype_check),
                                           utils::FixedPointBitWidth(declared_output_dtype));
+
+    // HTP Conv3d/TransposeConv3d only accept 8-bit weights (16-bit only for activation/output).
+    RETURN_IF(input_shape.size() == 5 && weight_bitwidth == 16,
+              "QNN EP: 3D Conv/ConvTranspose does not support 16-bit weights.");
     // compute_bitwidth == 0 means both activation and output are float, so there's
     // no fixed-point constraint to enforce.
-    RETURN_IF_NOT(compute_bitwidth == 0 || weight_bitwidth <= compute_bitwidth,
-                  ("Conv's weight bitwidth (" + std::to_string(weight_bitwidth) +
-                   ") exceeds its compute bitwidth (" + std::to_string(compute_bitwidth) + ")")
-                      .c_str());
+    //
+    // A weight wider than max(activation, output) (e.g. a8w16 with an 8-bit output) is handled in
+    // ProcessConv1DInputs / ProcessConv2D3DInputs: the activation is converted up to UFIXED_16, Conv runs
+    // at 16-bit, and AddOpWithQuantizedOutput narrows the result to the declared output. This only
+    // helps on HTP V73+: V69 and older reject 16-bit weights whatever the activation (a16w16 included), so
+    // reject them here to fall back to CPU; otherwise backend validation fails after layout transformation
+    // and the session errors. An unset arch (NONE, e.g. AI Hub conversion) is left to backend validation,
+    // as with the V68 rule below.
+    const auto& htp_arch = qnn_model_wrapper.GetHtpArch();
+    const bool unsupported_16bit_weight_on_old_arch =
+        compute_bitwidth > 0 &&
+        htp_arch != QNN_HTP_DEVICE_ARCH_NONE && htp_arch <= QNN_HTP_DEVICE_ARCH_V69 &&
+        weight_bitwidth == 16;
+    RETURN_IF(unsupported_16bit_weight_on_old_arch,
+              ("QNN EP: Conv with a 16-bit weight (compute bitwidth " + std::to_string(compute_bitwidth) +
+               ") is not supported on HTP arch " + std::to_string(static_cast<int>(htp_arch)) +
+               " (V69 and older).")
+                  .c_str());
 
     // V68 HTP only supports a16w8 among the 16-bit-activation combos, not a16w16 (unlike later
     // HTP archs). Reject here so EP doesn't commit to this op in GetCapability and only discover
     // the failure during QNN's own graph validation. An unset arch (NONE, e.g. AI Hub conversion)
     // is not V68, so it's left to backend validation.
     const int act_bitwidth = utils::FixedPointBitWidth(act_dtype_check);
-    RETURN_IF_NOT(qnn_model_wrapper.GetHtpArch() != QNN_HTP_DEVICE_ARCH_V68 ||
+    RETURN_IF_NOT(htp_arch != QNN_HTP_DEVICE_ARCH_V68 ||
                       act_bitwidth != 16 || weight_bitwidth != 16,
                   "QNN EP: Conv a16w16 is not supported on V68 HTP (only a16w8).");
 
@@ -328,24 +388,11 @@ Ort::Status ConvOpBuilder::ProcessConv2D3DInputs(QnnModelWrapper& qnn_model_wrap
   // Input 0
   //
   RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, inputs[0], logger, input_names));
+
+  RETURN_IF_ERROR(ConvertMixedPrecisionActivation(qnn_model_wrapper, node_unit, inputs, input_names, do_op_validation));
   const std::string act_name = input_names[0];  // activation (input 0)
   const auto& act_wrapper = qnn_model_wrapper.GetQnnTensorWrapper(act_name);
   Qnn_DataType_t act_dtype = act_wrapper.GetTensorDataType();
-
-  // Convert a mixed-precision activation/output pair before Conv runs.
-  if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType())) {
-    // 1. Read the Conv's own declared (Q-node) output precision.
-    const auto& conv_output = node_unit.Outputs()[0];
-    Qnn_DataType_t declared_output_dtype = QNN_DATATYPE_FLOAT_32;
-    RETURN_IF_ERROR(utils::GetQnnDataType(conv_output.quant_param.has_value(), conv_output.type,
-                                          declared_output_dtype));
-    // 2. Convert the activation to the output's precision before Conv consumes it, so Conv computes and emits
-    // natively at declared_output_dtype. A 16-bit activation feeding an 8-bit output is left to
-    // AddOpWithQuantizedOutput, which computes Conv at 16-bit and narrows only the output.
-    RETURN_IF_ERROR(utils::ConvertInputToPrecision(qnn_model_wrapper, node_unit, input_names[0], declared_output_dtype,
-                                                   do_op_validation));
-    act_dtype = qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]).GetTensorDataType();
-  }
 
   // Detect block-quantized weight. Per ONNX opset 21, the scale rank equals the weight rank
   // with scale_shape[1] < weight_shape[1] (the blocked IC axis). Weight is always NCHW
@@ -756,6 +803,8 @@ Ort::Status ConvOpBuilder::ProcessConv1DInputs(QnnModelWrapper& qnn_model_wrappe
       ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("Tensor already added, skip it: " + input0_name).c_str());
     }
   }
+
+  RETURN_IF_ERROR(ConvertMixedPrecisionActivation(qnn_model_wrapper, node_unit, inputs, input_names, do_op_validation));
 
   //
   // Input 1: weight

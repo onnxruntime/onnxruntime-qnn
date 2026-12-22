@@ -1666,7 +1666,7 @@ TEST_F(QnnHTPBackendTests, Conv2D_U8In_U16Out_Mixed) {
 // upconverted to u16 (see conv_op_builder.cc's weight-bitwidth check). Output is also u16, so this is
 // the same act-to-output bridge as Conv2D_U8In_U16Out_Mixed, just weight-driven instead of output-driven.
 TEST_F(QnnHTPBackendTests, Conv2D_U8In_U16Weight_Mixed) {
-  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
@@ -1687,7 +1687,7 @@ TEST_F(QnnHTPBackendTests, Conv2D_U8In_U16Weight_Mixed) {
 
 // Signed int16 weight variant of Conv2D_U8In_U16Weight_Mixed: u8 activation, s16 weight, u16 output.
 TEST_F(QnnHTPBackendTests, Conv2D_U8In_S16Weight_U16Out_Mixed) {
-  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
@@ -1706,10 +1706,10 @@ TEST_F(QnnHTPBackendTests, Conv2D_U8In_S16Weight_U16Out_Mixed) {
       provider_options, 21, ExpectedEPNodeAssignment::All);
 }
 
-// A u16 weight with a u8 declared output can't be satisfied without downconverting the weight, which
-// ConvOpBuilder never does; the node must fall back rather than form an invalid QDQ group.
-TEST_F(QnnHTPBackendTests, Conv2D_U16Weight_U8Out_Rejected) {
-  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+// A u16 weight with a u8 declared output (a8w16 -> out8) is accepted on V73+: the activation is converted up
+// to u16, Conv runs at 16-bit, and AddOpWithQuantizedOutput narrows the result to the declared u8 output.
+TEST_F(QnnHTPBackendTests, Conv2D_U8In_U16Weight_U8Out_Mixed) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
@@ -1725,8 +1725,233 @@ TEST_F(QnnHTPBackendTests, Conv2D_U16Weight_U8Out_Rejected) {
       BuildF32ConvTestCase("Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
       BuildQDQConvMixedDtypeTestCase<uint8_t, uint16_t, uint8_t>(
           "Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
-      provider_options, 21, ExpectedEPNodeAssignment::None);
+      provider_options, 21, ExpectedEPNodeAssignment::All);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Mixed-precision Conv coverage across HTP archs.
+//
+// Trigger case: weight bitwidth (16) > max(activation, output) bitwidth (8), e.g. a8w16 -> out8. ConvOpBuilder
+// converts the activation up to the weight's precision, runs Conv wide, and narrows the output. HTP supports
+// 16-bit weights only with a 16-bit activation, and V68/V69 reject 16-bit weights regardless, so:
+//   - V68, V69 : rejected in IsOpSupported (CPU fallback, ExpectedEPNodeAssignment::None).
+//   - V73+     : accepted (V73, V75, V79, V81 behave the same, so the tests cover V69 and V73 only).
+// On x86 Linux the arch is selected with soc_model; on device the test is skipped unless the device arch matches.
+// ---------------------------------------------------------------------------------------------------------------
+// Configures `provider_options` for HTP arch `arch`. On x86 Linux the arch is selected with soc_model; on device
+// the arch is whatever the device has. Returns false if the test must be skipped (device arch != arch).
+static bool SetUpHtpArchOptions(ProviderOptions& provider_options, QnnHtpDevice_Arch_t arch, uint32_t soc_model) {
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(soc_model);
+  static_cast<void>(arch);
+  return true;
+#else
+  static_cast<void>(soc_model);
+  return QnnHTPBackendTests::HasPlatformAttributes() &&
+         QnnHTPBackendTests::GetPlatformAttributes().htp_arch == arch;
+#endif
+}
+
+template <typename ActQType, typename WeightQType, typename OutQType>
+static void RunConvMixedPrecisionOnArch(QnnHtpDevice_Arch_t arch, uint32_t soc_model,
+                                        ExpectedEPNodeAssignment expected,
+                                        const std::string& op_type = "Conv",
+                                        const std::vector<int64_t>& input_shape = {1, 2, 4, 4},
+                                        const std::vector<int64_t>& weight_shape = {3, 2, 2, 2},
+                                        bool has_bias = true,
+                                        int64_t group = 1,
+                                        const std::vector<int64_t>& strides = {1, 1},
+                                        const std::vector<int64_t>& pads = {0, 0, 0, 0},
+                                        const std::vector<int64_t>& dilations = {1, 1},
+                                        bool static_weights = true) {
+  ProviderOptions provider_options;
+  if (!SetUpHtpArchOptions(provider_options, arch, soc_model)) {
+    GTEST_SKIP() << "Test requires HTP arch " << static_cast<int>(arch);
+  }
+
+  auto num_elems = [](const std::vector<int64_t>& shape) {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    return n;
+  };
+  // ConvTranspose weights are [C_in, C_out/group, ...]; Conv weights are [C_out, C_in/group, ...].
+  const int64_t out_channels = op_type == "ConvTranspose" ? weight_shape[1] * group : weight_shape[0];
+
+  TestInputDef<float> input_def(input_shape, false, GetFloatDataInRange(-10.0f, 10.0f, num_elems(input_shape)));
+  TestInputDef<float> weight_def(weight_shape, static_weights,
+                                 GetFloatDataInRange(-1.0f, 5.0f, num_elems(weight_shape)));
+  TestInputDef<float> bias_def = has_bias
+                                     ? TestInputDef<float>({out_channels}, true,
+                                                           GetFloatDataInRange(-1.0f, 1.0f, static_cast<size_t>(out_channels)))
+                                     : TestInputDef<float>();
+
+  TestQDQModelAccuracy(
+      BuildF32ConvTestCase(op_type, input_def, weight_def, bias_def, strides, pads, dilations, group, "NOTSET"),
+      BuildQDQConvMixedDtypeTestCase<ActQType, WeightQType, OutQType>(
+          op_type, input_def, weight_def, bias_def, strides, pads, dilations, group, "NOTSET"),
+      provider_options, 21, expected);
+}
+
+// Per-channel (per-axis) quantized weights on `arch`. The output uses the activation's type
+// (BuildQDQPerChannelConvTestCase), so a8w16 here means a8w16 -> out8.
+template <typename ActQType, typename WeightQType>
+static void RunConvMixedPrecisionPerChannelOnArch(QnnHtpDevice_Arch_t arch, uint32_t soc_model,
+                                                  ExpectedEPNodeAssignment expected) {
+  ProviderOptions provider_options;
+  if (!SetUpHtpArchOptions(provider_options, arch, soc_model)) {
+    GTEST_SKIP() << "Test requires HTP arch " << static_cast<int>(arch);
+  }
+
+  const std::vector<int64_t> input_shape = {1, 2, 4, 4};
+  const std::vector<int64_t> weight_shape = {3, 2, 2, 2};
+  const std::vector<int64_t> bias_shape = {3};
+  TestInputDef<float> input_def(input_shape, false, GetFloatDataInRange(-10.0f, 10.0f, SizeOfShape(input_shape)));
+  TestInputDef<float> weight_def(weight_shape, true, GetFloatDataInRange(-1.0f, 5.0f, SizeOfShape(weight_shape)));
+  TestInputDef<float> bias_def(bias_shape, true, GetFloatDataInRange(-1.0f, 1.0f, SizeOfShape(bias_shape)));
+
+  TestQDQModelAccuracy(
+      BuildF32ConvTestCase("Conv", input_def, weight_def, bias_def, {1, 1}, {0, 0, 0, 0}, {1, 1}, 1, "NOTSET"),
+      BuildQDQPerChannelConvTestCase<ActQType, WeightQType>("Conv", input_def, weight_def, bias_def,
+                                                            /*weight_quant_axis*/ 0, {1, 1}, {0, 0, 0, 0}, {1, 1},
+                                                            1, "NOTSET"),
+      provider_options, 21, expected);
+}
+
+// One per-channel test for a single arch.
+#define CONV_MP_PER_CHANNEL_ARCH_TEST(NAME, ARCH_TAG, ARCH, SOC, ACT, WGT, EXPECT)                \
+  TEST_F(QnnHTPBackendTests, NAME##_##ARCH_TAG) {                                                 \
+    RunConvMixedPrecisionPerChannelOnArch<ACT, WGT>(ARCH, SOC, ExpectedEPNodeAssignment::EXPECT); \
+  }
+
+// One test per arch, with the expected node assignment given as the last macro argument.
+#define CONV_MP_ARCH_TEST(NAME, ARCH_TAG, ARCH, SOC, ACT, WGT, OUT, EXPECT, ...)                            \
+  TEST_F(QnnHTPBackendTests, NAME##_##ARCH_TAG) {                                                           \
+    RunConvMixedPrecisionOnArch<ACT, WGT, OUT>(ARCH, SOC, ExpectedEPNodeAssignment::EXPECT, ##__VA_ARGS__); \
+  }
+
+// The gate only depends on whether the arch is <= V69 (V68/V69 reject 16-bit weights) or V73+ (V73, V75, V79, V81
+// behave identically), so the tests cover the boundary: V69 and V73.
+// Same expectation on both boundary archs.
+#define CONV_MP_BOUNDARY_ARCHS_TEST(NAME, ACT, WGT, OUT, EXPECT, ...)                                               \
+  CONV_MP_ARCH_TEST(NAME, V69, QNN_HTP_DEVICE_ARCH_V69, QNN_SOC_MODEL_SM8450, ACT, WGT, OUT, EXPECT, ##__VA_ARGS__) \
+  CONV_MP_ARCH_TEST(NAME, V73, QNN_HTP_DEVICE_ARCH_V73, QNN_SOC_MODEL_SM8550, ACT, WGT, OUT, EXPECT, ##__VA_ARGS__)
+
+// V73 only (arch-independent behavior, or V73+ only controls).
+#define CONV_MP_V73_TEST(NAME, ACT, WGT, OUT, EXPECT, ...) \
+  CONV_MP_ARCH_TEST(NAME, V73, QNN_HTP_DEVICE_ARCH_V73, QNN_SOC_MODEL_SM8550, ACT, WGT, OUT, EXPECT, ##__VA_ARGS__)
+
+// V69 rejects (CPU fallback); V73 accepts.
+#define CONV_MP_TRIGGER_TEST(NAME, ACT, WGT, OUT, ...)                                                            \
+  CONV_MP_ARCH_TEST(NAME, V69, QNN_HTP_DEVICE_ARCH_V69, QNN_SOC_MODEL_SM8450, ACT, WGT, OUT, None, ##__VA_ARGS__) \
+  CONV_MP_V73_TEST(NAME, ACT, WGT, OUT, All, ##__VA_ARGS__)
+
+// --- Trigger: 16-bit weight, 8-bit activation and 8-bit output, all sign combinations. ---
+CONV_MP_TRIGGER_TEST(ConvMP_U8Act_U16Wgt_U8Out, uint8_t, uint16_t, uint8_t)
+CONV_MP_TRIGGER_TEST(ConvMP_U8Act_S16Wgt_U8Out, uint8_t, int16_t, uint8_t)
+// Mixed signedness between activation and output.
+// (int8 activation + 16-bit weight is not covered: ORT's QDQ selector does not group such a Conv into a
+// node unit, so it never reaches ConvOpBuilder as a quantized Conv.)
+CONV_MP_TRIGGER_TEST(ConvMP_U8Act_S16Wgt_S8Out, uint8_t, int16_t, int8_t)
+
+// --- Trigger on other 2D Conv shapes (ProcessConv2D3DInputs). ---
+// Depthwise (group == in_channels == out_channels).
+CONV_MP_TRIGGER_TEST(ConvMP_Depthwise_U8Act_S16Wgt_U8Out, uint8_t, int16_t, uint8_t,
+                     "Conv", std::vector<int64_t>{1, 4, 4, 4}, std::vector<int64_t>{4, 1, 2, 2}, true, 4)
+// Grouped, no bias.
+CONV_MP_TRIGGER_TEST(ConvMP_Grouped_NoBias_U8Act_S16Wgt_U8Out, uint8_t, int16_t, uint8_t,
+                     "Conv", std::vector<int64_t>{1, 4, 4, 4}, std::vector<int64_t>{4, 2, 2, 2}, false, 2)
+// No bias, plain Conv.
+CONV_MP_TRIGGER_TEST(ConvMP_NoBias_U8Act_U16Wgt_U8Out, uint8_t, uint16_t, uint8_t,
+                     "Conv", std::vector<int64_t>{1, 2, 4, 4}, std::vector<int64_t>{3, 2, 2, 2}, false)
+// Strides / padding / dilation.
+CONV_MP_TRIGGER_TEST(ConvMP_StridePadDilation_U8Act_S16Wgt_U8Out, uint8_t, int16_t, uint8_t,
+                     "Conv", std::vector<int64_t>{1, 2, 8, 8}, std::vector<int64_t>{3, 2, 3, 3}, true, 1,
+                     std::vector<int64_t>{2, 2}, std::vector<int64_t>{1, 1, 1, 1}, std::vector<int64_t>{2, 2})
+// ConvTranspose (weight layout [C_in, C_out, kH, kW]).
+CONV_MP_TRIGGER_TEST(ConvMP_ConvTranspose_U8Act_S16Wgt_U8Out, uint8_t, int16_t, uint8_t,
+                     "ConvTranspose", std::vector<int64_t>{1, 2, 4, 4}, std::vector<int64_t>{2, 3, 2, 2}, true)
+
+// --- 3D Conv / ConvTranspose (rank-5 input): HTP Conv3d and TransposeConv3d only take 8-bit weights (16 bits
+// only for in[0]/out[0]), so any 16-bit weight must fall back to CPU on every arch, whatever the activation. ---
+// a8w16 -> out8 (the trigger case).
+CONV_MP_V73_TEST(ConvMP_Conv3D_U8Act_S16Wgt_U8Out, uint8_t, int16_t, uint8_t, None,
+                 "Conv", std::vector<int64_t>{1, 2, 4, 4, 4}, std::vector<int64_t>{3, 2, 2, 2, 2}, true, 1,
+                 std::vector<int64_t>{1, 1, 1}, std::vector<int64_t>{0, 0, 0, 0, 0, 0},
+                 std::vector<int64_t>{1, 1, 1})
+// a16w16 -> out16: already unsupported by HTP before the mixed-precision change; now caught early.
+CONV_MP_V73_TEST(ConvMP_Conv3D_U16Act_S16Wgt_U16Out, uint16_t, int16_t, uint16_t, None,
+                 "Conv", std::vector<int64_t>{1, 2, 4, 4, 4}, std::vector<int64_t>{3, 2, 2, 2, 2}, true, 1,
+                 std::vector<int64_t>{1, 1, 1}, std::vector<int64_t>{0, 0, 0, 0, 0, 0},
+                 std::vector<int64_t>{1, 1, 1})
+// ConvTranspose3D (weight layout [C_in, C_out, kD, kH, kW]).
+CONV_MP_V73_TEST(ConvMP_ConvTranspose3D_U8Act_S16Wgt_U8Out, uint8_t, int16_t, uint8_t, None,
+                 "ConvTranspose", std::vector<int64_t>{1, 2, 4, 4, 4}, std::vector<int64_t>{2, 3, 2, 2, 2}, true, 1,
+                 std::vector<int64_t>{1, 1, 1}, std::vector<int64_t>{0, 0, 0, 0, 0, 0},
+                 std::vector<int64_t>{1, 1, 1})
+// 8-bit weight 3D Conv still goes to HTP (V73+; a8w8 is the ordinary path).
+CONV_MP_V73_TEST(ConvMP_Control_Conv3D_U8Act_U8Wgt_U8Out, uint8_t, uint8_t, uint8_t, All,
+                 "Conv", std::vector<int64_t>{1, 2, 4, 4, 4}, std::vector<int64_t>{3, 2, 2, 2, 2}, true, 1,
+                 std::vector<int64_t>{1, 1, 1}, std::vector<int64_t>{0, 0, 0, 0, 0, 0},
+                 std::vector<int64_t>{1, 1, 1})
+
+// --- 1D Conv / ConvTranspose (ProcessConv1DInputs): the activation is widened like the 2D path, so a8w16 -> out8
+// runs on HTP on V73+ and still falls back to CPU on V68/V69. ---
+CONV_MP_TRIGGER_TEST(ConvMP_Conv1D_U8Act_S16Wgt_U8Out, uint8_t, int16_t, uint8_t,
+                     "Conv", std::vector<int64_t>{1, 2, 8}, std::vector<int64_t>{3, 2, 2}, true, 1,
+                     std::vector<int64_t>{1}, std::vector<int64_t>{0, 0}, std::vector<int64_t>{1})
+// ConvTranspose1D (weight layout [C_in, C_out, kW]).
+CONV_MP_TRIGGER_TEST(ConvMP_ConvTranspose1D_U8Act_S16Wgt_U8Out, uint8_t, int16_t, uint8_t,
+                     "ConvTranspose", std::vector<int64_t>{1, 2, 8}, std::vector<int64_t>{2, 3, 2}, true, 1,
+                     std::vector<int64_t>{1}, std::vector<int64_t>{0, 0}, std::vector<int64_t>{1})
+
+// 1D with a dynamic (non-initializer) weight: ProcessConv1DInputs adds Reshape + Transpose nodes for the weight.
+// On V69 the Conv falls back to CPU but the graph's other Q/DQ nodes (including the dynamic weight's) stay on
+// QNN, so the assignment is Some, not None.
+CONV_MP_ARCH_TEST(ConvMP_Conv1D_DynamicWeight_U8Act_S16Wgt_U8Out, V69, QNN_HTP_DEVICE_ARCH_V69,
+                  QNN_SOC_MODEL_SM8450, uint8_t, int16_t, uint8_t, Some,
+                  "Conv", std::vector<int64_t>{1, 2, 8}, std::vector<int64_t>{3, 2, 2}, true, 1,
+                  std::vector<int64_t>{1}, std::vector<int64_t>{0, 0}, std::vector<int64_t>{1}, false)
+CONV_MP_V73_TEST(ConvMP_Conv1D_DynamicWeight_U8Act_S16Wgt_U8Out, uint8_t, int16_t, uint8_t, All,
+                 "Conv", std::vector<int64_t>{1, 2, 8}, std::vector<int64_t>{3, 2, 2}, true, 1,
+                 std::vector<int64_t>{1}, std::vector<int64_t>{0, 0}, std::vector<int64_t>{1}, false)
+
+// --- Per-channel quantized 16-bit weights (a8w16 -> out8). The activation is per-tensor, so the widening Convert
+// is still allowed; this checks that the per-channel weight survives the new path. ---
+CONV_MP_PER_CHANNEL_ARCH_TEST(ConvMP_PerChannel_U8Act_S16Wgt_U8Out, V69, QNN_HTP_DEVICE_ARCH_V69,
+                              QNN_SOC_MODEL_SM8450, uint8_t, int16_t, None)
+CONV_MP_PER_CHANNEL_ARCH_TEST(ConvMP_PerChannel_U8Act_S16Wgt_U8Out, V73, QNN_HTP_DEVICE_ARCH_V73,
+                              QNN_SOC_MODEL_SM8550, uint8_t, int16_t, All)
+
+// --- a16w16 on V69. The backend rejects every 16-bit-weight Conv on V69 whatever the activation, so this should
+// fall back to CPU like the a8w16 case. (V68 is covered by Conv2D_U16Act_U16Weight_RejectedOnV68.) ---
+CONV_MP_ARCH_TEST(ConvMP_A16W16_U16Act_S16Wgt_U16Out, V69, QNN_HTP_DEVICE_ARCH_V69, QNN_SOC_MODEL_SM8450,
+                  uint16_t, int16_t, uint16_t, None)
+CONV_MP_ARCH_TEST(ConvMP_A16W16_U16Act_U16Wgt_U8Out, V69, QNN_HTP_DEVICE_ARCH_V69, QNN_SOC_MODEL_SM8450,
+                  uint16_t, uint16_t, uint8_t, None)
+
+// --- Controls: combinations that must not change. ---
+// a8w8 -> out8 is the ordinary case on every arch.
+CONV_MP_BOUNDARY_ARCHS_TEST(ConvMP_Control_U8Act_U8Wgt_U8Out, uint8_t, uint8_t, uint8_t, All)
+CONV_MP_BOUNDARY_ARCHS_TEST(ConvMP_Control_U8Act_S8Wgt_U8Out, uint8_t, int8_t, uint8_t, All)
+// int8 end to end (8-bit weight, so ORT does group it into a node unit).
+CONV_MP_BOUNDARY_ARCHS_TEST(ConvMP_Control_S8Act_S8Wgt_S8Out, int8_t, int8_t, int8_t, All)
+// Weight already covered by the output/activation precision (V73+): previously accepted, still accepted.
+CONV_MP_V73_TEST(ConvMP_Control_U8Act_U16Wgt_U16Out, uint8_t, uint16_t, uint16_t, All)
+CONV_MP_V73_TEST(ConvMP_Control_U8Act_S16Wgt_U16Out, uint8_t, int16_t, uint16_t, All)
+CONV_MP_V73_TEST(ConvMP_Control_U16Act_U16Wgt_U16Out, uint16_t, uint16_t, uint16_t, All)
+CONV_MP_V73_TEST(ConvMP_Control_U16Act_S16Wgt_U16Out, uint16_t, int16_t, uint16_t, All)
+// 16-bit activation with 8-bit output: existing narrowing path, plus a16w16 -> out8.
+CONV_MP_V73_TEST(ConvMP_Control_U16Act_U8Wgt_U8Out, uint16_t, uint8_t, uint8_t, All)
+CONV_MP_V73_TEST(ConvMP_Control_U16Act_U16Wgt_U8Out, uint16_t, uint16_t, uint8_t, All)
+CONV_MP_V73_TEST(ConvMP_Control_U16Act_S16Wgt_U8Out, uint16_t, int16_t, uint8_t, All)
+
+#undef CONV_MP_PER_CHANNEL_ARCH_TEST
+#undef CONV_MP_TRIGGER_TEST
+#undef CONV_MP_V73_TEST
+#undef CONV_MP_BOUNDARY_ARCHS_TEST
+#undef CONV_MP_ARCH_TEST
 
 // V68 HTP only supports a16w8 among the 16-bit-activation combos, not a16w16 (unlike later HTP
 // archs). A u16 activation with a u16 weight must be rejected on V68 (see conv_op_builder.cc).
@@ -1781,7 +2006,7 @@ TEST_F(QnnHTPBackendTests, Conv2D_U16Act_U8Weight_AcceptedOnV68) {
 // Regression guard: a16w16 must still be accepted on non-V68 arches (here V73/SM8550), since the
 // new V68-specific rejection must not over-reject on other HTP archs.
 TEST_F(QnnHTPBackendTests, Conv2D_U16Act_U16Weight_AcceptedOnV73) {
-  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
