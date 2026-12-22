@@ -3101,7 +3101,8 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
 
   int64_t max_spill_fill_size = 0;
 
-  // Adjust the main_context_pos_list, move the one with max spill fill buffer to the beginning
+  // Load the largest declaration first so it is validated against its binary before
+  // it sets the spill-fill group capacity. Later members must fit that capacity.
   // HTP spill fill buffer only works for multiple QNN contexts generated after QNN v2.28
   if (total_context_size > 1) {
     RETURN_IF_NOT_OK(qnn::TryGetMaxSpillFillSize(graphs,
@@ -3633,6 +3634,7 @@ OrtStatus* QnnEp::ReloadCompiledContext(const OrtGraph** graphs,
       "",  // no file path needed for in-memory load
       fused_node_names[0],
       loaded_models,
+      0,
       0,
       *io_dispatch_);
   if (!load_status.IsOK()) {
