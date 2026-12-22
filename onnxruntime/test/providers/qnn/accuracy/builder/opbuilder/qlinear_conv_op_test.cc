@@ -5,7 +5,6 @@
     (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
 
 #include <filesystem>
-#include <fstream>
 #include <functional>
 
 #include "test/providers/qnn/test_support/builder/opbuilder/qlinear_conv/qlinearconv_utils.h"
@@ -13,25 +12,6 @@
 namespace onnxruntime {
 namespace test {
 namespace {
-
-void AssertQLinearConvGraphDump(const std::filesystem::path& directory, const QLinearConvSpec& spec) {
-  std::vector<std::filesystem::path> partitions;
-  ASSERT_TRUE(std::filesystem::is_directory(directory));
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.is_regular_file() && entry.path().extension() == ".json" &&
-        entry.path().filename().string().rfind("QNNExecutionProvider_", 0) == 0 &&
-        entry.path().filename().string().find("_tensor_log.") == std::string::npos) {
-      partitions.push_back(entry.path());
-    }
-  }
-  ASSERT_EQ(partitions.size(), 1u) << directory;
-  std::ifstream input(partitions[0]);
-  ASSERT_TRUE(input.good());
-  const auto graph = nlohmann::json::parse(input);
-  // These are the actual session graph edges and qparams. Session JSON does
-  // not expose static buffers; their byte assertions belong to Snapshot.
-  ASSERT_NO_FATAL_FAILURE(AssertQLinearConvGraph(graph, spec));
-}
 
 void RunQLinearConvAccuracy(const QLinearConvSpec& spec) {
   const auto graph_directory = QNNTestEnvironment::GetInstance().CreateTestcaseDirs();

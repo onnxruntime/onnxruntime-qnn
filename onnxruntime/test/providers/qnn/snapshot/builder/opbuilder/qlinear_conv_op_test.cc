@@ -3,8 +3,6 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
-#include <array>
-#include <cstring>
 #include <stdexcept>
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
@@ -64,69 +62,6 @@ MockNodeUnit MakeQLinearConvSnapshotNode(const ONNX_NAMESPACE::ModelProto& model
   }
   return MakeMockNodeUnit(node.op_type(), std::move(inputs), std::move(outputs), node.name(), node.domain(),
                           spec.opset, node.op_type() == "QLinearConv" ? 0 : 1, std::move(attributes));
-}
-
-void AssertQLinearConvStaticPayload(qnn::QnnModelWrapper& wrapper,
-                                    const ONNX_NAMESPACE::ModelProto& model, const QLinearConvSpec& spec) {
-  const nlohmann::json* conv = nullptr;
-  const auto& graph = wrapper.GetQnnJSONGraph();
-  for (const auto& node : graph.at("graph").at("nodes")) {
-    if (node.at("type") == QNN_OP_CONV_2D || node.at("type") == QNN_OP_CONV_3D ||
-        node.at("type") == QNN_OP_DEPTH_WISE_CONV_2D) {
-      ASSERT_EQ(conv, nullptr);
-      conv = &node;
-    }
-  }
-  ASSERT_NE(conv, nullptr);
-  const ONNX_NAMESPACE::TensorProto* weight = nullptr;
-  const ONNX_NAMESPACE::TensorProto* bias = nullptr;
-  for (const auto& initializer : model.graph().initializer()) {
-    if (initializer.name() == "w") weight = &initializer;
-    if (initializer.name() == "B") bias = &initializer;
-  }
-  ASSERT_NE(weight, nullptr);
-  const size_t channels = static_cast<size_t>(spec.w_shape[1]);
-  const size_t outputs = static_cast<size_t>(spec.w_shape[0]);
-  const size_t spatial = weight->raw_data().size() / (channels * outputs);
-  std::vector<uint8_t> expected(weight->raw_data().size());
-  // Independent OI<spatial> -> <spatial>IO indexing. Do not invoke the
-  // production transpose helper as the oracle for its own output bytes.
-  for (size_t o = 0; o < outputs; ++o) {
-    for (size_t c = 0; c < channels; ++c) {
-      for (size_t s = 0; s < spatial; ++s) {
-        expected[(s * channels + c) * outputs + o] =
-            static_cast<uint8_t>(weight->raw_data()[(o * channels + c) * spatial + s]);
-      }
-    }
-  }
-  const auto name = conv->at("input_names").at(1).get<std::string>();
-  const auto& tensors = wrapper.GetModelTensorsMap();
-  ASSERT_NE(tensors.find(name), tensors.end());
-  const auto& weight_tensor = tensors.at(name).GetQnnTensor();
-  EXPECT_EQ(qnn::GetQnnTensorType(weight_tensor), QNN_TENSOR_TYPE_STATIC);
-  const auto& buffer = qnn::GetQnnTensorClientBuf(weight_tensor);
-  ASSERT_EQ(buffer.dataSize, expected.size());
-  ASSERT_NE(buffer.data, nullptr);
-  EXPECT_EQ(std::memcmp(buffer.data, expected.data(), expected.size()), 0);
-  if (spec.has_bias) {
-    ASSERT_NE(bias, nullptr);
-    EXPECT_EQ(conv->at("input_names").at(2), "B");
-    ASSERT_NE(tensors.find("B"), tensors.end());
-    const auto& bias_tensor = tensors.at("B").GetQnnTensor();
-    EXPECT_EQ(qnn::GetQnnTensorType(bias_tensor), QNN_TENSOR_TYPE_STATIC);
-    EXPECT_EQ(qnn::GetQnnTensorDataType(bias_tensor), QNN_DATATYPE_SFIXED_POINT_32);
-    // Both original bias variants deliberately have this same int32 payload.
-    constexpr std::array<int32_t, 4> canonical_bias{-5419, -1806, 1806, 5419};
-    ASSERT_EQ(bias->raw_data().size(), sizeof(canonical_bias));
-    EXPECT_EQ(std::memcmp(bias->raw_data().data(), canonical_bias.data(), sizeof(canonical_bias)), 0);
-    const auto& bias_buffer = qnn::GetQnnTensorClientBuf(bias_tensor);
-    ASSERT_EQ(bias_buffer.dataSize, sizeof(canonical_bias));
-    ASSERT_NE(bias_buffer.data, nullptr);
-    EXPECT_EQ(std::memcmp(bias_buffer.data, canonical_bias.data(), sizeof(canonical_bias)), 0);
-  } else {
-    EXPECT_EQ(bias, nullptr);
-    EXPECT_EQ(conv->at("input_names").size(), 2u);
-  }
 }
 
 void RunQLinearConvSnapshot(const QLinearConvSpec& spec) {

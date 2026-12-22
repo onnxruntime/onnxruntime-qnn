@@ -3,8 +3,12 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -16,6 +20,10 @@
 #include "nlohmann/json.hpp"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/qlinear_conv/qlinearconv_specs.h"
+
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+#include "core/providers/qnn/builder/qnn_model_wrapper.h"
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -336,6 +344,92 @@ inline void AssertQLinearConvGraph(const nlohmann::json& graph, const QLinearCon
     EXPECT_EQ(conv->at("scalar_params").at(QNN_OP_CONV_2D_PARAM_GROUP), (Json{{std::to_string(QNN_DATATYPE_UINT_32), spec.group}}));
   }
 }
+
+inline void AssertQLinearConvGraphDump(const std::filesystem::path& directory, const QLinearConvSpec& spec) {
+  std::vector<std::filesystem::path> partitions;
+  ASSERT_TRUE(std::filesystem::is_directory(directory));
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".json" &&
+        entry.path().filename().string().rfind("QNNExecutionProvider_", 0) == 0 &&
+        entry.path().filename().string().find("_tensor_log.") == std::string::npos) {
+      partitions.push_back(entry.path());
+    }
+  }
+  ASSERT_EQ(partitions.size(), 1u) << directory;
+  std::ifstream input(partitions[0]);
+  ASSERT_TRUE(input.good());
+  const auto graph = nlohmann::json::parse(input);
+  // These are the actual session graph edges and qparams. Session JSON does
+  // not expose static buffers; their byte assertions belong to Snapshot.
+  ASSERT_NO_FATAL_FAILURE(AssertQLinearConvGraph(graph, spec));
+}
+
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+
+inline void AssertQLinearConvStaticPayload(qnn::QnnModelWrapper& wrapper,
+                                           const ONNX_NAMESPACE::ModelProto& model, const QLinearConvSpec& spec) {
+  const nlohmann::json* conv = nullptr;
+  const auto& graph = wrapper.GetQnnJSONGraph();
+  for (const auto& node : graph.at("graph").at("nodes")) {
+    if (node.at("type") == QNN_OP_CONV_2D || node.at("type") == QNN_OP_CONV_3D ||
+        node.at("type") == QNN_OP_DEPTH_WISE_CONV_2D) {
+      ASSERT_EQ(conv, nullptr);
+      conv = &node;
+    }
+  }
+  ASSERT_NE(conv, nullptr);
+  const ONNX_NAMESPACE::TensorProto* weight = nullptr;
+  const ONNX_NAMESPACE::TensorProto* bias = nullptr;
+  for (const auto& initializer : model.graph().initializer()) {
+    if (initializer.name() == "w") weight = &initializer;
+    if (initializer.name() == "B") bias = &initializer;
+  }
+  ASSERT_NE(weight, nullptr);
+  const size_t channels = static_cast<size_t>(spec.w_shape[1]);
+  const size_t outputs = static_cast<size_t>(spec.w_shape[0]);
+  const size_t spatial = weight->raw_data().size() / (channels * outputs);
+  std::vector<uint8_t> expected(weight->raw_data().size());
+  // Independent OI<spatial> -> <spatial>IO indexing. Do not invoke the
+  // production transpose helper as the oracle for its own output bytes.
+  for (size_t o = 0; o < outputs; ++o) {
+    for (size_t c = 0; c < channels; ++c) {
+      for (size_t s = 0; s < spatial; ++s) {
+        expected[(s * channels + c) * outputs + o] =
+            static_cast<uint8_t>(weight->raw_data()[(o * channels + c) * spatial + s]);
+      }
+    }
+  }
+  const auto name = conv->at("input_names").at(1).get<std::string>();
+  const auto& tensors = wrapper.GetModelTensorsMap();
+  ASSERT_NE(tensors.find(name), tensors.end());
+  const auto& weight_tensor = tensors.at(name).GetQnnTensor();
+  EXPECT_EQ(qnn::GetQnnTensorType(weight_tensor), QNN_TENSOR_TYPE_STATIC);
+  const auto& buffer = qnn::GetQnnTensorClientBuf(weight_tensor);
+  ASSERT_EQ(buffer.dataSize, expected.size());
+  ASSERT_NE(buffer.data, nullptr);
+  EXPECT_EQ(std::memcmp(buffer.data, expected.data(), expected.size()), 0);
+  if (spec.has_bias) {
+    ASSERT_NE(bias, nullptr);
+    EXPECT_EQ(conv->at("input_names").at(2), "B");
+    ASSERT_NE(tensors.find("B"), tensors.end());
+    const auto& bias_tensor = tensors.at("B").GetQnnTensor();
+    EXPECT_EQ(qnn::GetQnnTensorType(bias_tensor), QNN_TENSOR_TYPE_STATIC);
+    EXPECT_EQ(qnn::GetQnnTensorDataType(bias_tensor), QNN_DATATYPE_SFIXED_POINT_32);
+    // Both original bias variants deliberately have this same int32 payload.
+    constexpr std::array<int32_t, 4> canonical_bias{-5419, -1806, 1806, 5419};
+    ASSERT_EQ(bias->raw_data().size(), sizeof(canonical_bias));
+    EXPECT_EQ(std::memcmp(bias->raw_data().data(), canonical_bias.data(), sizeof(canonical_bias)), 0);
+    const auto& bias_buffer = qnn::GetQnnTensorClientBuf(bias_tensor);
+    ASSERT_EQ(bias_buffer.dataSize, sizeof(canonical_bias));
+    ASSERT_NE(bias_buffer.data, nullptr);
+    EXPECT_EQ(std::memcmp(bias_buffer.data, canonical_bias.data(), sizeof(canonical_bias)), 0);
+  } else {
+    EXPECT_EQ(bias, nullptr);
+    EXPECT_EQ(conv->at("input_names").size(), 2u);
+  }
+}
+
+#endif  // QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 }  // namespace test
 }  // namespace onnxruntime
