@@ -66,7 +66,7 @@ class HtpPowerStateGuard {
     if (power_manager_ && valid_power_config_id_) {
       Ort::Status status = power_manager_->SetState(done_state_, config_, logger_);
       // Only mark finalized on success; on failure leave finalized_ false so the
-      // destructor retries the done-state transition and the HTP perf state is relaxed.
+      // destructor retries the done-state transition and the idle vote is applied.
       finalized_ = status.IsOK();
       return status;
     }

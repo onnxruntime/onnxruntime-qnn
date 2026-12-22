@@ -46,6 +46,12 @@ class Timer {
   template <class T_Rep, class T_Period>
   bool Launch(const std::chrono::duration<T_Rep, T_Period>& timeoutVal) {
     std::unique_lock<std::mutex> lk(mtx_);
+    // A launch during the callback is queued, so a re-arm racing a firing timeout is not lost.
+    if (thread_status_ == threadState::CALLING) {
+      end_time_ = std::chrono::steady_clock::now() + timeoutVal;
+      is_relaunch_queued_ = true;
+      return true;
+    }
     if (thread_status_ != threadState::IDLE) {
       return false;
     }
@@ -62,6 +68,12 @@ class Timer {
 
   bool TimerInUse();
 
+  // True if a countdown is pending: launched, or queued to relaunch after the running callback.
+  bool IsArmed();
+
+  // True if a launch arrived while the callback was running; the callback should defer to it.
+  bool RelaunchQueued();
+
  private:
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(Timer);
 
@@ -76,6 +88,8 @@ class Timer {
   std::atomic<bool> is_timer_stopped_ = false;
   std::atomic<bool> is_timer_deinit_ = false;
   std::atomic<bool> is_timer_launched_ = false;
+  // Guarded by mtx_.
+  bool is_relaunch_queued_ = false;
 };
 
 }  // namespace power
