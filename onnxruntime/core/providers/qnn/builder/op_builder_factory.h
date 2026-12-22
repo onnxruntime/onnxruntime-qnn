@@ -60,6 +60,7 @@ const IOpBuilder* GetOpBuilder(const std::string& onnx_op_type);
 void CreateAcosOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateArgMaxMinOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateArrayFeatureExtractorOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
+void CreateAtanhOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateAttentionOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateBatchNormalizationOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);
 void CreateBernoulliOpBuilder(const std::string& op_type, OpBuilderRegistrations& op_registrations);

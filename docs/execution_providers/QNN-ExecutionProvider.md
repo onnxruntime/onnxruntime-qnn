@@ -741,6 +741,7 @@ Limitations:
 |ai.onnx:ArgMin||
 |ai.onnx:Asin||
 |ai.onnx:Atan||
+|ai.onnx:Atanh|HTP backend only. FP32/FP16 are decomposed to a series `x*(1 + x^2*(1/3 + x^2*(1/5 + x^2/7)))` for `abs(x) < 0.5` and `0.5*Log((1+x)/(1-x))` otherwise, joined by a Select. 8-bit (uint8/int8) QDQ uses a static lookup table (Cast + Gather). 16-bit QDQ, rank > 4, per-channel or dynamic quantization encodings, and other data types fall back to CPU. The float path runs at FP16-class precision (requires `enable_htp_fp16_precision`); relative error is up to about 0.2% for `abs(x) <= 0.95` and up to about 0.5% for `abs(x) <= 0.99`. Inputs with `abs(x)` above about 0.9995 are rounded to +/-1 by FP16 and return +/-Inf where the CPU EP returns a finite value. Inputs with `abs(x) > 1`, NaN and Inf are not specially handled and can differ from the CPU EP.|
 |ai.onnx:Attention|Opsets 23–24. 3D \[B,S,n·hs\] and 4D \[B,n,S,hs\] inputs. HTP: full decomposition for MHA, GQA/MQA, is\_causal, attn\_mask, softcap, KV cache, qk\_matmul\_output modes 0–3. GPU: native QNN\_OP\_GROUP\_QUERY\_ATTENTION when is\_causal=1 and no softcap/attn\_mask/qk\_output (covers MHA and GQA/MQA); decomposition otherwise. Static shapes only.|
 |ai.onnx:AveragePool||
 |ai.onnx:Bernoulli|CPU and HTP backends supported.|

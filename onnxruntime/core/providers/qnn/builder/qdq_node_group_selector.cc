@@ -1960,6 +1960,7 @@ void OrtSelectorManager::CreateSelectors() {
       {"Acos", {}},
       {"Asin", {}},
       {"Atan", {}},
+      {"Atanh", {}},
       {"AveragePool", {}},
       {"Buffer", {}},
       {"Ceil", {}},
