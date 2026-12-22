@@ -415,7 +415,8 @@ void RunReshapeRequantization(float input_scale, uint8_t input_zero,
     b.AddDequantizeLinearNode<uint8_t>("y_dq", "y", output_scale, output_zero, "yf");
     b.MakeOutput("yf");
   };
-  RunRequantizationTest(build, output_scale, 0);
+  const size_t converts = input_scale == output_scale && input_zero != output_zero ? 1 : 0;
+  RunRequantizationTest(build, output_scale, converts);
 }
 
 }  // namespace
