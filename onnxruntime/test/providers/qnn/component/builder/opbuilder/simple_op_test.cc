@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <set>
+#include <memory>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -14,6 +16,8 @@
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/max_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/min_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_specs.h"
+
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/quantizelinear_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -397,6 +401,76 @@ TEST_P(QnnUnit_SimpleOp_SingleInputTest, RejectedBeforeEmission) {
 INSTANTIATE_TEST_SUITE_P(
     , QnnUnit_SimpleOp_SingleInputTest, ::testing::Values("Sum", "Max", "Min"),
     [](const ::testing::TestParamInfo<const char*>& i) { return std::string(i.param); });
+
+namespace {
+
+void RunQuantizeLinearAdmission(bool per_channel) {
+  const auto& spec = kQuantizeLinearTransposeU8Spec;
+  ModelTestBuilder model;
+  if (per_channel) {
+    MakeTestInput<float>(model, "input0", MakeQuantizeLinearInput());
+    model.AddQuantizeLinearNode<uint8_t>("q_in", "input0", kQuantizeLinearPerChannelScales,
+                                         kQuantizeLinearPerChannelZeroPoints, "quant_input");
+    model.MakeOutput<uint8_t>("quant_input", spec.input_shape);
+  } else {
+    BuildQuantizeLinearTransposeU8Model()(model);
+  }
+  RegisterQuantizeLinearInitializers(model.model_.graph());
+  OpBuilderTestContext ctx;
+  SetupMockInitRegistryStubs(ctx);
+  ctx.input_info.names = {"input0"};
+  ctx.input_info.indices["input0"] = 0;
+  size_t validations = 0;
+  ctx.backend_handle = reinterpret_cast<Qnn_BackendHandle_t>(&validations);
+  ctx.qnn_interface.backendValidateOpConfig = [](Qnn_BackendHandle_t handle, Qnn_OpConfig_t) {
+    ++*reinterpret_cast<size_t*>(handle);
+    return static_cast<Qnn_ErrorHandle_t>(QNN_SUCCESS);
+  };
+  qnn::ModelSettings settings{};
+  settings.offload_graph_io_quantization = !per_channel;
+  std::unordered_map<std::string, std::string> overrides;
+  ctx.backend_manager.BackendType() = qnn::QnnBackendType::HTP;
+  auto wrapper = std::make_unique<qnn::QnnModelWrapper>(
+      *reinterpret_cast<const OrtGraph*>(&ctx.fake_graph_sentinel_), ctx.api_ptrs, ctx.ort_logger,
+      *ctx.backend_manager.GetMutable(), ctx.input_info, ctx.output_info, settings, &overrides);
+  // Isolate the actual output-side admission guard. Input tensor creation and
+  // backend capability are not the contract asserted by these Components.
+  qnn::QnnTensorWrapper input("input0", QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
+                              qnn::QnnQuantParamsWrapper{}, std::vector<uint32_t>{1, 2, 3});
+  ASSERT_TRUE(wrapper->AddTensorWrapper(std::move(input)));
+  auto unit = BuildQuantizeLinearU8Node(model.model_.graph().node(0));
+  ASSERT_EQ(unit.Get().UnitType(), OrtNodeUnit::Type::SingleNode);
+  ASSERT_EQ(unit.Get().Inputs().size(), 1u);
+  ASSERT_EQ(unit.Get().Outputs().size(), 1u);
+  ASSERT_TRUE(unit.Get().Outputs()[0].quant_param.has_value());
+  EXPECT_EQ(unit.Get().Outputs()[0].type, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+  const auto* builder = qnn::GetOpBuilder("QuantizeLinear");
+  ASSERT_NE(builder, nullptr);
+  const auto status = builder->AddToModelBuilder(*wrapper, unit.Get(), ctx.ort_logger, true);
+  ASSERT_FALSE(status.IsOK());
+  if (per_channel) {
+    EXPECT_NE(std::string(status.GetErrorMessage()).find("standalone Q op with per-channel quantization"), std::string::npos);
+    EXPECT_TRUE(overrides.empty());
+  } else {
+    EXPECT_NE(std::string(status.GetErrorMessage()).find("not take Q nodes that consume a graph input"), std::string::npos);
+    ASSERT_EQ(overrides.size(), 1u);
+    EXPECT_EQ(overrides.at("quant_input"), "input0");
+    EXPECT_TRUE(wrapper->IsExternalOverrideTarget("input0"));
+    EXPECT_FALSE(wrapper->IsExternalOverrideTarget("quant_input"));
+  }
+  EXPECT_EQ(validations, 0u);
+  EXPECT_EQ(wrapper->GetModelTensorsMap().count("quant_input"), 0u);
+}
+
+}  // namespace
+
+TEST(QnnUnit_SimpleOp_QuantizeLinearTest, PerChannelRejectedBeforeBackendValidation) {
+  RunQuantizeLinearAdmission(true);
+}
+
+TEST(QnnUnit_SimpleOp_QuantizeLinearTest, GraphInputOffloadRejectedWithNameOverride) {
+  RunQuantizeLinearAdmission(false);
+}
 
 }  // namespace test
 }  // namespace onnxruntime
