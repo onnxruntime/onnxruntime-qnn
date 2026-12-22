@@ -115,6 +115,10 @@ class HtpPowerConfigManager {
   // NOT hold perf_mutex_.
   void AbortActiveTimerAndDropBoostedId(uint32_t htp_power_config_client_id);
 
+  // Aborts any pending release timer without touching the boosted set. Same
+  // locking contract as AbortActiveTimerAndDropBoostedId.
+  void AbortActiveTimer();
+
   Ort::Status SetHtpPowerConfigs(const HtpPerfConfig_t& config, const Ort::Logger& logger);
 
   Ort::Status SetHtpPowerCustomConfigs(uint32_t htp_power_config_client_id, const QnnHtpPerfInfrastructure_PowerConfig_t& power_config, uint32_t rpc_polling_time, uint32_t rpc_control_latency, const Ort::Logger& logger);

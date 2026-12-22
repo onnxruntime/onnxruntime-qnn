@@ -343,7 +343,8 @@ Ort::Status HtpPowerConfigManager::ApplyIdleVote(uint32_t htp_power_config_clien
 }
 
 void HtpPowerConfigManager::RearmReleaseTimerIfBoosted(const Ort::Logger& logger) {
-  if (boosted_config_ids_.empty() || timer_ == nullptr || timer_->TimerInUse()) {
+  // A firing (CALLING) timer is not armed; Launch() queues behind it so the release is not stranded.
+  if (boosted_config_ids_.empty() || timer_ == nullptr || timer_->IsArmed()) {
     return;
   }
   std::chrono::microseconds sustained_duration_us(timer_resource_.sustained_timer_duration_);
@@ -450,16 +451,14 @@ Ort::Status HtpPowerConfigManager::SetSustainedPerformance(GraphState state, con
       // still-running concurrent graph is never dropped to the idle vote
       // mid-computation.
       //
-      // Launch() can fail if the timer is momentarily in the CALLING state (a
-      // just-fired timeout whose callback has not yet returned to IDLE): in that
-      // narrow race IsTimerThreadRunning() reports false (remaining duration is 0
-      // while CALLING), so the abort above is skipped and Launch() sees a non-IDLE
-      // timer. This is a best-effort power-down optimization, not a correctness
-      // gate: the graph has already executed. Log and continue rather than failing
-      // the run; the timer is re-armed on the next RUN_DONE.
+      // If the timer is CALLING (a just-fired timeout whose callback has not yet
+      // returned), IsTimerThreadRunning() reports false so the abort is skipped,
+      // and Launch() queues the relaunch behind the callback. The TIMEOUT case
+      // defers to that queued relaunch, so the release is measured from this done
+      // and is never stranded. Launch() fails only for a deinitialized timer.
       if (!timer_->Launch(sustainedDurationUs)) {
         ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
-                    "Release timer busy (concurrent timeout); power-down will be re-armed on next run.");
+                    "Release timer unavailable; power-down will be re-armed on next run.");
       }
       break;
     case GraphState::RUN_START:
@@ -489,6 +488,13 @@ Ort::Status HtpPowerConfigManager::SetSustainedPerformance(GraphState state, con
       }
       break;
     case GraphState::TIMEOUT: {
+      // A transition that completed between the deadline and this lock queued a
+      // relaunch; defer to it so the release is measured from that later done.
+      if (timer_ != nullptr && timer_->RelaunchQueued()) {
+        ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                    "Release timer re-armed during timeout; deferring release.");
+        break;
+      }
       // Only apply the idle vote once the last concurrent run across all graphs
       // sharing this manager has finished. If any run is still in flight the
       // release is skipped, leaving performance boosted; that run's DONE re-arms.
@@ -604,11 +610,10 @@ Ort::Status HtpPowerConfigManager::SetState(GraphState state, const HtpPerfConfi
   if (config.perf_mode == qnn::HtpPerformanceMode::kHtpSustainedHighPerformance || config.perf_mode == qnn::HtpPerformanceMode::kHtpBurst) {
     status = SetSustainedPerformance(state, config, logger);
   } else if (config.perf_mode == qnn::HtpPerformanceMode::kHtpDefault) {
-    // No longer a boosted vote: abort any pending timer and drop this id so the
-    // release timer will not touch it. Snapshot timer_ and remove the id under
-    // perf_mutex_, then abort on the snapshot outside the lock (AbortTimer blocks
-    // on the timer thread, which itself needs perf_mutex_ via the callback).
-    AbortActiveTimerAndDropBoostedId(config.htp_power_config_client_id);
+    // kHtpDefault casts no vote, so a burst/sustained vote already standing on
+    // this id stays standing: keep the id tracked so the timer still releases it.
+    // Only abort the pending timer (snapshot-then-abort outside perf_mutex_).
+    AbortActiveTimer();
     // The abort may have stranded another id's pending release; re-arm on DONE
     // (on START the in-flight count gates the release and that run's DONE re-arms).
     if (state == GraphState::RUN_DONE || state == GraphState::INIT_DONE) {
@@ -664,11 +669,18 @@ void HtpPowerConfigManager::AbortActiveTimerAndDropBoostedId(uint32_t htp_power_
   // shared_ptr snapshot keeps the Timer alive even if ReleaseTimerThread resets
   // timer_ concurrently, and Timer::AbortTimer() early-returns if the timer was
   // already deinitialized, so the abort can never hang.
+  {
+    std::lock_guard<std::mutex> lk(perf_mutex_);
+    RemoveBoostedId(htp_power_config_client_id);
+  }
+  AbortActiveTimer();
+}
+
+void HtpPowerConfigManager::AbortActiveTimer() {
   std::shared_ptr<Timer> timer_snapshot;
   {
     std::lock_guard<std::mutex> lk(perf_mutex_);
     timer_snapshot = timer_;
-    RemoveBoostedId(htp_power_config_client_id);
   }
   if (timer_snapshot && timer_snapshot->TimerInUse()) {
     timer_snapshot->AbortTimer();

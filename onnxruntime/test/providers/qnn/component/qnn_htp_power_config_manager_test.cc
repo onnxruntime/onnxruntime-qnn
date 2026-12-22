@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <iterator>
 #include <mutex>
 #include <set>
@@ -44,6 +45,7 @@
 #include <HTP/QnnHtpDevice.h>
 #include <HTP/QnnHtpPerfInfrastructure.h>
 
+#include "core/providers/qnn/builder/timer.h"
 #include "core/providers/qnn/runtime/qnn/qnn_htp_power_config_manager.h"
 #include "core/providers/qnn/runtime/qnn/qnn_htp_power_state_guard.h"
 #include "core/providers/qnn/ort_api.h"
@@ -765,6 +767,60 @@ TEST(QnnUnit_HtpPowerConfigManagerTest, ReleaseVote_AppliesIdleVoteAndDropsBoost
   calls = StubHtpPerfInterface::CallsSnapshot();
   ASSERT_EQ(calls.size(), 1u);
   EXPECT_EQ(calls[0].id, 2u);
+}
+
+// Stuck-boost regression: kHtpDefault casts no vote, so a default-mode run on an id
+// that still holds a burst vote must keep the id tracked and the timer must release it.
+TEST(QnnUnit_HtpPowerConfigManagerTest, DefaultRun_KeepsStandingBoostTrackedForRelease) {
+  ResetStubCounters reset;
+  ManagerFixture fx;
+
+  BoostId(fx.manager, fx.logger, 1);
+
+  HtpPerfConfig_t default_config{};
+  default_config.htp_power_config_client_id = 1;
+  default_config.perf_mode = HtpPerformanceMode::kHtpDefault;
+  fx.manager.SetState(GraphState::RUN_START, default_config, fx.logger);
+  fx.manager.SetState(GraphState::RUN_DONE, default_config, fx.logger);
+  ClearRecordedCalls();
+
+  EXPECT_TRUE(WaitForIdleVoteForId(1)) << "Default-mode run dropped the standing burst vote from the release set.";
+}
+
+// A Launch() that arrives while the callback runs is queued, not dropped: the timer
+// fires again, and the callback sees RelaunchQueued() so it can defer its release.
+TEST(QnnUnit_HtpPowerTimerTest, LaunchDuringCallback_QueuesRelaunch) {
+  struct CallbackState {
+    qnn::power::Timer* timer = nullptr;
+    std::mutex mtx;
+    std::condition_variable cv;
+    int calls = 0;
+    bool saw_queued = false;
+  } state;
+
+  qnn::power::Timer timer;
+  state.timer = &timer;
+  ASSERT_TRUE(timer.Initialize(
+      [](void* arg) {
+        auto* s = static_cast<CallbackState*>(arg);
+        if (s->calls == 0) {
+          EXPECT_TRUE(s->timer->Launch(std::chrono::milliseconds(10)));
+          s->saw_queued = s->timer->RelaunchQueued();
+        }
+        std::lock_guard<std::mutex> lk(s->mtx);
+        ++s->calls;
+        s->cv.notify_all();
+      },
+      &state));
+
+  ASSERT_TRUE(timer.Launch(std::chrono::milliseconds(10)));
+  {
+    std::unique_lock<std::mutex> lk(state.mtx);
+    EXPECT_TRUE(state.cv.wait_for(lk, std::chrono::seconds(3), [&] { return state.calls >= 2; }))
+        << "Launch during the callback was dropped; the timer did not fire again.";
+  }
+  EXPECT_TRUE(state.saw_queued);
+  timer.DeInitialize();
 }
 
 }  // namespace test
