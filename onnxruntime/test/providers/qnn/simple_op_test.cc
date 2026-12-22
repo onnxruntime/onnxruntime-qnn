@@ -3283,7 +3283,7 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_NearZeroSweep) {
 
 // T5: inputs straddling the series/log seam at |x| = 0.5. The float path rounds the input to FP16 first (spacing
 // 2^-11 near 0.5), so a value just below the seam can land on the other branch. Both branches agree to within the
-// float tolerance there; the test asserts it and records the measured errors.
+// float tolerance there; the test asserts it and records the errors.
 TEST_F(QnnHTPBackendTests, UnaryOp_Atanh_FP32_SeamNeighborhood) {
   float max_abs_err = 0.0f;
   float max_rel_err = 0.0f;
