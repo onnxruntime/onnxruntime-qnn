@@ -507,8 +507,7 @@ std::ostream& operator<<(std::ostream& out, const Qnn_ClientBuffer_t& client_buf
 }
 
 std::ostream& operator<<(std::ostream& out, const Qnn_Tensor_t& tensor) {
-  const char* const tensor_name = GetQnnTensorName(tensor);
-  out << " name=" << (tensor_name ? tensor_name : "<null>");
+  out << " name=" << GetQnnTensorName(tensor);
   out << " id=" << GetQnnTensorID(tensor);
   out << " version=" << tensor.version;
   out << " type=" << GetQnnTensorType(tensor);

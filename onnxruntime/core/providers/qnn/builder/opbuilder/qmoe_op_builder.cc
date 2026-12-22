@@ -212,7 +212,11 @@ Ort::Status QMoEOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
   const auto& inputs = node_unit.Inputs();
   for (size_t onnx_idx : kQnnToOnnxInputIdx) {
     if (onnx_idx >= inputs.size() || !inputs[onnx_idx].Exists()) {
-      input_names.emplace_back();  // Null tensor for an absent optional input.
+      // QNN QMoE inputs are positional, so an absent optional input is passed as a null tensor.
+      const std::string null_tensor_name = utils::UniqueNameGenerator().New(node_unit, "_null_tensor");
+      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(QnnTensorWrapper::MakeNull(null_tensor_name)),
+                    ("QMoE: failed to add null tensor " + null_tensor_name).c_str());
+      input_names.push_back(null_tensor_name);
       continue;
     }
     RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, inputs[onnx_idx], logger, input_names));

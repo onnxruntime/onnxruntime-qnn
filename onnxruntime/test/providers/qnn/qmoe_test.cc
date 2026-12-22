@@ -140,14 +140,16 @@ static void RunQMoETest(const QMoETestParams& params,
   provider_options["backend_type"] = "gpu";
   provider_options["offload_graph_io_quantization"] = "0";
 
+  // Batched (batch_size * num_tokens > 1) QMoE requires an 8xx-tier GPU. Skip here, before the model is
+  // built and run: GTEST_SKIP() inside the model-builder lambda would only return from the lambda.
+  if (params.batch_size * params.num_tokens > 1) {
+    SKIP_GPU_TEST_ON_ADRENO_TIER_LESS_THAN(800);
+  }
+
   auto model_builder = [&params](ModelTestBuilder& builder) {
     std::vector<std::string> input_names;
     RandomValueGenerator random{1234};
     const int64_t rows = params.batch_size * params.num_tokens;
-    if (rows > 1) {
-      // Batched (batch_size * num_tokens > 1) QMoE requires an 8xx-tier GPU.
-      SKIP_GPU_TEST_ON_ADRENO_TIER_LESS_THAN(800);
-    }
 
     // input: (batch, seq, hidden) or (num_tokens, hidden)
     const std::vector<int64_t> input_shape = params.input_2d
