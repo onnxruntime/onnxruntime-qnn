@@ -3,7 +3,6 @@
 
 #if !defined(ORT_MINIMAL_BUILD)
 
-#include <filesystem>
 #include <string>
 
 #include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
@@ -416,19 +415,7 @@ void RunReshapeRequantization(float input_scale, uint8_t input_zero,
     b.AddDequantizeLinearNode<uint8_t>("y_dq", "y", output_scale, output_zero, "yf");
     b.MakeOutput("yf");
   };
-  const std::string test_name = ::testing::UnitTest::GetInstance()->current_test_info()->name();
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_data_movement_" + test_name);
-  std::filesystem::remove_all(directory);
-  std::filesystem::create_directory(directory);
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  const auto verifier = ElementwiseAbsoluteVerifier(output_scale * 1.01f);
-  RunQnnModelTest(build, options, 21, EPVerificationParams{ExpectedEPNodeAssignment::All, verifier});
-  if (::testing::Test::IsSkipped()) return;
-  const size_t conversions = 0;
-  AssertOpInQnnGraph(directory, "Convert", conversions);
+  RunRequantizationTest(build, output_scale, 0);
 }
 
 }  // namespace

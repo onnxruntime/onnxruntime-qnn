@@ -25,6 +25,11 @@ Ort::Status RequantizePadInput(QnnModelWrapper& model, const OrtNodeUnit& node,
   const auto& input_quant = input.GetQnnQuantParams();
   TensorInfo output{};
   RETURN_IF_ERROR(model.GetTensorInfo(node.Outputs()[0], output));
+  // Intentionally limited to ordinary SCALE_OFFSET encodings. INT4/UINT4 use
+  // BW_SCALE_OFFSET and are outside this workaround's validated scope; their
+  // Pad/Convert backend support and numerical behavior require separate testing.
+  // Keep IsPerTensor's include_bw=false default; do not read BW union members
+  // through scaleOffsetEncoding.
   if (!input_quant.IsPerTensor() || !output.quant_param.IsPerTensor() ||
       input.GetTensorDataType() != output.qnn_data_type) {
     return Ort::Status();
