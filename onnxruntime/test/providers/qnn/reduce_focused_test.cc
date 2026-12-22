@@ -567,7 +567,7 @@ const OrtValueInfo* RegisterReduceZeroPoint(const char* name, QType value) {
 
 template <typename QType>
 void RunReduceMeanQDQSnapshot(const ReduceMeanSpec& spec) {
-  QuantParams<QType> output_params;
+  QuantParams<QType> output_params{};
   GetTestModelFn reference = [&](ModelTestBuilder& model) { BuildReduceMeanFp32Model(model, spec); };
   ASSERT_NO_FATAL_FAILURE(CalibrateReduceSnapshot<QType>(reference, spec.opset, output_params));
   const auto input_params = GetTestInputQuantParams<QType>(MakeReduceMeanInput(spec));
@@ -630,7 +630,7 @@ template <typename QType>
 void RunReduceMinQDQSnapshot(const ReduceMinSpec& spec) {
   const auto input = MakeReduceMinInput<TestInputDef<float>>(spec);
   const auto input_params = GetTestInputQuantParams<QType>(input);
-  QuantParams<QType> output_params;
+  QuantParams<QType> output_params{};
   std::vector<float> input_values;
   ASSERT_NO_FATAL_FAILURE(CalibrateReduceSnapshot<QType>(BuildReduceMinFp32Model(spec, input), spec.opset,
                                                          output_params, &input_values));
@@ -680,7 +680,7 @@ void RunReduceMinQDQSnapshot(const ReduceMinSpec& spec) {
     const auto& quant = tensors.at(name).at("quant_params");
     EXPECT_EQ(quant.at("definition"), QNN_DEFINITION_DEFINED);
     EXPECT_EQ(quant.at("encoding"), QNN_QUANTIZATION_ENCODING_SCALE_OFFSET);
-    EXPECT_FLOAT_EQ(quant.at("scale_offset").at("scale").get<float>(), params.scale);
+    EXPECT_FLOAT_EQ(quant.at("scale_offset").at("scale").template get<float>(), params.scale);
     EXPECT_EQ(quant.at("scale_offset").at("offset"), -static_cast<int32_t>(params.zero_point));
   }
   EXPECT_EQ(tensors.at("input").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
