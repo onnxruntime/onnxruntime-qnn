@@ -3290,7 +3290,7 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_NearZeroSweep) {
 // T5: inputs straddling the two branch seams, |x| = 0.5 (series/log) and |x| = 128 (log/large). The float path rounds
 // the input to FP16 first (spacing 2^-11 near 0.5 and 2^-4 near 128), so a value just below a seam can land on the other
 // branch. Asinh has slope <= 1, so this costs at most half an FP16 ulp of x; the test asserts the documented bound and
-// records the measured errors.
+// records the errors.
 TEST_F(QnnHTPBackendTests, UnaryOp_Asinh_FP32_SeamNeighborhood) {
   float max_abs_err = 0.0f;
   float max_rel_err = 0.0f;
