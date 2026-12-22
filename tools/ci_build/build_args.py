@@ -383,6 +383,16 @@ def add_packaging_args(parser: argparse.ArgumentParser) -> None:
         "--archive_name_suffix",
         help="Suffix for archive asset name (used for nightly builds).",
     )
+    parser.add_argument(
+        "--linux_target_arch",
+        default=None,
+        help=(
+            "Target architecture for Linux archive naming "
+            "(e.g. aarch64_manylinux_2_34). "
+            "Overrides platform.machine() so cross-arch archive steps running "
+            "on an x86_64 host produce the correct filename."
+        ),
+    )
 
 
 def add_java_binding_args(parser: argparse.ArgumentParser) -> None:

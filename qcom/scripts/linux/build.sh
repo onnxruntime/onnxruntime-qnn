@@ -471,6 +471,11 @@ else
     if [ -n "${build_archive}" ]; then
       log_info "Building archive asset."
       package_args+=(--build_archive_asset)
+      # Pass the build target arch explicitly so pkg_assets._compute_archive_name()
+      # uses the correct ISA rather than platform.machine() of the host runner.
+      # This matters for cross-arch archive steps (e.g. aarch64_manylinux_2_34
+      # archived natively on an x86_64 CI runner).
+      package_args+=(--linux_target_arch "${target_arch}")
     fi
     if [ -n "${ORT_VERSION_SUFFIX:-}" ]; then
       package_args+=(--version_suffix "${ORT_VERSION_SUFFIX}")

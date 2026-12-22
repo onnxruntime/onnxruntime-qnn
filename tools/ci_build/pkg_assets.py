@@ -126,7 +126,17 @@ def _compute_archive_name(
     sys_name = platform.system().lower()
     platform_name = "win" if sys_name == "windows" else sys_name
     arch = (target_arch or platform.machine()).lower()
-    arch = {"amd64": "x64", "x86_64": "x64"}.get(arch, arch)
+    arch = {
+        "amd64": "x64",
+        "x86_64": "x64",
+        # Distribution-qualified Linux arch tokens produced by build.sh / build_and_test.py.
+        # The archive name uses only the base ISA (aarch64, x64) so that artifacts from a
+        # native x86_64 runner running the archive step outside Docker get the same name as
+        # those produced inside the linux/aarch64 container.
+        "x86_64_ubuntu_22_04": "x64",
+        "aarch64_manylinux_2_34": "aarch64",
+        "aarch64_oe_gcc11_2": "aarch64",
+    }.get(arch, arch)
 
     version = parse_version_number(source_dir)
 
