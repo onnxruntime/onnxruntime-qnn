@@ -15,6 +15,7 @@
 #include "core/providers/qnn/builder/qnn_node_group/cast_lone_q_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/channel_shuffle_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_conv_integer_fusion.h"
+#include "core/providers/qnn/builder/qnn_node_group/dq_layernorm_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_matmul_integer_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_q_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dql_dq_fusion.h"
@@ -114,6 +115,7 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
     {kOpTanh, {TanhGeluFusion::TryFusion}},
     {kOpReduceMean, {LayerNormFusion::TryFusionFull, LayerNormFusion::TryFusionGammaOnly, LayerNormFusion::TryFusionCoreOnly}},
     {kOpReduceL2, {L2NormFusion::TryFusion}},
+    {kOpLayerNormalization, {DQLayerNormFusion::TryFusion}},
     {kOpEinsum, {ReshapeEinsumReshapeNodeGroup::TryFusion}},
     {kOpReshape, {SpaceToDepthFusion::TryFusion, ChannelShuffleFusion::TryFusionFromReshape, Rank6ToRank5Fusion::TryFusion, ReshapeTransposeFusion::TryFusion, Rank5ToRank4Fusion::TryFusion}},
     {kOpConcat, {SliceConcatSpaceToDepthFusion::TryFusion}},
@@ -154,7 +156,7 @@ static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
   // For now, all fusions involve standalone node units (i.e., no wrapping DQ/Q nodes) except
-  // MatMul/Gemm w/ LPBQ encodings, Erf, Tanh, Reshape, Concat, and a few others.
+  // MatMul/Gemm w/ LPBQ encodings, Erf, Tanh, Reshape, Concat, LayerNormalization, and a few others.
   if (starting_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode &&
       starting_node_unit.OpType() != kOpGather &&
       starting_node_unit.OpType() != kOpMatMul &&
@@ -162,7 +164,8 @@ static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
       starting_node_unit.OpType() != kOpErf &&
       starting_node_unit.OpType() != kOpTanh &&
       starting_node_unit.OpType() != kOpReshape &&
-      starting_node_unit.OpType() != kOpConcat) {
+      starting_node_unit.OpType() != kOpConcat &&
+      starting_node_unit.OpType() != kOpLayerNormalization) {
     return nullptr;
   }
 
