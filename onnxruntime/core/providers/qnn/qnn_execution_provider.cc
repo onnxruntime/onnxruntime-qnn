@@ -3948,6 +3948,8 @@ OrtStatus* ORT_API_CALL QnnEp::SetDynamicOptionsImpl(_In_ OrtEp* this_ptr,
                                                      _In_reads_(num_options) const char* const* option_keys,
                                                      _In_reads_(num_options) const char* const* option_values,
                                                      _In_ size_t num_options) noexcept {
+  constexpr const char* kEpDynamicOptionsQos = "ep.dynamic.qos";
+
   QnnEp* ep = static_cast<QnnEp*>(this_ptr);
 #ifdef USE_QAIRT_API
   if (ep->qairt_backend_manager_) {
@@ -3986,6 +3988,10 @@ OrtStatus* ORT_API_CALL QnnEp::SetDynamicOptionsImpl(_In_ OrtEp* this_ptr,
         ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_ERROR, ("Invalid EP Workload Type: " + value).c_str());
         return ep->ort_api.CreateStatus(ORT_INVALID_ARGUMENT, "Invalid EP Workload Type.");
       }
+    } else if (key == kEpDynamicOptionsQos) {
+      // Per-session QoS hint broadcast by ORT to all EPs; not implemented by QNN, so ignore it.
+      ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_VERBOSE,
+                  "EP dynamic option \"ep.dynamic.qos\" is not implemented by QNN EP; ignoring.");
     } else if (key == kOrtEpDynamicOptionsQnnHtpPerformanceMode) {
       auto backend_type = ep->qnn_backend_manager_->GetQnnBackendType();
       if (qnn::QnnBackendType::HTP != backend_type && qnn::QnnBackendType::DSP != backend_type) {
