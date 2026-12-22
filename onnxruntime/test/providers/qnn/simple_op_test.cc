@@ -2973,8 +2973,7 @@ TEST_F(QnnHTPBackendTests, UnaryOp_Acos_U8_EpContext_GenerateAndReload) {
 
 // Float tolerances. The float path is a chain of 11 nodes evaluated at FP16-class precision, so it is looser than the 1e-5
 // default. RunOpTest only supports an absolute bound; RunAcoshFloatAgainstCpu applies atol + rtol * |expected|.
-// These are initial estimates (2^-11 relative elsewhere); confirm on device. Near x = 1 the FP16 rounding of the input
-// itself dominates (see kAcoshFp32NearOneAtol).
+// Near x = 1 the FP16 rounding of the input itself dominates (see kAcoshFp32NearOneAtol).
 constexpr float kAcoshFp32AbsTol = 2e-2f;
 constexpr float kAcoshFp32Atol = 6e-3f;
 constexpr float kAcoshFp32Rtol = 2e-3f;
