@@ -173,7 +173,7 @@ For equivalent behavior, replace `enable_vtcm_backup_buffer_sharing='1'` with `h
 |`"htp_context_load_used_graphs_only"`|Description|
 |---|---|
 |"0"|Default. QNN sets up every graph of a context binary when it is loaded.|
-|"1"|When a context binary holds more graphs than the session's EPContext nodes use (for example a weight-shared binary with one graph per input shape), QNN EP passes `QNN_CONTEXT_CONFIG_ENABLE_GRAPHS` with only the used graph names, so QNN deserializes and reserves HTP memory for those graphs only. Lets such a binary load when all of its graphs together do not fit one DSP PD (QNN error 1002, "Failed to find available PD"). Ignored with `ep.share_ep_contexts=1`.|
+|"1"|When a context binary holds more graphs than the session's EPContext nodes use (for example a weight-shared binary with one graph per input shape), QNN EP passes `QNN_CONTEXT_CONFIG_ENABLE_GRAPHS` with only the used graph names, so QNN deserializes and reserves HTP memory for those graphs only. Lets such a binary load when all of its graphs together do not fit one DSP PD (QNN error 1002, "Failed to find available PD"). Ignored with `ep.share_ep_contexts=1`, and when `htp_share_resource_optimization` is "1" or "2": that path loads every graph of the binary.|
 
 |`"htp_context_init_acceleration"`|Description|
 |---|---|
