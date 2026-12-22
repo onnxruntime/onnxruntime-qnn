@@ -79,7 +79,7 @@ inline void AssertReduceNode(const nlohmann::json& graph, const ReduceSpec& spec
   }
   const auto& axes_params = node.at("tensor_params").at("axes");
   ASSERT_EQ(axes_params.size(), 1u);
-  const auto& axes_param = axes_params.begin().value();
+  const auto axes_param = axes_params.begin().value();
   EXPECT_EQ(axes_param.at("data"), nlohmann::json(axes));
   EXPECT_EQ(axes_param.at("dims"), nlohmann::json(std::vector<int64_t>{static_cast<int64_t>(axes.size())}));
   EXPECT_EQ(axes_param.at("data_type"), 0x0132u);  // UINT32
