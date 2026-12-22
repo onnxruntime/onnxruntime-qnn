@@ -153,6 +153,33 @@ Path(a[a.index('--output')+1]).write_text('<coverage/>')
     return build, env, log
 
 
+@pytest.mark.parametrize("missing", [None, "qairt", "ort", "both"])
+def test_archive_routing_keeps_accuracy_without_producer_versions(provider, missing):
+    build, env, log = provider
+    if missing not in ("qairt", "both"):
+        (build / "qairt-sdk.yaml").write_text("version: 2.52\n")
+    if missing not in ("ort", "both"):
+        (build / "ort-source-version.txt").write_text("1.30\n")
+    # These cached absolute paths exist, but describe a different installation.
+    (build.parents[2] / "sdk/sdk.yaml").write_text("version: 9.99.0\n")
+    (build / "_deps/ort_core-src/VERSION_NUMBER").write_text("9.99.0\n")
+    result = subprocess.run(
+        ["bash", str(RUNNER), f"--build-dir={build}"],
+        check=False,
+        cwd=REPO,
+        env=env | {"QNN_TEST_INPUTS_FROM_ARCHIVE": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    verdict = json.loads((build / "snapshot_accuracy_results/selection.json").read_text())
+    assert verdict["versions_match"] is (missing is None)
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    accuracy = {event.removeprefix(ACCURACY + ".") for event in events if event.startswith(ACCURACY + ".")}
+    assert accuracy == ({"Unpaired"} if missing is None else {"Match", "Drift", "Both", "Unpaired"})
+    assert len(events) == len(set(events))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX Linux provider fixture")
 @pytest.mark.parametrize(
     "mode,force,expected,exit_code",

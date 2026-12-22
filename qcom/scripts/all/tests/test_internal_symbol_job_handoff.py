@@ -129,6 +129,8 @@ def test_supported_targets_keep_available_tasks(
     baseline = next(step for step in build["steps"] if step.get("id") == "platform_validation")
     assert _evaluate_condition(baseline["if"], context) is (owner == "build")
     assert _evaluate_condition(test["if"], context) is (owner == "test")
+    archive_versions = _evaluate_condition(test["env"]["QNN_TEST_INPUTS_FROM_ARCHIVE"], context)
+    assert archive_versions == ("1" if target_os == "linux" and symbols and owner == "test" else "0")
     for name in ("Publish Test Report", "Upload Test Results"):
         report = next(step for step in build["steps"] if step.get("name") == name)
         assert _evaluate_condition(report["if"], context) is (owner == "build")
@@ -159,20 +161,39 @@ def test_pack_upload_cleanup_order_and_rerun_retention():
     assert steps[1]["continue-on-error"]
 
 
-def test_linux_archive_carries_configured_version_evidence(tmp_path):
-    target = "linux-x86_64_ubuntu_22_04-internal-symbols"
-    release = tmp_path / "build" / target / "Release"
+@pytest.mark.parametrize(
+    "target", ["linux-x86_64_ubuntu_22_04-internal-symbols", "linux-aarch64_manylinux_2_34-internal-symbols"]
+)
+@pytest.mark.parametrize("config", ["Release", "Debug", "RelWithDebInfo"])
+@pytest.mark.parametrize("prebuilt", [False, True])
+def test_linux_archive_carries_configured_version_evidence(tmp_path, target, config, prebuilt):
+    repo = tmp_path / "producer"
+    release = repo / "build" / target / config
     version = release / "_deps/ort_core-src/VERSION_NUMBER"
     version.parent.mkdir(parents=True)
     version.write_text("1.30.0\n")
+    if prebuilt:
+        (release.parent / f"ort-build-identity-{config}.txt").write_text(json.dumps({"sdk": {"version": "1.29.0"}}))
     (release / "CMakeCache.txt").write_text("onnxruntime_QNN_HOME:PATH=/container/sdk\n")
     (release / "qairt-sdk.yaml").write_text("version: 2.53.0\n")
     (release / "unrelated.txt").write_text("omit")
-    archive_linux(target, repo_root=tmp_path)
-    with tarfile.open(tmp_path / "build" / f"onnxruntime-tests-{target}.tar.bz2") as archive:
-        for item in (version, release / "CMakeCache.txt", release / "qairt-sdk.yaml"):
-            assert archive.extractfile(str(item.relative_to(tmp_path))).read() == item.read_bytes()
-        assert str((release / "unrelated.txt").relative_to(tmp_path)) not in archive.getnames()
+    archive_linux(target, config, repo_root=repo)
+    prefix = "" if config == "Release" else f"{config}-"
+    archive_path = repo / "build" / f"onnxruntime-tests-{prefix}{target}.tar.bz2"
+    consumer = tmp_path / "consumer"
+    consumer.mkdir()
+    shutil.rmtree(release.parent)
+    with tarfile.open(archive_path) as archive:
+        archive.extractall(consumer, filter="data")
+    extracted = consumer / "build" / target / config
+    assert (extracted / "qairt-sdk.yaml").read_text() == "version: 2.53.0\n"
+    version_name = "ort-runtime-version.txt" if prebuilt else "ort-source-version.txt"
+    assert (extracted / version_name).read_text() == ("1.29.0" if prebuilt else "1.30.0")
+    other_version = "ort-source-version.txt" if prebuilt else "ort-runtime-version.txt"
+    assert not (extracted / other_version).exists()
+    assert not (extracted / "CMakeCache.txt").exists()
+    assert not (extracted / "_deps/ort_core-src/VERSION_NUMBER").exists()
+    assert not (extracted / "unrelated.txt").exists()
 
 
 @pytest.fixture

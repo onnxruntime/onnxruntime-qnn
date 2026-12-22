@@ -27,7 +27,15 @@
 # (1 and 99 are deliberately avoided so callers can distinguish "undeterminable"
 #  from a generic die/setup failure.)
 #
-# Both resolvers key off <bin_dir>, the directory containing
+# The Linux archive-backed test job sets QNN_TEST_INPUTS_FROM_ARCHIVE=1.
+# In that mode, only <bin_dir>/qairt-sdk.yaml and the producer ORT version stamp
+# describe the producer build. Missing metadata is undeterminable; cached
+# absolute SDK/ORT paths and the consumer's installations are never consulted.
+# Prebuilt inputs use ort-runtime-version.txt; source inputs use the routing-only
+# ort-source-version.txt, keeping the legacy source testdata contract unchanged.
+# Native builds retain the precedence documented below.
+#
+# Both native resolvers key off <bin_dir>, the directory containing
 # onnxruntime_provider_test / accuracy_results.json. CMakeCache.txt may be
 # there (Linux) or at its build-root parent (Windows). This -- not an env var --
 # is the source of truth: no current CI workflow ever exports
@@ -133,6 +141,10 @@ _rtv_find_cmake_cache() {
 # ---------------------------------------------------------------------------
 resolve_qairt_version() {
     local bin_dir="$1"
+    if [ "${QNN_TEST_INPUTS_FROM_ARCHIVE:-0}" = 1 ]; then
+        _rtv_parse_sdk_yaml_version "${bin_dir}/qairt-sdk.yaml"
+        return $?
+    fi
     local cache qnn_home
     cache="$(_rtv_find_cmake_cache "${bin_dir}")" || return 1
     qnn_home="$(_rtv_read_cmake_cache_var "${cache}" "onnxruntime_QNN_HOME")" || return 1
@@ -149,6 +161,17 @@ resolve_qairt_version() {
 # ---------------------------------------------------------------------------
 resolve_ort_version() {
     local bin_dir="$1"
+    if [ "${QNN_TEST_INPUTS_FROM_ARCHIVE:-0}" = 1 ]; then
+        local version_file="${bin_dir}/ort-runtime-version.txt" version
+        if [ ! -e "${version_file}" ]; then
+            version_file="${bin_dir}/ort-source-version.txt"
+        fi
+        [ -f "${version_file}" ] || return 1
+        version="$(_rtv_trim "$(head -n1 "${version_file}" 2>/dev/null || true)")"
+        [ -n "${version}" ] || return 1
+        printf '%s' "${version}"
+        return 0
+    fi
     local cache cache_dir ort_home v f
     cache="$(_rtv_find_cmake_cache "${bin_dir}")" || return 1
     cache_dir="$(dirname "${cache}")"
@@ -178,7 +201,7 @@ _rtv_usage() {
     cat >&2 <<EOF
 Usage: $(basename "${BASH_SOURCE[0]}") --bin-dir=<path> [qairt|ort|both]
 
-  --bin-dir=<path>  Required. Build output dir containing CMakeCache.txt
+  --bin-dir=<path>  Required. Build output dir containing version metadata
                      (e.g. build/linux-x86_64/RelWithDebInfo).
   qairt   Print the resolved QAIRT version (exit 3 if undeterminable).
   ort     Print the resolved ORT version   (exit 3 if undeterminable).
@@ -224,7 +247,7 @@ main() {
                 printf '%s\n' "${v}"
                 return 0
             fi
-            _rtv_log_err "QAIRT version undeterminable. Checked ${bin_dir}/CMakeCache.txt (onnxruntime_QNN_HOME) and its sdk.yaml."
+            _rtv_log_err "QAIRT version undeterminable for ${bin_dir}; archive inputs require qairt-sdk.yaml."
             return 3
             ;;
         ort)
@@ -233,18 +256,18 @@ main() {
                 printf '%s\n' "${v}"
                 return 0
             fi
-            _rtv_log_err "ORT version undeterminable. Checked ${bin_dir}/CMakeCache.txt (onnxruntime_ORT_HOME) and ${bin_dir}/_deps/ort_core-src/VERSION_NUMBER."
+            _rtv_log_err "ORT version undeterminable for ${bin_dir}; archive inputs require a producer ORT version stamp."
             return 3
             ;;
         both)
             local qv ov rc=0
             if ! qv="$(resolve_qairt_version "${bin_dir}")"; then
                 rc=3
-                _rtv_log_err "QAIRT version undeterminable. Checked ${bin_dir}/CMakeCache.txt (onnxruntime_QNN_HOME) and its sdk.yaml."
+                _rtv_log_err "QAIRT version undeterminable for ${bin_dir}; archive inputs require qairt-sdk.yaml."
             fi
             if ! ov="$(resolve_ort_version "${bin_dir}")"; then
                 rc=3
-                _rtv_log_err "ORT version undeterminable. Checked ${bin_dir}/CMakeCache.txt (onnxruntime_ORT_HOME) and ${bin_dir}/_deps/ort_core-src/VERSION_NUMBER."
+                _rtv_log_err "ORT version undeterminable for ${bin_dir}; archive inputs require a producer ORT version stamp."
             fi
             if [ "${rc}" -ne 0 ]; then
                 return 3

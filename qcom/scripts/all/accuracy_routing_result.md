@@ -30,6 +30,20 @@ binary, without resetting counters between stages; coverage collection follows
 all test phases. The baseline scopes differ intentionally, while both use the
 same tier exclusions and the same selector.
 
+The Linux archive-backed internal-symbol test job sets
+`QNN_TEST_INPUTS_FROM_ARCHIVE=1` for golden preparation and routing. Version
+resolution reads only the extracted `qairt-sdk.yaml` and producer ORT version.
+Prebuilt inputs use the existing `ort-runtime-version.txt` stamp. Source inputs
+use `ort-source-version.txt`, which does not enable prebuilt testdata validation.
+The configured QAIRT manifest and source-built ORT version stamp are added only
+to the Ubuntu x86_64 and manylinux ARM64 internal-symbol handoff archives; other
+archives keep their existing prebuilt ORT stamp behavior. The full producer
+CMake cache is not packed.
+Missing version metadata disables golden gating and keeps Accuracy execution;
+the consumer never follows the producer's absolute SDK or ORT paths. Native
+builds and other platforms retain their existing version lookup. CustomOp SDK
+identity validation remains separate and unchanged.
+
 `export_accuracy_routing.py` builds evidence and `select_accuracy_from_routing.py`
 validates the current invocation's verdict, full registered Accuracy inventory,
 versions, source SHA, and required Snapshot pairs before emitting a filter.

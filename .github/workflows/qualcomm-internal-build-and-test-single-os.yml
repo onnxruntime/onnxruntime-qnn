@@ -317,6 +317,9 @@ jobs:
     if: ${{ inputs.run_tests && (!inputs.build_test_same_runner || (inputs.target_os == 'linux' && inputs.qnn_internal_test_symbols && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34'))) && github.event.pull_request.head.repo.fork != true }}
     needs: [build]
     runs-on: ["self-hosted", "${{inputs.target_os}}", "${{ inputs.test_runner_arch }}", "Test"]
+    env:
+      # Every version consumer in this job must describe the archived producer.
+      QNN_TEST_INPUTS_FROM_ARCHIVE: ${{ inputs.target_os == 'linux' && inputs.qnn_internal_test_symbols && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') && '1' || '0' }}
     defaults:
       run:
         shell: "${{ inputs.target_os == 'windows' && 'cmd' || 'bash' }}"
