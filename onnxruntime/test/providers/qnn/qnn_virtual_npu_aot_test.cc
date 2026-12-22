@@ -27,7 +27,8 @@ TEST(QnnEpContextSourceTests, RecognizesCanonicalVirtualAndLegacyNames) {
 
 TEST(QnnEpContextSourceTests, RejectsOtherProvidersAndUnknownSuffixes) {
   for (const char* source : {"", "CPUExecutionProvider", "OtherExecutionProvider.virtual",
-                             "QNNExecutionProvider.other", "QNNExecutionProvider.virtual.other", "Qairtexport.other", "Qairtexport.virtual"}) {
+                             "QNNExecutionProvider.other", "QNNExecutionProvider.virtual.other", "Qairtexport.other", "Qairtexport.virtual",
+                             "MyQNN", "MyQNN.virtual"}) {
     EXPECT_FALSE(qnn::IsQnnEpContextSource(source)) << source;
   }
 }
@@ -79,8 +80,11 @@ class QnnVirtualNpuAotTests : public QnnHTPBackendTests {
       builder.MakeOutput<Ort::Float16_t>("output", std::vector<int64_t>{1, 4}); }, 13);
 
     {
-      // Enable virtual-device discovery in the existing test environment for the canonical control.
-      const bool enable_virtual_devices = std::string(compile_name) == "QNNExecutionProvider";
+      const std::string registration{compile_name};
+      const std::string virtual_suffix{".virtual"};
+      const bool enable_virtual_devices = registration.size() < virtual_suffix.size() ||
+                                          registration.compare(registration.size() - virtual_suffix.size(),
+                                                               virtual_suffix.size(), virtual_suffix) != 0;
       if (enable_virtual_devices) {
         env.RegisterExecutionProviderLibrary("QNNExecutionProvider.virtual", ORT_TSTR("onnxruntime_providers_qnn.dll"));
       }
@@ -114,7 +118,7 @@ class QnnVirtualNpuAotTests : public QnnHTPBackendTests {
     bool found_binary = false;
     for (auto& attribute : *node->mutable_attribute()) {
       if (attribute.name() == "source") {
-        EXPECT_EQ(attribute.s(), compile_name);
+        EXPECT_EQ(attribute.s(), "QNNExecutionProvider");
         if (source_override != nullptr) attribute.set_s(source_override);
         found_source = true;
       } else if (attribute.name() == "ep_cache_context") {
@@ -202,6 +206,38 @@ TEST_F(QnnVirtualNpuAotTests, QairtExportSourceEmbeddedToCanonical) {
 
 TEST_F(QnnVirtualNpuAotTests, MixedCaseVirtualSourceToCanonical) {
   RunRoundTrip("QNNExecutionProvider.virtual", "QNNExecutionProvider", false, "qnnexecutionprovider.virtual");
+}
+
+TEST_F(QnnVirtualNpuAotTests, CustomVirtualExternalToCanonical) {
+  RunRoundTrip("MyQNN.virtual", "QNNExecutionProvider", false);
+}
+
+TEST_F(QnnVirtualNpuAotTests, CustomVirtualEmbeddedToCanonical) {
+  RunRoundTrip("MyQNN.virtual", "QNNExecutionProvider", true);
+}
+
+TEST_F(QnnVirtualNpuAotTests, CustomRegistrationExternalToCanonical) {
+  RunRoundTrip("MyQNN", "QNNExecutionProvider", false);
+}
+
+TEST_F(QnnVirtualNpuAotTests, CustomRegistrationEmbeddedToCanonical) {
+  RunRoundTrip("MyQNN", "QNNExecutionProvider", true);
+}
+
+TEST_F(QnnVirtualNpuAotTests, CustomRuntimeRegistrationExternal) {
+  RunRoundTrip("MyQNN.virtual", "MyQNN", false);
+}
+
+TEST_F(QnnVirtualNpuAotTests, CustomRuntimeRegistrationEmbedded) {
+  RunRoundTrip("QNNExecutionProvider.virtual", "MyQNN", true);
+}
+
+TEST_F(QnnVirtualNpuAotTests, LegacyVirtualSourceExternalToCanonical) {
+  RunRoundTrip("QNNExecutionProvider.virtual", "QNNExecutionProvider", false, "QNNExecutionProvider.virtual");
+}
+
+TEST_F(QnnVirtualNpuAotTests, LegacyVirtualSourceEmbeddedToCanonical) {
+  RunRoundTrip("QNNExecutionProvider.virtual", "QNNExecutionProvider", true, "QNNExecutionProvider.virtual");
 }
 
 }  // namespace

@@ -1826,7 +1826,9 @@ The default embeds the binary in each wrapper. With `--disable_embed_mode`, the 
 ### Using QNN EP as a Plugin EP
 
 QNN EP can be used as a plugin execution provider. This is the recommended approach as it follows the standardized plugin EP pattern described in the [EP Context Design documentation](https://onnxruntime.ai/docs/execution-providers/EP-Context-Design.html).
-> **Note**: QNN EP requires the ep registartion name as "QNNExecutionProvider", and the ep_device name is the same as the registration name.
+The application chooses the library registration name, which is also the device's EP name. Register with a name ending in `.virtual`, such as `QNNExecutionProvider.virtual`, to enable virtual-device discovery, then select an advertised virtual NPU for compilation.
+
+Newly exported `EPContext` nodes use `source="QNNExecutionProvider"` regardless of the registration name. The reader also accepts the legacy source names `QNNExecutionProvider.virtual`, `QNN`, and `qairtexport`.
 
 ### C++
 C API details are [here](https://onnxruntime.ai/docs/get-started/with-c.html).
