@@ -1,7 +1,8 @@
 # ONNX Runtime QNN Execution Provider Tests
 ## Overview
-1. The `onnxruntime/test/providers/qnn` directory contains integration tests for the Qualcomm Neural Network (QNN) execution provider.
-2. Most testcases run an ONNX model through the QNN-EP, then verifies the inference result against the one on CPU-EP
+The `onnxruntime/test/providers/qnn` directory contains tests for the Qualcomm
+Neural Network (QNN) execution provider. They check component behavior, QNN graph
+structure, numerical results, and interactions between EP components.
 
 ## Directory structure
 
@@ -10,8 +11,10 @@ directory, with shared infrastructure factored out alongside them.
 
 ```
 test/providers/qnn/
-├── *.cc                # Op-level accuracy tests (QnnHTPBackendTests, QnnCPUBackendTests, …)
-│                       #   — legacy integration tier; being migrated into the tiers below
+├── *.cc                # Existing op-level and legacy tests (QnnHTPBackendTests, QnnCPUBackendTests, …)
+│                       #   — existing legacy tests; being migrated into the tiers below
+├── legacy/             # Existing legacy cases moved out of the root during migration;
+│                       #   still compiled and run until separately retired or replaced
 ├── infra/              # Cross-tier mocks, stub backends and golden utilities;
 │                       #   independent of any tier directory
 ├── test_support/       # Shared test data/helpers and builder-grouped operator specs/assertions;
@@ -21,26 +24,79 @@ test/providers/qnn/
 ├── snapshot/           # Op-builder snapshot tests — diff the QNN JSON graph produced by
 │                       #   the op builder against a stored golden (real backend, no finalize)
 ├── session_snapshot/   # Session-level snapshot tests — diff the QNN JSON graph after the
-│                       #   full ORT session (optimizer + partition transforms) against a golden
+│                       #   initialization, optimization and partitioning steps against a golden
 ├── accuracy/           # Per-op accuracy tests — route a model through a real session and
-│                       #   compare inference results; share op specs with the snapshot tier
-└── integration/        # Targeted pipeline integration tests — require a real backend and
-                        #   a full session (GetCapability + Compile + Execute); exercise
-                        #   specific EP internal code paths rather than op accuracy
+│                       #   check numerical results and expected EP node assignment
+└── integration/        # EP component interactions and flows through a real backend
+                        #   and an ORT session (initialization, compilation or execution)
 ```
 
-**During the transition period**, new tests should follow this rule:
+Choose the tier by **what the test verifies**. Creating an ORT session alone does
+not make a test an Integration test: Accuracy and Session Snapshot also use sessions.
 
-| Test type | Where to add |
+| Validation purpose | Where to add |
 |---|---|
-| Pure function / op-builder logic, no session (white-box) | `component/` |
-| Op-builder → QNN graph structure (JSON golden) | `snapshot/` |
-| Post-session QNN graph structure (JSON golden) | `session_snapshot/` |
-| Op-level correctness / inference accuracy vs CPU EP | `accuracy/` for a spec-shared per-op case, or the `qnn/` root |
-| Targets a specific EP internal code path with a minimal inline model | `integration/` |
+| Function/component behavior, error handling, or op-builder validation without an ORT session | `component/` |
+| QNN graph produced directly by an op builder (JSON golden) | `snapshot/` |
+| QNN graph after ORT session initialization, optimization, and partitioning (JSON golden) | `session_snapshot/` |
+| Numerical results and expected EP node assignment | `accuracy/` |
+| Interactions or flows between EP components through a real ORT session | `integration/` |
 
-The long-term plan is to migrate op-level tests from the `qnn/` root into the
-tiers above. (Aspirational; no fixed timeline.) Until then, both coexist.
+### Test-tier examples
+
+The migrated Tile tests split rejection, graph structure, and numerical checks
+across three tiers. Clip and Transpose show two other validation purposes.
+
+| Tier | What this example checks | Existing test |
+|---|---|---|
+| Component | Tile rejects dynamic repeats without an ORT session; checks the failure status and the `dynamic repeats` error message. | [Tile Component](component/builder/opbuilder/tile_test.cc): `QnnUnit_Tile_ComponentTest.Tile_DynamicRepeats_Unsupported` |
+| Snapshot | Tile's op builder composes a QNN graph and compares it with a golden for U8/U16 cases. | [Tile Snapshot](snapshot/builder/opbuilder/tile_test.cc): `QnnSnapshot_Tile_OpBuilder_QDQTest.Case/Tile_U8_Rank4` and `Case/Tile_U16_Rank4` |
+| Accuracy | Tile runs U8/U16 QDQ models, checks numerical results against CPU references, and requires all nodes to be assigned to QNN EP. | [Tile Accuracy](accuracy/builder/opbuilder/tile_test.cc): `QnnAcc_Tile_Accuracy_QDQTest.Case/Tile_U8_Rank4` and `Case/Tile_U16_Rank4` |
+| Session Snapshot | Clip compares the QNN graph dumped during ORT session initialization, after pre-partition optimization and partition transforms, with a golden. | [Clip Session Snapshot](session_snapshot/builder/opbuilder/clip_test.cc): `QnnSnapshot_Clip_Session_QDQFloatTest.Case/Clip_U8_DefaultMinMax_Rank4` |
+| Integration | A Transpose model passes through the model editor, real session creation, execution, and output metadata APIs; checks one output with shape `[1,4,3]`. | [Transpose session flow](integration/ort_api_test.cc): `QnnInteg_OrtApiTest.TransposeAttr_CoversOrtNodeAttrHelperFoundInt64s` |
+
+Not every operator needs tests in all five tiers. One scenario can span several
+tiers, but each tier should check a different responsibility. Using an ORT session
+alone does not make a test an Integration test.
+
+Reuse maintained shared specs, such as the [Tile specs](test_support/builder/opbuilder/tile/tile_specs.h),
+to keep shapes, attributes, and backend settings aligned. Check existing tests and
+coverage before adding cases, and avoid repeating the same check in several tiers.
+
+### Legacy test files
+
+`legacy/` holds existing tests retained during migration. Moving a file here does
+not disable its tests: CMake includes this directory, and the original suite names
+and Google Test filters remain unchanged. Remaining CPU/GPU tests keep their
+existing backend setup, platform guards, and enabled/disabled states.
+
+Current migration work prioritizes HTP tests. GPU migration is planned for a later
+phase, with no fixed schedule. Tests that have not migrated can remain in the root
+or `legacy/` with their existing execution conditions. Maintain those cases and
+their fixes until a separate change migrates or retires them.
+
+If a legacy file's comment says its HTP tests have migrated, **new HTP scenarios
+must go into the corresponding focused tiers**, following the maintained test and
+spec paths listed in that file. Do not add those scenarios back to the root or
+`legacy/`. Any transition guidance allowing Accuracy tests in the root applies
+only to scenarios that have not migrated.
+
+For other new coverage, prefer the focused tiers and maintained shared specs.
+If a new case cannot yet run in the focused infrastructure, a temporary addition
+to a legacy file is allowed when its limitation and migration follow-up are
+documented. This exception does not apply to HTP scenarios already marked as
+migrated. Migrate or retire existing CPU and GPU cases in separate changes when
+their replacement coverage or retirement is established.
+
+For example, `legacy/tile_test.cc` retains two enabled CPU cases; its HTP cases
+have migrated to the focused Tile Component, Snapshot, and Accuracy tests.
+
+Prefer `accuracy/builder/opbuilder/tile_test.cc` for new Tile GPU accuracy cases.
+Extend that file with a separate GPU suite, GPU-specific specs, and GPU backend
+options. Keep the GPU testcase identities distinct from the HTP cases so routing
+preserves the backend being tested. The current Tile QDQ suite/specs and Snapshot
+helpers support HTP only; GPU Snapshot support is a separate follow-up. Accuracy
+cases can run independently until matching GPU Snapshot coverage is available.
 
 ## Source alignment and file naming
 
