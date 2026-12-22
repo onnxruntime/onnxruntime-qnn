@@ -121,7 +121,7 @@ class ScopedHtpCompilePowerVote {
       return Ort::Status();
     }
     Ort::Status status = backend_manager_.EndHtpCompilePowerVote(*htp_power_config_id_, perf_mode_,
-                                                                rpc_polling_time_, rpc_control_latency_);
+                                                                 rpc_polling_time_, rpc_control_latency_);
     // On failure the destructor retries so the idle vote is still applied.
     finalized_ = status.IsOK();
     return status;
