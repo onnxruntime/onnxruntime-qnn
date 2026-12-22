@@ -147,7 +147,8 @@ if [ -n "${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}" ]; then
     source "${REPO_ROOT}/qcom/scripts/linux/qnn_test_stages.sh"
     log_info "-=-=-=- Running provider baseline -=-=-=-"
     # This build registers only the provider test with CTest. Run its baseline
-    # directly, leaving Snapshot and Accuracy to the dedicated two-pass runner.
+    # directly, leaving Snapshot, Accuracy and Integration to the dedicated
+    # runner, which partitions ordinary and routed Integration without overlap.
     provider_report="${build_dir}/onnxruntime_provider_test.${BUILD_CONFIG_DIR:-$(basename "${build_dir}")}.results.xml"
     rm -f -- "${build_dir}/onnxruntime_provider_test.results.xml" "${provider_report}"
     count_errors qnn_run_provider "${build_dir}/onnxruntime_provider_test" "${build_dir}" \

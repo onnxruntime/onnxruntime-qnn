@@ -153,6 +153,15 @@ QnnInteg_<Component>Test.<Function>_<Scenario>_<ExpectedResult>
 
 Example: `QnnInteg_OrtApiTest.QDQGroup_CoversGetQDQIODefs`
 
+Snapshot-gated routing is optional. A participating suite uses
+`QnnInteg_<group>_Integration[_<variant>]Test`, with the same logical group,
+variant, full case name and instantiation prefix as its single Snapshot partner.
+General Integration suites keep their names and run normally; an opt-in name
+without an exact partner also runs. A trusted Snapshot match and compatible
+golden/version metadata are required to skip. See the
+[routing contract](../../../../../qcom/scripts/all/accuracy_routing_result.md#integration-routing-opt-in)
+for exact pairing, ambiguous names, platform scope and full-run options.
+
 ## Running the tests
 
 ```bash
@@ -170,8 +179,10 @@ $env:ORT_QNN_ENABLE_CPU_BACKEND = "1"
 .\onnxruntime_provider_test.exe --gtest_filter="QnnInteg_*"
 ```
 
-The standard Linux and Windows Release test lanes run the full `ctest` suite, so
-registered `QnnInteg_*` tests run without a separate filter-only CI job. A missing
+Windows and Linux ARM64 retain their existing CTest execution. Linux x86
+internal-symbol validation and coverage partition Integration into ordinary
+unpaired execution and Snapshot-gated paired execution; each case has one owner.
+Registered Integration tests need no separate filter-only CI job. A missing
 required QNN SDK, plugin, or HTP device is a hard CI configuration failure; individual
 tests use `GTEST_SKIP()` only when the QNN EP cannot compile their inline model.
 

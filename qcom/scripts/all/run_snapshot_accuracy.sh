@@ -6,16 +6,16 @@
 #
 # Pass 1: Run all snapshot tests (QnnSnapshot_<Op>_OpBuilder* + QnnSnapshot_<Op>_Session*).
 #          Trusted matching cases can skip their paired accuracy rerun.
-# Pass 2: Start from full scoped Accuracy; skip only exact paired trustworthy
+# Pass 2: Start from scoped Accuracy and paired Integration; skip only exact trustworthy
 #          Snapshot matches with compatible QAIRT/ORT golden metadata.
 #
 # Suite naming is tier-first with an explicit delimiter token:
 #   QnnSnapshot_<Op>_OpBuilder[_<Variant>]Test
 #   QnnSnapshot_<Op>_Session[_<Variant>]Test
 #   QnnAcc_<Op>_Accuracy[_<Variant>]Test
-# The op is recovered as the segment(s) between the prefix and the delimiter
-# token, so op names may themselves contain underscores (e.g. Gelu_Fusion)
-# without ambiguity.
+#   QnnInteg_<Op>_Integration[_<Variant>]Test
+# Group and variant may contain underscores. Only one legal delimiter split
+# may authorize a skip; ambiguous names remain executable targets.
 #
 # Exit codes:
 #   0  — All good (snapshots pass; OR drift detected + accuracy pass)
@@ -87,20 +87,20 @@ for arg in "$@"; do
             cat <<EOF
 Usage: $(basename "${BASH_SOURCE[0]}") --build-dir=<path> [options]
 
-Two-pass snapshot+accuracy test runner. Runs snapshot tests first; if any
-snapshot evidence is missing or untrusted, retains those exact accuracy cases.
-Only exact paired matches with compatible versions may skip accuracy.
+Snapshot-gated Accuracy/Integration runner. Runs unpaired Integration normally,
+then snapshots and selected targets. Only unique exact paired matches with
+compatible versions may skip; missing or untrusted evidence retains execution.
 
 Options:
   --build-dir=<path>        Required. Build root (e.g. build/linux-x86_64).
   --generate-goldens          Generate golden files from current output, then run accuracy
                             tests to verify the new graph structure is numerically correct.
-  --force-accuracy          Always run accuracy tests regardless of snapshot outcome.
+  --force-accuracy          Always run scoped Accuracy and Integration targets.
   --emit-routing-result=<path>
                             Export observed routing selection as JSON.
   --filter=<group1,group2,...>
                             Scope both passes to these test groups only.
-                            Group name = op segment, i.e. QnnSnapshot_<Group>_OpBuilder...Test.
+                            Logical group in QnnSnapshot_<Group>_OpBuilder...Test.
                             Examples: Clip, Conv, GeluFusion (case-sensitive).
 EOF
             exit 0
@@ -177,7 +177,7 @@ to_provider_test_path() {
 }
 
 # Verify that the selected binary contains the snapshot test tier.
-snapshot_probe=$(run_provider_test --gtest_list_tests --gtest_filter="QnnSnapshot_*" 2>/dev/null || true)
+snapshot_probe=$(run_provider_test --gtest_list_tests --gtest_filter="${QNN_SNAPSHOT_SCOPE}" 2>/dev/null || true)
 if [ -z "${snapshot_probe}" ]; then
     die "No QnnSnapshot_* tests found in binary. This requires a QNN EP internal-symbol test build."
 fi
@@ -205,7 +205,7 @@ if [ -n "${filter_groups}" ]; then
         if [ -n "${snapshot_filter}" ]; then
             snapshot_filter+=":"
         fi
-        snapshot_filter+="QnnSnapshot_${g}_OpBuilder*Test.*:QnnSnapshot_${g}_Session*Test.*"
+        snapshot_filter+="QnnSnapshot_${g}_OpBuilder*Test.*:QnnSnapshot_${g}_Session*Test.*:*/QnnSnapshot_${g}_OpBuilder*Test.*:*/QnnSnapshot_${g}_Session*Test.*"
     done
 else
     snapshot_filter="${QNN_SNAPSHOT_SCOPE}"
@@ -219,8 +219,9 @@ mkdir -p "${results_dir}"
 
 snapshot_json="${results_dir}/snapshot_results.json"
 accuracy_json="${results_dir}/accuracy_results.json"
+integration_json="${results_dir}/integration_results.json"
 snapshot_list="${results_dir}/snapshot_tests.txt"
-rm -f "${snapshot_json}" "${accuracy_json}" "${snapshot_list}"
+rm -f "${snapshot_json}" "${accuracy_json}" "${integration_json}" "${snapshot_list}"
 
 selection_complete=false
 accuracy_list="${results_dir}/routing_accuracy_tests.txt"
@@ -228,6 +229,7 @@ accuracy_filter_file="${results_dir}/accuracy_filter.txt"
 rm -f "${accuracy_list}" "${accuracy_filter_file}" "${results_dir}/selection.json" \
       "${results_dir}/accuracy_gate_summary.txt"
 snapshot_exit=0
+integration_exit=0
 
 export_routing_result() {
     local runner_exit="$1"
@@ -239,6 +241,7 @@ export_routing_result() {
     fi
     local destination="${2:-${routing_result:-${results_dir}/selection.json}}"
     [ "${QNN_ROUTING_UPSTREAM_EXIT:-0}" = 0 ] || runner_exit=1
+    [ "${integration_exit}" = 0 ] || runner_exit=1
     qnn_export_verdict "${bin_dir}" "${snapshot_json}" "${snapshot_list}" "${accuracy_list}" \
         "${destination}" "${snapshot_exit}" "${mode}" "${runner_exit}" "${selection_complete}" || return 1
     if [ "${destination}" = "${routing_result}" ] && [ -n "${routing_result}" ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
@@ -255,6 +258,35 @@ fi
 # Native Windows binaries do not understand Git Bash paths such as /c/work/....
 snapshot_json_arg="$(to_provider_test_path "${snapshot_json}")"
 accuracy_json_arg="$(to_provider_test_path "${accuracy_json}")"
+integration_json_arg="$(to_provider_test_path "${integration_json}")"
+
+# The dedicated runner owns Integration when routing is enabled. Inventory before
+# execution and partition it into disjoint ordinary and routed sets. If inventory
+# fails, run the full target scope once in Pass 2.
+accuracy_scope="${QNN_ACCURACY_SCOPE}"
+if [ -n "${filter_groups}" ]; then
+    accuracy_scope=""
+    for g in "${groups[@]}"; do
+        accuracy_scope+="${accuracy_scope:+:}QnnAcc_${g}_Accuracy*Test.*:*/QnnAcc_${g}_Accuracy*Test.*:QnnInteg_${g}_Integration*Test.*:*/QnnInteg_${g}_Integration*Test.*"
+    done
+fi
+ordinary_filter_file="${results_dir}/ordinary_integration_filter.txt"
+routed_filter_file="${results_dir}/routed_target_filter.txt"
+rm -f -- "${ordinary_filter_file}" "${routed_filter_file}"
+inventory_complete=false
+ordinary_filter="QnnAcc_ZZZ_NoCasesSelected.None"
+routed_scope="${accuracy_scope}"
+if run_provider_test --gtest_list_tests --gtest_filter="${snapshot_filter}" > "${snapshot_list}" &&
+   run_provider_test --gtest_list_tests --gtest_filter="${accuracy_scope}" > "${accuracy_list}" &&
+   qnn_partition_target_filters "${snapshot_list}" "${accuracy_list}" "${ordinary_filter_file}" "${routed_filter_file}"; then
+    inventory_complete=true
+    ordinary_filter="$(cat "${ordinary_filter_file}")"
+    routed_scope="$(cat "${routed_filter_file}")"
+fi
+if [ "${ordinary_filter}" != "QnnAcc_ZZZ_NoCasesSelected.None" ]; then
+    log_info "--- Running ordinary unpaired Integration tests ---"
+    run_provider_test --gtest_filter="${ordinary_filter}" --gtest_output="json:${integration_json_arg}" || integration_exit=$?
+fi
 
 # ---------------------------------------------------------------------------
 # Pass 1: Snapshot tests
@@ -282,18 +314,6 @@ fi
 
 # Start from the entire registered scoped Accuracy universe, including cases
 # with no Snapshot pair. Selection and exported actions share one implementation.
-accuracy_scope="${QNN_ACCURACY_SCOPE}"
-if [ -n "${filter_groups}" ]; then
-    accuracy_scope=""
-    for g in "${groups[@]}"; do
-        accuracy_scope+="${accuracy_scope:+:}QnnAcc_${g}_Accuracy*Test.*"
-    done
-fi
-inventory_complete=false
-if run_provider_test --gtest_list_tests --gtest_filter="${snapshot_filter}" > "${snapshot_list}" &&
-   run_provider_test --gtest_list_tests --gtest_filter="${accuracy_scope}" > "${accuracy_list}"; then
-    inventory_complete=true
-fi
 selection_complete="${inventory_complete}"
 selection_mode="compare"
 if [ "${generate_goldens}" = true ]; then
@@ -313,8 +333,8 @@ if [ "${accuracy_setup_exit}" -eq 0 ] && qnn_export_and_select \
     "${results_dir}/accuracy_gate_summary.txt"; then
     accuracy_filter="$(cat "${accuracy_filter_file}")"
 else
-    log_warn "Testcase selection failed; running the full scoped Accuracy universe."
-    accuracy_filter="${accuracy_scope}"
+    log_warn "Testcase selection failed; running all remaining scoped targets."
+    accuracy_filter="${routed_scope}"
     selection_complete=false
 fi
 
@@ -323,12 +343,12 @@ fi
 snapshot_verdict=0
 qnn_snapshot_failure_is_routing_only "${snapshot_json}" "${snapshot_exit}" || snapshot_verdict=${snapshot_exit}
 
-log_info "--- Pass 2: Running accuracy tests ---"
+log_info "--- Pass 2: Running Accuracy and paired Integration tests ---"
 log_info "Filter: ${accuracy_filter}"
 
 accuracy_exit=0
 if [ "${accuracy_filter}" = "QnnAcc_ZZZ_NoCasesSelected.None" ]; then
-    log_info "All scoped Accuracy cases have trusted matching Snapshot evidence; skipping Accuracy execution."
+    log_info "All routed targets have trusted matching Snapshot evidence; skipping target execution."
 else
     run_provider_test \
         --gtest_filter="${accuracy_filter}" \
@@ -341,26 +361,30 @@ fi
 qnn_write_junit_reports "${bin_dir}" "${snapshot_json}" "${accuracy_json}" "${results_dir}/selection.json"
 
 if [ "${accuracy_setup_exit}" -ne 0 ]; then
-    log_err "Accuracy setup failed: Snapshot cases lack executable Accuracy partners or inventory is unavailable."
+    log_err "Accuracy setup failed: Snapshot cases lack executable Accuracy or Integration partners, or inventory is unavailable."
     exit 1
 fi
 
+if [ "${integration_exit}" -ne 0 ]; then
+    log_err "=== FAIL: Ordinary Integration tests failed ==="
+    exit 1
+fi
 if [ ${accuracy_exit} -eq 0 ]; then
     if [ "${snapshot_verdict}" -ne 0 ]; then
-        log_err "=== FAIL: Snapshot execution failed (exit ${snapshot_verdict}); Accuracy passed ==="
+        log_err "=== FAIL: Snapshot execution failed (exit ${snapshot_verdict}); selected targets passed ==="
         log_err "Results: ${snapshot_json}"
         exit "${snapshot_verdict}"
     fi
     if [ "${generate_goldens}" = true ]; then
-        log_info "=== PASS: Goldens updated and accuracy verified ==="
+        log_info "=== PASS: Goldens updated and selected targets verified ==="
     else
-        log_info "=== PASS: Snapshot drift/missing goldens verified numerically correct ==="
+        log_info "=== PASS: Snapshot routing completed and selected targets passed ==="
         log_info "Action: Run with --generate-goldens to accept the current graph structure."
     fi
     exit "${snapshot_verdict}"
 else
-    log_err "=== FAIL: Accuracy regression detected ==="
-    log_err "Selected Accuracy testcases FAILED."
+    log_err "=== FAIL: Accuracy or Integration regression detected ==="
+    log_err "Selected target testcases FAILED."
     log_err "Results: ${accuracy_json}"
     exit 1
 fi

@@ -173,6 +173,7 @@ jobs:
             ${{ steps.coverage_pr_validation.outputs.snapshot_junit_path || steps.coverage_full_validation.outputs.snapshot_junit_path }}
             build/linux-x86_64/RelWithDebInfo/snapshot_results.json
             build/linux-x86_64/RelWithDebInfo/accuracy_results.json
+            build/linux-x86_64/RelWithDebInfo/integration_results.json
             build/linux-x86_64/RelWithDebInfo/accuracy_routing.json
 
       - name: Upload Coverage Report

@@ -2,30 +2,38 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: MIT
 #
-# Filter accuracy-PASSING op groups from a gtest JSON report.
+# Filter passing Accuracy/paired-Integration groups from a gtest JSON report.
 #
 # Input:  path to accuracy_results.json (gtest --gtest_output=json)
 # Output: one passing group name per line (sorted), to stdout.
 # Exit:   0 = at least one group passed; 1 = zero groups passed; 2 = parse error.
 #
-# A group passes iff every QnnAcc_<Group>_Accuracy[_<Variant>]Test case has
+# A group passes iff every routed Accuracy or Integration case has
 # result=COMPLETED and no failures. SKIPPED / NOTRUN cases count as not passed.
 
 import json
-import re
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "all"))
+from export_accuracy_routing import routing_candidates
 
 
 def filter_pass_groups(data):
-    """Return sorted list of group names where all accuracy cases passed."""
-    pattern = re.compile(r"^QnnAcc_(.+?)_Accuracy(?:_\w+)?Test")
+    """Return groups verified by every target in the post-Snapshot report."""
     group_all_pass = {}
 
     for suite in data.get("testsuites", []):
-        m = pattern.match(suite.get("name", ""))
-        if not m:
+        name = suite.get("name", "")
+        if not name.split("/")[-1].startswith(("QnnAcc_", "QnnInteg_")):
             continue
-        group = m.group(1)
+        candidates = routing_candidates(name, "")
+        if len(candidates) != 1:
+            # An ambiguous target may invalidate any of its possible groups.
+            for identity in candidates:
+                group_all_pass[identity[1]] = False
+            continue
+        group = candidates[0][1]
         for case in suite.get("testsuite", []):
             result = case.get("result")
             status = case.get("status")

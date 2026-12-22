@@ -245,11 +245,11 @@ jobs:
           --config ${{ inputs.build_config }}
           test_ort_${{inputs.target_os}}_${{inputs.target_arch}}${{ inputs.qnn_internal_test_symbols && '_internal_symbols' || '' }} --only
         env:
-          # The dedicated runner below owns both Snapshot and Accuracy tiers.
+          # The dedicated runner owns Snapshot, Accuracy and Integration tiers.
           QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY: ${{ inputs.target_os == 'linux' && inputs.target_arch == 'x86_64_ubuntu_22_04' && inputs.qnn_internal_test_symbols && '1' || '' }}
           QNN_PROVIDER_TIMEOUT_SECONDS: ${{ inputs.target_os == 'linux' && inputs.target_arch == 'x86_64_ubuntu_22_04' && inputs.qnn_internal_test_symbols && '10800' || '' }}
 
-      - name: Run Linux Snapshot and testcase-routed Accuracy
+      - name: Run Linux Snapshot and testcase-routed Accuracy or Integration
         id: linux_snapshot_routing
         if: ${{ !cancelled() && inputs.has_code_changes && inputs.target_os == 'linux' && inputs.target_arch == 'x86_64_ubuntu_22_04' && inputs.qnn_internal_test_symbols && inputs.run_tests && inputs.build_test_same_runner && (steps.platform_validation.outcome == 'success' || steps.platform_validation.outcome == 'failure') }}
         env:

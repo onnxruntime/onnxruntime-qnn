@@ -11,27 +11,28 @@ when preparation succeeds, and new results are replaced atomically.
 
 The active Ubuntu internal-symbol caller and instrumented coverage job share
 `qcom/scripts/linux/qnn_test_stages.sh` for provider execution, tier scopes, version resolution,
-verdict export, and Accuracy selection:
+verdict export, and Accuracy/Integration selection:
 
 ```text
 Aligned golden preparation
-  -> Non-Snapshot/Accuracy provider tests (legacy, Component, Integration)
+  -> Non-Snapshot/Accuracy/Integration provider tests (legacy, Component)
+  -> Ordinary unpaired Integration
   -> Snapshot / Session Snapshot
   -> Verdict JSON
-  -> Testcase-level Accuracy selection
-  -> Selected Accuracy execution
+  -> Testcase-level Accuracy or Integration selection
+  -> Selected Accuracy and paired Integration execution
 ```
 
 The ordinary Linux job retains its existing model suites between baseline
 validation and the dedicated Snapshot/Accuracy runner. Its baseline filter
-excludes both routed tiers, which the dedicated runner owns. Coverage retains
+excludes Snapshot, Accuracy and Integration, which the dedicated runner owns. Coverage retains
 its QNN-only baseline scope and executes every stage using its instrumented
 binary, without resetting counters between stages; coverage collection follows
 all test phases. The baseline scopes differ intentionally, while both use the
 same tier exclusions and the same selector.
 
 `export_accuracy_routing.py` builds evidence and `select_accuracy_from_routing.py`
-validates the current invocation's verdict, full registered Accuracy inventory,
+validates the current invocation's verdict, full registered target inventory,
 versions, source SHA, and required Snapshot pairs before emitting a filter.
 Both report loading and routing-only failure classification use the same
 report-health checks, including root/suite error counts and testcase errors,
@@ -69,12 +70,13 @@ run ID, and attempt against the expected producer run.
 | `runner_exit_code`, `snapshot_exit_code` | Actual execution outcomes; baseline failure also invalidates the published CI result |
 | `snapshots` | Registered in-scope Snapshot identities and observed `match`, `drift`, or `untrusted` status |
 | `accuracy_decisions` | Accuracy identity, paired Snapshot identities with the same suite variant and testcase name, evidence status, and observed runner action |
+| `integration_decisions` | Integration identity (`integration_test_id`), exact paired Snapshot identities, evidence status, and observed runner action |
 | `payload_sha256` | SHA-256 of UTF-8 compact JSON for all other fields, with keys sorted recursively |
 
 `snapshot_test_ids` contains only the paired testcase, not the entire operator
 group. OpBuilder and Session Snapshot suites map to the corresponding Accuracy
-suite by preserving the variant suffix and exact testcase name. If both tiers
-contain that same case, both identities are listed. Cases without an exact
+suite by preserving the variant suffix and exact testcase name. Only one graph
+tier can own an identity. Cases without an exact
 pair are `unmapped`; another case or variant cannot supply their evidence.
 
 `accuracy_decisions[].runner_action` is `run`, `skip`, or `unknown` (selection did not
@@ -97,7 +99,7 @@ the independently observed runner action.
 
 ## Initial Consumer Boundary
 
-This flow routes local Linux Accuracy tests. It supplies no Windows consumer or target
+This flow routes local Linux Accuracy and paired Integration tests. It supplies no Windows consumer or target
 skip policy. A later consumer must validate identity, required fields and types, mode, successful
 execution, complete selection, versions, profile, and the registered target
 universe, then join evidence to a reviewed target policy. Missing or incompatible
@@ -129,13 +131,13 @@ This exporter supplies testcase evidence, not a target-authorized skip list.
 
 ## Local execution policy
 
-The shared runner starts from all registered Accuracy cases in the requested
-operator filter. Compare mode skips a case only when every registered exact
-Snapshot pair is a trusted match and the golden versions/profile are valid.
+The shared runner starts from all registered Accuracy and Integration cases in
+the requested scope. Compare mode skips a case only when its single registered
+exact Snapshot partner is a trusted match and the golden versions/profile are valid.
 Missing, skipped, malformed, or unmapped evidence retains execution. Selection
 failure falls back to the full scoped Accuracy filter. Artifact publication
 failure does not change selection. `--force-accuracy` and `--generate-goldens`
-always run the full scoped Accuracy universe.
+always run the full scoped Accuracy and Integration universe.
 
 Coverage uses the same exporter and selector as the ordinary runner. Its
 `generate_coverage.sh --force-accuracy` option retains Snapshot execution and
@@ -151,7 +153,7 @@ v73 consumption requires explicit architecture evidence and simulator/device
 equivalence before any target skip can be enabled. This exporter never infers
 architecture from a profile label.
 
-Target Integration and legacy E2E tests continue under their existing execution
+Windows and Linux ARM64 Integration tests continue under their existing execution
 policy. Per-operator legacy disposition is separate from artifact publication.
 
 ## CI test reports
@@ -159,11 +161,11 @@ policy. Per-operator legacy disposition is separate from artifact publication.
 Both Linux entry points retain the original GTest JSON and routing JSON and
 convert the same execution results into JUnit XML under
 `snapshot_accuracy_results/`. Conversion does not execute tests again. Accuracy
-cases skipped by routing appear as skipped, rather than passed; unobserved run
+and Integration cases skipped by routing appear as skipped, rather than passed; unobserved run
 cases are not invented. Missing or malformed evidence cannot publish an empty
 passing report.
 
-CI publishes Accuracy results and a separate non-gating Snapshot report, and
+CI publishes Accuracy and Integration in the existing target report, plus a separate non-gating Snapshot report, and
 archives JSON together with XML. Snapshot drift remains visible without becoming
 an additional CI failure gate; the runner retains its existing exit-code rules.
 Only successfully generated fresh XML paths are exposed as step outputs. Report
@@ -172,12 +174,101 @@ conversion failures warn and preserve the original test verdict.
 ## Missing Accuracy partners
 
 Both Linux entry points validate reverse completeness against the registered,
-scoped testcase inventory. Every Snapshot requires an executable Accuracy
+scoped testcase inventory. Every unambiguous Snapshot requires an executable Accuracy or Integration
 partner with the same testcase name and variant, including trusted matches.
 Missing partners (including an empty Accuracy inventory) are setup failures;
 passing unrelated Accuracy cases or running zero cases cannot clear them.
 Coverage still collects its report before returning failure.
 
-The Accuracy inventory accepts all `QnnAcc_*` suites. Cases without an exact
+The target inventory accepts all `QnnAcc_*` and `QnnInteg_*` suites. Cases without an exact
 Snapshot pair are unmapped and always run; accepting independent suites does
 not broaden the exact pairing or trusted-match conditions required for skips.
+
+## Integration routing opt-in
+
+The suite grammar is:
+
+```text
+QnnSnapshot_<group>_OpBuilder[_<variant>]Test
+QnnSnapshot_<group>_Session[_<variant>]Test
+QnnAcc_<group>_Accuracy[_<variant>]Test
+QnnInteg_<group>_Integration[_<variant>]Test
+```
+
+`group` is a logical routing group, not a filename or owning builder. Group,
+variant (including its absence), and full testcase name must match exactly.
+Case parameter suffixes are never removed. For example:
+
+```text
+QnnSnapshot_Foo_Session_HTPTest.UnsupportedAttributeIsRejected
+QnnInteg_Foo_Integration_HTPTest.UnsupportedAttributeIsRejected
+```
+
+The parser removes only the tier prefix and final `Test`, then enumerates every
+legal tier-token split. Group and variant may contain underscores; the variant
+must be absent or a nonempty underscore-prefixed word. Exactly one split is
+required. For example, `QnnSnapshot_Foo_OpBuilder_Bar_Session_HTPTest` has two
+valid splits and cannot authorize a skip. No extra naming restriction is imposed.
+An ambiguous name also blocks skips for its possible competing identities; the
+parser cannot silently discard it to make another partner appear unique.
+
+Parameterized suite instantiation prefixes are retained separately: in
+`Cases/QnnSnapshot_Foo_Session_HTPTest.Case/U8`, `Cases` is part of the identity
+and `Case/U8` is the full testcase name. Graph and partner must have the same
+instantiation prefix. Filters include both prefixed and unprefixed suites.
+
+Each eligible identity has exactly one graph (OpBuilder or Session) and one
+partner (Accuracy or Integration). Multiple graphs, competing Accuracy and
+Integration partners, or ambiguous name splits never authorize skips. This
+intentionally tightens the previous behavior that allowed two graph tiers to
+jointly authorize an Accuracy skip; targets still execute on collisions.
+The eligible pairing set satisfies `Snapshot + Session Snapshot == routed
+Accuracy + routed Integration`. Component and general/unpaired Integration are
+excluded. Equal totals never replace exact testcase pairing.
+
+Naming alone cannot authorize a skip. Digest, invocation/source identity,
+successful complete selection, compare mode, QAIRT/ORT versions, golden profile,
+and trusted matching graph evidence still have to pass the existing checks.
+Drift, absent, untrusted, incompatible, or ambiguous evidence retains execution.
+Both full-execution modes also retain Integration: `--force-accuracy` and
+`--generate-goldens` keep every target in the requested scope.
+
+The runner inventories targets before execution. Unpaired Integration (including
+`QnnInteg_OrtApiTest`, opt-in names with no graph, and competing partners) runs in
+the ordinary Integration stage; paired Integration and all Accuracy run in the
+post-Snapshot stage. These sets are disjoint. If inventory fails, the ordinary
+stage does not start and the post-Snapshot stage runs the full target scope. If
+selection fails later, only the remaining routed set falls back to full execution.
+The existing missing-partner setup failure is retained for unambiguous graphs;
+pairing collisions do not add a failure gate and never authorize skips.
+
+Coverage shares this partition, includes all stages in one counter capture, and
+still runs Integration with `--skip-accuracy`. Single-filter diagnostic mode
+continues to execute only the requested filter. No Windows or Linux ARM64 routing
+filter is introduced by this change.
+
+Artifact filenames, `accuracy_decisions`, modes and existing field names remain
+unchanged; `integration_decisions` is additive. The local selector validates both
+decision inventories and recomputes exact pairing instead of trusting actions.
+The active callers also validate the full registered Snapshot inventory. Ordinary
+Integration ownership comes from those registered inventories, not artifact hints.
+The same-checkout contract still applies; no schema-version negotiation is added.
+Any future cross-platform consumer must explicitly implement Integration before
+using its decisions. Existing Accuracy-only consumers must not interpret them as
+Accuracy authorization.
+
+The golden publisher retains its passing-group policy and reads the existing
+post-Snapshot `accuracy_results.json`. `filter_accuracy_pass_groups.py` uses the
+same suite parser for Accuracy and paired Integration. A failed or unexecuted
+paired Integration blocks its group even if Accuracy passes; an Integration-only
+group can supply passing evidence. General Integration is not publication evidence.
+Ambiguous suites block their possible groups instead of silently being ignored.
+
+`integration_results.json` records ordinary Integration; `accuracy_results.json`
+records routed Accuracy and Integration. The JUnit converter merges both into the
+existing `accuracy.results.xml`, retaining executed assertions and reporting
+routed skips as skipped. Duplicate executed testcase identities are rejected.
+Missing run observations are not invented. Conversion remains non-gating and
+does not block raw JSON publication. This change adds infrastructure only; it
+does not migrate legacy tests, create graph tests, change EP contracts, or update
+the migration skill.

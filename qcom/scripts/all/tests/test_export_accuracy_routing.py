@@ -199,7 +199,7 @@ def test_pairing_excludes_other_cases_and_variants(tmp_path):
         (None, "untrusted"),
     ],
 )
-def test_pairing_requires_both_snapshot_tiers_for_match(tmp_path, session_case, expected):
+def test_competing_snapshot_tiers_never_authorize_match(tmp_path, session_case, expected):
     session = "QnnSnapshot_Clip_SessionTest"
     data = snapshot(PASS)
     data["testsuites"].append(
@@ -212,8 +212,9 @@ def test_pairing_requires_both_snapshot_tiers_for_match(tmp_path, session_case, 
         ("--selection-complete",),
         snapshot_list=f"{SNAPSHOT}.\n  Case\n{session}.\n  Case\n",
     )
-    assert result["accuracy_decisions"][0]["snapshot_test_ids"] == [SNAPSHOT + ".Case", session + ".Case"]
-    assert result["accuracy_decisions"][0]["status"] == expected
+    assert result["accuracy_decisions"][0]["snapshot_test_ids"] == []
+    assert result["accuracy_decisions"][0]["status"] == "unmapped"
+    assert result["accuracy_decisions"][0]["runner_action"] == "run"
 
 
 def test_partial_group_drift_preserves_independent_testcase_evidence(tmp_path):
