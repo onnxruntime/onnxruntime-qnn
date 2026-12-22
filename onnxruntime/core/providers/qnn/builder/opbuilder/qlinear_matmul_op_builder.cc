@@ -46,6 +46,10 @@ class QLinearMatMulOpBuilder : public BaseOpBuilder {
   QLinearMatMulOpBuilder() : BaseOpBuilder("QLinearMatMulOpBuilder") {}
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QLinearMatMulOpBuilder);
 
+  // FP32 scale initializers at indices 1 (a_scale), 4 (b_scale), 6 (y_scale) are quantization
+  // metadata consumed directly by the builder; they are never registered as floating QNN tensors.
+  bool IsValidV68FloatInput(size_t idx) const override { return idx == 1 || idx == 4 || idx == 6; }
+
  protected:
   Ort::Status ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
                             const OrtNodeUnit& node_unit,

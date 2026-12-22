@@ -75,6 +75,10 @@ class QnnModelWrapper {
 
   QnnHtpDevice_Arch_t GetHtpArch() const;
 
+  // Returns true when the HTP v68 (or earlier) float-rejection check applies to this node.
+  // QuantizeLinear and DequantizeLinear are always exempt as type-bridging ops.
+  bool IsV68FloatCheckRequired(std::string_view op_type) const;
+
   bool CreateQnnGraph(IGraphEmitter& graph_emitter,
                       const Qnn_ContextHandle_t& context,
                       const std::string& graph_name,
