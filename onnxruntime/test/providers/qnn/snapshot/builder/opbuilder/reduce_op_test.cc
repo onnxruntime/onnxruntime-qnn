@@ -13,26 +13,26 @@
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "gtest/gtest.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducemax_reduceprod_reducesum_mock_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducemax_reduceprod_reducesum_utils.h"
+#include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducemax_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducesum_utils.h"
 
-namespace onnxruntime {
-namespace test {
+namespace onnxruntime::test {
 
 namespace {
 
-std::vector<ReduceSpec> GetReduceMaxSnapshotSpecs() {
-  std::vector<ReduceSpec> result;
+std::vector<ReduceMaxSpec> GetReduceMaxSnapshotSpecs() {
+  std::vector<ReduceMaxSpec> result;
   for (const auto& spec : kReduceMaxHtpSpecs) {
-    if (std::string(spec.name) != "ReduceMaxU8Opset18") result.push_back(spec);
+    if (!spec.session_snapshot) result.push_back(spec);
   }
   return result;
 }
 
-std::vector<ReduceSpec> GetReduceSumSnapshotSpecs() {
-  std::vector<ReduceSpec> result;
+std::vector<ReduceSumSpec> GetReduceSumSnapshotSpecs() {
+  std::vector<ReduceSumSpec> result;
   for (const auto& spec : kReduceSumHtpSpecs) {
-    if (std::string(spec.name) != "ReduceSumU8Opset13") result.push_back(spec);
+    if (!spec.session_snapshot) result.push_back(spec);
   }
   return result;
 }
@@ -72,14 +72,16 @@ const OrtValueInfo* RegisterReduceZeroPoint(const char* name, QType value) {
     return g_mock_init_reg.AddScalarUint8(name, value);
 }
 
-template <typename QType>
-void RunReduceQDQSnapshot(const ReduceSpec& spec) {
+template <typename QType, typename Spec, typename GraphCheck>
+void RunReduceQDQSnapshot(const char* op_type, const Spec& spec, const GetTestModelFn& build_float,
+                          const TestInputDef<float>& input_def, GraphCheck check_graph) {
   QuantParams<QType> output_params;
-  ASSERT_NO_FATAL_FAILURE(CalibrateReduceSnapshot<QType>(BuildReduceFp32Model(spec), spec.opset, output_params));
-  const auto input_params = GetTestInputQuantParams<QType>(MakeReduceInput(spec));
+  ASSERT_NO_FATAL_FAILURE(CalibrateReduceSnapshot<QType>(build_float, spec.opset, output_params));
+  const auto input_params = GetTestInputQuantParams<QType>(input_def);
   g_mock_init_reg.clear();
-  const bool axes_input = ReduceOpHasAxesInput(spec.op_type, spec.opset);
-  if (axes_input) SetupReduceAxesInitializer(spec.axes);
+  const bool axes_input = ReduceOpHasAxesInput(op_type, spec.opset);
+  const std::vector<int64_t> axes_shape{static_cast<int64_t>(spec.axes.size())};
+  if (axes_input) g_mock_init_reg.AddTensorInt64("axes", axes_shape, spec.axes);
   const auto* input_scale = g_mock_init_reg.AddScalarFloat("input_scale", input_params.scale);
   const auto* output_scale = g_mock_init_reg.AddScalarFloat("output_scale", output_params.scale);
   const auto* input_zp = RegisterReduceZeroPoint("input_zp", input_params.zero_point);
@@ -92,78 +94,103 @@ void RunReduceQDQSnapshot(const ReduceSpec& spec) {
   ASSERT_NE(wrapper, nullptr);
   constexpr auto dtype = std::is_same_v<QType, int8_t> ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 : ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
   std::vector<OrtNodeUnitIODef> inputs{MakeMockQDQIODef("input", dtype, spec.input_shape, input_scale, input_zp)};
-  if (axes_input) inputs.push_back(MakeMockIODef("axes", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
-                                                 std::vector<int64_t>{static_cast<int64_t>(spec.axes.size())}));
+  if (axes_input) inputs.push_back(MakeMockIODef("axes", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, axes_shape));
   auto output = MakeMockQDQIODef("output", dtype, spec.output_shape, output_scale, output_zp);
-  auto unit = MakeMockQDQNodeUnit(spec.op_type, inputs, {output}, "reduce", "", spec.opset, 0, MakeReduceMockAttributes(spec));
-  const auto* builder = qnn::GetOpBuilder(spec.op_type);
+  const auto axes_attr = axes_input ? FakeOpAttr::MakeInt64("noop_with_empty_axes", 0)
+                                    : FakeOpAttr::MakeInt64s("axes", spec.axes);
+  auto unit = MakeMockQDQNodeUnit(op_type, inputs, {output}, "reduce", "", spec.opset, 0,
+                                  {FakeOpAttr::MakeInt64("keepdims", spec.keepdims), axes_attr});
+  const auto* builder = qnn::GetOpBuilder(op_type);
   ASSERT_NE(builder, nullptr);
   const auto status = builder->AddToModelBuilder(*wrapper, unit, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
   const auto& graph = wrapper->GetQnnJSONGraph();
-  constexpr uint32_t qnn_dtype = std::is_same_v<QType, int8_t> ? 0x0308u : 0x0408u;
-  ASSERT_NO_FATAL_FAILURE(AssertReduceGraph(graph, spec, qnn_dtype));
+  constexpr uint32_t qnn_dtype = std::is_same_v<QType, int8_t> ? QNN_DATATYPE_SFIXED_POINT_8 : QNN_DATATYPE_UFIXED_POINT_8;
+  ASSERT_NO_FATAL_FAILURE(check_graph(graph, qnn_dtype));
   const auto& tensors = graph.at("graph").at("tensors");
-  ASSERT_NO_FATAL_FAILURE(AssertReduceQuantization(tensors.at("input"), input_params));
-  ASSERT_NO_FATAL_FAILURE(AssertReduceQuantization(tensors.at("output"), output_params));
+  ASSERT_NO_FATAL_FAILURE(AssertQnnTensorScaleOffset(tensors.at("input"), input_params.scale, -static_cast<int32_t>(input_params.zero_point)));
+  ASSERT_NO_FATAL_FAILURE(AssertQnnTensorScaleOffset(tensors.at("output"), output_params.scale, -static_cast<int32_t>(output_params.zero_point)));
   EXPECT_EQ(tensors.at("input").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
   EXPECT_EQ(tensors.at("output").at("type"), QNN_TENSOR_TYPE_APP_READ);
   EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("axes"));
   if (::testing::Test::HasFailure()) return;
-  AssertSnapshotJson(*wrapper, spec.name, "snapshot/builder/opbuilder/reduce");
+  AssertSnapshotJson(*wrapper, spec.case_id, "snapshot/builder/opbuilder/reduce");
 }
 
-void RunReduceSnapshot(const ReduceSpec& spec) {
-  if (spec.profile == ReduceProfile::Fp32AsFp16) {
-    // FP16 precision is a backend execution option. Translation preserves FP32
-    // graph IO; Accuracy continues to verify the actual FP16 execution path.
-    g_mock_init_reg.clear();
-    SetupReduceAxesInitializer(spec.axes);
-    OpBuilderTestContext ctx;
-    SetupMockInitRegistryStubs(ctx);
-    QnnRealHtpBackendManagerContext htp;
-    if (!htp.IsValid()) GTEST_SKIP() << "QNN HTP backend unavailable";
-    auto wrapper = MakeSnapshotWrapperHtpJson(ctx, htp, {"input"}, {"output"});
-    ASSERT_NE(wrapper, nullptr);
-    auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.input_shape);
-    auto axes = MakeMockIODef("axes", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
-                              std::vector<int64_t>{static_cast<int64_t>(spec.axes.size())});
-    auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.output_shape);
-    auto unit = MakeMockNodeUnit(spec.op_type, {input, axes}, {output}, "reduce", "", spec.opset, 0, MakeReduceMockAttributes(spec));
-    const auto* builder = qnn::GetOpBuilder(spec.op_type);
-    ASSERT_NE(builder, nullptr);
-    const auto status = builder->AddToModelBuilder(*wrapper, unit, ctx.ort_logger, false);
-    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
-    ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
-    ASSERT_NO_FATAL_FAILURE(AssertReduceGraph(wrapper->GetQnnJSONGraph(), spec, QNN_DATATYPE_FLOAT_32));
-    EXPECT_EQ(wrapper->GetQnnTensorWrapper("input").GetTensorType(), QNN_TENSOR_TYPE_APP_WRITE);
-    EXPECT_EQ(wrapper->GetQnnTensorWrapper("output").GetTensorType(), QNN_TENSOR_TYPE_APP_READ);
-    EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("axes"));
-    if (::testing::Test::HasFailure()) return;
-    AssertSnapshotJson(*wrapper, spec.name, "snapshot/builder/opbuilder/reduce");
-  } else if (spec.profile == ReduceProfile::S8) {
-    RunReduceQDQSnapshot<int8_t>(spec);
+void RunReduceSumFp32Snapshot(const ReduceSumSpec& spec) {
+  // FP16 precision is a backend execution option. Translation preserves FP32
+  // graph IO; Accuracy continues to verify the actual FP16 execution path.
+  g_mock_init_reg.clear();
+  const std::vector<int64_t> axes_shape{static_cast<int64_t>(spec.axes.size())};
+  g_mock_init_reg.AddTensorInt64("axes", axes_shape, spec.axes);
+  OpBuilderTestContext ctx;
+  SetupMockInitRegistryStubs(ctx);
+  QnnRealHtpBackendManagerContext htp;
+  if (!htp.IsValid()) GTEST_SKIP() << "QNN HTP backend unavailable";
+  auto wrapper = MakeSnapshotWrapperHtpJson(ctx, htp, {"input"}, {"output"});
+  ASSERT_NE(wrapper, nullptr);
+  auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.input_shape);
+  auto axes = MakeMockIODef("axes", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, axes_shape);
+  auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.output_shape);
+  auto unit = MakeMockNodeUnit("ReduceSum", {input, axes}, {output}, "reduce", "", spec.opset, 0, {FakeOpAttr::MakeInt64("keepdims", spec.keepdims), FakeOpAttr::MakeInt64("noop_with_empty_axes", 0)});
+  const auto* builder = qnn::GetOpBuilder("ReduceSum");
+  ASSERT_NE(builder, nullptr);
+  const auto status = builder->AddToModelBuilder(*wrapper, unit, ctx.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  ASSERT_NO_FATAL_FAILURE(AssertReduceSumGraph(wrapper->GetQnnJSONGraph(), spec, QNN_DATATYPE_FLOAT_32));
+  EXPECT_EQ(wrapper->GetQnnTensorWrapper("input").GetTensorType(), QNN_TENSOR_TYPE_APP_WRITE);
+  EXPECT_EQ(wrapper->GetQnnTensorWrapper("output").GetTensorType(), QNN_TENSOR_TYPE_APP_READ);
+  EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("axes"));
+  if (::testing::Test::HasFailure()) return;
+  AssertSnapshotJson(*wrapper, spec.case_id, "snapshot/builder/opbuilder/reduce");
+}
+
+void RunReduceMaxSnapshot(const ReduceMaxSpec& spec) {
+  const auto build_float = BuildReduceMaxFp32Model(spec);
+  const auto input = MakeReduceMaxInput(spec);
+  const auto check_graph = [&](const auto& graph, uint32_t dtype) {
+    AssertReduceMaxGraph(graph, spec, dtype);
+  };
+  if (spec.profile == ReduceMaxProfile::S8) {
+    RunReduceQDQSnapshot<int8_t>("ReduceMax", spec, build_float, input, check_graph);
   } else {
-    RunReduceQDQSnapshot<uint8_t>(spec);
+    RunReduceQDQSnapshot<uint8_t>("ReduceMax", spec, build_float, input, check_graph);
+  }
+}
+
+void RunReduceSumSnapshot(const ReduceSumSpec& spec) {
+  if (spec.profile == ReduceSumProfile::Fp32AsFp16) {
+    RunReduceSumFp32Snapshot(spec);
+    return;
+  }
+  const auto build_float = BuildReduceSumFp32Model(spec);
+  const auto input = MakeReduceSumInput(spec);
+  const auto check_graph = [&](const auto& graph, uint32_t dtype) {
+    AssertReduceSumGraph(graph, spec, dtype);
+  };
+  if (spec.profile == ReduceSumProfile::S8) {
+    RunReduceQDQSnapshot<int8_t>("ReduceSum", spec, build_float, input, check_graph);
+  } else {
+    RunReduceQDQSnapshot<uint8_t>("ReduceSum", spec, build_float, input, check_graph);
   }
 }
 
 }  // namespace
 
-class QnnSnapshot_ReduceMax_OpBuilderTest : public ::testing::TestWithParam<ReduceSpec> {};
-TEST_P(QnnSnapshot_ReduceMax_OpBuilderTest, Case) { RunReduceSnapshot(GetParam()); }
+class QnnSnapshot_ReduceMax_OpBuilderTest : public ::testing::TestWithParam<ReduceMaxSpec> {};
+TEST_P(QnnSnapshot_ReduceMax_OpBuilderTest, Case) { RunReduceMaxSnapshot(GetParam()); }
 INSTANTIATE_TEST_SUITE_P(
     , QnnSnapshot_ReduceMax_OpBuilderTest, ::testing::ValuesIn(GetReduceMaxSnapshotSpecs()),
-    [](const ::testing::TestParamInfo<ReduceSpec>& info) { return std::string(info.param.name); });
+    [](const ::testing::TestParamInfo<ReduceMaxSpec>& info) { return std::string(info.param.case_id); });
 
-class QnnSnapshot_ReduceSum_OpBuilderTest : public ::testing::TestWithParam<ReduceSpec> {};
-TEST_P(QnnSnapshot_ReduceSum_OpBuilderTest, Case) { RunReduceSnapshot(GetParam()); }
+class QnnSnapshot_ReduceSum_OpBuilderTest : public ::testing::TestWithParam<ReduceSumSpec> {};
+TEST_P(QnnSnapshot_ReduceSum_OpBuilderTest, Case) { RunReduceSumSnapshot(GetParam()); }
 INSTANTIATE_TEST_SUITE_P(
     , QnnSnapshot_ReduceSum_OpBuilderTest, ::testing::ValuesIn(GetReduceSumSnapshotSpecs()),
-    [](const ::testing::TestParamInfo<ReduceSpec>& info) { return std::string(info.param.name); });
+    [](const ::testing::TestParamInfo<ReduceSumSpec>& info) { return std::string(info.param.case_id); });
 
-}  // namespace test
-}  // namespace onnxruntime
+}  // namespace onnxruntime::test
 
 #endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
