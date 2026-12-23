@@ -17,6 +17,7 @@
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
 #include "core/providers/qnn/runtime/interfaces/graph_emitter_interface.h"
 #include "core/providers/qnn/builder/qnn_json_graph.h"
+#include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "core/providers/qnn/ort_api.h"
@@ -60,6 +61,15 @@ const nlohmann::json& QnnModelWrapper::GetQnnJSONGraph() {
 
 QnnHtpDevice_Arch_t QnnModelWrapper::GetHtpArch() const {
   return backend_manager_->GetHtpArch();
+}
+
+bool QnnModelWrapper::IsV68FloatCheckRequired(std::string_view op_type) const {
+  const QnnHtpDevice_Arch_t arch = GetHtpArch();
+  return IsNpuBackend(GetQnnBackendType()) &&
+         arch != QNN_HTP_DEVICE_ARCH_NONE &&
+         arch <= QNN_HTP_DEVICE_ARCH_V68 &&
+         op_type != "QuantizeLinear" &&
+         op_type != "DequantizeLinear";
 }
 
 QnnBackendType QnnModelWrapper::GetQnnBackendType() const {

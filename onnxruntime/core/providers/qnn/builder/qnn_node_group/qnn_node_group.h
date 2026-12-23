@@ -45,6 +45,11 @@ class IQnnNodeGroup {
   /// <returns>Target NodeUnit in IQnnNodeGroup</returns>
   virtual const OrtNodeUnit* GetTargetNodeUnit() const = 0;
 
+  // Returns true if this group is safe to run on HTP v68 (or earlier) even when its member
+  // OrtNodeUnit inputs carry FP32 tensors. Override to true for fusions that internally
+  // convert or discard float inputs without registering floating QNN tensors.
+  virtual bool IsV68FloatSafe() const { return false; }
+
   // Returns a string representation of the IQnnNodeGroup's type.
   // The returned string is used as a JSON key in the framework op trace
   // (FrameworkOpTrace::summary::fusion_count). Changing it is a breaking
