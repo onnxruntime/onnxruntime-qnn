@@ -142,7 +142,7 @@ static_assert(offsetof(FakeOrtValue, shape) == offsetof(FakeValueInfo, shape),
 // Acts as OrtOpAttr* in tests that exercise Node_GetAttributeByName /
 // OpAttr_GetType / ReadOpAttr stubs (e.g., OrtNodeAttrHelper::Get(...)).
 //
-// Holds a name + type + value. Supports string, int, and int-array attributes.
+// Holds a name + type + value. Supports scalar and array attribute payloads.
 // ---------------------------------------------------------------------------
 struct FakeOpAttr {
   // For debugging only. Node_GetAttributeByName looks up attrs by the map key in
@@ -152,6 +152,8 @@ struct FakeOpAttr {
   std::string string_value;
   int64_t int64_value = 0;
   std::vector<int64_t> int64_values;
+  float float_value = 0.0f;
+  std::vector<std::string> string_values;
 
   const OrtOpAttr* AsOpAttr() const { return reinterpret_cast<const OrtOpAttr*>(this); }
 
@@ -174,6 +176,20 @@ struct FakeOpAttr {
     a.name = std::move(name);
     a.type = OrtOpAttrType::ORT_OP_ATTR_INTS;
     a.int64_values = std::move(val);
+    return a;
+  }
+  static FakeOpAttr MakeFloat(std::string name, float val) {
+    FakeOpAttr a;
+    a.name = std::move(name);
+    a.type = OrtOpAttrType::ORT_OP_ATTR_FLOAT;
+    a.float_value = val;
+    return a;
+  }
+  static FakeOpAttr MakeStrings(std::string name, std::vector<std::string> val) {
+    FakeOpAttr a;
+    a.name = std::move(name);
+    a.type = OrtOpAttrType::ORT_OP_ATTR_STRINGS;
+    a.string_values = std::move(val);
     return a;
   }
 };
@@ -510,7 +526,7 @@ inline void InstallFakeGraphApiStubs(OrtApi& api) {
   //   First call: buf=nullptr, buf_size=0 → write required size into *out_size.
   //   Second call: buf!=nullptr → copy at most buf_size bytes into buf, write
   //   actual size into *out_size.
-  // Handles string, scalar int, and int-array payloads.
+  // String arrays use the real API's consecutive null-terminated string format.
   api.ReadOpAttr = [](const OrtOpAttr* attr, OrtOpAttrType expected_type,
                       void* buf, size_t buf_size, size_t* out_size) noexcept -> OrtStatus* {
     auto* fa = reinterpret_cast<const FakeOpAttr*>(attr);
@@ -532,6 +548,21 @@ inline void InstallFakeGraphApiStubs(OrtApi& api) {
       *out_size = fa->string_value.size();
       if (buf != nullptr && buf_size >= fa->string_value.size()) {
         std::memcpy(buf, fa->string_value.data(), fa->string_value.size());
+      }
+    } else if (expected_type == OrtOpAttrType::ORT_OP_ATTR_FLOAT) {
+      *out_size = sizeof(float);
+      if (buf != nullptr && buf_size >= sizeof(float)) {
+        std::memcpy(buf, &fa->float_value, sizeof(float));
+      }
+    } else if (expected_type == OrtOpAttrType::ORT_OP_ATTR_STRINGS) {
+      *out_size = 0;
+      for (const auto& value : fa->string_values) *out_size += value.size() + 1;
+      if (buf != nullptr && buf_size >= *out_size) {
+        auto* destination = static_cast<char*>(buf);
+        for (const auto& value : fa->string_values) {
+          std::memcpy(destination, value.c_str(), value.size() + 1);
+          destination += value.size() + 1;
+        }
       }
     } else if (expected_type == OrtOpAttrType::ORT_OP_ATTR_INT) {
       *out_size = sizeof(int64_t);
