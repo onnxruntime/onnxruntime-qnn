@@ -1536,6 +1536,14 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE,
               (std::string(kHtpReusedIoLimitMb) + ": " + std::to_string(reused_io_limit_mb)).c_str());
 
+  // Set up only the graphs the session uses when a context binary holds several (QNN_CONTEXT_CONFIG_ENABLE_GRAPHS).
+  static constexpr const char* kHtpContextLoadUsedGraphsOnly = "htp_context_load_used_graphs_only";
+  context_load_used_graphs_only_ = ParseBoolOption(ort_api, session_options_,
+                                                   FormatEPConfigKey(kHtpContextLoadUsedGraphsOnly),
+                                                   false, logger_);
+  ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE,
+              (std::string(kHtpContextLoadUsedGraphsOnly) + ": " + std::to_string(context_load_used_graphs_only_)).c_str());
+
   bool htp_context_init_acceleration = ParseBoolOption(
       ort_api, session_options_,
       FormatEPConfigKey("htp_context_init_acceleration"),
@@ -1682,7 +1690,8 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                        skip_backend_op_validation,
                                        reused_io_limit_mb,
                                        enable_htp_cross_device_prepare,
-                                       htp_context_init_acceleration},
+                                       htp_context_init_acceleration,
+                                       context_load_used_graphs_only_},
           static_cast<const ApiPtrs&>(*this), logger_);
     }
     backend_manager_ = qnn_backend_manager_;
@@ -3097,6 +3106,24 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
 
   std::vector<int> main_context_pos_list;
   RETURN_IF_NOT_OK(qnn::GetMainContextNode(graphs, count, ort_api, main_context_pos_list));
+
+  // htp_context_load_used_graphs_only: tell the backend manager which graphs this session uses. Not with shared EP
+  // contexts (later sessions take the other graphs of the same context) or HTP resource sharing: there the backend
+  // manager is shared by sessions that initialize concurrently after the setup lock is released, so its used-graph
+  // list is never written.
+  if (context_load_used_graphs_only_) {
+    if (share_ep_contexts_ || htp_share_resource_optimization_) {
+      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_WARNING,
+                  "htp_context_load_used_graphs_only is ignored with ep.share_ep_contexts=1 or "
+                  "htp_share_resource_optimization=1/2: every graph is loaded.");
+    } else {
+      std::vector<std::string> used_graphs;
+      for (const auto& name_pair : names) {
+        used_graphs.push_back(name_pair.second);
+      }
+      qnn_backend_manager_->SetUsedGraphNames(std::move(used_graphs));
+    }
+  }
   uint32_t total_context_size = SafeInt<uint32_t>(main_context_pos_list.size());
 
   int64_t max_spill_fill_size = 0;

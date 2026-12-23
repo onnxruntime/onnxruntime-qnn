@@ -13,6 +13,7 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -822,7 +823,8 @@ TEST_F(QnnUnit_CallbackBufferTest, MappingMismatchPreservesVtcmContexts) {
   EXPECT_EQ(manager->GetQnnContextSize(), 2u);
 }
 
-TEST_F(QnnUnit_CallbackBufferTest, MappedSsrFailureRereadsNativeFile) {
+// A failed file-mapped load retries contextCreateFromBinary on the mapped bytes instead of reading the file again.
+TEST_F(QnnUnit_CallbackBufferTest, MappedSsrFailureReusesMappedBytes) {
   UseNativeMappingSdk();
   mapped_result_ = QNN_CONTEXT_ERROR_INVALID_ARGUMENT;
   auto* manager = backend_->GetMutable();
@@ -835,9 +837,59 @@ TEST_F(QnnUnit_CallbackBufferTest, MappedSsrFailureRereadsNativeFile) {
   ASSERT_TRUE(manager->SetupBackend(true, false, true, 0, true, nullptr, binaries, native_dispatch).IsOK());
   Qnn_ContextHandle_t context = nullptr;
   ASSERT_TRUE(manager->ReloadContextForSSR(WriteNativeBinary("mapped_failure"), 0, context, native_dispatch).IsOK());
-  EXPECT_NE(ordinary_buffer_, metadata_buffer_);
+  EXPECT_EQ(ordinary_buffer_, metadata_buffer_);
   EXPECT_EQ(mapped_calls_, 1u);
   EXPECT_EQ(ordinary_calls_, 1u);
+}
+
+// After a failed file-mapped load, later loads of the same unchanged file skip contextCreateFromBinaryWithCallback.
+TEST_F(QnnUnit_CallbackBufferTest, MappedLoadFailureSkipsFileMappingForTheSameFile) {
+  UseNativeMappingSdk();
+  mapped_result_ = QNN_CONTEXT_ERROR_INVALID_ARGUMENT;
+  auto* manager = backend_->GetMutable();
+  backend_->BackendType() = qnn::QnnBackendType::HTP;
+  manager->*GetCallbackBackendMember(CallbackMappingFlagTag{}) = true;
+  manager->*GetCallbackBackendMember(CallbackFileMapperTag{}) = std::make_unique<qnn::WindowsFileMapper>(logger_);
+  manager->*GetCallbackBackendMember(CallbackBackendSetupTag{}) = true;
+  const qnn::EpContextIoDispatch native_dispatch;
+  std::unordered_map<std::string, std::unique_ptr<std::vector<std::string>>> binaries;
+  ASSERT_TRUE(manager->SetupBackend(true, false, true, 0, true, nullptr, binaries, native_dispatch).IsOK());
+  const auto path = WriteNativeBinary("mapped_failure_same_file");
+  Qnn_ContextHandle_t first = nullptr;
+  Qnn_ContextHandle_t second = nullptr;
+  ASSERT_TRUE(manager->ReloadContextForSSR(path, 0, first, native_dispatch).IsOK());
+  ASSERT_TRUE(manager->ReloadContextForSSR(path, 0, second, native_dispatch).IsOK());
+  EXPECT_EQ(ordinary_buffer_, metadata_buffer_);
+  EXPECT_EQ(mapped_calls_, 1u);
+  EXPECT_EQ(ordinary_calls_, 2u);
+}
+
+// A file rewritten after its file-mapped load failed is tried with file mapping again.
+TEST_F(QnnUnit_CallbackBufferTest, MappedLoadFailureRetriesFileMappingAfterTheFileChanges) {
+  UseNativeMappingSdk();
+  mapped_result_ = QNN_CONTEXT_ERROR_INVALID_ARGUMENT;
+  auto* manager = backend_->GetMutable();
+  backend_->BackendType() = qnn::QnnBackendType::HTP;
+  manager->*GetCallbackBackendMember(CallbackMappingFlagTag{}) = true;
+  manager->*GetCallbackBackendMember(CallbackFileMapperTag{}) = std::make_unique<qnn::WindowsFileMapper>(logger_);
+  manager->*GetCallbackBackendMember(CallbackBackendSetupTag{}) = true;
+  const qnn::EpContextIoDispatch native_dispatch;
+  std::unordered_map<std::string, std::unique_ptr<std::vector<std::string>>> binaries;
+  ASSERT_TRUE(manager->SetupBackend(true, false, true, 0, true, nullptr, binaries, native_dispatch).IsOK());
+  const auto path = WriteNativeBinary("mapped_failure_file_changes");
+  Qnn_ContextHandle_t first = nullptr;
+  Qnn_ContextHandle_t unchanged = nullptr;
+  ASSERT_TRUE(manager->ReloadContextForSSR(path, 0, first, native_dispatch).IsOK());
+  ASSERT_TRUE(manager->ReloadContextForSSR(path, 0, unchanged, native_dispatch).IsOK());
+  EXPECT_EQ(mapped_calls_, 1u);  // the unchanged file skips the file-mapped load
+  EXPECT_EQ(ordinary_calls_, 2u);
+  // The mapped view keeps the file from being rewritten in place; a new write time is what a rewrite changes.
+  std::filesystem::last_write_time(path, std::filesystem::last_write_time(path) + std::chrono::seconds(2));
+  mapped_result_ = QNN_SUCCESS;
+  Qnn_ContextHandle_t changed = nullptr;
+  ASSERT_TRUE(manager->ReloadContextForSSR(path, 0, changed, native_dispatch).IsOK());
+  EXPECT_EQ(mapped_calls_, 2u);
+  EXPECT_EQ(ordinary_calls_, 2u);
 }
 
 TEST_F(QnnUnit_CallbackBufferTest, BinaryVersionFallbackReusesMappedBytes) {

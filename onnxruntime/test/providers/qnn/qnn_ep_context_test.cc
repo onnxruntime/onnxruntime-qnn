@@ -2383,6 +2383,101 @@ TEST_F(QnnHTPBackendTests, QnnContextShareAcrossSessions) {
 #endif
 }
 
+// htp_context_load_used_graphs_only: a session that uses one graph of a two-graph (shared) context binary loads and runs
+// with only that graph enabled, and its outputs match a session that loads every graph.
+TEST_F(QnnHTPBackendTests, QnnContextLoadUsedGraphsOnly_LoadsOneGraphOfSharedBinary) {
+#if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && \
+    !(QNN_API_VERSION_MAJOR > 2 || (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 34))
+  GTEST_SKIP() << "HTP weight sharing on ARM64 requires QNN API version >= 2.34.";
+#elif defined(__ANDROID__)
+  GTEST_SKIP() << "Weight sharing on Android devices is disabled";
+#elif !(defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  GTEST_SKIP() << "Loading the shared context binary requires a real HTP device.";
+#else
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+#if defined(_WIN32)
+  // By default, 8 is used, which will impact time to run all
+  // unit tests due to overhead of thread creation/destruction
+  provider_options["num_graph_prepare_threads"] = "1";
+#endif
+
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+
+  std::vector<std::string> onnx_model_paths{"./used_graphs_only1.onnx", "./used_graphs_only2.onnx"};
+  std::vector<std::string> ctx_model_paths{"./used_graphs_only1_ctx.onnx", "./used_graphs_only2_ctx.onnx"};
+  for (size_t i = 0; i < onnx_model_paths.size(); ++i) {
+    std::remove(onnx_model_paths[i].c_str());
+    std::remove(ctx_model_paths[i].c_str());
+    CreateQdqModel(onnx_model_paths[i]);
+    ASSERT_TRUE(std::filesystem::exists(onnx_model_paths[i]));
+  }
+
+  DumpModelWithSharedCtx(provider_options, onnx_model_paths[0], onnx_model_paths[1]);
+
+  std::string qnn_ctx_binary_file_name1;
+  GetContextBinaryFileName(ctx_model_paths[0], qnn_ctx_binary_file_name1);
+  std::string qnn_ctx_binary_file_name2;
+  GetContextBinaryFileName(ctx_model_paths[1], qnn_ctx_binary_file_name2);
+  ASSERT_FALSE(qnn_ctx_binary_file_name1.empty());
+  ASSERT_EQ(qnn_ctx_binary_file_name1, qnn_ctx_binary_file_name2);  // one binary holds both graphs
+
+  std::vector<std::string> input_names;
+  std::vector<std::string> output_names;
+  GetModelInputNames(ctx_model_paths[0], input_names, output_names);
+  std::vector<int64_t> input_dim{2, 3};
+  std::vector<float> input_value{-3.0f, -1.5f, 0.0f, 0.5f, 2.0f, 4.0f};
+  Ort::MemoryInfo info("Cpu", OrtDeviceAllocator, 0, OrtMemTypeDefault);
+  std::vector<const char*> input_names_c;
+  std::vector<const char*> output_names_c;
+  for (const auto& name : input_names) {
+    input_names_c.push_back(name.c_str());
+  }
+  for (const auto& name : output_names) {
+    output_names_c.push_back(name.c_str());
+  }
+
+  // Each context model is loaded on its own (no ep.share_ep_contexts), so its session uses one of the two graphs.
+  for (const auto& ctx_model_path : ctx_model_paths) {
+    SCOPED_TRACE(ctx_model_path);
+#ifdef _WIN32
+    const std::wstring ctx_model_file(ctx_model_path.begin(), ctx_model_path.end());
+#else
+    const std::string ctx_model_file(ctx_model_path);
+#endif
+    std::vector<std::vector<float> > outputs;
+    for (const char* used_graphs_only : {"0", "1"}) {
+      ProviderOptions loading_provider_options(provider_options);
+      loading_provider_options["htp_context_load_used_graphs_only"] = used_graphs_only;
+      Ort::SessionOptions so;
+      RegisteredEpDeviceUniquePtr registered_ep_device;
+      RegisterQnnEpLibrary(registered_ep_device, so, kQnnExecutionProvider, loading_provider_options);
+      ScopedOrtSession scoped(std::move(registered_ep_device), Ort::Session(*ort_env, ctx_model_file.c_str(), so));
+
+      std::vector<Ort::Value> ort_inputs;
+      for (size_t i = 0; i < input_names.size(); ++i) {
+        ort_inputs.push_back(Ort::Value::CreateTensor(info, input_value.data(), input_value.size(),
+                                                      input_dim.data(), input_dim.size()));
+      }
+      auto ort_outputs = scoped.session().Run(Ort::RunOptions{}, input_names_c.data(), ort_inputs.data(),
+                                              ort_inputs.size(), output_names_c.data(), output_names_c.size());
+      ASSERT_EQ(ort_outputs.size(), 1u);
+      const float* data = ort_outputs[0].GetTensorData<float>();
+      outputs.emplace_back(data, data + ort_outputs[0].GetTensorTypeAndShapeInfo().GetElementCount());
+    }
+    EXPECT_EQ(outputs[0], outputs[1]);
+  }
+
+  for (size_t i = 0; i < onnx_model_paths.size(); ++i) {
+    std::remove(onnx_model_paths[i].c_str());
+    std::remove(ctx_model_paths[i].c_str());
+  }
+  std::remove(qnn_ctx_binary_file_name1.c_str());
+#endif
+}
+
 TEST_F(QnnHTPBackendTests, VTCMBackupBufferSharing) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #if (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)) && \

@@ -5,13 +5,16 @@
 #include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 #include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <gsl/gsl>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 #include "CPU/QnnCpuCommon.h"
 #include "DSP/QnnDspCommon.h"
@@ -1398,6 +1401,57 @@ Ort::Status QnnBackendManager::ReadContextBinFromCallback(
   return Ort::Status();
 }
 
+namespace {
+const char* GraphNameOf(const QnnSystemContext_GraphInfo_t& info) {
+  if (info.version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1) {
+    return info.graphInfoV1.graphName;
+  }
+#if QNN_API_VERSION_MAJOR == 2 && (QNN_API_VERSION_MINOR >= 18)
+  if (info.version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2) {
+    return info.graphInfoV2.graphName;
+  }
+#endif
+#if QNN_API_VERSION_MAJOR == 2 && (QNN_API_VERSION_MINOR >= 21)
+  if (info.version == QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3) {
+    return info.graphInfoV3.graphName;
+  }
+#endif
+  return nullptr;
+}
+
+// Pushes QNN_CONTEXT_CONFIG_ENABLE_GRAPHS for the given graph names. graph_ptrs must outlive the context create call.
+void PushEnableGraphsConfig(const std::vector<std::string>& graphs, std::vector<const char*>& graph_ptrs,
+                            QnnConfigsBuilder<QnnContext_Config_t, QnnHtpContext_CustomConfig_t>& configs_builder) {
+  graph_ptrs.clear();
+  for (const auto& name : graphs) {
+    graph_ptrs.push_back(name.c_str());
+  }
+  graph_ptrs.push_back(nullptr);
+  gsl::not_null<QnnContext_Config_t*> enable_cfg = configs_builder.PushConfig();
+  enable_cfg->option = QNN_CONTEXT_CONFIG_ENABLE_GRAPHS;
+  enable_cfg->enableGraphs = graph_ptrs.data();
+}
+}  // namespace
+
+std::vector<std::string> QnnBackendManager::SelectUsedGraphs(const QnnSystemContext_GraphInfo_t* graphs_info,
+                                                             uint32_t graph_count) const {
+  std::vector<std::string> selected;
+  if (!context_load_used_graphs_only_ || used_graph_names_.empty() || graphs_info == nullptr || graph_count < 2) {
+    return selected;
+  }
+  for (uint32_t i = 0; i < graph_count; ++i) {
+    const char* name = GraphNameOf(graphs_info[i]);
+    if (name != nullptr &&
+        std::find(used_graph_names_.begin(), used_graph_names_.end(), name) != used_graph_names_.end()) {
+      selected.emplace_back(name);
+    }
+  }
+  if (selected.size() == graph_count) {
+    selected.clear();  // every graph of the binary is used: nothing to skip
+  }
+  return selected;
+}
+
 Ort::Status QnnBackendManager::BuildContextBinaryConfigs(
     int64_t max_spill_fill_size,
     Qnn_ContextHandle_t first_group_handle,
@@ -1447,6 +1501,56 @@ Ort::Status QnnBackendManager::BuildContextBinaryConfigs(
   return Ort::Status();
 }
 
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+namespace {
+// Context binaries whose file-mapped load (contextCreateFromBinaryWithCallback) failed in this process, with the last
+// write time of the file at that point. Such a load fails the same way every time (e.g. a weight-shared binary built
+// with extended UDMA, whose shared weights QNN cannot map from the external buffer), so later loads of the unchanged
+// file skip it. A rewritten file is tried with file mapping again.
+std::mutex& MappedLoadFailuresMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::unordered_map<std::string, std::filesystem::file_time_type>& MappedLoadFailures() {
+  static std::unordered_map<std::string, std::filesystem::file_time_type> failures;
+  return failures;
+}
+
+bool MappedLoadFailedBefore(const std::string& filepath) {
+  if (filepath.empty()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(MappedLoadFailuresMutex());
+  auto& failures = MappedLoadFailures();
+  auto it = failures.find(filepath);
+  if (it == failures.end()) {
+    return false;
+  }
+  std::error_code ec;
+  const auto write_time = std::filesystem::last_write_time(filepath, ec);
+  if (ec || write_time != it->second) {
+    failures.erase(it);
+    return false;
+  }
+  return true;
+}
+
+void RememberMappedLoadFailure(const std::string& filepath) {
+  if (filepath.empty()) {
+    return;
+  }
+  std::error_code ec;
+  const auto write_time = std::filesystem::last_write_time(filepath, ec);
+  if (ec) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(MappedLoadFailuresMutex());
+  MappedLoadFailures()[filepath] = write_time;
+}
+}  // namespace
+#endif  // QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+
 Ort::Status QnnBackendManager::CreateContextHandleFromBinary(
     void* bin_buffer,
     uint64_t buffer_length,
@@ -1460,9 +1564,18 @@ Ort::Status QnnBackendManager::CreateContextHandleFromBinary(
             "Invalid function pointer for contextCreateFromBinary.");
 
   Qnn_ErrorHandle_t rt = QNN_SUCCESS;
+  bool context_created = false;
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
-  if (use_file_mapping && file_mapper_) {
+  bool try_file_mapping = use_file_mapping && file_mapper_;
+  if (try_file_mapping && MappedLoadFailedBefore(context_bin_filepath)) {
+    try_file_mapping = false;
+    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE,
+                    ("File-mapped load of " + context_bin_filepath +
+                     " failed before in this process. Loading the mapped bytes with contextCreateFromBinary.")
+                        .c_str());
+  }
+  if (try_file_mapping) {
     RETURN_IF(nullptr == qnn_interface_.contextCreateFromBinaryWithCallback,
               "Invalid function pointer for contextCreateFromBinaryWithCallback.");
 
@@ -1486,18 +1599,21 @@ Ort::Status QnnBackendManager::CreateContextHandleFromBinary(
                                                             &context,
                                                             profile_handle,
                                                             NULL);
-    if (rt != QNN_SUCCESS) {
+    if (rt == QNN_SUCCESS) {
+      context_created = true;
+    } else {
       DeallocateMappedDmaBuffers();
+      RememberMappedLoadFailure(context_bin_filepath);
       ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_WARNING,
                       ("contextCreateFromBinaryWithCallback failed (" + QnnErrorHandleToString(rt) +
-                       "). Retrying with direct read.")
+                       "). Retrying with contextCreateFromBinary on the mapped bytes.")
                           .c_str());
     }
   }
 #endif
 
-  if (!use_file_mapping || rt != QNN_SUCCESS) {
-    if (bin_buffer == nullptr || rt != QNN_SUCCESS) {
+  if (!context_created) {
+    if (bin_buffer == nullptr) {
       if (io_dispatch.HasReadCallback()) {
         qnn::EpContextBuffer callback_buffer;
         RETURN_IF_ERROR(ReadContextBinFromCallback(context_bin_filepath, callback_buffer, io_dispatch));
@@ -1512,8 +1628,9 @@ Ort::Status QnnBackendManager::CreateContextHandleFromBinary(
             static_cast<Qnn_ContextBinarySize_t>(file_buffer.size()), &context, profile_handle);
       }
     } else {
-      // Reuse caller-supplied pre-read/embedded data, or mapped bytes when only
-      // the binary-version check disabled mapping.
+      // Reuse caller-supplied pre-read/embedded data, or the mapped bytes when the binary-version check disabled
+      // mapping or the file-mapped load failed. The mapping stays valid until this manager is destroyed, so a failed
+      // file-mapped load does not read the whole file again.
       rt = qnn_interface_.contextCreateFromBinary(
           backend_handle_, device_handle_, context_configs, bin_buffer,
           static_cast<Qnn_ContextBinarySize_t>(buffer_length), &context, profile_handle);
@@ -1533,6 +1650,11 @@ Ort::Status QnnBackendManager::ReloadContextForSSR(const std::string& context_bi
       QNN_CONTEXT_CONFIG_INIT, QnnHtpContext_CustomConfig_t{});
   // SSR always starts a new spill-fill group (firstGroupHandle = 0x0): all prior handles are invalid.
   RETURN_IF_ERROR(BuildContextBinaryConfigs(max_spill_fill_size, 0x0, configs_builder));
+  std::vector<const char*> enabled_graph_ptrs;
+  auto enabled_it = enabled_graphs_by_binary_.find(context_bin_filepath);
+  if (enabled_it != enabled_graphs_by_binary_.end()) {
+    PushEnableGraphsConfig(enabled_it->second, enabled_graph_ptrs, configs_builder);
+  }
 
   void* bin_buffer = nullptr;
   uint64_t buffer_length = 0;
@@ -2159,6 +2281,8 @@ Ort::Status QnnBackendManager::LoadCachedQnnContextFromBuffer(
                   ("Graph count from QNN context: " + std::to_string(graph_count)).c_str());
 
   Qnn_ContextHandle_t context = nullptr;
+  // htp_context_load_used_graphs_only: the graphs of this binary the session uses (empty = enable all graphs)
+  std::vector<std::string> enabled_graphs;
 #if QNN_API_VERSION_MAJOR == 2 && (QNN_API_VERSION_MINOR >= 26)
   if (htp_share_resource_optimization_) {
     {
@@ -2182,6 +2306,18 @@ Ort::Status QnnBackendManager::LoadCachedQnnContextFromBuffer(
     QnnConfigsBuilder<QnnContext_Config_t, QnnHtpContext_CustomConfig_t> configs_builder(
         QNN_CONTEXT_CONFIG_INIT, QnnHtpContext_CustomConfig_t{});
     RETURN_IF_ERROR(BuildContextBinaryConfigs(max_spill_fill_size, first_group_handle, configs_builder));
+    enabled_graphs = SelectUsedGraphs(graphs_info, graph_count);
+    std::vector<const char*> enabled_graph_ptrs;
+    if (!enabled_graphs.empty()) {
+      PushEnableGraphsConfig(enabled_graphs, enabled_graph_ptrs, configs_builder);
+      ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_INFO,
+                      ("Enabling " + std::to_string(enabled_graphs.size()) + " of " + std::to_string(graph_count) +
+                       " graphs of context binary for " + node_name)
+                          .c_str());
+      if (!context_bin_filepath.empty()) {
+        enabled_graphs_by_binary_[context_bin_filepath] = enabled_graphs;
+      }
+    }
 
     qnn::profile::ProfilingInfo profiling_info;
     qnn::QnnProfilingScope profiling_scope;
@@ -2216,6 +2352,12 @@ Ort::Status QnnBackendManager::LoadCachedQnnContextFromBuffer(
     qnn_models.emplace(node_name, std::move(qnn_model));
   } else {
     for (uint32_t i = 0; i < graph_count; ++i) {
+      if (!enabled_graphs.empty()) {
+        const char* name = GraphNameOf(graphs_info[i]);
+        if (name == nullptr || std::find(enabled_graphs.begin(), enabled_graphs.end(), name) == enabled_graphs.end()) {
+          continue;  // not enabled in this context
+        }
+      }
       auto qnn_model = std::make_unique<qnn::QnnModel>(this, api_ptrs_);
       RETURN_IF_ERROR(qnn_model->DeserializeGraphInfoFromBinaryInfo(graphs_info[i], context));
       std::string graph_name = qnn_model->Name();

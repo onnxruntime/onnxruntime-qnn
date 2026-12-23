@@ -1457,6 +1457,27 @@ TEST_F(QnnUnit_ExecutionProviderTest, HtpContextInitAcceleration_ValidatesOption
   }
 }
 
+TEST_F(QnnUnit_ExecutionProviderTest, HtpContextLoadUsedGraphsOnly_ParsesOption) {
+  {
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("htp_context_load_used_graphs_only")] = "1";
+    auto factory = MakeFactory(ctx);
+    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE, "htp_context_load_used_graphs_only: 1");
+  }
+  {
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("htp_context_load_used_graphs_only")] = "invalid";
+    auto factory = MakeFactory(ctx);
+    EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE,
+                 "Invalid value for " + EPKey("htp_context_load_used_graphs_only"));
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_VERBOSE, "htp_context_load_used_graphs_only: 0");
+  }
+}
+
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EnableHtpGraphSplitting_Default_Succeeds) {
   // Default (not set) must not log any graph-splitting warnings or errors.
   // VERBOSE is intentionally captured so the severity filter below can verify

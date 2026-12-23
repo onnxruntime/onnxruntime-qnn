@@ -69,6 +69,7 @@ QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnBackendSetupTag, bool, backend_setup
 QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnBackendPartialSetupTag, bool, backend_partial_setup_completed_);
 QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnSystemDlcCreatedTag, bool, system_dlc_created_);
 QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(EpContextHandleMapMutexTag, std::mutex, ep_context_handle_map_mutex_);
+QNN_UT_DEFINE_BACKEND_MANAGER_MEMBER_TAG(QnnContextLoadUsedGraphsOnlyTag, bool, context_load_used_graphs_only_);
 
 }  // namespace
 
@@ -130,6 +131,10 @@ bool& StubBackendManager::SystemDlcCreated() {
 
 std::mutex& StubBackendManager::EpContextHandleMapMutex() {
   return (*manager_).*GetPrivateMemberPtr(EpContextHandleMapMutexTag{});
+}
+
+bool& StubBackendManager::ContextLoadUsedGraphsOnly() {
+  return (*manager_).*GetPrivateMemberPtr(QnnContextLoadUsedGraphsOnlyTag{});
 }
 
 }  // namespace test

@@ -124,6 +124,178 @@ TEST(QnnUnit_BackendManagerTest, BuildContextBinaryConfigs_ContextInitAccelerati
   }
 }
 
+// htp_context_load_used_graphs_only: SelectUsedGraphs returns the used graphs present in the binary (binary order),
+// or empty (= enable all graphs) when the option is off, nothing is set, the binary has one graph or every graph is used.
+TEST(QnnUnit_BackendManagerTest, SelectUsedGraphs_ReturnsOnlyUsedGraphsPresentInBinary) {
+  std::vector<QnnSystemContext_GraphInfo_t> graphs(3, QNN_SYSTEM_CONTEXT_GRAPH_INFO_INIT);
+  const char* names[] = {"graph_a", "graph_b", "graph_c"};
+  for (size_t i = 0; i < graphs.size(); ++i) {
+    graphs[i].version = QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1;
+    graphs[i].graphInfoV1.graphName = names[i];
+  }
+  const uint32_t count = static_cast<uint32_t>(graphs.size());
+  using Names = std::vector<std::string>;
+
+  {
+    StubApiEnv env;
+    qnn::QnnBackendManagerConfig config{};
+    auto manager = qnn::QnnBackendManager::Create(config, env.api_ptrs, env.logger);
+    manager->SetUsedGraphNames({"graph_b"});
+    EXPECT_TRUE(manager->SelectUsedGraphs(graphs.data(), count).empty());  // option off
+  }
+
+  StubApiEnv env;
+  qnn::QnnBackendManagerConfig config{};
+  config.context_load_used_graphs_only = true;
+  auto manager = qnn::QnnBackendManager::Create(config, env.api_ptrs, env.logger);
+  EXPECT_TRUE(manager->SelectUsedGraphs(graphs.data(), count).empty());  // no used names set
+
+  manager->SetUsedGraphNames({"graph_c", "graph_a", "not_in_binary"});
+  EXPECT_EQ(manager->SelectUsedGraphs(graphs.data(), count), (Names{"graph_a", "graph_c"}));
+  EXPECT_TRUE(manager->SelectUsedGraphs(graphs.data(), 1).empty());  // single-graph binary
+  EXPECT_TRUE(manager->SelectUsedGraphs(nullptr, count).empty());
+
+  manager->SetUsedGraphNames({"graph_a", "graph_b", "graph_c"});
+  EXPECT_TRUE(manager->SelectUsedGraphs(graphs.data(), count).empty());  // every graph used
+
+  manager->SetUsedGraphNames({});
+  EXPECT_TRUE(manager->SelectUsedGraphs(graphs.data(), count).empty());
+}
+
+namespace {
+// Stubs the QNN calls of LoadCachedQnnContextFromBuffer / ReloadContextForSSR for a three-graph context binary and
+// records the QNN_CONTEXT_CONFIG_ENABLE_GRAPHS list of every context create.
+struct EnableGraphsStubQnn {
+  static thread_local EnableGraphsStubQnn* current;
+  // One entry per contextCreateFromBinary call: the ENABLE_GRAPHS names, or nullopt when the config was not passed.
+  std::vector<std::optional<std::vector<std::string>>> enable_graphs;
+  std::vector<std::string> retrieved_graphs;
+  uintptr_t contexts_created = 0;
+  uint32_t dimension = 1;
+  Qnn_Tensor_t input = QNN_TENSOR_INIT;
+  Qnn_Tensor_t output = QNN_TENSOR_INIT;
+  std::vector<QnnSystemContext_GraphInfo_t> graphs = std::vector<QnnSystemContext_GraphInfo_t>(
+      3, QNN_SYSTEM_CONTEXT_GRAPH_INFO_INIT);
+  QnnSystemContext_BinaryInfo_t binary_info{};
+
+  explicit EnableGraphsStubQnn(StubBackendManager& stub) {
+    current = this;
+    input.version = QNN_TENSOR_VERSION_1;
+    input.v1.name = "input";
+    input.v1.type = QNN_TENSOR_TYPE_APP_WRITE;
+    input.v1.dataType = QNN_DATATYPE_FLOAT_32;
+    input.v1.rank = 1;
+    input.v1.dimensions = &dimension;
+    output = input;
+    output.v1.name = "output";
+    output.v1.type = QNN_TENSOR_TYPE_APP_READ;
+    const char* names[] = {"graph_a", "graph_b", "graph_c"};
+    for (size_t i = 0; i < graphs.size(); ++i) {
+      graphs[i].version = QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1;
+      auto& graph = graphs[i].graphInfoV1;
+      graph.graphName = names[i];
+      graph.numGraphInputs = 1;
+      graph.graphInputs = &input;
+      graph.numGraphOutputs = 1;
+      graph.graphOutputs = &output;
+    }
+    binary_info.version = QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1;
+    binary_info.contextBinaryInfoV1.contextBlobVersion = {3, 3, 3};
+    binary_info.contextBinaryInfoV1.numGraphs = static_cast<uint32_t>(graphs.size());
+    binary_info.contextBinaryInfoV1.graphs = graphs.data();
+
+    auto& system = stub.SystemInterface();
+    system.systemContextCreate = [](QnnSystemContext_Handle_t* handle) -> Qnn_ErrorHandle_t {
+      *handle = current;
+      return QNN_SUCCESS;
+    };
+    system.systemContextGetBinaryInfo = [](QnnSystemContext_Handle_t, void*, uint64_t,
+                                           const QnnSystemContext_BinaryInfo_t** info,
+                                           Qnn_ContextBinarySize_t* info_size) -> Qnn_ErrorHandle_t {
+      *info = &current->binary_info;
+      *info_size = sizeof(current->binary_info);
+      return QNN_SUCCESS;
+    };
+    system.systemContextFree = [](QnnSystemContext_Handle_t) -> Qnn_ErrorHandle_t { return QNN_SUCCESS; };
+    auto& sdk = stub.QnnInterface();
+    sdk.contextCreateFromBinary = [](Qnn_BackendHandle_t, Qnn_DeviceHandle_t, const QnnContext_Config_t** configs,
+                                     const void*, Qnn_ContextBinarySize_t, Qnn_ContextHandle_t* context,
+                                     Qnn_ProfileHandle_t) -> Qnn_ErrorHandle_t {
+      std::optional<std::vector<std::string>> enabled;
+      for (size_t i = 0; configs != nullptr && configs[i] != nullptr; ++i) {
+        if (configs[i]->option == QNN_CONTEXT_CONFIG_ENABLE_GRAPHS) {
+          enabled.emplace();
+          for (size_t g = 0; configs[i]->enableGraphs[g] != nullptr; ++g) {
+            enabled->emplace_back(configs[i]->enableGraphs[g]);
+          }
+        }
+      }
+      current->enable_graphs.push_back(std::move(enabled));
+      *context = reinterpret_cast<Qnn_ContextHandle_t>(++current->contexts_created);
+      return QNN_SUCCESS;
+    };
+    sdk.graphRetrieve = [](Qnn_ContextHandle_t context, const char* name,
+                           Qnn_GraphHandle_t* graph) -> Qnn_ErrorHandle_t {
+      current->retrieved_graphs.emplace_back(name);
+      *graph = context;
+      return QNN_SUCCESS;
+    };
+    sdk.contextFree = [](Qnn_ContextHandle_t, Qnn_ProfileHandle_t) -> Qnn_ErrorHandle_t { return QNN_SUCCESS; };
+  }
+  ~EnableGraphsStubQnn() { current = nullptr; }
+};
+thread_local EnableGraphsStubQnn* EnableGraphsStubQnn::current = nullptr;
+}  // namespace
+
+// htp_context_load_used_graphs_only: the ENABLE_GRAPHS list QNN receives for a three-graph binary of which the session
+// uses one graph, on the initial load and on the SSR reload of the same binary. With the option off QNN gets no list
+// and every graph of the binary becomes a QnnModel.
+TEST(QnnUnit_BackendManagerTest, LoadUsedGraphsOnly_PassesEnableGraphsOnLoadAndSsrReload) {
+  const std::string bin_path = (std::filesystem::temp_directory_path() /
+                                ("qnn_ut_enable_graphs_" + std::to_string(reinterpret_cast<uintptr_t>(&bin_path)) +
+                                 ".bin"))
+                                   .string();
+  {
+    std::ofstream file(bin_path, std::ios::binary);
+    file << "context";  // only passed through to the stubs; SSR reads it back from disk
+  }
+  std::vector<char> buffer{'c', 't', 'x'};
+  using Names = std::vector<std::string>;
+  const Names not_passed{"<ENABLE_GRAPHS not passed>"};
+
+  for (bool option : {false, true}) {
+    SCOPED_TRACE(option);
+    StubApiEnv env;
+    StubBackendManager stub(env.api_ptrs, env.logger);
+    stub.ContextLoadUsedGraphsOnly() = option;
+    EnableGraphsStubQnn qnn(stub);
+    std::unordered_map<std::string, std::unique_ptr<qnn::QnnModel>> models;
+    auto* manager = stub.GetMutable();
+    manager->SetUsedGraphNames({"graph_b"});
+
+    ASSERT_TRUE(manager->LoadCachedQnnContextFromBuffer(buffer.data(), buffer.size(), bin_path, "graph_b", models, 0,
+                                                        qnn::EpContextIoDispatch())
+                    .IsOK());
+    Qnn_ContextHandle_t ssr_context = nullptr;
+    ASSERT_TRUE(manager->ReloadContextForSSR(bin_path, 0, ssr_context).IsOK());
+
+    ASSERT_EQ(qnn.enable_graphs.size(), 2u);  // initial load + SSR reload
+    if (option) {
+      EXPECT_EQ(qnn.enable_graphs[0].value_or(not_passed), Names{"graph_b"});
+      EXPECT_EQ(qnn.enable_graphs[1].value_or(not_passed), Names{"graph_b"});  // SSR reload enables the same graph
+      EXPECT_EQ(qnn.retrieved_graphs, Names{"graph_b"});
+      ASSERT_EQ(models.size(), 1u);
+      EXPECT_EQ(models.count("graph_b"), 1u);
+    } else {
+      EXPECT_FALSE(qnn.enable_graphs[0].has_value());
+      EXPECT_FALSE(qnn.enable_graphs[1].has_value());
+      EXPECT_EQ(qnn.retrieved_graphs, (Names{"graph_a", "graph_b", "graph_c"}));
+      EXPECT_EQ(models.size(), 3u);
+    }
+  }
+  std::filesystem::remove(bin_path);
+}
+
 // ---------------------------------------------------------------------------
 // Group 0: IsBackendHostMode — pure getter, no QNN lib needed
 // ---------------------------------------------------------------------------

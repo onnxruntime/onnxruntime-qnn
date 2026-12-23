@@ -147,6 +147,10 @@ struct QnnBackendManagerConfig {
   uint64_t reused_io_limit_mb = 0;
   bool configure_host_mode = false;
   bool htp_context_init_acceleration = false;
+  // When a context binary holds more graphs than the session uses (e.g. a weight-shared binary with one graph per input
+  // shape), pass QNN_CONTEXT_CONFIG_ENABLE_GRAPHS with only the used graph names (SetUsedGraphNames) so QNN deserializes
+  // and reserves HTP memory for those graphs only. Off by default.
+  bool context_load_used_graphs_only = false;
 };
 
 class QnnBackendManager : public IBackendManager,
@@ -175,6 +179,7 @@ class QnnBackendManager : public IBackendManager,
       : backend_path_(config.backend_path),
         reused_io_limit_mb_(config.reused_io_limit_mb),
         htp_context_init_acceleration_(config.htp_context_init_acceleration),
+        context_load_used_graphs_only_(config.context_load_used_graphs_only),
         context_priority_(config.context_priority),
         qnn_serializer_config_(config.qnn_serializer_config),
         device_id_(config.device_id),
@@ -238,9 +243,18 @@ class QnnBackendManager : public IBackendManager,
       Qnn_ContextHandle_t first_group_handle,
       QnnConfigsBuilder<QnnContext_Config_t, QnnHtpContext_CustomConfig_t>& configs_builder);
 
+  // Graph names (EPContext node names) of the session being loaded; used by context_load_used_graphs_only.
+  void SetUsedGraphNames(std::vector<std::string> names) { used_graph_names_ = std::move(names); }
+
+  // Graphs of a context binary to enable at load: the used graphs present in the binary, or empty (= all graphs) when the
+  // option is off, no used names are set, or every graph of the binary is used.
+  std::vector<std::string> SelectUsedGraphs(const QnnSystemContext_GraphInfo_t* graphs_info, uint32_t graph_count) const;
+
   // Shared dispatch helper used by ReloadContextForSSR and LoadCachedQnnContextFromBuffer.
   // Attempts contextCreateFromBinaryWithCallback when use_file_mapping is true; falls back to
-  // contextCreateFromBinary on failure or when file mapping is disabled/unavailable.
+  // contextCreateFromBinary on failure or when file mapping is disabled/unavailable. After a failed
+  // file-mapped load the fallback reuses the mapped bin_buffer, and later loads of the same unchanged
+  // file in this process go straight to contextCreateFromBinary.
   // bin_buffer: pre-acquired mapped or pre-read buffer; pass nullptr to read from context_bin_filepath.
   // Does NOT call AddQnnContextHandle — callers are responsible for registering the handle.
   Ort::Status CreateContextHandleFromBinary(void* bin_buffer,
@@ -747,6 +761,10 @@ class QnnBackendManager : public IBackendManager,
   uint8_t htp_share_resource_optimization_ = 0;
   uint64_t reused_io_limit_mb_ = 0;
   bool htp_context_init_acceleration_ = false;
+  bool context_load_used_graphs_only_ = false;
+  std::vector<std::string> used_graph_names_;
+  // Graphs enabled per context binary path, so an SSR reload enables the same graphs as the initial load.
+  std::unordered_map<std::string, std::vector<std::string>> enabled_graphs_by_binary_;
 
   uint32_t backend_id_ = QNN_BACKEND_ID_CPU;
   Qnn_Version_t core_api_version_ = QNN_VERSION_INIT;
