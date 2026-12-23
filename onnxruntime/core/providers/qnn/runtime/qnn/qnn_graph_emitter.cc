@@ -7,20 +7,23 @@
 
 namespace onnxruntime::qnn {
 
-QnnGraphEmitter::QnnGraphEmitter(const QNN_INTERFACE_VER_TYPE& qnn_interface, OpValidator validator)
-    : qnn_interface_(qnn_interface), validator_(std::move(validator)) {}
+QnnGraphEmitter::QnnGraphEmitter(const QNN_INTERFACE_VER_TYPE& qnn_interface)
+    : qnn_interface_(qnn_interface) {}
 
-Ort::Status QnnGraphEmitter::CreateGraph(Qnn_ContextHandle_t context, const char* name,
-                                         const QnnGraph_Config_t** graph_configs) {
-  RETURN_IF(context == nullptr, "Invalid QNN context.");
+Ort::Status QnnGraphEmitter::CreateGraph(const IGraphContext& context, const char* name) {
+  RETURN_IF(context.RuntimeKind() != GraphRuntimeKind::Qnn,
+            "QNN graph received a context for a different runtime.");
+  const auto& qnn_context = static_cast<const QnnGraphContext&>(context);
+  const auto context_handle = qnn_context.Context();
+  RETURN_IF(context_handle == nullptr, "Invalid QNN context.");
   RETURN_IF(name == nullptr || name[0] == '\0', "Empty QNN graph name.");
   RETURN_IF(graph_ != nullptr, "A QNN emitter already owns a graph.");
 
   const auto& qnn_interface = qnn_interface_;
   Qnn_GraphHandle_t graph = nullptr;
-  auto status = qnn_interface.graphCreate(context, name, graph_configs, &graph);
+  auto status = qnn_interface.graphCreate(context_handle, name, qnn_context.Configs(), &graph);
   if (status != QNN_GRAPH_NO_ERROR || graph == nullptr) {
-    status = RetrieveGraphHandle(qnn_interface, context, name, &graph);
+    status = RetrieveGraphHandle(qnn_interface, context_handle, name, &graph);
     if (status != QNN_GRAPH_NO_ERROR || graph == nullptr) {
       return MAKE_EP_FAIL(("Failed to create QNN graph: " + std::string{name} + ". " +
                            utils::FormatQnnError(qnn_interface, status))
@@ -29,7 +32,7 @@ Ort::Status QnnGraphEmitter::CreateGraph(Qnn_ContextHandle_t context, const char
   }
 
   name_ = name;
-  context_ = context;
+  context_ = context_handle;
   graph_ = graph;
   return Ort::Status();
 }
@@ -46,11 +49,6 @@ Ort::Status QnnGraphEmitter::AddNode(const Qnn_OpConfig_t& op) {
   const auto status = AddNode(qnn_interface_, graph_, op);
   RETURN_IF(status != QNN_GRAPH_NO_ERROR, ("QNN graphAddNode failed with error code " + std::to_string(status)).c_str());
   return Ort::Status();
-}
-
-Ort::Status QnnGraphEmitter::ValidateOp(const Qnn_OpConfig_t& op) {
-  RETURN_IF(!validator_, "QNN op validator is not initialized.");
-  return validator_(op);
 }
 
 Ort::Status QnnGraphEmitter::RetrieveGraph(Qnn_ContextHandle_t context, const std::string& name) {
@@ -129,11 +127,6 @@ Ort::Status QnnGraphEmitter::SetConfig(const QnnGraph_Config_t** graph_configs) 
 Qnn_ErrorHandle_t QnnGraphEmitter::CreateTensor(const QNN_INTERFACE_VER_TYPE& qnn_interface,
                                                 Qnn_GraphHandle_t graph, Qnn_Tensor_t& tensor) {
   return qnn_interface.tensorCreateGraphTensor(graph, &tensor);
-}
-
-Qnn_ErrorHandle_t QnnGraphEmitter::ValidateOp(const QNN_INTERFACE_VER_TYPE& qnn_interface,
-                                              Qnn_BackendHandle_t backend, const Qnn_OpConfig_t& op) {
-  return qnn_interface.backendValidateOpConfig(backend, op);
 }
 
 Qnn_ErrorHandle_t QnnGraphEmitter::AddNode(const QNN_INTERFACE_VER_TYPE& qnn_interface,

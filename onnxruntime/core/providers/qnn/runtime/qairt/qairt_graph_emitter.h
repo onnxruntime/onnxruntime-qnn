@@ -1,18 +1,36 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #pragma once
+
 #ifdef USE_QAIRT_API
-#include <functional>
+
 #include <memory>
 #include <unordered_map>
 #include "QairtCpp/QairtGraph.hpp"
 #include "QairtCpp/QairtContext.hpp"
 #include "core/providers/qnn/runtime/interfaces/graph_emitter_interface.h"
+
 namespace qairt {
 class Api;
 }
+
 namespace onnxruntime::qnn {
 class QairtProfileAdapter;
+
+class QairtGraphContext final : public IGraphContext {
+ public:
+  explicit QairtGraphContext(std::shared_ptr<qairt::Context> context,
+                             std::shared_ptr<const qairt::GraphConfiguration> configuration = nullptr)
+      : context_(std::move(context)), configuration_(std::move(configuration)) {}
+  GraphRuntimeKind RuntimeKind() const override { return GraphRuntimeKind::Qairt; }
+  const std::shared_ptr<qairt::Context>& Context() const { return context_; }
+  const qairt::GraphConfiguration* Configs() const { return configuration_.get(); }
+
+ private:
+  std::shared_ptr<qairt::Context> context_;
+  std::shared_ptr<const qairt::GraphConfiguration> configuration_;
+};
 
 class QairtGraphProfile final : public IGraphProfile {
  public:
@@ -26,21 +44,13 @@ class QairtGraphProfile final : public IGraphProfile {
 
 class QairtGraphEmitter final : public IGraphEmitter {
  public:
-  struct Dependencies {
-    const qairt::Api& api;
-    std::function<std::shared_ptr<qairt::Context>()> get_context;
-    std::function<qairt::GraphConfiguration()> create_graph_config;
-    std::function<Ort::Status(qairt::Graph&)> configure_retrieved_graph;
-    std::function<Ort::Status(const Qnn_OpConfig_t&)> validate_op;
-  };
-  explicit QairtGraphEmitter(Dependencies dependencies);
+  explicit QairtGraphEmitter(std::shared_ptr<const qairt::Api> api);
   ~QairtGraphEmitter() override = default;
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QairtGraphEmitter);
   Ort::Status RetrieveGraph(std::shared_ptr<qairt::Context> context, const std::string& name);
-  Ort::Status CreateGraph(Qnn_ContextHandle_t context, const char* name,
-                          const QnnGraph_Config_t** graph_configs = nullptr) override;
+  Ort::Status CreateGraph(const IGraphContext& context, const char* name) override;
   Ort::Status CreateTensor(Qnn_Tensor_t& tensor) override;
   Ort::Status AddNode(const Qnn_OpConfig_t& op) override;
-  Ort::Status ValidateOp(const Qnn_OpConfig_t& op) override;
   Ort::Status Finalize(const IGraphProfile* profile) override;
   Ort::Status Execute(Qnn_Tensor_t* inputs, uint32_t n_inputs,
                       Qnn_Tensor_t* outputs, uint32_t n_outputs,
@@ -48,9 +58,9 @@ class QairtGraphEmitter final : public IGraphEmitter {
                       GraphExecutionResult& result) override;
 
  private:
-  // Factory callbacks retain runtime ownership. Declaration order destroys SDK
-  // graph objects before those callbacks release the backend/API lifetime.
-  Dependencies dependencies_;
+  // SDK dependencies outlive graph and tensor objects without retaining a
+  // backend manager. The context retains its native backend/device resources.
+  std::shared_ptr<const qairt::Api> api_;
   std::shared_ptr<qairt::Context> qairt_context_;
   std::shared_ptr<qairt::Graph> qairt_graph_;
   std::unordered_map<uint32_t, qairt::Tensor> registered_tensors_;
@@ -61,4 +71,5 @@ class QairtGraphEmitter final : public IGraphEmitter {
   bool io_metadata_initialized_ = false;
 };
 }  // namespace onnxruntime::qnn
+
 #endif

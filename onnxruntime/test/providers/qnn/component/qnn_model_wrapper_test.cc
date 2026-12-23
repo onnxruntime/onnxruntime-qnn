@@ -68,11 +68,7 @@ struct QnnModelWrapperTestContext : public OrtApiStubContext {
 
   QNN_INTERFACE_VER_TYPE& qnn_interface = backend_manager.QnnInterface();
   Qnn_BackendHandle_t& backend_handle = backend_manager.BackendHandle();
-  qnn::QnnGraphEmitter graph_emitter{qnn_interface, [this](const Qnn_OpConfig_t& op) {
-                                       const auto status = qnn::QnnGraphEmitter::ValidateOp(qnn_interface, backend_handle, op);
-                                       RETURN_IF(status != QNN_SUCCESS, "Stub operation validation failed.");
-                                       return Ort::Status();
-                                     }};
+  qnn::QnnGraphEmitter graph_emitter{qnn_interface};
 
   // No validator interface in unit tests — validator_backend_handle stays null so
   // ValidateQnnNode routes through qnn_interface / backend_handle. Tests that want
@@ -104,7 +100,7 @@ struct QnnModelWrapperTestContext : public OrtApiStubContext {
     // Match the production lifecycle: initialize the emitter before composing
     // tensors and nodes. This context owns it for the wrapper's full lifetime.
     return wrapper.CreateQnnGraph(graph_emitter,
-                                  reinterpret_cast<Qnn_ContextHandle_t>(&fake_graph_sentinel_),
+                                  qnn::QnnGraphContext{reinterpret_cast<Qnn_ContextHandle_t>(&fake_graph_sentinel_)},
                                   "composition_test");
   }
 };
@@ -685,7 +681,7 @@ TEST(QnnUnit_ModelWrapperTest, CreateQnnGraph_NullContext_ReturnsFalse) {
   qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings);
 
-  EXPECT_FALSE(wrapper->CreateQnnGraph(ctx.graph_emitter, nullptr, "my_graph"));
+  EXPECT_FALSE(wrapper->CreateQnnGraph(ctx.graph_emitter, qnn::QnnGraphContext{nullptr}, "my_graph"));
 }
 
 // ── CreateQnnNode ─────────────────────────────────────────────────────────
@@ -995,7 +991,7 @@ TEST(QnnUnit_ModelWrapperTest, CreateQnnGraph_EmptyName_ReturnsFalse) {
   auto wrapper = ctx.CreateWrapper(settings);
 
   auto fake_ctx = reinterpret_cast<Qnn_ContextHandle_t>(static_cast<uintptr_t>(1));
-  EXPECT_FALSE(wrapper->CreateQnnGraph(ctx.graph_emitter, fake_ctx, ""));
+  EXPECT_FALSE(wrapper->CreateQnnGraph(ctx.graph_emitter, qnn::QnnGraphContext{fake_ctx}, ""));
 }
 
 // First call succeeds (graphCreate stub sets graph_ non-null); second call returns false
@@ -1008,8 +1004,8 @@ TEST(QnnUnit_ModelWrapperTest, CreateQnnGraph_AlreadyInitialized_ReturnsFalse) {
   auto wrapper = ctx.CreateWrapper(settings);
 
   auto fake_ctx = reinterpret_cast<Qnn_ContextHandle_t>(static_cast<uintptr_t>(1));
-  EXPECT_TRUE(wrapper->CreateQnnGraph(ctx.graph_emitter, fake_ctx, "my_graph"));
-  EXPECT_FALSE(wrapper->CreateQnnGraph(ctx.graph_emitter, fake_ctx, "my_graph"));
+  EXPECT_TRUE(wrapper->CreateQnnGraph(ctx.graph_emitter, qnn::QnnGraphContext{fake_ctx}, "my_graph"));
+  EXPECT_FALSE(wrapper->CreateQnnGraph(ctx.graph_emitter, qnn::QnnGraphContext{fake_ctx}, "my_graph"));
 }
 
 // CreateQnnNode with do_op_validation=true and BF16 disabled calls backendValidateOpConfig.
@@ -1451,7 +1447,7 @@ TEST(QnnUnit_ModelWrapperTest, CreateQnnGraph_GraphCreateFails_GraphRetrieveFail
   auto wrapper = ctx.CreateWrapper(settings);
 
   auto fake_ctx = reinterpret_cast<Qnn_ContextHandle_t>(static_cast<uintptr_t>(1));
-  EXPECT_FALSE(wrapper->CreateQnnGraph(ctx.graph_emitter, fake_ctx, "my_graph"));
+  EXPECT_FALSE(wrapper->CreateQnnGraph(ctx.graph_emitter, qnn::QnnGraphContext{fake_ctx}, "my_graph"));
 }
 
 // graphCreate fails but graphRetrieve succeeds → lines ~38-39, ~47-49 are hit → return true.
@@ -1463,7 +1459,7 @@ TEST(QnnUnit_ModelWrapperTest, CreateQnnGraph_GraphCreateFails_GraphRetrieveSucc
   auto wrapper = ctx.CreateWrapper(settings);
 
   auto fake_ctx = reinterpret_cast<Qnn_ContextHandle_t>(static_cast<uintptr_t>(1));
-  EXPECT_TRUE(wrapper->CreateQnnGraph(ctx.graph_emitter, fake_ctx, "my_graph"));
+  EXPECT_TRUE(wrapper->CreateQnnGraph(ctx.graph_emitter, qnn::QnnGraphContext{fake_ctx}, "my_graph"));
 }
 
 // Tensor IS in model_tensors_map_ but tensorCreateGraphTensor fails during the main compose loop

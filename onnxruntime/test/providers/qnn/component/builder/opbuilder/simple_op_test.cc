@@ -3,6 +3,7 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <algorithm>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -10,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/max_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/min_specs.h"
@@ -59,10 +61,10 @@ void InstallGraphStubs(OpBuilderTestContext& ctx) {
 }
 
 void InitializeGraph(OpBuilderTestContext& ctx, qnn::QnnModelWrapper& wrapper) {
-  ctx.graph_emitter = ctx.backend_manager.GetMutable()->CreateGraphEmitter();
+  ctx.graph_emitter = std::make_unique<qnn::QnnGraphEmitter>(ctx.qnn_interface);
   ASSERT_NE(ctx.graph_emitter, nullptr);
   const auto context = reinterpret_cast<Qnn_ContextHandle_t>(&ctx.fake_graph_sentinel_);
-  ASSERT_TRUE(wrapper.CreateQnnGraph(*ctx.graph_emitter, context, "simple_component"));
+  ASSERT_TRUE(wrapper.CreateQnnGraph(*ctx.graph_emitter, qnn::QnnGraphContext{context}, "simple_component"));
 }
 
 void CheckHtpInputOutputConverts(qnn::QnnModelWrapper& wrapper) {

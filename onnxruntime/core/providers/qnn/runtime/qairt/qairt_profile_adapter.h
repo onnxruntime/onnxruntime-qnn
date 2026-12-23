@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 #pragma once
+
 #ifdef USE_QAIRT_API
+
 #include "QairtCpp/QairtProfile.hpp"
 #include "QairtCpp/QairtBackend.hpp"
 
@@ -44,4 +46,5 @@ class QairtProfileAdapter final : public IBackendProfileApi {
 };
 
 }  // namespace onnxruntime::qnn
+
 #endif

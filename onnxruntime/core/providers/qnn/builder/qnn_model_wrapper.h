@@ -26,6 +26,7 @@ namespace qnn {
 class BF16ConversionGuard;
 class IBackendManager;
 class IGraphEmitter;
+class IGraphContext;
 class OpTraceCollector;
 namespace utils {
 class QnnJSONGraph;
@@ -76,9 +77,8 @@ class QnnModelWrapper {
   QnnHtpDevice_Arch_t GetHtpArch() const;
 
   bool CreateQnnGraph(IGraphEmitter& graph_emitter,
-                      const Qnn_ContextHandle_t& context,
-                      const std::string& graph_name,
-                      const QnnGraph_Config_t** graph_configs = nullptr);
+                      const IGraphContext& context,
+                      const std::string& graph_name);
 
   // Make a QnnTensorWrapper from an onnx input or output.
   Ort::Status MakeTensorWrapper(const OrtNodeUnitIODef& tensor, QnnTensorWrapper& tensor_wrapper) const;
@@ -587,8 +587,8 @@ class QnnModelWrapper {
 
   const OrtGraph& ort_graph_;
   const Ort::Logger& logger_;
-  IBackendManager* backend_manager_ = nullptr;
-  std::unique_ptr<IGraphEmitter> owned_graph_emitter_;
+  IBackendManager& backend_manager_;
+  // QnnModel owns the emitter and outlives this composition wrapper.
   IGraphEmitter* graph_emitter_ = nullptr;
   std::string graph_name_ = "";
 
