@@ -44,7 +44,7 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/clip/clip_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/clip/clip_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 
 namespace onnxruntime {
@@ -59,7 +59,7 @@ namespace {
 // therefore captures the unfused Quantize → ReluMinMax → Dequantize graph.
 // `use_contrib_qdq` (spec) selects com.microsoft Q/DQ ops for the U16 case.
 template <typename QType>
-GetTestModelFn BuildClipDefaultMinMaxSessionFn(const ClipQDQFloatSpec& spec) {
+GetTestModelFn BuildClipQDQDefaultMinMaxModel(const ClipQDQFloatSpec& spec) {
   const int64_t total = std::accumulate(spec.shape.begin(), spec.shape.end(),
                                         int64_t{1}, std::multiplies<>{});
   auto input_def = TestInputDef<float>(spec.shape, false,
@@ -98,10 +98,16 @@ TEST_P(QnnSnapshot_Clip_Session_QDQFloatTest, Case) {
   provider_options["offload_graph_io_quantization"] = "0";
 
   GetTestModelFn fn = (s.qdq_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8)
-                          ? BuildClipDefaultMinMaxSessionFn<uint8_t>(s)
-                          : BuildClipDefaultMinMaxSessionFn<uint16_t>(s);
+                          ? BuildClipQDQDefaultMinMaxModel<uint8_t>(s)
+                          : BuildClipQDQDefaultMinMaxModel<uint16_t>(s);
 
-  AssertSessionSnapshotJson(fn, provider_options, s.opset, s.name);
+  const auto [input_params, output_params] = MakeClipQDQFloatGraphParams(s);
+  AssertSessionSnapshotJson(fn, provider_options, s.opset, s.name, "", [&](const nlohmann::json& graph) {
+    AssertClipGraph(graph, s.shape, s.qdq_dtype,
+                    MakeClipBound(s.min_val, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, true),
+                    MakeClipBound(s.max_val, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, false),
+                    input_params, output_params);
+  });
 }
 
 INSTANTIATE_TEST_SUITE_P(

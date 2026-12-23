@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -14,7 +15,7 @@
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/cumsum/cumsum_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/cumsum/cumsum_utils.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
 
@@ -25,7 +26,7 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
-void RegisterAxis(const CumSumSpec& spec) {
+void InitializeCumSumAxisInitializer(const CumSumSpec& spec) {
   g_mock_init_reg.clear();
   if (spec.axis_is_int64) {
     g_mock_init_reg.AddScalarInt64("axis", spec.axis);
@@ -34,7 +35,7 @@ void RegisterAxis(const CumSumSpec& spec) {
   }
 }
 
-OrtNodeUnitIODef MakeAxis(const CumSumSpec& spec) {
+OrtNodeUnitIODef MakeCumSumAxisInput(const CumSumSpec& spec) {
   return MakeMockIODef("axis", spec.axis_is_int64 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 : ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
                        std::vector<int64_t>{});
 }
@@ -43,7 +44,7 @@ void RunCumSumSnapshot(const CumSumSpec& spec) {
   const IOpBuilder* builder = GetOpBuilder("CumSum");
   ASSERT_NE(builder, nullptr);
 
-  RegisterAxis(spec);
+  InitializeCumSumAxisInitializer(spec);
   OpBuilderTestContext ctx;
   SetupMockInitRegistryStubs(ctx);
   QnnRealHtpBackendManagerContext htp;
@@ -51,9 +52,10 @@ void RunCumSumSnapshot(const CumSumSpec& spec) {
   auto wrapper = MakeSnapshotWrapperHtpJson(ctx, htp, {"input"}, {"output"});
   ASSERT_NE(wrapper, nullptr) << "Failed to initialize QNN graph for CumSum snapshot";
 
-  const auto axis = MakeAxis(spec);
+  const auto axis = MakeCumSumAxisInput(spec);
   const auto shape = std::vector<int64_t>{3, 2};
   Ort::Status status;
+  std::optional<QuantParams<uint8_t>> observed_output_qparams;
   if (spec.data_type == CumSumDataType::Float) {
     auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, shape);
     auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, shape);
@@ -77,6 +79,7 @@ void RunCumSumSnapshot(const CumSumSpec& spec) {
     ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
     const auto output_qparams = GetDataQuantParams<uint8_t>(
         gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()));
+    observed_output_qparams = output_qparams;
     auto input_scale = g_mock_init_reg.AddScalarFloat("input_scale", input_qparams.scale);
     auto input_zp = g_mock_init_reg.AddScalarUint8("input_zero_point", input_qparams.zero_point);
     auto output_scale = g_mock_init_reg.AddScalarFloat("output_scale", output_qparams.scale);
@@ -88,6 +91,8 @@ void RunCumSumSnapshot(const CumSumSpec& spec) {
   }
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(/*build_json_qnn_graph=*/true));
+  ASSERT_NO_FATAL_FAILURE(AssertCumSumGraph(wrapper->GetQnnJSONGraph(), spec, observed_output_qparams));
+  ASSERT_FALSE(::testing::Test::HasFailure());
   AssertSnapshotJson(*wrapper, spec.name);
 }
 

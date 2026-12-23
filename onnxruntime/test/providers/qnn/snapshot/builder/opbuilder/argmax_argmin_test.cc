@@ -11,14 +11,15 @@
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/argmax_argmin/argmax_argmin_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/argmax_argmin/argmax_argmin_utils.h"
 
 namespace onnxruntime {
 namespace test {
 namespace {
 
-void RunArgMaxMinSnapshot(const ArgMaxMinSpec& spec, const char* case_name) {
+void RunArgMaxArgMinSnapshot(const ArgMaxMinSpec& spec, const char* case_name) {
   const qnn::IOpBuilder* builder = qnn::GetOpBuilder(spec.op_type);
   ASSERT_NE(builder, nullptr);
 
@@ -46,13 +47,15 @@ void RunArgMaxMinSnapshot(const ArgMaxMinSpec& spec, const char* case_name) {
   const auto status = builder->AddToModelBuilder(*wrapper, node_unit, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(/*build_json_qnn_graph=*/true));
+  ASSERT_NO_FATAL_FAILURE(AssertArgMaxArgMinGraph(wrapper->GetQnnJSONGraph(), spec));
+  ASSERT_FALSE(::testing::Test::HasFailure());
   AssertSnapshotJson(*wrapper, std::string(spec.op_type) + "_" + case_name);
 }
 
-void RunArgMaxMinSnapshots(const std::vector<ArgMaxMinSpec>& specs, const char* case_name) {
+void RunArgMaxArgMinSnapshots(const std::vector<ArgMaxMinSpec>& specs, const char* case_name) {
   for (const auto& spec : specs) {
     SCOPED_TRACE(spec.op_type);
-    RunArgMaxMinSnapshot(spec, case_name);
+    RunArgMaxArgMinSnapshot(spec, case_name);
     // Golden updates report skip; continue so both operator goldens are written.
     if (::testing::Test::HasFatalFailure()) return;
   }
@@ -62,15 +65,15 @@ void RunArgMaxMinSnapshots(const std::vector<ArgMaxMinSpec>& specs, const char* 
 
 // Keep these testcase identities identical to their paired Accuracy cases.
 TEST(QnnSnapshot_ArgMaxMin_OpBuilderTest, DefaultAttrs_QdqU8) {
-  RunArgMaxMinSnapshots(kArgMaxMinDefaultAttrsSpecs, "DefaultAttrs_QdqU8");
+  RunArgMaxArgMinSnapshots(kArgMaxMinDefaultAttrsSpecs, "DefaultAttrs_QdqU8");
 }
 
 TEST(QnnSnapshot_ArgMaxMin_OpBuilderTest, AxisLast_QdqU8) {
-  RunArgMaxMinSnapshots(kArgMaxMinAxisLastSpecs, "AxisLast_QdqU8");
+  RunArgMaxArgMinSnapshots(kArgMaxMinAxisLastSpecs, "AxisLast_QdqU8");
 }
 
 TEST(QnnSnapshot_ArgMaxMin_OpBuilderTest, KeepDimsFalse_QdqU8) {
-  RunArgMaxMinSnapshots(kArgMaxMinKeepDimsFalseSpecs, "KeepDimsFalse_QdqU8");
+  RunArgMaxArgMinSnapshots(kArgMaxMinKeepDimsFalseSpecs, "KeepDimsFalse_QdqU8");
 }
 
 }  // namespace test

@@ -15,7 +15,7 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/tile/tile_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/tile/tile_utils.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
 
@@ -27,9 +27,9 @@ namespace test {
 
 namespace {
 
-const OrtValueInfo* AddTensorInt64(const std::string& name,
-                                   std::vector<int64_t> dims,
-                                   const std::vector<int64_t>& data) {
+const OrtValueInfo* MakeTileRepeatsInitializer(const std::string& name,
+                                               std::vector<int64_t> dims,
+                                               const std::vector<int64_t>& data) {
   MockInitSpec spec;
   spec.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
   spec.dims = std::move(dims);
@@ -40,17 +40,7 @@ const OrtValueInfo* AddTensorInt64(const std::string& name,
   return g_mock_init_reg.Add(name, std::move(spec));
 }
 
-std::vector<int64_t> TileOutputShape(const std::vector<int64_t>& input_shape,
-                                     const std::vector<int64_t>& repeats) {
-  std::vector<int64_t> output_shape;
-  output_shape.reserve(input_shape.size());
-  for (size_t i = 0; i < input_shape.size(); ++i) {
-    output_shape.push_back(input_shape[i] * repeats[i]);
-  }
-  return output_shape;
-}
-
-std::pair<const OrtValueInfo*, const OrtValueInfo*> RegisterQDQScaleZp(const TileQDQSpec& spec) {
+std::pair<const OrtValueInfo*, const OrtValueInfo*> MakeTileQDQScaleZp(const TileQDQSpec& spec) {
   const TestInputDef<float> input_def(spec.input_shape, false, spec.input_data);
   const OrtValueInfo* scale_vi = nullptr;
   const OrtValueInfo* zp_vi = nullptr;
@@ -68,13 +58,13 @@ std::pair<const OrtValueInfo*, const OrtValueInfo*> RegisterQDQScaleZp(const Til
   return {scale_vi, zp_vi};
 }
 
-void RunTileSnapshotQDQ(const TileQDQSpec& spec) {
+void RunTileQDQSnapshot(const TileQDQSpec& spec) {
   const IOpBuilder* builder = GetOpBuilder("Tile");
   ASSERT_NE(builder, nullptr);
 
   g_mock_init_reg.clear();
-  auto [scale_vi, zp_vi] = RegisterQDQScaleZp(spec);
-  AddTensorInt64("repeats", {static_cast<int64_t>(spec.repeats.size())}, spec.repeats);
+  auto [scale_vi, zp_vi] = MakeTileQDQScaleZp(spec);
+  MakeTileRepeatsInitializer("repeats", {static_cast<int64_t>(spec.repeats.size())}, spec.repeats);
 
   OpBuilderTestContext ctx;
   SetupMockInitRegistryStubs(ctx);
@@ -88,13 +78,15 @@ void RunTileSnapshotQDQ(const TileQDQSpec& spec) {
   auto repeats = MakeMockIODef("repeats", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
                                std::vector<int64_t>{static_cast<int64_t>(spec.repeats.size())});
   auto output = MakeMockQDQIODef("output", spec.qdq_dtype,
-                                 TileOutputShape(spec.input_shape, spec.repeats),
+                                 MakeTileOutputShape(spec),
                                  scale_vi, zp_vi);
   auto node_unit = MakeMockQDQNodeUnit("Tile", {data, repeats}, {output}, "tile_node");
 
   auto status = builder->AddToModelBuilder(*wrapper, node_unit, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(/*build_json_qnn_graph=*/true)) << "ComposeQnnGraph failed";
+  ASSERT_NO_FATAL_FAILURE(AssertTileGraph(wrapper->GetQnnJSONGraph(), spec));
+  ASSERT_FALSE(::testing::Test::HasFailure());
   AssertSnapshotJson(*wrapper, spec.name);
 }
 
@@ -103,7 +95,7 @@ void RunTileSnapshotQDQ(const TileQDQSpec& spec) {
 class QnnSnapshot_Tile_OpBuilder_QDQTest : public ::testing::TestWithParam<TileQDQSpec> {};
 
 TEST_P(QnnSnapshot_Tile_OpBuilder_QDQTest, Case) {
-  RunTileSnapshotQDQ(GetParam());
+  RunTileQDQSnapshot(GetParam());
 }
 
 INSTANTIATE_TEST_SUITE_P(

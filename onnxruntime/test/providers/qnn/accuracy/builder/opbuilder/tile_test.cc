@@ -6,12 +6,16 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
 #include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
 
-#include "test/providers/qnn/test_support/builder/opbuilder/tile/tile_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/tile/tile_utils.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 
 namespace onnxruntime {
@@ -19,14 +23,14 @@ namespace test {
 
 namespace {
 
-ProviderOptions MakeAccuracyProviderOptions([[maybe_unused]] TileBackend backend) {
+ProviderOptions MakeTileProviderOptions([[maybe_unused]] TileBackend backend) {
   ProviderOptions po;
   po["backend_type"] = "htp";
   po["offload_graph_io_quantization"] = "0";
   return po;
 }
 
-GetTestModelFn BuildTileOnnxF32(const TileQDQSpec& spec) {
+GetTestModelFn BuildTileFp32Model(const TileQDQSpec& spec) {
   auto input_def = TestInputDef<float>(spec.input_shape, false, spec.input_data);
   auto repeats_def = TestInputDef<int64_t>(
       {static_cast<int64_t>(spec.repeats.size())}, true, spec.repeats);
@@ -34,7 +38,7 @@ GetTestModelFn BuildTileOnnxF32(const TileQDQSpec& spec) {
 }
 
 template <typename QuantType>
-GetTestQDQModelFn<QuantType> BuildQDQTileOnnx(const TileQDQSpec& spec) {
+GetTestQDQModelFn<QuantType> BuildTileQDQModel(const TileQDQSpec& spec) {
   return [spec](ModelTestBuilder& builder, std::vector<QuantParams<QuantType>>& output_qparams) {
     auto input_def = TestInputDef<float>(spec.input_shape, false, spec.input_data);
     MakeTestInput(builder, "input", input_def);
@@ -60,17 +64,32 @@ GetTestQDQModelFn<QuantType> BuildQDQTileOnnx(const TileQDQSpec& spec) {
 }
 
 void RunTileQDQAccuracy(const TileQDQSpec& spec) {
-  ProviderOptions po = MakeAccuracyProviderOptions(spec.accuracy_backend);
+  ProviderOptions po = MakeTileProviderOptions(spec.accuracy_backend);
+  QnnScopedTempDir staging;
+  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
+                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
+                             : staging.path();
+  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
+  po["json_qnn_graph_dir"] = directory.string();
+  std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
+    nlohmann::json graph;
+    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    AssertTileGraph(graph, spec);
+  };
   switch (spec.qdq_dtype) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
-      TestQDQModelAccuracy(BuildTileOnnxF32(spec),
-                           BuildQDQTileOnnx<uint8_t>(spec),
-                           po, spec.opset, ExpectedEPNodeAssignment::All);
+      TestQDQModelAccuracy(BuildTileFp32Model(spec),
+                           BuildTileQDQModel<uint8_t>(spec),
+                           po, spec.opset, ExpectedEPNodeAssignment::All,
+                           QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                           "", {}, std::nullopt, &checker);
       break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
-      TestQDQModelAccuracy(BuildTileOnnxF32(spec),
-                           BuildQDQTileOnnx<uint16_t>(spec),
-                           po, spec.opset, ExpectedEPNodeAssignment::All);
+      TestQDQModelAccuracy(BuildTileFp32Model(spec),
+                           BuildTileQDQModel<uint16_t>(spec),
+                           po, spec.opset, ExpectedEPNodeAssignment::All,
+                           QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                           "", {}, std::nullopt, &checker);
       break;
     default:
       ADD_FAILURE() << "Unsupported Tile QDQ dtype: " << spec.qdq_dtype;
