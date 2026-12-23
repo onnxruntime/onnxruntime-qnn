@@ -11,9 +11,8 @@
 
 #include "gtest/gtest.h"
 
-#define QNN_FUSED_MAT_MUL_SESSION_TEST
+#include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_session_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_utils.h"
-#undef QNN_FUSED_MAT_MUL_SESSION_TEST
 
 namespace onnxruntime::test {
 namespace {
