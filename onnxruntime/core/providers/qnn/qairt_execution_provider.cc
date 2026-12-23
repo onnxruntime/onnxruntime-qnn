@@ -216,7 +216,7 @@ OrtStatus* QnnEp::CompileQairtModels(const OrtGraph** graphs, const OrtNode** fu
     RETURN_IF_NOT_OK(qnn::CreateEPContextNodes(fused_nodes, count, ep_context_nodes, ort_api, model_editor_api,
                                                binary.data(), binary.size(), qairt_backend_manager_->GetSdkVersion(), qnn_models_,
                                                context_path, qnn_context_embed_mode_,
-                                               0, logger_, false, false, name_, tensor_name_overrides_, false, *io_dispatch_));
+                                               0, logger_, false, false, tensor_name_overrides_, false, *io_dispatch_));
   }
   tensor_name_overrides_.clear();
   if (enable_framework_op_trace_ && count) {

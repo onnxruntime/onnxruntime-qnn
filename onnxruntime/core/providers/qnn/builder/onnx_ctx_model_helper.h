@@ -29,6 +29,7 @@ static const std::string EP_DLC_CONTEXT = "ep_dlc_context";
 static const std::string EP_SDK_VER = "ep_sdk_version";
 static const std::string PARTITION_NAME = "partition_name";
 static const std::string SOURCE = "source";
+inline constexpr char kQnnEpContextSource[] = "QNNExecutionProvider";
 static const std::string MAX_SIZE = "max_size";
 // Serialized internal->external tensor-name overrides produced by offload_graph_io_quantization.
 // Persisted into the EPContext node so the cached-context load path can resolve graph I/O by name.
@@ -38,6 +39,10 @@ static const std::string IS_MULTI_SOC_EP_CONTEXT = "is_multi_soc_ep_context";
 // EP_CONTEXT_TYPES
 static const std::string EP_CONTEXT_TYPE_BIN = "bin";
 static const std::string EP_CONTEXT_TYPE_DLC = "dlc";
+
+bool IsQnnEpContextSource(const std::string& source);
+
+bool IsQnnEpContextNode(const OrtNode* node, const char* op_type);
 
 bool GraphHasEpContextNode(const OrtGraph* graph, const OrtApi& ort_api,
                            const std::string& ep_context_type = EP_CONTEXT_TYPE_BIN);
@@ -109,7 +114,6 @@ Ort::Status CreateEPContextNodes(const OrtNode** fused_nodes,
                                  const Ort::Logger& logger,
                                  bool share_ep_contexts,
                                  bool stop_share_ep_contexts,
-                                 const std::string& ep_name,
                                  const std::unordered_map<std::string, std::string>& tensor_name_overrides,
                                  bool enable_multi_soc_ep_context,
                                  const qnn::EpContextIoDispatch& io_dispatch);

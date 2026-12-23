@@ -58,6 +58,7 @@ using qnn::IO_NAME_OVERRIDES;
 using qnn::IS_MULTI_SOC_EP_CONTEXT;
 using qnn::IsOrtGraphHasCtxNode;
 using qnn::IsOrtGraphHasDlcCtxNode;
+using qnn::IsQnnEpContextNode;
 using qnn::MAIN_CONTEXT;
 using qnn::MAX_SIZE;
 using qnn::ParseIoNameOverrides;
@@ -83,6 +84,42 @@ struct CtxHelperTestContext {
 };
 
 }  // namespace
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, IsQnnEpContextNode_AcceptsKnownSources) {
+  CtxHelperTestContext ctx;
+  for (const char* name : {"QNNExecutionProvider", "QNN", "QaIrTeXpOrT"}) {
+    FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, name);
+    FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
+    node.attrs[SOURCE] = &source;
+    EXPECT_TRUE(IsQnnEpContextNode(node.AsNode(), "EPContext")) << name;
+  }
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, IsQnnEpContextNode_RejectsUnknownSources) {
+  CtxHelperTestContext ctx;
+  for (const char* name : {"", "MyQNN", "MyQNN.virtual", "QNNExecutionProvider.other",
+                           "QNNExecutionProvider.virtual", "qnnexecutionprovider.virtual"}) {
+    FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, name);
+    FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
+    node.attrs[SOURCE] = &source;
+    EXPECT_FALSE(IsQnnEpContextNode(node.AsNode(), "EPContext")) << name;
+  }
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, IsQnnEpContextNode_RequiresEpContextOperator) {
+  CtxHelperTestContext ctx;
+  FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, "QNNExecutionProvider");
+  FakeNode node{"abs", "Abs", "", 13, {}, {}};
+  node.attrs[SOURCE] = &source;
+  EXPECT_FALSE(IsQnnEpContextNode(node.AsNode(), "Abs"));
+  EXPECT_FALSE(IsQnnEpContextNode(node.AsNode(), nullptr));
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, IsQnnEpContextNode_RequiresSource) {
+  CtxHelperTestContext ctx;
+  FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
+  EXPECT_FALSE(IsQnnEpContextNode(node.AsNode(), "EPContext"));
+}
 
 // =============================================================================
 // GraphHasEpContextNode
@@ -144,6 +181,30 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, GraphHasEpContextNode_QairtexportSource_Ret
   node.attrs[SOURCE] = &source;
   FakeGraph graph{{node}, {}, {}, {}};
   EXPECT_TRUE(GraphHasEpContextNode(graph.AsGraph(), ctx.api, EP_CONTEXT_TYPE_BIN));
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, GraphHasEpContextNode_QairtexportExplicitBinPreservesTypeSelection) {
+  CtxHelperTestContext ctx;
+  FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, "QaIrTeXpOrT");
+  FakeOpAttr type = FakeOpAttr::MakeString(EP_CONTEXT_TYPE, "BiN");
+  FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
+  node.attrs[SOURCE] = &source;
+  node.attrs[EP_CONTEXT_TYPE] = &type;
+  FakeGraph graph{{node}, {}, {}, {}};
+  EXPECT_TRUE(GraphHasEpContextNode(graph.AsGraph(), ctx.api, EP_CONTEXT_TYPE_BIN));
+  EXPECT_FALSE(qnn::GraphHasDlcContextNode(graph.AsGraph(), ctx.api));
+}
+
+TEST(QnnUnit_OnnxCtxModelHelperTest, GraphHasEpContextNode_QairtexportDlcPreservesTypeSelection) {
+  CtxHelperTestContext ctx;
+  FakeOpAttr source = FakeOpAttr::MakeString(SOURCE, "qairtexport");
+  FakeOpAttr type = FakeOpAttr::MakeString(EP_CONTEXT_TYPE, "dlc");
+  FakeNode node{"ep_ctx", "EPContext", "", 1, {}, {}};
+  node.attrs[SOURCE] = &source;
+  node.attrs[EP_CONTEXT_TYPE] = &type;
+  FakeGraph graph{{node}, {}, {}, {}};
+  EXPECT_FALSE(GraphHasEpContextNode(graph.AsGraph(), ctx.api, EP_CONTEXT_TYPE_BIN));
+  EXPECT_TRUE(qnn::GraphHasDlcContextNode(graph.AsGraph(), ctx.api));
 }
 
 TEST(QnnUnit_OnnxCtxModelHelperTest, GraphHasEpContextNode_UnknownSource_ReturnsFalse) {
@@ -892,6 +953,7 @@ namespace {
 struct MultiSocAttrCapture {
   bool seen = false;
   int64_t value = -1;
+  std::string source;
 };
 MultiSocAttrCapture g_multi_soc_capture;
 
@@ -915,11 +977,14 @@ struct CreateEpCtxNodeTestContext {
       *name = "graph_0";
       return nullptr;
     };
-    ort_api.CreateOpAttr = [](const char* name, const void* data, int, OrtOpAttrType type,
+    ort_api.CreateOpAttr = [](const char* name, const void* data, int length, OrtOpAttrType type,
                               OrtOpAttr** op_attr) noexcept -> OrtStatus* {
       if (type == ORT_OP_ATTR_INT && std::string(name) == IS_MULTI_SOC_EP_CONTEXT) {
         g_multi_soc_capture.seen = true;
         g_multi_soc_capture.value = *static_cast<const int64_t*>(data);
+      }
+      if (type == ORT_OP_ATTR_STRING && std::string(name) == SOURCE) {
+        g_multi_soc_capture.source.assign(static_cast<const char*>(data), static_cast<size_t>(length));
       }
       // CreateNode (stubbed below) ignores the attributes, so any non-null
       // sentinel keeps ORT_CXX_RETURN_ON_API_FAIL happy.
@@ -985,12 +1050,12 @@ int64_t RunCreateEpCtxAndCaptureMultiSoc(bool enable_multi_soc_ep_context) {
                                      ctx.logger,
                                      /*share_ep_contexts=*/false,
                                      /*stop_share_ep_contexts=*/false,
-                                     /*ep_name=*/"QNNExecutionProvider",
                                      no_overrides,
                                      enable_multi_soc_ep_context,
                                      dummy_io_dispatch);
   EXPECT_TRUE(status.IsOK()) << status.GetErrorMessage();
   EXPECT_TRUE(g_multi_soc_capture.seen) << "IS_MULTI_SOC_EP_CONTEXT attribute was never written";
+  EXPECT_EQ(g_multi_soc_capture.source, "QNNExecutionProvider");
   return g_multi_soc_capture.value;
 }
 
