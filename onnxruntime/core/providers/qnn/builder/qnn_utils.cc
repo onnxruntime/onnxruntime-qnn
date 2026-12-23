@@ -1934,6 +1934,10 @@ Ort::Status AddOpWithQuantizedOutput(QnnModelWrapper& qnn_model_wrapper,
   const bool is_float_act_quant_weight = IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
                                          activation_qnn_data_type == QNN_DATATYPE_FLOAT_32 &&
                                          input_names.size() > 1 &&
+                                         !(qnn_model_wrapper.GetModelSettings().disable_qdq_fusion &&
+                                           qnn_model_wrapper.GetQnnTensorWrapper(input_names[0])
+                                               .GetQnnQuantParams()
+                                               .IsQuantized()) &&
                                          qnn_model_wrapper.GetQnnTensorWrapper(input_names[1])
                                              .GetQnnQuantParams()
                                              .IsQuantized();

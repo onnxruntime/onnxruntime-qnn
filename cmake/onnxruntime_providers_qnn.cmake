@@ -116,6 +116,12 @@
   if(EXISTS "${onnxruntime_QNN_HOME}/include/QNN/QnnGraphTransformerConfig.h")
     message(STATUS "QnnGraphTransformerConfig.h found - enabling QNN_GRAPH_TRANSFORMER_AVAILABLE")
     target_compile_definitions(onnxruntime_providers_qnn PRIVATE QNN_GRAPH_TRANSFORMER_AVAILABLE)
+    file(STRINGS "${onnxruntime_QNN_HOME}/include/QNN/QnnGraphTransformerConfig.h" _qgt_quantizer_options
+         REGEX "^[ \t]*QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_OPTION_(ENABLE_QUANTIZER|QUANTIZER_ARGS)[ \t]*=")
+    list(LENGTH _qgt_quantizer_options _qgt_quantizer_option_count)
+    if(_qgt_quantizer_option_count EQUAL 2)
+      target_compile_definitions(onnxruntime_providers_qnn PRIVATE QNN_GRAPH_TRANSFORMER_QUANTIZER_AVAILABLE)
+    endif()
   endif()
 
   # Set preprocessor definitions used in onnxruntime_providers_qnn.rc

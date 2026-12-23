@@ -154,6 +154,8 @@ struct QnnBackendManagerConfig {
   std::string qnn_graph_transformer_enable_passes;
   std::string qnn_graph_transformer_disable_passes;
   bool qnn_graph_transformer_dump_dlc = false;
+  bool qnn_graph_transformer_enable_quantizer = false;
+  std::string qnn_graph_transformer_quantizer_args;
 };
 
 class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager> {
@@ -195,6 +197,8 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
         qnn_graph_transformer_enable_passes_(config.qnn_graph_transformer_enable_passes),
         qnn_graph_transformer_disable_passes_(config.qnn_graph_transformer_disable_passes),
         qnn_graph_transformer_dump_dlc_(config.qnn_graph_transformer_dump_dlc),
+        qnn_graph_transformer_enable_quantizer_(config.qnn_graph_transformer_enable_quantizer),
+        qnn_graph_transformer_quantizer_args_(config.qnn_graph_transformer_quantizer_args),
         htp_power_config_manager_(power::HtpPowerConfigManager()),
         api_ptrs_(api_ptrs),
         logger_ptr_(&logger) {}
@@ -780,6 +784,16 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   std::vector<char*> gt_disable_pass_ptrs_;
   // The null-terminated array handed to backendCreate(); backend_config_ points at its data().
   std::vector<QnnBackend_Config_t*> gt_backend_configs_;
+#ifdef QNN_GRAPH_TRANSFORMER_QUANTIZER_AVAILABLE
+  QnnGraphTransformer_CustomConfig_t gt_enable_quantizer_cfg_ = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
+  QnnGraphTransformer_CustomConfig_t gt_quantizer_args_cfg_ = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_INIT;
+  QnnBackend_Config_t bc_enable_quantizer_ = QNN_BACKEND_CONFIG_INIT;
+  QnnBackend_Config_t bc_quantizer_args_ = QNN_BACKEND_CONFIG_INIT;
+  std::vector<std::string> gt_quantizer_arg_keys_;
+  std::vector<std::string> gt_quantizer_arg_values_;
+  std::vector<char*> gt_quantizer_arg_key_ptrs_;
+  std::vector<char*> gt_quantizer_arg_value_ptrs_;
+#endif
 #endif  // QNN_GRAPH_TRANSFORMER_AVAILABLE
   Qnn_LogHandle_t log_handle_ = nullptr;
   Qnn_LogHandle_t validator_log_handle_ = nullptr;
@@ -857,6 +871,8 @@ class QnnBackendManager : public std::enable_shared_from_this<QnnBackendManager>
   std::string qnn_graph_transformer_enable_passes_;
   std::string qnn_graph_transformer_disable_passes_;
   bool qnn_graph_transformer_dump_dlc_ = false;
+  bool qnn_graph_transformer_enable_quantizer_ = false;
+  std::string qnn_graph_transformer_quantizer_args_;
 
   power::HtpPowerConfigManager htp_power_config_manager_;
 

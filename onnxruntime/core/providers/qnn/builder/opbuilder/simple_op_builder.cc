@@ -84,7 +84,7 @@ Ort::Status SimpleOpBuilder::ExplicitOpCheck(QnnModelWrapper& qnn_model_wrapper,
                   ("QNN EP requires " + op_type + " to have at least 2 inputs.").c_str());
   }
 
-  if (op_type == "DequantizeLinear") {
+  if (op_type == "DequantizeLinear" && !qnn_model_wrapper.GetModelSettings().disable_qdq_fusion) {
     bool is_per_chan_quant = false;
     int64_t quant_axis = 0;
     RETURN_IF_ERROR(qnn_model_wrapper.IsPerChannelQuantized(node_unit.Inputs()[0], is_per_chan_quant, quant_axis));
@@ -107,7 +107,7 @@ Ort::Status SimpleOpBuilder::ExplicitOpCheck(QnnModelWrapper& qnn_model_wrapper,
     }
   }
 
-  if (op_type == "QuantizeLinear") {
+  if (op_type == "QuantizeLinear" && !qnn_model_wrapper.GetModelSettings().disable_qdq_fusion) {
     bool is_per_chan_quant = false;
     int64_t quant_axis = 0;
     RETURN_IF_ERROR(qnn_model_wrapper.IsPerChannelQuantized(node_unit.Outputs()[0], is_per_chan_quant, quant_axis));
@@ -456,6 +456,31 @@ Ort::Status SimpleOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
   }
 
   const std::string& op_type = node_unit.OpType();
+
+  if (op_type == "DequantizeLinear" && qnn_model_wrapper.GetModelSettings().disable_qdq_fusion) {
+    RETURN_IF_NOT(input_names.size() == 1 && node_unit.Outputs().size() == 1,
+                  "Standalone DequantizeLinear requires one data input and one output");
+    const auto& output = node_unit.Outputs()[0];
+    TensorInfo output_info{};
+    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(output, output_info));
+    RETURN_IF_NOT(output_info.qnn_data_type == QNN_DATATYPE_FLOAT_16 ||
+                      output_info.qnn_data_type == QNN_DATATYPE_FLOAT_32,
+                  "Standalone DequantizeLinear output must be float16 or float32");
+    // Preserve the input encoding on the float output of the standalone DQ for native IR passes.
+    QnnQuantParamsWrapper output_encoding;
+    RETURN_IF_ERROR(output_encoding.Init(qnn_model_wrapper, node_unit.Inputs()[0]));
+    QnnTensorWrapper output_wrapper(output.name, qnn_model_wrapper.GetTensorType(output.name),
+                                    output_info.qnn_data_type, std::move(output_encoding),
+                                    std::move(output_info.shape));
+    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(output_wrapper)),
+                  "Failed to add standalone DequantizeLinear output tensor");
+    RETURN_IF_NOT(qnn_model_wrapper.CreateQnnNode(
+                      utils::UniqueNameGenerator().New(node_unit, QNN_OP_DEQUANTIZE),
+                      QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OP_DEQUANTIZE, std::move(input_names), {output.name}, {},
+                      do_op_validation),
+                  "Failed to add standalone DequantizeLinear node");
+    return Ort::Status();
+  }
 
   if (do_op_validation) {
     RETURN_IF_ERROR(ExplicitOpCheck(qnn_model_wrapper, node_unit));

@@ -233,6 +233,11 @@ static Ort::Status GetQnnNodeGroupsImpl(/*out*/ std::vector<std::unique_ptr<IQnn
 
     sorted_node_units.push_back(node_unit);
 
+    // The convergence path exports individual nodes for downstream graph transforms.
+    if (qnn_model_wrapper.GetModelSettings().disable_qdq_fusion) {
+      continue;
+    }
+
     if (node_unit_to_qnn_node_group.count(node_unit) != 0) {
       continue;  // Already handled this node unit
     }

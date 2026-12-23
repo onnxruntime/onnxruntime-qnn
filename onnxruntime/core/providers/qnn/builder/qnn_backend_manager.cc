@@ -730,13 +730,12 @@ Ort::Status QnnBackendManager::InitializeBackend(bool enable_gpu_weight_sharing)
   // The QGT config structs and their backing storage are members, not locals: backendCreate()
   // reads backend_config_ again from InitializeValidatorBackend(), long after this function has
   // returned. Reset them here so a retry after a failed backendCreate does not append duplicates.
+  // On retry backend_config_ may already point to the vector we are about to clear.
+  QnnBackend_Config_t** incoming_backend_config =
+      backend_config_ == gt_backend_configs_.data() ? nullptr : backend_config_;
   gt_enable_pass_ptrs_.clear();
   gt_disable_pass_ptrs_.clear();
   gt_backend_configs_.clear();
-
-  // Captured before we overwrite backend_config_ below, so the merge loop reads the incoming
-  // (e.g. GPU weight-sharing) array rather than the one being built.
-  QnnBackend_Config_t** incoming_backend_config = backend_config_;
 
   auto SplitPassNames = [](const std::string& csv) -> std::vector<std::string> {
     std::vector<std::string> out;
@@ -784,6 +783,42 @@ Ort::Status QnnBackendManager::InitializeBackend(bool enable_gpu_weight_sharing)
       bc_dump_dlc_.customConfig = static_cast<QnnBackend_CustomConfig_t>(&gt_dump_dlc_cfg_);
       gt_backend_configs_.push_back(&bc_dump_dlc_);
     }
+#ifdef QNN_GRAPH_TRANSFORMER_QUANTIZER_AVAILABLE
+    if (qnn_graph_transformer_enable_quantizer_) {
+      gt_enable_quantizer_cfg_.option = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_OPTION_ENABLE_QUANTIZER;
+      gt_enable_quantizer_cfg_.enableQuantizerInQnnGraphTransformer = true;
+      bc_enable_quantizer_.option = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
+      bc_enable_quantizer_.customConfig = &gt_enable_quantizer_cfg_;
+      gt_backend_configs_.push_back(&bc_enable_quantizer_);
+
+      // The validator may reuse these pointers after InitializeBackend returns.
+      gt_quantizer_arg_key_ptrs_.clear();
+      gt_quantizer_arg_value_ptrs_.clear();
+      gt_quantizer_arg_keys_.clear();
+      gt_quantizer_arg_values_.clear();
+      for (const auto& arg : SplitPassNames(qnn_graph_transformer_quantizer_args_)) {
+        const size_t eq = arg.find('=');
+        if (eq == std::string::npos || eq == 0) {
+          ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_WARNING,
+                          ("Ignoring malformed QGT quantizer argument (expected key=value): " + arg).c_str());
+          continue;
+        }
+        gt_quantizer_arg_keys_.push_back(arg.substr(0, eq));
+        gt_quantizer_arg_values_.push_back(arg.substr(eq + 1));
+      }
+      for (auto& key : gt_quantizer_arg_keys_) gt_quantizer_arg_key_ptrs_.push_back(key.data());
+      for (auto& value : gt_quantizer_arg_values_) gt_quantizer_arg_value_ptrs_.push_back(value.data());
+      if (!gt_quantizer_arg_key_ptrs_.empty()) {
+        gt_quantizer_args_cfg_.option = QNN_GRAPH_TRANSFORMER_CUSTOM_CONFIG_OPTION_QUANTIZER_ARGS;
+        gt_quantizer_args_cfg_.quantizerArgs.keys = gt_quantizer_arg_key_ptrs_.data();
+        gt_quantizer_args_cfg_.quantizerArgs.values = gt_quantizer_arg_value_ptrs_.data();
+        gt_quantizer_args_cfg_.quantizerArgs.size = static_cast<int>(gt_quantizer_arg_key_ptrs_.size());
+        bc_quantizer_args_.option = QNN_BACKEND_CONFIG_OPTION_CUSTOM;
+        bc_quantizer_args_.customConfig = &gt_quantizer_args_cfg_;
+        gt_backend_configs_.push_back(&bc_quantizer_args_);
+      }
+    }
+#endif
   } else {
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Disabling QnnGraphTransformer (G2G) pipeline.");
   }
@@ -797,8 +832,11 @@ Ort::Status QnnBackendManager::InitializeBackend(bool enable_gpu_weight_sharing)
   gt_backend_configs_.push_back(nullptr);
   backend_config_ = gt_backend_configs_.data();
 #endif // QNN_GRAPH_TRANSFORMER_AVAILABLE
+#ifndef QNN_GRAPH_TRANSFORMER_QUANTIZER_AVAILABLE
+  RETURN_IF(enable_qnn_graph_transformer_ && qnn_graph_transformer_enable_quantizer_,
+            "QGT ApplyEncodings was requested, but the QNN SDK headers do not expose the quantizer configs.");
+#endif
   return InitializeBackendCommon(qnn_interface_, log_handle_, backend_handle_, backend_initialized_, "backend");
- 
 }
 
 Ort::Status QnnBackendManager::InitializeValidatorBackend() {

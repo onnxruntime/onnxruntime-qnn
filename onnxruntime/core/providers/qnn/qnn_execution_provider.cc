@@ -1316,6 +1316,13 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                       false,
                                                       logger_);
 
+  model_settings_.disable_qdq_fusion = ParseBoolOption(
+      ort_api, session_options, FormatEPConfigKey("disable_qdq_fusion"), false, logger_);
+  if (model_settings_.disable_qdq_fusion) {
+    // Keep boundary Q/DQ in the exported graph as well.
+    model_settings_.offload_graph_io_quantization = false;
+  }
+
   if (disable_cpu_ep_fallback_ && model_settings_.offload_graph_io_quantization) {
     ORT_CXX_LOG(logger_,
                 ORT_LOGGING_LEVEL_INFO,
@@ -1602,6 +1609,12 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                          false,
                                          logger_);
 
+  const bool qnn_gt_enable_quantizer = ParseBoolOption(
+      ort_api, session_options, FormatEPConfigKey("qnn_graph_transformer_enable_quantizer"), false, logger_);
+  std::string qnn_gt_quantizer_args;
+  GetSessionConfigEntryOrDefault(ort_api, session_options,
+                                 FormatEPConfigKey("qnn_graph_transformer_quantizer_args"), "", qnn_gt_quantizer_args);
+
   // For context binary generation with weight sharing enabled, use the QnnBackendManager from the shared context if it exists
   // so that all graphs from later sessions will be compiled into the same QNN context. Keep the result from a single lookup:
   // another session may clear the singleton, but this session must retain the manager it adopted.
@@ -1633,7 +1646,9 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                      enable_qnn_graph_transformer,
                                      qnn_gt_enable_passes,
                                      qnn_gt_disable_passes,
-                                     qnn_gt_dump_dlc},
+                                     qnn_gt_dump_dlc,
+                                     qnn_gt_enable_quantizer,
+                                     qnn_gt_quantizer_args},
         static_cast<const ApiPtrs&>(*this), logger_);
   }
 
@@ -2517,7 +2532,8 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
   std::vector<std::unique_ptr<OrtNodeUnit>> node_unit_holder;
   std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_unit_map;
 
-  std::tie(node_unit_holder, node_unit_map) = GetAllOrtNodeUnits(ep->ort_api, graph, ep->logger_);
+  std::tie(node_unit_holder, node_unit_map) =
+      GetAllOrtNodeUnits(ep->ort_api, graph, ep->logger_, ep->model_settings_.disable_qdq_fusion);
 
   // Analyze nodes for QNN support
   std::vector<const OrtNode*> supported_nodes;
