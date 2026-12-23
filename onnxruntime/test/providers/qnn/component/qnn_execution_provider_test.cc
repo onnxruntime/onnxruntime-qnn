@@ -1959,6 +1959,43 @@ TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_HtpPerfModeOnCpuBackend_
   EXPECT_EQ(s, nullptr);
 }
 
+// Negative: an inapplicable HTP option must not mask an invalid option, in either key order.
+TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_HtpPerfModeOnCpuBackend_DoesNotMaskInvalidOption) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  auto* ep_ptr = static_cast<OrtEp*>(ep.get());
+
+  const char* htp_first_keys[] = {"ep.dynamic.qnn_htp_performance_mode", "ep.dynamic.workload_type"};
+  const char* htp_first_vals[] = {"burst", "invalid"};
+  const char* htp_last_keys[] = {"ep.dynamic.workload_type", "ep.dynamic.qnn_htp_performance_mode"};
+  const char* htp_last_vals[] = {"invalid", "burst"};
+
+  for (int order = 0; order < 2; ++order) {
+    SCOPED_TRACE(order == 0 ? "HTP option first" : "HTP option last");
+    OrtStatus* s = order == 0 ? ep_ptr->SetDynamicOptions(ep_ptr, htp_first_keys, htp_first_vals, 2)
+                              : ep_ptr->SetDynamicOptions(ep_ptr, htp_last_keys, htp_last_vals, 2);
+    ASSERT_NE(s, nullptr);
+    const auto* rec = reinterpret_cast<const StatusRecord*>(s);
+    EXPECT_EQ(rec->code, ORT_INVALID_ARGUMENT);
+    EXPECT_EQ(rec->msg, "Invalid EP Workload Type.");
+    ctx.stub_ort_api.ReleaseStatus(s);
+  }
+}
+
+// Positive: an inapplicable HTP option is ignored and a valid option after it still succeeds.
+TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_HtpPerfModeOnCpuBackend_FollowedByValidOption_Succeeds) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  auto* ep_ptr = static_cast<OrtEp*>(ep.get());
+
+  const char* keys[] = {"ep.dynamic.qnn_htp_performance_mode", "ep.dynamic.workload_type"};
+  const char* vals[] = {"burst", "Default"};
+  OrtStatus* s = ep_ptr->SetDynamicOptions(ep_ptr, keys, vals, 2);
+  EXPECT_EQ(s, nullptr);
+}
+
 TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_EmptyOptionList_Succeeds) {
   EpStubContext ctx;
   auto factory = MakeFactory(ctx);
