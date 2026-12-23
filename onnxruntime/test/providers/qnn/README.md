@@ -153,8 +153,12 @@ artifacts remain available.
 Results are stored under `qa/<qa_tag>/test-results/`, alongside the nightly build
 artifacts, using the existing 60-day retention policy for `qa/nightly-*` folders.
 The release workflow resolves the QA tag once and shares it with both build/test
-jobs and QA artifact publication. Direct build-artifacts callers must provide
-`qa_tag` to enable test-result publication.
+jobs and QA artifact publication. An invalid custom tag stops the release
+before any builds or tests start. Nightly test reports are published by default
+in the release workflow, even if `skip_publish_qa: true` skips the QA build
+artifacts. Set `publish_test_results: false` to turn off report publication.
+If you run the build-artifacts workflow directly, set `publish_test_results: true`
+and provide a destination `qa_tag`.
 
 Linux x86_64 and manylinux ARM64 nightly jobs clean their local build or extracted
 test outputs after the upload steps, including when tests fail. Uploaded test

@@ -18,8 +18,12 @@ on:
         description: "Version suffix for released package. If set, the specified suffix will be appended to the version string."
         type: string
         default: ""
+      publish_test_results:
+        description: "Publish nightly production test reports to Artifactory. Set qa_tag to choose the destination."
+        type: boolean
+        default: false
       qa_tag:
-        description: "Shared QA folder tag; required to publish nightly production test results."
+        description: "QA folder tag used as the destination for nightly production test reports."
         type: string
         default: ""
       build_android_aarch64:
@@ -114,7 +118,7 @@ jobs:
       # Validate once on a native ARM64 runner using the first Python-version archive.
       run_tests: ${{ matrix.target_py_vsn == fromJSON(inputs.linux_target_py_vsns)[0] }}
       clean_nightly_outputs: ${{ inputs.nightly_build }}
-      publish_test_results: ${{ inputs.nightly_build && inputs.qa_tag != '' }}
+      publish_test_results: ${{ inputs.publish_test_results }}
       qa_tag: ${{ inputs.qa_tag }}
       build_test_same_runner: false
       test_runner_arch: arm64
@@ -168,7 +172,7 @@ jobs:
       run_tests: ${{ matrix.target_py_vsn == fromJSON(inputs.linux_target_py_vsns)[0] }}
       clean_nightly_outputs: ${{ inputs.nightly_build }}
       run_qnn_accuracy: ${{ inputs.nightly_build }}
-      publish_test_results: ${{ inputs.nightly_build && inputs.qa_tag != '' }}
+      publish_test_results: ${{ inputs.publish_test_results }}
       qa_tag: ${{ inputs.qa_tag }}
       build_test_same_runner: true
       test_wheel: false
@@ -201,7 +205,7 @@ jobs:
       run_tests: ${{ (matrix.target_arch == 'arm64' || matrix.target_arch == 'x86_64') && matrix.target_py_vsn == fromJSON(inputs.windows_target_py_vsns)[0] }}
       # Nightly production ARM64 tests run the focused numerical checks as well.
       run_qnn_accuracy: ${{ inputs.nightly_build && matrix.target_arch == 'arm64' }}
-      publish_test_results: ${{ inputs.nightly_build && inputs.qa_tag != '' }}
+      publish_test_results: ${{ inputs.publish_test_results }}
       qa_tag: ${{ inputs.qa_tag }}
       build_test_same_runner: ${{ matrix.target_arch == 'x86_64' }}
       test_wheel: false
