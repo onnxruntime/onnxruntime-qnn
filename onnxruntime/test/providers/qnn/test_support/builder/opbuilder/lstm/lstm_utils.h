@@ -24,6 +24,15 @@
 
 namespace onnxruntime::test {
 
+inline const LSTMSpec& GetLSTMSpec(const std::string& name) {
+  const auto spec = std::find_if(kLSTMSpecs.begin(), kLSTMSpecs.end(),
+                                 [&](const auto& value) { return name == value.name; });
+  if (spec == kLSTMSpecs.end()) {
+    throw std::invalid_argument("Unknown LSTM case: " + name);
+  }
+  return *spec;
+}
+
 inline constexpr std::array<const char*, 8> kLSTMInputNames{
     "X", "W", "R", "B", "sequence_lens", "initial_h", "initial_c", "P"};
 inline constexpr std::array<const char*, 3> kLSTMOutputNames{"Y", "Y_h", "Y_c"};
