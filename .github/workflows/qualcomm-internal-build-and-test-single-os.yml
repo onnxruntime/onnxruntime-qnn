@@ -77,6 +77,10 @@ on:
         description: "Publish nightly production test results to Artifactory, including failed runs."
         default: false
         type: boolean
+      clean_nightly_outputs:
+        description: "Clean local Linux nightly production outputs after artifact uploads."
+        default: false
+        type: boolean
       qa_tag:
         description: "QA folder tag for nightly production test results."
         default: ""
@@ -333,19 +337,6 @@ jobs:
             ${{ steps.linux_snapshot_routing.outputs.snapshot_junit_path }}
             ${{ steps.linux_snapshot_routing.outputs.accuracy_junit_path }}
 
-      - name: Upload Nightly Production Test Results to Artifactory
-        if: ${{ always() && inputs.publish_test_results && inputs.nightly_build && !inputs.qnn_internal_test_symbols && inputs.has_code_changes && inputs.run_tests && inputs.build_test_same_runner && env.BUILD_ARTIFACTORY_REPO != '' && github.event.pull_request.head.repo.fork != true && (steps.platform_validation.outcome == 'success' || steps.platform_validation.outcome == 'failure') }}
-        run: >
-          "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
-          qcom/scripts/artifactory/publish_test_results.py
-          --qa-tag "${{ inputs.qa_tag }}"
-          --results-dir "build/${{ inputs.target_os }}-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}"
-          --target-os "${{ inputs.target_os }}"
-          --target-arch "${{ inputs.target_arch }}"
-          --build-config "${{ inputs.build_config }}"
-          --target-py-version "${{ inputs.target_py_vsn }}"
-          --test-outcome "${{ steps.platform_validation.outcome }}"
-
       - name: Upload Test Archive to Artifactory
         if: ${{ inputs.has_code_changes && inputs.upload_test_archive && env.BUILD_ARTIFACTORY_REPO != '' }}
         uses: ./.github/actions/upload-ci-artifact
@@ -407,6 +398,31 @@ jobs:
           name: "${{ inputs.target_os }}-${{ inputs.target_arch }}-py${{ inputs.target_py_vsn }}-pdb-zip"
           src_pattern: "${{inputs.target_os}}-${{ inputs.target_arch }}/${{ env.BUILD_CONFIG_DIR }}/dist/onnxruntime-qnn-*-win-*-pdb.zip"
 
+      - name: Bundle Nightly Production Test Results and Upload to Artifactory
+        id: nightly_test_results
+        if: ${{ !cancelled() && inputs.publish_test_results && inputs.nightly_build && !inputs.qnn_internal_test_symbols && inputs.has_code_changes && inputs.run_tests && inputs.build_test_same_runner && github.event.pull_request.head.repo.fork != true && (steps.platform_validation.outcome == 'success' || steps.platform_validation.outcome == 'failure') }}
+        continue-on-error: true
+        run: >
+          "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
+          qcom/scripts/artifactory/publish_test_results.py
+          --qa-tag "${{ inputs.qa_tag }}"
+          --results-dir "build/${{ inputs.target_os }}-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}"
+          --target-os "${{ inputs.target_os }}"
+          --target-arch "${{ inputs.target_arch }}"
+          --build-config "${{ inputs.build_config }}"
+          --target-py-version "${{ inputs.target_py_vsn }}"
+          --test-outcome "${{ steps.platform_validation.outcome }}"
+
+      - name: Retain Nightly Production Test Results in GitHub Actions
+        if: ${{ !cancelled() && steps.nightly_test_results.outputs.bundle_path != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.nightly_test_results.outputs.bundle_name }}
+          path: ${{ steps.nightly_test_results.outputs.bundle_path }}
+          retention-days: 7
+          if-no-files-found: warn
+
       - name: Prune Docker leftovers
         if: ${{ always() && inputs.target_os == 'linux' }}
         continue-on-error: true
@@ -414,6 +430,29 @@ jobs:
           df -h /var . || true
           docker image prune -f
           docker builder prune -f --filter until=72h
+
+      # Both runners clean only their local copy, after all artifact uploads.
+      - &clean_linux_nightly_outputs
+        name: Clean Linux nightly production outputs
+        if: ${{ always() && inputs.clean_nightly_outputs && inputs.nightly_build && inputs.has_code_changes && !inputs.qnn_internal_test_symbols && inputs.target_os == 'linux' && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') }}
+        continue-on-error: true
+        run: |
+          case "${BUILD_DIR_ARCH}" in
+            x86_64_ubuntu_22_04|aarch64_manylinux_2_34) ;;
+            *) echo "::warning::Refusing to clean unexpected build target: ${BUILD_DIR_ARCH}"; exit 1 ;;
+          esac
+          case "${BUILD_CONFIG_DIR}" in
+            Release) config_prefix='' ;;
+            Debug|RelWithDebInfo) config_prefix="${BUILD_CONFIG_DIR}-" ;;
+            *) echo "::warning::Refusing to clean unexpected build configuration: ${BUILD_CONFIG_DIR}"; exit 1 ;;
+          esac
+          build_root="${GITHUB_WORKSPACE:?}/build"
+          if [ -L "${build_root}" ]; then
+            echo "::warning::Refusing to clean a symlinked build directory."
+            exit 1
+          fi
+          rm -rf -- "${build_root}/linux-${BUILD_DIR_ARCH}"
+          rm -f -- "${build_root}/onnxruntime-tests-${config_prefix}linux-${BUILD_DIR_ARCH}.tar.bz2"
 
       - name: Clean Linux internal-symbol build outputs
         if: ${{ always() && inputs.target_os == 'linux' && inputs.qnn_internal_test_symbols && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') }}
@@ -527,8 +566,10 @@ jobs:
           path: |
             ${{ github.workspace }}/build/${{inputs.target_os}}-${{env.BUILD_DIR_ARCH}}/${{ env.BUILD_CONFIG_DIR }}/*.results.xml
 
-      - name: Upload Nightly Production Test Results to Artifactory
-        if: ${{ always() && inputs.publish_test_results && inputs.nightly_build && !inputs.qnn_internal_test_symbols && inputs.has_code_changes && env.BUILD_ARTIFACTORY_REPO != '' && github.event.pull_request.head.repo.fork != true && (steps.platform_validation.outcome == 'success' || steps.platform_validation.outcome == 'failure') }}
+      - name: Bundle Nightly Production Test Results and Upload to Artifactory
+        id: nightly_test_results
+        if: ${{ !cancelled() && inputs.publish_test_results && inputs.nightly_build && !inputs.qnn_internal_test_symbols && inputs.has_code_changes && github.event.pull_request.head.repo.fork != true && (steps.platform_validation.outcome == 'success' || steps.platform_validation.outcome == 'failure') }}
+        continue-on-error: true
         run: >
           "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
           qcom/scripts/artifactory/publish_test_results.py
@@ -539,6 +580,16 @@ jobs:
           --build-config "${{ inputs.build_config }}"
           --target-py-version "${{ inputs.target_py_vsn }}"
           --test-outcome "${{ steps.platform_validation.outcome }}"
+
+      - name: Retain Nightly Production Test Results in GitHub Actions
+        if: ${{ !cancelled() && steps.nightly_test_results.outputs.bundle_path != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.nightly_test_results.outputs.bundle_name }}
+          path: ${{ steps.nightly_test_results.outputs.bundle_path }}
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Clean Linux internal-symbol test outputs
         if: ${{ always() && inputs.target_os == 'linux' && inputs.qnn_internal_test_symbols && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') }}
@@ -552,6 +603,8 @@ jobs:
           rm -f -- \
             "${GITHUB_WORKSPACE}/build/onnxruntime-tests-${{ inputs.build_config != 'Release' && format('{0}-', inputs.build_config) || '' }}linux-${BUILD_DIR_ARCH}.tar.bz2" \
             "${GITHUB_WORKSPACE}/build/onnxruntime-testdata.tar.bz2"
+
+      - *clean_linux_nightly_outputs
 
   test-windows-arm64-qdc:
     # A WoS QDC test takes around 2 hours, tying up Linux CI resources.

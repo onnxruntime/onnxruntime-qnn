@@ -119,18 +119,46 @@ ARM64 nightly production tests enable this through the reusable workflow's
 Linux internal-symbol two-pass routing and explicit Snapshot exclusions still
 apply, and individual tests keep their existing runtime skip conditions.
 
+To rerun the Linux x86_64 nightly production tests with Accuracy enabled, use
+the commit and QAIRT SDK from the failing run. With the matching build and test
+data already available, run:
+
+```bash
+QNN_UT_RUN_ACCURACY=1 python3 qcom/build_and_test.py \
+  --config Release --target-py-version 3.12 \
+  test_ort_linux_x86_64_ubuntu_22_04 --only
+```
+
+Use the configuration and Python version from the failing run. The `--only`
+flag runs the listed test task without rebuilding.
+
+To return to the default filter that excludes Accuracy, unset
+`QNN_UT_RUN_ACCURACY` or set it to `0` before rerunning the test task.
+
 Nightly production callers also enable `publish_test_results`. After a test step
 succeeds or fails, its JUnit XML files, available CTest logs, and `metadata.json`
-are uploaded as a ZIP to CI Artifactory. Metadata records the commit, run URL,
-platform, build configuration, Accuracy setting, and test-step outcome. Missing
-JUnit reports are recorded as an empty list, including when tests fail before
-writing a report. Each platform/configuration/Python version and run attempt has
-a separate artifact name. Existing GitHub test-result artifacts remain available.
+are bundled in a ZIP. The workflow attempts to upload the ZIP to Artifactory
+after required build artifact uploads, and keeps a copy in GitHub Actions for
+seven days. An Artifactory upload failure generates a warning and does not
+change the test result or block nightly publication. Metadata records the
+commit, run URL, platform, build configuration, Accuracy setting, and test-step
+outcome. It also records the QAIRT SDK version and manifest SHA-256 from the
+configured build.
+Test archives carry that manifest to runners on other machines. If the manifest
+is missing or unreadable, the SDK fields are null and available results are still
+published. Missing JUnit reports are recorded as an empty list, including when
+tests fail before writing a report. The artifact name includes the platform,
+configuration, Python version, run ID, and attempt. Existing GitHub test-result
+artifacts remain available.
 Results are stored under `qa/<qa_tag>/test-results/`, alongside the nightly build
 artifacts, using the existing 60-day retention policy for `qa/nightly-*` folders.
 The release workflow resolves the QA tag once and shares it with both build/test
 jobs and QA artifact publication. Direct build-artifacts callers must provide
 `qa_tag` to enable test-result publication.
+
+Linux x86_64 and manylinux ARM64 nightly jobs clean their local build or extracted
+test outputs after the upload steps, including when tests fail. Uploaded test
+archives and reports remain available.
 
 1. QNN supports several backends. You can use the standard Google‑Test syntax for filtering:
     - `onnxruntime_provider_test.exe --gtest_filter=QnnCPUBackendTests.*`

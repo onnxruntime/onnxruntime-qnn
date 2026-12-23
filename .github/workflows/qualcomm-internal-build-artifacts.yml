@@ -113,6 +113,7 @@ jobs:
       target_py_vsn: ${{ matrix.target_py_vsn }}
       # Validate once on a native ARM64 runner using the first Python-version archive.
       run_tests: ${{ matrix.target_py_vsn == fromJSON(inputs.linux_target_py_vsns)[0] }}
+      clean_nightly_outputs: ${{ inputs.nightly_build }}
       publish_test_results: ${{ inputs.nightly_build && inputs.qa_tag != '' }}
       qa_tag: ${{ inputs.qa_tag }}
       build_test_same_runner: false
@@ -165,6 +166,7 @@ jobs:
       target_py_vsn: ${{ matrix.target_py_vsn }}
       # Validate once on the X64 build runner using the first Python-version build.
       run_tests: ${{ matrix.target_py_vsn == fromJSON(inputs.linux_target_py_vsns)[0] }}
+      clean_nightly_outputs: ${{ inputs.nightly_build }}
       run_qnn_accuracy: ${{ inputs.nightly_build }}
       publish_test_results: ${{ inputs.nightly_build && inputs.qa_tag != '' }}
       qa_tag: ${{ inputs.qa_tag }}
