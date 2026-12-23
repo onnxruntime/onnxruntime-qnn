@@ -32,20 +32,22 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <numeric>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/clip/clip_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/clip/clip_utils.h"
 
 namespace onnxruntime {
 namespace test {
 
 namespace {
 
-ProviderOptions MakeAccuracyProviderOptions([[maybe_unused]] SnapshotBackend backend) {
+ProviderOptions MakeClipProviderOptions([[maybe_unused]] SnapshotBackend backend) {
   ProviderOptions po;
   po["backend_type"] = "htp";
   po["offload_graph_io_quantization"] = "0";
@@ -56,7 +58,7 @@ ProviderOptions MakeAccuracyProviderOptions([[maybe_unused]] SnapshotBackend bac
 // std::accumulate of spec.shape). Used for both the FP32 accuracy cases
 // and as the FP32 reference for FP16 cases (TestFp16ModelAccuracy needs
 // a FP32 builder + FP16 builder pair).
-GetTestModelFn BuildClipOnnxF32(const ClipSpec& spec) {
+GetTestModelFn BuildClipFp32Model(const ClipSpec& spec) {
   const int64_t total = std::accumulate(spec.shape.begin(), spec.shape.end(),
                                         int64_t{1}, std::multiplies<>{});
   auto input_def = TestInputDef<float>(spec.shape, false,
@@ -74,7 +76,7 @@ GetTestModelFn BuildClipOnnxF32(const ClipSpec& spec) {
   return BuildOpTestCase<float, float>("Clip_node", "Clip", {input_def}, mn, /*attrs=*/{});
 }
 
-GetTestModelFn BuildClipOnnxInt32(const ClipSpec& spec) {
+GetTestModelFn BuildClipInt32Model(const ClipSpec& spec) {
   // Mirror integration QnnHTPBackendTests.Clip_int32 specific values.
   auto input_def = TestInputDef<int32_t>(spec.shape, false, {1, 2, -5, 3, -10, 25});
   std::vector<TestInputDef<int32_t>> mn;
@@ -89,7 +91,7 @@ GetTestModelFn BuildClipOnnxInt32(const ClipSpec& spec) {
   return BuildOpTestCase<int32_t, int32_t>("Clip_node", "Clip", {input_def}, mn, /*attrs=*/{});
 }
 
-GetTestModelFn BuildClipOnnxFp16(const ClipSpec& spec) {
+GetTestModelFn BuildClipFp16Model(const ClipSpec& spec) {
   // Mirror integration QnnHTPBackendTests.Clip_FP16 specific values.
   const std::vector<float> f32_vals = {
       -10.0f, -8.0f, -3.5f, 2.2f,
@@ -120,22 +122,35 @@ GetTestModelFn BuildClipOnnxFp16(const ClipSpec& spec) {
 // helper, ORT-CPU oracle). FP16 → TestFp16ModelAccuracy (integration's
 // FP16 helper that runs FP32 reference on ORT-CPU + FP16 actual on QNN).
 void RunClipAccuracy(const ClipSpec& spec) {
-  ProviderOptions po = MakeAccuracyProviderOptions(spec.accuracy_backend);
+  ProviderOptions po = MakeClipProviderOptions(spec.accuracy_backend);
+  QnnScopedTempDir staging;
+  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
+                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
+                             : staging.path();
+  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
+  po["dump_json_qnn_graph"] = "1";
+  po["json_qnn_graph_dir"] = directory.string();
+  const auto assert_graph = [&] {
+    nlohmann::json graph;
+    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    AssertClipGraph(graph, spec);
+  };
+  std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) { assert_graph(); };
   switch (spec.dtype) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: {
       // HTP since QAIRT 2.35 internally converts FP32→FP16, requiring
       // 5e-3f tolerance even for "exact" ops. CPU backend is precision-clean.
       const float tol = (spec.accuracy_backend == SnapshotBackend::HTP) ? 5e-3f : 1e-5f;
-      RunQnnModelTest(BuildClipOnnxF32(spec), po,
+      RunQnnModelTest(BuildClipFp32Model(spec), po,
                       /*opset=*/13,
-                      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(tol)});
+                      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(tol), &checker});
       break;
     }
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32:
       // Integer math — exact.
-      RunQnnModelTest(BuildClipOnnxInt32(spec), po,
+      RunQnnModelTest(BuildClipInt32Model(spec), po,
                       /*opset=*/13,
-                      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.0f)});
+                      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.0f), &checker});
       break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16: {
 #if (defined(_M_ARM64) || defined(_M_ARM64EC))
@@ -146,9 +161,10 @@ void RunClipAccuracy(const ClipSpec& spec) {
       // Build FP32-ref spec from same shape/min/max but FLOAT dtype.
       ClipSpec f32_ref = spec;
       f32_ref.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-      TestFp16ModelAccuracy(BuildClipOnnxF32(f32_ref),
-                            BuildClipOnnxFp16(spec),
+      TestFp16ModelAccuracy(BuildClipFp32Model(f32_ref),
+                            BuildClipFp16Model(spec),
                             po, /*opset=*/13, ExpectedEPNodeAssignment::All);
+      if (!::testing::Test::IsSkipped() && !::testing::Test::HasFailure()) assert_graph();
       break;
     }
     default:
@@ -161,15 +177,37 @@ void RunClipAccuracy(const ClipSpec& spec) {
 // Float-data input + min/max for the f32 reference / qdq input pre-quant.
 // Mirrors integration `RunQDQClipTestOnHTP` line 109-110.
 template <typename QType>
-void RunClipQDQFloatHelper(const ClipQDQFloatSpec& spec,
-                           const TestInputDef<float>& input_def,
-                           const std::vector<TestInputDef<float>>& min_max_defs) {
-  ProviderOptions po = MakeAccuracyProviderOptions(spec.accuracy_backend);
+void RunClipQDQFloatModelAccuracy(const ClipQDQFloatSpec& spec,
+                                  const TestInputDef<float>& input_def,
+                                  const std::vector<TestInputDef<float>>& min_max_defs) {
+  ProviderOptions po = MakeClipProviderOptions(spec.accuracy_backend);
+  QnnScopedTempDir staging;
+  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
+                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
+                             : staging.path();
+  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
+  po["json_qnn_graph_dir"] = directory.string();
+  const auto input_qparams = GetTestInputQuantParams<QType>(input_def);
+  std::optional<QdqDataSpec> output_qparams;
   auto f32_model_builder = BuildOpTestCase<float, float>(
       "Clip_node", "Clip", {input_def}, min_max_defs, /*attrs=*/{});
-  auto qdq_model_builder = BuildQDQOpTestCase<QType, float>(
+  auto build_qdq = BuildQDQOpTestCase<QType, float>(
       "Clip_node", "Clip", {input_def}, min_max_defs, /*attrs=*/{},
       kOnnxDomain, spec.use_contrib_qdq);
+  GetTestQDQModelFn<QType> qdq_model_builder = [&](ModelTestBuilder& builder, std::vector<QuantParams<QType>>& params) {
+    ASSERT_EQ(params.size(), 1u);
+    output_qparams = QdqDataSpec{params[0].scale, static_cast<uint32_t>(params[0].zero_point)};
+    build_qdq(builder, params);
+  };
+  std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
+    nlohmann::json graph;
+    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    ASSERT_TRUE(output_qparams.has_value());
+    AssertClipGraph(graph, spec.shape, spec.qdq_dtype,
+                    MakeClipBound(spec.min_val, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, true),
+                    MakeClipBound(spec.max_val, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, false),
+                    QdqDataSpec{input_qparams.scale, static_cast<uint32_t>(input_qparams.zero_point)}, output_qparams);
+  };
   TestQDQModelAccuracy(f32_model_builder, qdq_model_builder, po,
                        spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(),
@@ -177,7 +215,7 @@ void RunClipQDQFloatHelper(const ClipQDQFloatSpec& spec,
                        "",
                        {},
                        std::nullopt,
-                       nullptr,
+                       &checker,
                        nullptr,
                        /*skip_v68_qdq=*/false);
 }
@@ -185,13 +223,13 @@ void RunClipQDQFloatHelper(const ClipQDQFloatSpec& spec,
 // Build the float-side input + min/max defs used by both f32 reference and
 // qdq pre-quant. Input data range mirrors integration tier (-10..10 for
 // rank-4 cases, custom for rank-5).
-GetTestModelFn BuildClipQDQFloatRank5HandRolled(const ClipQDQFloatSpec& spec) {
+GetTestModelFn BuildClipQDQU8Rank5Model(const ClipQDQFloatSpec& spec) {
   // Mirror integration QnnHTPBackendTests.Clip_U8_Rank5 (line 207-245):
   // input(u8) -> DQ -> Clip(min,max) -> Q -> output(u8). No boundary Q/DQ.
   // Specific raw u8 values: {0, 1, 6, 10, 20, 100, 128, 255}.
   // min=5.0f, max=100.0f as scalar float initializers (not Q/DQ-wrapped).
-  const float scale = spec.data.scale;
-  const uint8_t zp = static_cast<uint8_t>(spec.data.zp);
+  const float scale = spec.graph_io_data.value().scale;
+  const uint8_t zp = static_cast<uint8_t>(spec.graph_io_data.value().zp);
   const float min_v = spec.min_val.value();
   const float max_v = spec.max_val.value();
   return [scale, zp, min_v, max_v](ModelTestBuilder& builder) {
@@ -211,9 +249,24 @@ void RunClipQDQFloatAccuracy(const ClipQDQFloatSpec& spec) {
   // Rank > 4 needs hand-rolled DQ → Clip → Q because QNN's Quantize/Dequantize
   // don't support rank 5+ (see integration tier comment line 209-212).
   if (spec.shape.size() > 4) {
-    ProviderOptions po = MakeAccuracyProviderOptions(spec.accuracy_backend);
-    RunQnnModelTest(BuildClipQDQFloatRank5HandRolled(spec), po,
-                    spec.opset, EPVerificationParams{ExpectedEPNodeAssignment::All});
+    ProviderOptions po = MakeClipProviderOptions(spec.accuracy_backend);
+    QnnScopedTempDir staging;
+    const auto directory = QNNTestEnvironment::GetInstance().dump_json()
+                               ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
+                               : staging.path();
+    const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
+    po["dump_json_qnn_graph"] = "1";
+    po["json_qnn_graph_dir"] = directory.string();
+    std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
+      nlohmann::json graph;
+      ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+      AssertClipGraph(graph, spec.shape, spec.qdq_dtype,
+                      MakeClipBound(spec.min_val, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, true),
+                      MakeClipBound(spec.max_val, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, false),
+                      spec.graph_io_data.value(), spec.graph_io_data.value(), true);
+    };
+    RunQnnModelTest(BuildClipQDQU8Rank5Model(spec), po, spec.opset,
+                    EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{}, &checker});
     return;
   }
 
@@ -234,10 +287,10 @@ void RunClipQDQFloatAccuracy(const ClipQDQFloatSpec& spec) {
 
   switch (spec.qdq_dtype) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
-      RunClipQDQFloatHelper<uint8_t>(spec, input_def, min_max_defs);
+      RunClipQDQFloatModelAccuracy<uint8_t>(spec, input_def, min_max_defs);
       break;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
-      RunClipQDQFloatHelper<uint16_t>(spec, input_def, min_max_defs);
+      RunClipQDQFloatModelAccuracy<uint16_t>(spec, input_def, min_max_defs);
       break;
     default:
       ADD_FAILURE() << "RunClipQDQFloatAccuracy: unsupported qdq_dtype " << spec.qdq_dtype;
@@ -252,8 +305,8 @@ void RunClipQDQFloatAccuracy(const ClipQDQFloatSpec& spec) {
 // lines 165-205, 208-245, 249-285, 290-326, 330-end).
 
 template <typename QType>
-GetTestModelFn BuildClipU8QDQQuantHandRolled(const ClipQDQQuantSpec& spec,
-                                             std::vector<QType> input_data) {
+GetTestModelFn BuildClipQDQQuantModel(const ClipQDQQuantSpec& spec,
+                                      std::vector<QType> input_data) {
   const auto data = spec.data;
   const auto min_spec_opt = spec.min_spec;
   const auto max_spec_opt = spec.max_spec;
@@ -300,7 +353,7 @@ GetTestModelFn BuildClipU8QDQQuantHandRolled(const ClipQDQQuantSpec& spec,
   };
 }
 
-GetTestModelFn BuildClipQDQQuantOnnxFromSpec(const ClipQDQQuantSpec& spec) {
+GetTestModelFn BuildClipQDQQuantModel(const ClipQDQQuantSpec& spec) {
   // Each QDQ quantized-min/max case has a specific input data pattern mirroring its
   // integration-tier counterpart's hand-rolled model_fn. We dispatch on
   // (qdq_dtype, shape, scale/zp) — practical to encode per-case.
@@ -310,13 +363,13 @@ GetTestModelFn BuildClipQDQQuantOnnxFromSpec(const ClipQDQQuantSpec& spec) {
         // Clip_U8_IndependentQDQ_MinMaxQDQ: input data = 0..47 (48 elems)
         std::vector<uint8_t> input_data(48);
         std::iota(input_data.begin(), input_data.end(), uint8_t{0});
-        return BuildClipU8QDQQuantHandRolled<uint8_t>(spec, std::move(input_data));
+        return BuildClipQDQQuantModel<uint8_t>(spec, std::move(input_data));
       }
       if (spec.shape == std::vector<int64_t>{200}) {
         // Clip_U8_QuantizedMin / Clip_U8_QuantizedMinMax: input data = 28..227 (200 elems)
         std::vector<uint8_t> input_data(200);
         std::iota(input_data.begin(), input_data.end(), uint8_t{28});
-        return BuildClipU8QDQQuantHandRolled<uint8_t>(spec, std::move(input_data));
+        return BuildClipQDQQuantModel<uint8_t>(spec, std::move(input_data));
       }
       break;
     }
@@ -325,22 +378,36 @@ GetTestModelFn BuildClipQDQQuantOnnxFromSpec(const ClipQDQQuantSpec& spec) {
         // Clip_U16_QuantizedMax: input data = 32668..32867 (200 elems centered around zp)
         std::vector<uint16_t> input_data(200);
         std::iota(input_data.begin(), input_data.end(), uint16_t{32768 - 100});
-        return BuildClipU8QDQQuantHandRolled<uint16_t>(spec, std::move(input_data));
+        return BuildClipQDQQuantModel<uint16_t>(spec, std::move(input_data));
       }
       break;
     }
     default:
       break;
   }
-  ADD_FAILURE() << "BuildClipQDQQuantOnnxFromSpec: no input data pattern for"
+  ADD_FAILURE() << "BuildClipQDQQuantModel: no input data pattern for"
                 << " qdq_dtype=" << spec.qdq_dtype << " shape.size=" << spec.shape.size();
   return GetTestModelFn{};
 }
 
 void RunClipQDQQuantAccuracy(const ClipQDQQuantSpec& spec) {
-  ProviderOptions po = MakeAccuracyProviderOptions(spec.accuracy_backend);
-  RunQnnModelTest(BuildClipQDQQuantOnnxFromSpec(spec), po,
-                  spec.opset, EPVerificationParams{ExpectedEPNodeAssignment::All});
+  ProviderOptions po = MakeClipProviderOptions(spec.accuracy_backend);
+  QnnScopedTempDir staging;
+  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
+                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
+                             : staging.path();
+  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
+  po["dump_json_qnn_graph"] = "1";
+  po["json_qnn_graph_dir"] = directory.string();
+  std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
+    nlohmann::json graph;
+    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    AssertClipGraph(graph, spec.shape, spec.qdq_dtype,
+                    MakeClipQuantizedBound(spec.min_spec, spec.qdq_dtype, true),
+                    MakeClipQuantizedBound(spec.max_spec, spec.qdq_dtype, false), spec.data, spec.data, true);
+  };
+  RunQnnModelTest(BuildClipQDQQuantModel(spec), po, spec.opset,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{}, &checker});
 }
 
 }  // namespace

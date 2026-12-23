@@ -7,8 +7,6 @@
 #include <optional>
 #include <vector>
 
-#include "test/providers/qnn/qnn_test_utils.h"
-
 namespace onnxruntime {
 namespace test {
 
@@ -24,13 +22,6 @@ struct ArgMaxMinSpec {
 inline constexpr float kArgMaxMinInputMin = -10.0f;
 inline constexpr float kArgMaxMinInputMax = 10.0f;
 inline constexpr int kArgMaxMinOpset = 13;
-
-inline std::vector<ONNX_NAMESPACE::AttributeProto> GetArgMaxMinAttributes(const ArgMaxMinSpec& spec) {
-  std::vector<ONNX_NAMESPACE::AttributeProto> attrs;
-  if (spec.axis) attrs.push_back(test::MakeAttribute("axis", *spec.axis));
-  if (spec.keepdims) attrs.push_back(test::MakeAttribute("keepdims", *spec.keepdims));
-  return attrs;
-}
 
 inline const std::vector<ArgMaxMinSpec> kArgMaxMinDefaultAttrsSpecs = {
     {"ArgMax", {1, 3, 4}, {1, 3, 4}, std::nullopt, std::nullopt},

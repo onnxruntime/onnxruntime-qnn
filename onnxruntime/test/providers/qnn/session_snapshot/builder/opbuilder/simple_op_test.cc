@@ -3,6 +3,7 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include "gtest/gtest.h"
@@ -14,9 +15,10 @@ namespace test {
 namespace {
 
 template <typename QType>
-inline GetTestModelFn BuildSimpleSumSessionModel(const SimpleSumSpec& spec) {
-  auto f32 = BuildSimpleSumF32(spec);
-  auto qdq = BuildSimpleSumQDQ<QType>(spec);
+inline GetTestModelFn BuildSumQDQSessionModel(
+    const SimpleSumSpec& spec, std::optional<QuantParams<QType>>* observed_output) {
+  auto f32 = BuildSumFp32Model(spec);
+  auto qdq = BuildSumQDQModel<QType>(spec, observed_output);
   return [f32, qdq, opset = spec.opset](ModelTestBuilder& builder) {
     std::unique_ptr<ModelAndBuilder> model;
     CreateModelInMemory(model, f32, opset);
@@ -31,48 +33,6 @@ inline GetTestModelFn BuildSimpleSumSessionModel(const SimpleSumSpec& spec) {
   };
 }
 
-void CheckSumGraph(const nlohmann::json& graph, const SimpleSumSpec& spec) {
-  const auto& tensors = graph.at("graph").at("tensors");
-  std::vector<const nlohmann::json*> adds;
-  for (const auto& node : graph.at("graph").at("nodes")) {
-    if (node.at("type") == "ElementWiseAdd") adds.push_back(&node);
-  }
-  ASSERT_EQ(adds.size(), spec.input_count - 1);
-  const std::vector<int64_t> shape = spec.broadcast ? std::vector<int64_t>{2, 3, 4}
-                                                    : std::vector<int64_t>{1, 2, 2, 2};
-  // Check actual producer/consumer connectivity; JSON comparison alone is not
-  // the oracle for the variadic fold contract.
-  std::string previous;
-  for (const auto* node : adds) {
-    ASSERT_EQ(node->at("input_names").size(), 2u);
-    ASSERT_EQ(node->at("output_names").size(), 1u);
-    if (!previous.empty()) {
-      EXPECT_EQ(node->at("input_names")[0], previous);
-    }
-    previous = node->at("output_names")[0].get<std::string>();
-    const auto& output = tensors.at(previous);
-    EXPECT_EQ(output.at("dims").get<std::vector<int64_t>>(), shape);
-    if (spec.input_count > 2) {
-      EXPECT_EQ(output.at("data_type").get<uint32_t>(), static_cast<uint32_t>(QNN_DATATYPE_FLOAT_32));
-    }
-  }
-  // The >2-input quantized lowering must connect its float accumulation to Q.
-  if (spec.input_count > 2) {
-    const nlohmann::json* quantize = nullptr;
-    for (const auto& node : graph.at("graph").at("nodes")) {
-      if (node.at("type") == "Quantize" && node.at("input_names")[0] == previous) {
-        ASSERT_EQ(quantize, nullptr);
-        quantize = &node;
-      }
-    }
-    ASSERT_NE(quantize, nullptr);
-    const auto& output = tensors.at(quantize->at("output_names")[0].get<std::string>());
-    EXPECT_EQ(output.at("data_type").get<uint32_t>(), static_cast<uint32_t>(
-                                                          spec.uint16 ? QNN_DATATYPE_UFIXED_POINT_16 : QNN_DATATYPE_UFIXED_POINT_8));
-    EXPECT_EQ(output.at("dims").get<std::vector<int64_t>>(), shape);
-  }
-}
-
 }  // namespace
 
 class QnnSnapshot_SimpleOp_Session_SumTest : public QnnHTPBackendTests,
@@ -80,13 +40,17 @@ class QnnSnapshot_SimpleOp_Session_SumTest : public QnnHTPBackendTests,
 
 TEST_P(QnnSnapshot_SimpleOp_Session_SumTest, Case) {
   const auto& spec = GetParam();
-  auto options = SimpleSumProviderOptions();
+  auto options = MakeSumProviderOptions();
+  std::optional<QuantParams<uint8_t>> output_u8;
+  std::optional<QuantParams<uint16_t>> output_u16;
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   options["num_graph_prepare_threads"] = "1";
 #endif
-  const auto model = spec.uint16 ? BuildSimpleSumSessionModel<uint16_t>(spec)
-                                 : BuildSimpleSumSessionModel<uint8_t>(spec);
-  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { CheckSumGraph(graph, spec); }, __FILE__);
+  const auto model = spec.uint16 ? BuildSumQDQSessionModel<uint16_t>(spec, &output_u16)
+                                 : BuildSumQDQSessionModel<uint8_t>(spec, &output_u8);
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&](const nlohmann::json& graph) {
+    if (spec.uint16) AssertSumGraph(graph, spec, output_u16);
+    else AssertSumGraph(graph, spec, output_u8); }, __FILE__);
 }
 
 INSTANTIATE_TEST_SUITE_P(
