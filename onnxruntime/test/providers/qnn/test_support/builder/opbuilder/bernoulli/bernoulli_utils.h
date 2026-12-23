@@ -6,36 +6,38 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
-#include <vector>
 
 #include "QnnOpDef.h"
 #include "QnnTypes.h"
-#include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/bernoulli/bernoulli_specs.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+#include <utility>
+#include <vector>
+
+#include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#endif
+
 namespace onnxruntime::test {
 
-inline GetTestModelFn BuildBernoulliModel(const BernoulliSpec& spec) {
-  return [spec](ModelTestBuilder& builder) {
-    builder.graph_->set_name(spec.graph_name);
-    MakeTestInput<float>(builder, "prob", TestInputDef<float>(spec.shape, false, spec.probabilities));
-    std::vector<ONNX_NAMESPACE::AttributeProto> attributes;
-    if (spec.dtype.has_value()) {
-      attributes.push_back(MakeAttribute("dtype", *spec.dtype));
-    }
-    builder.AddNode("Bernoulli", "Bernoulli", {"prob"}, {"out"}, kOnnxDomain, attributes);
-    builder.MakeOutput("out");
-  };
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+// MockNodeUnit uses the mock helpers with translation-unit-local linkage.
+namespace {
+inline MockNodeUnit MakeBernoulliNode(const BernoulliSpec& spec) {
+  std::vector<FakeOpAttr> attributes;
+  if (spec.dtype.has_value()) {
+    attributes.push_back(FakeOpAttr::MakeInt64("dtype", *spec.dtype));
+  }
+  const auto output_dtype = spec.dtype.has_value() ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+                                                   : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  return MakeMockNodeUnit("Bernoulli",
+                          {MakeMockIODef("prob", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.shape)},
+                          {MakeMockIODef("out", output_dtype, spec.shape)},
+                          "Bernoulli", "", spec.opset, 0, std::move(attributes));
 }
-
-inline ProviderOptions MakeBernoulliHtpOptions() {
-#if defined(_WIN32)
-  return {{"backend_path", "QnnHtp.dll"}};
-#else
-  return {{"backend_path", "libQnnHtp.so"}};
+}  // namespace
 #endif
-}
 
 inline void AssertBernoulliHtpGraph(const nlohmann::json& json, const BernoulliSpec& spec) {
   const auto& graph = json.at("graph");

@@ -15,10 +15,24 @@
 
 #include "gtest/gtest.h"
 #include "onnxruntime_session_options_config_keys.h"
+#include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/bernoulli/bernoulli_utils.h"
 
 namespace onnxruntime::test {
 namespace {
+
+GetTestModelFn BuildBernoulliModel(const BernoulliSpec& spec) {
+  return [spec](ModelTestBuilder& builder) {
+    builder.graph_->set_name(spec.graph_name);
+    MakeTestInput<float>(builder, "prob", TestInputDef<float>(spec.shape, false, spec.probabilities));
+    std::vector<ONNX_NAMESPACE::AttributeProto> attributes;
+    if (spec.dtype.has_value()) {
+      attributes.push_back(MakeAttribute("dtype", *spec.dtype));
+    }
+    builder.AddNode("Bernoulli", "Bernoulli", {"prob"}, {"out"}, kOnnxDomain, attributes);
+    builder.MakeOutput("out");
+  };
+}
 
 void AssertBernoulliGraphDump(const std::filesystem::path& directory, const BernoulliSpec& spec) {
   std::vector<std::filesystem::path> dumps;
@@ -70,7 +84,11 @@ void RunBernoulliAccuracy(const BernoulliSpec& spec) {
     }
   } cleanup{directory};
 
-  auto options = MakeBernoulliHtpOptions();
+#if defined(_WIN32)
+  ProviderOptions options{{"backend_path", "QnnHtp.dll"}};
+#else
+  ProviderOptions options{{"backend_path", "libQnnHtp.so"}};
+#endif
   options["dump_json_qnn_graph"] = "1";
   options["json_qnn_graph_dir"] = directory.string();
   std::unique_ptr<ModelAndBuilder> model;
