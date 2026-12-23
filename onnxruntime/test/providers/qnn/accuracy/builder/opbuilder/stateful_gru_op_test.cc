@@ -9,6 +9,22 @@
 #include "test/providers/qnn/test_support/builder/opbuilder/stateful_gru/statefulgru_utils.h"
 namespace onnxruntime::test {
 namespace {
+GetTestModelFn BuildStatefulGruCpuReferenceModel(const StatefulGruSpec& s) {
+  // The independent standard GRU oracle takes the hidden state as a mutable input.
+  if (std::string_view(s.direction) != "forward" || s.bias || !s.y || !s.yh || s.initial_h || !s.reset ||
+      !s.literal || s.kind != StatefulGruDataKind::Fp32) {
+    throw std::invalid_argument("StatefulGru CPU reference requires the forward FP32 state-feedback scenario");
+  }
+  return [s](ModelTestBuilder& builder) {
+    for (const char* name : {"X", "W", "R"}) MakeTestInput(builder, name, MakeStatefulGruInput(s, name));
+    MakeTestInput(builder, "initial_h", TestInputDef<float>({1, s.batch, s.hidden}, false, std::vector<float>(s.batch * s.hidden, 0.0f)));
+    builder.MakeOutput<float>("Y", std::vector<int64_t>{s.sequence, 1, s.batch, s.hidden});
+    builder.MakeOutput<float>("Y_h", std::vector<int64_t>{1, s.batch, s.hidden});
+    builder.AddNode("gru_reference", "GRU", {"X", "W", "R", "", "", "initial_h"}, {"Y", "Y_h"}, "",
+                    {builder.MakeStringAttribute("direction", s.direction), builder.MakeScalarAttribute("hidden_size", static_cast<int64_t>(s.hidden)), builder.MakeScalarAttribute("linear_before_reset", s.linear_before_reset)});
+  };
+}
+
 std::string SerializeStatefulGruModel(const GetTestModelFn& build, ModelTestBuilder& builder, int opset) {
   build(builder);
   CompleteStatefulGruModel(builder, opset);
@@ -36,7 +52,8 @@ void AssertStatefulGruAccuracyGraph(const StatefulGruSpec& s, const ProviderOpti
     ASSERT_NO_FATAL_FAILURE(AssertStatefulGruQDQGraph(graph, s));
 }
 ProviderOptions MakeStatefulGruAccuracyOptions(const StatefulGruSpec& s) {
-  auto options = MakeStatefulGruProviderOptions(s);
+  ProviderOptions options{{"backend_type", "htp"}};
+  if (s.kind != StatefulGruDataKind::Fp32) options["offload_graph_io_quantization"] = "0";
   const auto directory = QNNTestEnvironment::GetInstance().CreateTestcaseDirs();
   for (const auto& entry : std::filesystem::directory_iterator(directory)) {
     if (entry.is_regular_file() && entry.path().extension() == ".json") {
@@ -56,7 +73,9 @@ void RunStatefulGruAssignmentAccuracy(const StatefulGruSpec& s) {
   RegisteredEpDeviceUniquePtr device;
   Ort::SessionOptions session_options;
   RegisterQnnEpLibrary(device, session_options, "QNNExecutionProvider", options);
-  session_options.SetLogSeverityLevel(ORT_LOGGING_LEVEL_ERROR);
+  session_options.SetLogId("StatefulGRU_QNN");
+  session_options.SetLogSeverityLevel(QNNTestEnvironment::GetInstance().verbose() ? ORT_LOGGING_LEVEL_VERBOSE
+                                                                                  : ORT_LOGGING_LEVEL_ERROR);
   session_options.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");
   ScopedOrtSession scoped(std::move(device), Ort::Session(*GetOrtEnv(), model.data(), model.size(), session_options));
   ASSERT_NO_FATAL_FAILURE(AssertStatefulGruAccuracyGraph(s, options));

@@ -67,11 +67,6 @@ inline GetTestModelFn BuildStatefulGruFp32Model(const StatefulGruSpec& s) {
                     {builder.MakeStringAttribute("direction", s.direction), builder.MakeScalarAttribute("hidden_size", static_cast<int64_t>(s.hidden)), builder.MakeScalarAttribute("linear_before_reset", s.linear_before_reset)});
   };
 }
-inline ProviderOptions MakeStatefulGruProviderOptions(const StatefulGruSpec& s) {
-  ProviderOptions options{{"backend_type", "htp"}};
-  if (s.kind != StatefulGruDataKind::Fp32) options["offload_graph_io_quantization"] = "0";
-  return options;
-}
 // Follow each emitted Gru's consumed reset edge into the actual wrapper buffer.
 // JSON exposes metadata, so the synthesized byte must be read from the tensor.
 inline void AssertStatefulGruDefaultResetBuffer(qnn::QnnModelWrapper& wrapper, const StatefulGruSpec& s) {
@@ -177,22 +172,6 @@ inline void CompleteStatefulGruModel(ModelTestBuilder& builder, int opset) {
     entry->set_version(version);
   }
   builder.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-}
-
-inline GetTestModelFn BuildStatefulGruCpuReferenceModel(const StatefulGruSpec& s) {
-  // Standard GRU is an independent oracle. Accuracy feeds back its mutable hidden state.
-  if (std::string_view(s.direction) != "forward" || s.bias || !s.y || !s.yh || s.initial_h || !s.reset ||
-      !s.literal || s.kind != StatefulGruDataKind::Fp32) {
-    throw std::invalid_argument("StatefulGru CPU reference requires the forward FP32 state-feedback scenario");
-  }
-  return [s](ModelTestBuilder& builder) {
-    for (const char* name : {"X", "W", "R"}) MakeTestInput(builder, name, MakeStatefulGruInput(s, name));
-    MakeTestInput(builder, "initial_h", TestInputDef<float>({1, s.batch, s.hidden}, false, std::vector<float>(s.batch * s.hidden, 0.0f)));
-    builder.MakeOutput<float>("Y", std::vector<int64_t>{s.sequence, 1, s.batch, s.hidden});
-    builder.MakeOutput<float>("Y_h", std::vector<int64_t>{1, s.batch, s.hidden});
-    builder.AddNode("gru_reference", "GRU", {"X", "W", "R", "", "", "initial_h"}, {"Y", "Y_h"}, "",
-                    {builder.MakeStringAttribute("direction", s.direction), builder.MakeScalarAttribute("hidden_size", static_cast<int64_t>(s.hidden)), builder.MakeScalarAttribute("linear_before_reset", s.linear_before_reset)});
-  };
 }
 
 // Expose the actual legal test model through the maintained fake OrtGraph API.
