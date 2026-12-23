@@ -1610,6 +1610,18 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_UseNativeMatMulInvalidValue_LogsVerbo
                "Invalid value for ep.qnnexecutionprovider.use_native_matmul");
 }
 
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpNativeKvCacheIsOptIn) {
+  for (const bool enabled : {false, true}) {
+    EpStubContext ctx;
+    if (enabled) {
+      ctx.session_config[EPKey("enable_htp_native_kvcache")] = "1";
+    }
+    auto factory = MakeFactory(ctx);
+    auto ep = MakeEp(*factory, ctx);
+    EXPECT_EQ(GetModelSettingsForTest(*ep).enable_htp_native_kvcache, enabled);
+  }
+}
+
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_ForceSymmetricUint16OnMatMul_ParsesValues) {
   for (const char* value : {static_cast<const char*>(nullptr), "0", "1", "2"}) {
     SCOPED_TRACE(value ? value : "default");

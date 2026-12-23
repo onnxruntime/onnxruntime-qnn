@@ -17,6 +17,10 @@ namespace onnxruntime {
 namespace qnn {
 
 #ifdef QNN_GROUP_QUERY_ATTENTION_AVAILABLE
+static bool UseNativeKvCache(const QnnModelWrapper& model) {
+  return model.GetQnnBackendType() == QnnBackendType::HTP && model.GetModelSettings().enable_htp_native_kvcache;
+}
+
 static Ort::Status GetGqaCacheCapacity(QnnModelWrapper& qnn_model_wrapper,
                                        const OrtNodeUnit& node_unit,
                                        uint32_t& cache_capacity) {
@@ -188,6 +192,7 @@ Ort::Status GroupQueryAttentionOpBuilder::ProcessInputs(QnnModelWrapper& qnn_mod
   };
 
   constexpr size_t kQnnTotalSeqLenIdx = 2;  // index of total_sequence_length in qnn_idx_to_onnx
+  const bool use_native_kv_cache = UseNativeKvCache(qnn_model_wrapper);
 #ifdef QNN_EXTENDED_GROUP_QUERY_ATTENTION_AVAILABLE
   const size_t qnn_input_count =
       qnn_model_wrapper.GetQnnBackendType() == QnnBackendType::HTP ? std::size(qnn_idx_to_onnx) : 12u;
@@ -209,6 +214,24 @@ Ort::Status GroupQueryAttentionOpBuilder::ProcessInputs(QnnModelWrapper& qnn_mod
           tensor_info.shape = {};  // override to 0D scalar
           QnnTensorWrapper tensor_wrapper;
           RETURN_IF_ERROR(qnn_model_wrapper.MakeTensorWrapper(tensor_info, input_name, tensor_wrapper));
+          RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(tensor_wrapper)), "Failed to add tensor.");
+        }
+        input_names.push_back(input_name);
+      } else if (use_native_kv_cache && (*onnx_idx == 3 || *onnx_idx == 4)) {
+        const auto& input_name = onnx_input.name;
+        QnnTensorWrapper tensor_wrapper;
+        RETURN_IF_ERROR(qnn_model_wrapper.MakeTensorWrapper(onnx_input, tensor_wrapper));
+        auto& tensor = tensor_wrapper.GetQnnTensor();
+        if (GetQnnTensorDataType(tensor) == QNN_DATATYPE_FLOAT_16) {
+          RETURN_IF_NOT(GetQnnTensorType(tensor) == QNN_TENSOR_TYPE_APP_WRITE,
+                        "Native GQA past_key and past_value must be graph inputs");
+          SetQnnTensorDataFormat(tensor, QNN_TENSOR_DATA_FORMAT_HMX_WEIGHT_LAYOUT);
+        }
+        if (qnn_model_wrapper.IsQnnTensorWrapperExist(input_name)) {
+          RETURN_IF_NOT(GetQnnTensorDataFormat(qnn_model_wrapper.GetQnnTensorWrapper(input_name).GetQnnTensor()) ==
+                            GetQnnTensorDataFormat(tensor),
+                        "Conflicting GQA past cache tensor data format");
+        } else {
           RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(tensor_wrapper)), "Failed to add tensor.");
         }
         input_names.push_back(input_name);
@@ -342,6 +365,11 @@ Ort::Status GroupQueryAttentionOpBuilder::ProcessAttributesAndOutputs(QnnModelWr
                                             output_info.qnn_data_type,
                                             std::move(output_info.quant_param),
                                             std::move(output_info.shape));
+      if (UseNativeKvCache(qnn_model_wrapper) && (output_idx == 1 || output_idx == 2) &&
+          output_info.qnn_data_type == QNN_DATATYPE_FLOAT_16) {
+        RETURN_IF_NOT(is_graph_output, "Native GQA present_key and present_value must be graph outputs");
+        SetQnnTensorDataFormat(output_tensorwrapper.GetQnnTensor(), QNN_TENSOR_DATA_FORMAT_HMX_WEIGHT_LAYOUT);
+      }
       RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(output_tensorwrapper)), "Failed to add tensor.");
     } else {
       std::string null_tensor_name = utils::UniqueNameGenerator().New(node_unit, "_null_tensor");
