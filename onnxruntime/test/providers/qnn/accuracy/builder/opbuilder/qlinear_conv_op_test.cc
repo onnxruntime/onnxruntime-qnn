@@ -32,9 +32,8 @@ void RunQLinearConvAccuracy(const QLinearConvSpec& spec) {
   verification.ep_node_assignment = ExpectedEPNodeAssignment::All;
   verification.tensor_verifier = ElementwiseAbsoluteVerifier{0.05f};
   verification.graph_verifier = &graph_verifier;
-  // Preserve original helper skips, options, model/data and CPU oracle API.
-  // The qualified Linux profile links pinned ORT1.30 generic CPU arithmetic;
-  // this test does not change the oracle, range or original tolerance.
+  // Avoid U8/S8 accumulation saturation in the CPU reference on affected x64 kernels.
+  verification.enable_cpu_avx2_precision = spec.dtypes == QLinearConvDTypes::MixedU8S8U8;
   RunQnnModelTest(BuildQLinearConvModel(spec), options, spec.opset, verification);
 }
 

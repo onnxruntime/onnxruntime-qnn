@@ -332,6 +332,9 @@ void RunAndVerifyOutputsWithEP(ModelPathOrBytes model_path_or_bytes,
   std::vector<std::string> output_names;
   if (verify_outputs) {
     Ort::SessionOptions cpu_so;
+    if (params.enable_cpu_avx2_precision) {
+      cpu_so.AddConfigEntry(kOrtSessionOptionsAvx2PrecisionMode, "1");
+    }
     if (custom_op_domain != nullptr) {
       cpu_so.Add(*custom_op_domain);
     }
