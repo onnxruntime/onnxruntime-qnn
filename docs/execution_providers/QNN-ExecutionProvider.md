@@ -1950,10 +1950,15 @@ For an end-to-end MyAdd UDO reference, including HTP simulator and on-device com
 
 ### Overview
 
-`op_packages` connects an ONNX operator to a QNN package that provides its kernel. It supports two uses:
+`op_packages` connects a model operator to the QNN package that provides its kernel. For this feature, model operators fall into three categories:
 
-- **Custom-domain UDOs**, such as `udo_domain::MyAdd`: provide the custom operator in the model, register its domain/schema with ORT (for example, through `ORT_QNN_CUSTOM_OP_DOMAINS`), and load its kernel through `op_packages`. Follow the [UDO workflow](#udo-workflow) below.
-- **Existing ONNX or ORT contrib operators**, such as `com.microsoft::GroupQueryAttention`: keep the model's original domain, op type, and opset, and supply a package that implements the same ONNX signature 1:1. Use the same `op_packages` format; the existing ORT schema handles model validation and shape inference. See [existing ONNX operator usage](#use-a-custom-package-for-an-existing-onnx-operator).
+| Operator category | Model domain and example | How to use a QNN op package |
+|---|---|---|
+| ONNX standard | `ai.onnx` (typically stored as an empty domain), e.g. `Add` | [Reuse the existing schema](#use-a-custom-package-for-an-existing-onnx-operator). |
+| ORT contrib | `com.microsoft`, e.g. `com.microsoft::GroupQueryAttention` | [Reuse the existing schema](#use-a-custom-package-for-an-existing-onnx-operator). |
+| User-defined operator (UDO) | A custom domain, e.g. `udo_domain::MyAdd` | [Register the custom domain and schema with ORT](#udo-workflow), then load the package. |
+
+For standard and contrib operators, keep the model's original domain, op type, and opset. The package implements the existing operator signature 1:1, and ORT uses its existing schema for validation and shape inference. All three categories use the same `op_packages` format. ORT uses `com.ms.internal.nhwc` internally for layout rewrites; model authors do not select it as a custom domain.
 
 ORT QNN EP Custom Op examples and tests target the HTP backend. The `:CPU` op-package target denotes the host registration library of an HTP package; it does not select the QNN CPU backend. A manual ORT CPU EP kernel can still be registered for accuracy comparisons. QNN CPU op packages remain supported at runtime; the supplied Custom Op examples and tests cover HTP.
 
@@ -2113,9 +2118,21 @@ Use the package's exported interface symbol; QNN EP derives the QNN package name
 - Inputs and outputs retain the model node's positional order. An explicitly absent optional input/output is represented by a `QNN_TENSOR_TYPE_NULL` tensor; later tensors do not shift into the missing slot. For example, ONNX inputs `[x, empty, max]` become QNN inputs `[x, NULL, max]`. The package must accept null tensors in its optional slots. This also applies to custom-domain UDOs; packages that depended on a compact tensor list must be updated. Omitted trailing slots are not padded to the schema's full arity. The package must interpret an omitted suffix as absent, or the model must explicitly include empty trailing slots when the package requires a fixed input/output count.
 - Attributes become named QNN parameters, including schema defaults materialized by ORT. `INT`/`INTS` attributes become QNN `INT_32` parameters. Values outside the INT32 range reject the custom candidate before backend validation and retain native/other-EP fallback. Attribute order is not guaranteed.
 
+#### Layout rewrite limitations
+
+QNN EP skips custom-package mapping for operators that ORT would rewrite to NHWC if QNN EP claimed them. Operators already in `com.ms.internal.nhwc` also skip custom mapping. QNN EP logs a warning and continues with native support checks, preserving fallback on the original graph if it cannot claim the operator.
+
+The following list reflects the ORT 1.30 layout rewrite rules with QNN EP overrides. Inclusion describes layout behavior and does not imply native support.
+
+| Model domain | Operators subject to NHWC rewrite |
+|---|---|
+| `ai.onnx` | `AveragePool`, `BatchNormalization`, `Conv`, `ConvTranspose`, `DepthToSpace`, `GlobalAveragePool`, `GlobalLpPool`, `GlobalMaxPool`, `GridSample`, `GroupNormalization`, `InstanceNormalization`, `LpPool`, `LRN`, `MaxPool`, `MaxRoiPool`, `MaxUnpool`, `Resize`, `RoiAlign`, `SpaceToDepth`, `Upsample` |
+| `com.microsoft` | `FusedConv`, `GridSample`, `QLinearAveragePool`, `QLinearGlobalAveragePool` |
+
+ORT also renames `com.microsoft::FusedConv` to `com.ms.internal.nhwc::Conv` during the rewrite. QNN EP opts out of ORT layout conversion for `ai.onnx::ConvInteger` and `ai.onnx::QLinearConv`; their native lowering handles layout conversion internally.
+
 #### Routing and validation
 
-- Operators requiring ORT to rewrite their layout to NHWC are excluded from custom-package mapping before validation and capability assignment. This preserves native and other-EP fallback on the original graph. Already rewritten operators in `com.ms.internal.nhwc` are also excluded. QNN EP logs a warning and continues with native support checks. `ConvInteger` and `QLinearConv` keep their existing policy of handling layout conversion inside the native builder, so they are not excluded by this check. NHWC custom-package support is a follow-up.
 - Optional slots are determined from the original node's actual input/output presence. A present value with unrepresentable metadata rejects the custom candidate. NULL placeholders avoid all graph tensor names and retain the same binding during validation and graph composition.
 - Reusing a tensor name requires the same type, shape and full QNN quantization encoding. Conflicting encodings reject the custom candidate; standalone targets may retry unfused I/O, while existing QDQ groups retain native fallback without splitting.
 - A target may be a standalone node unit or an existing QDQ group selected by ORT. For an existing group, QNN EP validates the package with the grouped boundary I/O. Rejection preserves the group for native support checks; QNN EP does not split it or retry the original float operator. The package must implement the grouped I/O behavior to accept this candidate. Groups containing an extra Clip or Reshape remain on the native path.
