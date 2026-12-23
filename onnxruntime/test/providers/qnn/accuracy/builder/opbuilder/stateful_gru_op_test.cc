@@ -9,16 +9,14 @@
 #include "test/providers/qnn/test_support/builder/opbuilder/stateful_gru/statefulgru_utils.h"
 namespace onnxruntime::test {
 namespace {
-GetTestModelFn BuildGRUFp32ReferenceModel(const StatefulGruSpec& s) {
-  return [s](ModelTestBuilder& builder) {
-    for (const char* name : {"X", "W", "R"}) MakeTestInput(builder, name, MakeStatefulGruInput(s, name));
-    MakeTestInput(builder, "initial_h", TestInputDef<float>({1, s.batch, s.hidden}, false, std::vector<float>(s.batch * s.hidden, 0.0f)));
-    builder.MakeOutput<float>("Y", std::vector<int64_t>{s.sequence, 1, s.batch, s.hidden});
-    builder.MakeOutput<float>("Y_h", std::vector<int64_t>{1, s.batch, s.hidden});
-    builder.AddNode("gru_reference", "GRU", {"X", "W", "R", "", "", "initial_h"}, {"Y", "Y_h"}, "",
-                    {builder.MakeStringAttribute("direction", s.direction), builder.MakeScalarAttribute("hidden_size", static_cast<int64_t>(s.hidden)), builder.MakeScalarAttribute("linear_before_reset", s.linear_before_reset)});
-  };
+std::string SerializeStatefulGruModel(const GetTestModelFn& build, ModelTestBuilder& builder, int opset) {
+  build(builder);
+  CompleteStatefulGruModel(builder, opset);
+  std::string bytes;
+  if (!builder.model_.SerializeToString(&bytes)) throw std::runtime_error("Cannot serialize StatefulGru test model");
+  return bytes;
 }
+
 void GetStatefulGruQnnGraphDump(const std::filesystem::path& directory, nlohmann::json& graph) {
   std::vector<std::filesystem::path> paths;
   for (const auto& entry : std::filesystem::directory_iterator(directory)) {
@@ -53,18 +51,8 @@ void RunStatefulGruAssignmentAccuracy(const StatefulGruSpec& s) {
   QNN_SKIP_TEST_ON_LINUX_X86_64("qti_aisw StatefulGru requires HTP hardware; not supported on the x86_64 simulator.");
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const auto options = MakeStatefulGruAccuracyOptions(s);
-  auto build = s.kind == StatefulGruDataKind::Fp32 ? BuildStatefulGruFp32Model(s) : s.kind == StatefulGruDataKind::QDQU8 ? BuildStatefulGruQDQU8Model(s)
-                                                                                                                         : BuildStatefulGruQDQU16Model(s);
   ModelTestBuilder helper;
-  build(helper);
-  for (const auto& [domain, version] : std::unordered_map<std::string, int>{{"", 21}, {kMSDomain, 1}, {"qti_aisw", 1}}) {
-    auto* import = helper.model_.add_opset_import();
-    import->set_domain(domain);
-    import->set_version(version);
-  }
-  helper.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-  std::string model;
-  helper.model_.SerializeToString(&model);
+  const auto model = SerializeStatefulGruModel(BuildStatefulGruModel(s), helper, 21);
   RegisteredEpDeviceUniquePtr device;
   Ort::SessionOptions session_options;
   RegisterQnnEpLibrary(device, session_options, "QNNExecutionProvider", options);
@@ -81,16 +69,7 @@ void RunStatefulGruResetAccuracy(const StatefulGruSpec& spec, const GetTestModel
                                  int opset,
                                  const char* reset_input_name) {
   ModelTestBuilder helper;
-  build_test_case(helper);
-  for (const auto& [domain, version] : std::unordered_map<std::string, int>{{"", opset}, {kMSDomain, 1}, {kQtiAiswDomain, 1}}) {
-    const gsl::not_null<ONNX_NAMESPACE::OperatorSetIdProto*> opset_id_proto{helper.model_.add_opset_import()};
-    opset_id_proto->set_domain(domain);
-    opset_id_proto->set_version(version);
-  }
-  helper.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-
-  std::string model_data;
-  helper.model_.SerializeToString(&model_data);
+  const auto model_data = SerializeStatefulGruModel(build_test_case, helper, opset);
 
   RegisteredEpDeviceUniquePtr registered_ep_device;
   const std::string registration_name = "QNNExecutionProvider";
@@ -147,26 +126,10 @@ void RunStatefulGruNumericsAccuracy(const StatefulGruSpec& spec, const GetTestMo
                                     const char* reset_input_name,
                                     const std::vector<std::string>& reference_state_input_names,
                                     float abs_tolerance) {
-  const auto serialize_model = [opset](const GetTestModelFn& build_test_case, ModelTestBuilder& helper) {
-    build_test_case(helper);
-    const std::unordered_map<std::string, int> domain_to_version = {
-        {"", opset}, {kMSDomain, 1}, {kQtiAiswDomain, 1}};
-    for (const auto& [domain, version] : domain_to_version) {
-      const gsl::not_null<ONNX_NAMESPACE::OperatorSetIdProto*> opset_id_proto{helper.model_.add_opset_import()};
-      opset_id_proto->set_domain(domain);
-      opset_id_proto->set_version(version);
-    }
-    helper.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
-
-    std::string model_data;
-    helper.model_.SerializeToString(&model_data);
-    return model_data;
-  };
-
   ModelTestBuilder stateful_helper;
-  const std::string stateful_model_data = serialize_model(build_stateful_case, stateful_helper);
+  const auto stateful_model_data = SerializeStatefulGruModel(build_stateful_case, stateful_helper, opset);
   ModelTestBuilder reference_helper;
-  const std::string reference_model_data = serialize_model(build_reference_case, reference_helper);
+  const auto reference_model_data = SerializeStatefulGruModel(build_reference_case, reference_helper, opset);
 
   RegisteredEpDeviceUniquePtr registered_ep_device;
   const std::string registration_name = "QNNExecutionProvider";
@@ -280,7 +243,7 @@ TEST_F(QnnAcc_StatefulGru_AccuracyTest, StatefulGRU_Fp32_matches_standard_gru_ac
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const auto& spec = kStatefulGruParitySpecs[14];
   const auto options = MakeStatefulGruAccuracyOptions(spec);
-  RunStatefulGruNumericsAccuracy(spec, BuildStatefulGruFp32Model(spec), BuildGRUFp32ReferenceModel(spec), "StatefulGRU_Numerics", options, 21, "sgru_reset", {"initial_h"}, 1e-2f);
+  RunStatefulGruNumericsAccuracy(spec, BuildStatefulGruFp32Model(spec), BuildStatefulGruCpuReferenceModel(spec), "StatefulGRU_Numerics", options, 21, "sgru_reset", {"initial_h"}, 1e-2f);
 }
 TEST_F(QnnAcc_StatefulGru_AccuracyTest, StatefulGRU_Fp32_omitted_reset_retains_state) {
   QNN_SKIP_TEST_ON_LINUX_X86_64("qti_aisw StatefulGru requires HTP hardware; not supported on the x86_64 simulator.");

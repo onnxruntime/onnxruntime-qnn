@@ -3,8 +3,13 @@
 
 #pragma once
 #include <algorithm>
+#include <array>
+#include <cstring>
+#include <deque>
 #include <map>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 #include "gtest/gtest.h"
@@ -145,6 +150,215 @@ inline GetTestModelFn BuildStatefulGruQDQModel(const StatefulGruSpec& s) {
 }
 inline GetTestModelFn BuildStatefulGruQDQU8Model(const StatefulGruSpec& s) { return BuildStatefulGruQDQModel<uint8_t>(s); }
 inline GetTestModelFn BuildStatefulGruQDQU16Model(const StatefulGruSpec& s) { return BuildStatefulGruQDQModel<uint16_t>(s); }
+
+inline GetTestModelFn BuildStatefulGruModel(const StatefulGruSpec& spec) {
+  switch (spec.kind) {
+    case StatefulGruDataKind::Fp32:
+      return BuildStatefulGruFp32Model(spec);
+    case StatefulGruDataKind::QDQU8:
+      return BuildStatefulGruQDQU8Model(spec);
+    case StatefulGruDataKind::QDQU16:
+      return BuildStatefulGruQDQU16Model(spec);
+  }
+  throw std::invalid_argument("Unknown StatefulGru data kind");
+}
+
+inline void CompleteStatefulGruModel(ModelTestBuilder& builder, int opset) {
+  for (const auto& [domain, version] : std::array<std::pair<const char*, int>, 3>{{{"", opset}, {kMSDomain, 1}, {kQtiAiswDomain, 1}}}) {
+    const auto& imports = builder.model_.opset_import();
+    const auto existing = std::find_if(imports.begin(), imports.end(),
+                                       [&](const auto& entry) { return entry.domain() == domain; });
+    if (existing != imports.end()) {
+      if (existing->version() != version) throw std::invalid_argument("Conflicting StatefulGru model opset");
+      continue;
+    }
+    auto* entry = builder.model_.add_opset_import();
+    entry->set_domain(domain);
+    entry->set_version(version);
+  }
+  builder.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+}
+
+inline GetTestModelFn BuildStatefulGruCpuReferenceModel(const StatefulGruSpec& s) {
+  // Standard GRU is an independent oracle. Accuracy feeds back its mutable hidden state.
+  if (std::string_view(s.direction) != "forward" || s.bias || !s.y || !s.yh || s.initial_h || !s.reset ||
+      !s.literal || s.kind != StatefulGruDataKind::Fp32) {
+    throw std::invalid_argument("StatefulGru CPU reference requires the forward FP32 state-feedback scenario");
+  }
+  return [s](ModelTestBuilder& builder) {
+    for (const char* name : {"X", "W", "R"}) MakeTestInput(builder, name, MakeStatefulGruInput(s, name));
+    MakeTestInput(builder, "initial_h", TestInputDef<float>({1, s.batch, s.hidden}, false, std::vector<float>(s.batch * s.hidden, 0.0f)));
+    builder.MakeOutput<float>("Y", std::vector<int64_t>{s.sequence, 1, s.batch, s.hidden});
+    builder.MakeOutput<float>("Y_h", std::vector<int64_t>{1, s.batch, s.hidden});
+    builder.AddNode("gru_reference", "GRU", {"X", "W", "R", "", "", "initial_h"}, {"Y", "Y_h"}, "",
+                    {builder.MakeStringAttribute("direction", s.direction), builder.MakeScalarAttribute("hidden_size", static_cast<int64_t>(s.hidden)), builder.MakeScalarAttribute("linear_before_reset", s.linear_before_reset)});
+  };
+}
+
+// Expose the actual legal test model through the maintained fake OrtGraph API.
+// Group selection, NodeUnit creation and translation still run production code.
+class StatefulGruModelGraph {
+ public:
+  explicit StatefulGruModelGraph(const ModelTestBuilder& model) {
+    const auto& proto = model.model_.graph();
+    const auto add_metadata = [&](const auto& vi) {
+      const auto& tensor = vi.type().tensor_type();
+      auto& value = GetStatefulGruValue(vi.name());
+      value.elem_type = static_cast<ONNXTensorElementDataType>(tensor.elem_type());
+      for (const auto& dim : tensor.shape().dim()) {
+        if (!dim.has_dim_value()) throw std::invalid_argument("Unexpected symbolic StatefulGru test shape");
+        value.shape.push_back(dim.dim_value());
+      }
+      return &value;
+    };
+    for (const auto& vi : proto.input()) {
+      auto* value = add_metadata(vi);
+      const auto info = model.feeds_.at(vi.name()).GetTensorTypeAndShapeInfo();
+      EXPECT_EQ(value->elem_type, info.GetElementType()) << vi.name();
+      EXPECT_EQ(value->shape, info.GetShape()) << vi.name();
+      graph.inputs.push_back(value);
+    }
+    EXPECT_EQ(graph.inputs.size(), model.feeds_.size());
+    for (const auto& vi : proto.value_info()) add_metadata(vi);
+    for (const auto& vi : proto.output()) {
+      auto* value = add_metadata(vi);
+      value->graph_output = true;
+      graph.outputs.push_back(value);
+    }
+    for (const auto& tensor : proto.initializer()) {
+      auto& value = GetStatefulGruValue(tensor.name());
+      value.elem_type = static_cast<ONNXTensorElementDataType>(tensor.data_type());
+      value.shape.assign(tensor.dims().begin(), tensor.dims().end());
+      const auto& raw = tensor.raw_data();
+      if (raw.empty()) throw std::invalid_argument("StatefulGru test initializer requires raw data");
+      value.data.resize((raw.size() + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+      std::memcpy(value.data.data(), raw.data(), raw.size());
+      graph.initializers.push_back(&value);
+    }
+
+    graph.nodes.reserve(proto.node_size());
+    for (const auto& src : proto.node()) {
+      const auto& imports = model.model_.opset_import();
+      const auto imported = std::find_if(imports.begin(), imports.end(),
+                                         [&](const auto& entry) { return entry.domain() == src.domain(); });
+      if (imported == imports.end()) throw std::invalid_argument("StatefulGru test node has no domain import");
+      auto& node = graph.nodes.emplace_back();
+      node.name = src.name();
+      node.op_type = src.op_type();
+      node.domain = src.domain();
+      node.since_version = static_cast<int>(imported->version());
+      node.id = graph.nodes.size() - 1;
+      for (const auto& name : src.input()) {
+        auto* value = name.empty() ? nullptr : &values_.at(name);
+        node.inputs.push_back(value);
+        if (value) value->consumers.push_back(&node);
+      }
+      for (const auto& name : src.output()) {
+        auto* value = name.empty() ? nullptr : &GetStatefulGruValue(name);
+        node.outputs.push_back(value);
+        if (value) value->producer = &node;
+      }
+      if (node.op_type == "StatefulGru") {
+        target = &node;
+      } else if (node.op_type == "QuantizeLinear" || node.op_type == "DequantizeLinear") {
+        // The QDQ helpers omit intermediate ValueInfo; their per-tensor Q/DQ
+        // preserve input shape and take quantized type from the zero point.
+        auto& out = *node.outputs.at(0);
+        const auto type = node.op_type == "QuantizeLinear" ? node.inputs.at(2)->elem_type
+                                                           : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        EXPECT_TRUE(out.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED || out.elem_type == type);
+        const auto& shape = node.inputs.at(0)->shape;
+        EXPECT_TRUE(out.shape.empty() || out.shape == shape);
+        out.elem_type = type;
+        out.shape = shape;
+      } else {
+        throw std::invalid_argument("Unexpected node in StatefulGru test graph");
+      }
+      for (const auto& attr : src.attribute()) {
+        if (attr.type() == ONNX_NAMESPACE::AttributeProto_AttributeType_STRING) {
+          attributes_.push_back(FakeOpAttr::MakeString(attr.name(), attr.s()));
+        } else if (attr.type() == ONNX_NAMESPACE::AttributeProto_AttributeType_INT) {
+          attributes_.push_back(FakeOpAttr::MakeInt64(attr.name(), attr.i()));
+        } else {
+          throw std::invalid_argument("Unexpected attribute in StatefulGru test graph");
+        }
+        node.attrs.emplace(attr.name(), &attributes_.back());
+      }
+    }
+  }
+
+  ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(StatefulGruModelGraph);
+
+  FakeGraph graph;
+  const FakeNode* target = nullptr;
+
+  static void InstallStatefulGruGraphStubs(OrtApi& api) {
+    InstallFakeGraphApiStubs(api);
+    api.Graph_GetModelPath = StubMockGraphGetModelPath;
+    api.ValueInfo_GetExternalInitializerInfo = StubMockValueInfoGetExternal;
+    api.ValueInfo_IsGraphOutput = [](const OrtValueInfo* vi, bool* out) noexcept -> OrtStatus* {
+      *out = FromStatefulGruValueInfo(vi).graph_output;
+      return nullptr;
+    };
+    api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo* vi, bool* out) noexcept -> OrtStatus* {
+      *out = !FromStatefulGruValueInfo(vi).data.empty();
+      return nullptr;
+    };
+    api.ValueInfo_GetInitializerValue = [](const OrtValueInfo* vi, const OrtValue** out) noexcept -> OrtStatus* {
+      *out = FromStatefulGruValueInfo(vi).data.empty() ? nullptr : reinterpret_cast<const OrtValue*>(vi);
+      return nullptr;
+    };
+    api.GetTensorMutableData = [](OrtValue* value, void** out) noexcept -> OrtStatus* {
+      auto& initializer = const_cast<Value&>(FromStatefulGruValueInfo(reinterpret_cast<const OrtValueInfo*>(value)));
+      *out = initializer.data.data();
+      return nullptr;
+    };
+    api.GetTensorData = [](const OrtValue* value, const void** out) noexcept -> OrtStatus* {
+      *out = FromStatefulGruValueInfo(reinterpret_cast<const OrtValueInfo*>(value)).data.data();
+      return nullptr;
+    };
+  }
+
+ private:
+  struct Value : FakeValueInfo {
+    bool graph_output = false;
+    std::vector<uint64_t> data;
+  };
+
+  Value& GetStatefulGruValue(const std::string& name) {
+    auto [it, inserted] = values_.try_emplace(name);
+    if (inserted) {
+      it->second.name = name;
+      it->second.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+    }
+    return it->second;
+  }
+
+  static const Value& FromStatefulGruValueInfo(const OrtValueInfo* vi) {
+    return static_cast<const Value&>(*reinterpret_cast<const FakeValueInfo*>(vi));
+  }
+
+  std::map<std::string, Value> values_;
+  std::deque<FakeOpAttr> attributes_;
+};
+
+inline std::unique_ptr<qnn::QnnModelWrapper> MakeStatefulGruWrapper(
+    OpBuilderTestContext& ctx, const FakeGraph& graph) {
+  const auto fill_io = [](qnn::GraphInputOutputInfo& info, const std::vector<FakeValueInfo*>& values) {
+    for (const auto* value : values) {
+      info.indices.emplace(value->name, info.names.size());
+      info.names.push_back(value->name);
+    }
+  };
+  fill_io(ctx.input_info, graph.inputs);
+  fill_io(ctx.output_info, graph.outputs);
+  ctx.backend_manager.BackendType() = qnn::QnnBackendType::HTP;
+  qnn::ModelSettings settings{};
+  settings.offload_graph_io_quantization = false;
+  return std::make_unique<qnn::QnnModelWrapper>(*graph.AsGraph(), ctx.api_ptrs, ctx.ort_logger,
+                                                *ctx.backend_manager.GetMutable(), ctx.input_info, ctx.output_info,
+                                                settings);
+}
 
 // Follow real producer edges, including common floating-point precision conversions.
 inline void AssertStatefulGruGraph(const nlohmann::json& json, const StatefulGruSpec& s) {
