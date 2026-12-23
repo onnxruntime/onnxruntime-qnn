@@ -3,12 +3,14 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
-#include "gtest/gtest.h"
-#include "test/providers/qnn/session_snapshot/session_snapshot.h"
+#include <memory>
+#include <utility>
+#include <vector>
 
-#define QNN_FUSED_MAT_MUL_SESSION_TEST
-#include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_utils.h"
-#undef QNN_FUSED_MAT_MUL_SESSION_TEST
+#include "gtest/gtest.h"
+
+#include "test/providers/qnn/session_snapshot/session_snapshot.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_session_utils.h"
 
 namespace onnxruntime::test {
 namespace {

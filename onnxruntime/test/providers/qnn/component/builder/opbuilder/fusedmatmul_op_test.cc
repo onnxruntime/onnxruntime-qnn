@@ -5,11 +5,9 @@
 
 #include "gtest/gtest.h"
 
-#define QNN_FUSED_MAT_MUL_BUILDER_TEST
-#include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_utils.h"
-#undef QNN_FUSED_MAT_MUL_BUILDER_TEST
-
 #include "test/providers/qnn/snapshot/snapshot.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_builder_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_utils.h"
 
 namespace onnxruntime::test {
 
