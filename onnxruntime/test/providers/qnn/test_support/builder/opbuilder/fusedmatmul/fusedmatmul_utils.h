@@ -15,8 +15,10 @@
 
 #include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_specs.h"
 
-// The public session harness and the internal builder harness import different
-// ORT headers. Only the common spec and JSON oracles are used in both sections.
+// Component and direct Snapshot tests define QNN_FUSED_MAT_MUL_BUILDER_TEST around this include to
+// exercise the internal op builder with a fake ORT graph. Accuracy and Session Snapshot tests define
+// QNN_FUSED_MAT_MUL_SESSION_TEST to build ONNX models for real ORT sessions. Both groups share
+// the case specs and AssertFusedMatMulGraph.
 #if defined(QNN_FUSED_MAT_MUL_BUILDER_TEST)
 #include <cstring>
 #include <utility>
