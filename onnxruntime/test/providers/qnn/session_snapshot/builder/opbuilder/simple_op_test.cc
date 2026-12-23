@@ -96,3 +96,76 @@ INSTANTIATE_TEST_SUITE_P(
 }  // namespace test
 }  // namespace onnxruntime
 #endif
+
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
+
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/atan_asin_sin_cos_utils.h"
+
+namespace onnxruntime::test {
+namespace {
+
+template <typename QuantType>
+void RunUnaryQDQSessionSnapshot(const std::string& onnx_op, const char* qnn_op, int opset,
+                                const TestInputDef<float>& input, const char* golden) {
+  std::unique_ptr<ModelAndBuilder> reference;
+  CreateModelInMemory(reference, BuildUnaryFp32Model(onnx_op, input), opset);
+  std::vector<Ort::Value> outputs;
+  InferenceModelCPU(reference->model_data, "unary_qdq_snapshot_reference", reference->builder.feeds_, outputs);
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+  ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  std::vector<QuantParams<QuantType>> output_params{
+      GetDataQuantParams<QuantType>({outputs[0].GetTensorData<float>(), info.GetElementCount()})};
+  QuantParams<QuantType> observed_output{};
+  const auto build_qdq = BuildUnaryQDQModel(onnx_op, input, observed_output);
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(model, [&](ModelTestBuilder& builder) { build_qdq(builder, output_params); }, opset);
+
+  QnnScopedTempDir dump;
+  ProviderOptions options{{"backend_type", "htp"},
+                          {"offload_graph_io_quantization", "0"},
+                          {"dump_json_qnn_graph", "1"},
+                          {"json_qnn_graph_dir", dump.path().string()}};
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  ASSERT_NO_FATAL_FAILURE(VerifyQnnEpModelAssignment(model->model_data, golden, options, ExpectedEPNodeAssignment::All));
+  nlohmann::json graph;
+  ASSERT_NO_FATAL_FAILURE(ReadUnaryQDQGraph(dump.path(), qnn_op, graph));
+  ASSERT_NO_FATAL_FAILURE(AssertUnaryQDQGraph(graph, qnn_op, GetTestInputQuantParams<QuantType>(input), observed_output));
+  NormalizeQnnJSONGraph(graph);
+  CompareOrWriteGolden(graph.dump(2) + "\n", golden, DeriveGoldenSubdirFromFile(__FILE__), "Session-snapshot");
+}
+
+}  // namespace
+
+class QnnSnapshot_SimpleOp_Session_G06Test : public QnnHTPBackendTests {};
+
+TEST_F(QnnSnapshot_SimpleOp_Session_G06Test, AtanQDQU8) {
+  RunUnaryQDQSessionSnapshot<uint8_t>("Atan", QNN_OP_ELEMENT_WISE_ATAN, kAtanOpset, MakeAtanInput(), "AtanQDQU8");
+}
+
+TEST_F(QnnSnapshot_SimpleOp_Session_G06Test, AtanQDQU16) {
+  RunUnaryQDQSessionSnapshot<uint16_t>("Atan", QNN_OP_ELEMENT_WISE_ATAN, kAtanOpset, MakeAtanInput(), "AtanQDQU16");
+}
+
+TEST_F(QnnSnapshot_SimpleOp_Session_G06Test, AsinQDQU8) {
+  RunUnaryQDQSessionSnapshot<uint8_t>("Asin", QNN_OP_ELEMENT_WISE_ASIN, kAsinOpset, MakeAsinInput(), "AsinQDQU8");
+}
+
+TEST_F(QnnSnapshot_SimpleOp_Session_G06Test, SinQDQU8) {
+  RunUnaryQDQSessionSnapshot<uint8_t>("Sin", QNN_OP_ELEMENT_WISE_SIN, kSinOpset, MakeSinInput(), "SinQDQU8");
+}
+
+TEST_F(QnnSnapshot_SimpleOp_Session_G06Test, CosQDQU8) {
+  RunUnaryQDQSessionSnapshot<uint8_t>("Cos", QNN_OP_ELEMENT_WISE_COS, kCosOpset, MakeCosInput(false), "CosQDQU8");
+}
+
+TEST_F(QnnSnapshot_SimpleOp_Session_G06Test, CosQDQU8InaccurateFixed) {
+  RunUnaryQDQSessionSnapshot<uint8_t>("Cos", QNN_OP_ELEMENT_WISE_COS, kCosOpset, MakeCosInput(true),
+                                      "CosQDQU8InaccurateFixed");
+}
+
+}  // namespace onnxruntime::test
+
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
