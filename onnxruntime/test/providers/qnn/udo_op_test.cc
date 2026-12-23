@@ -3,6 +3,7 @@
 
 #if !defined(ORT_MINIMAL_BUILD)
 
+#include <cstdlib>
 #include <fstream>
 #ifdef _WIN32
 #include <windows.h>
@@ -17,6 +18,8 @@
 #include "onnxruntime_lite_custom_op.h"
 #include "onnxruntime_cxx_api.h"
 #include "onnxruntime_c_api.h"
+
+#include "nlohmann/json.hpp"
 
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/unittest_util/qdq_test_utils.h"
@@ -253,9 +256,10 @@ class QnnHTPUdoConfigurationErrorTests : public QnnHTPBackendTests {
   }
 };
 
-static ProviderOptions UdoProviderOptions(const std::filesystem::path& host, const std::filesystem::path& dsp = {}) {
-  std::string packages = "MyAdd:" + host.string() + ":MyAddOpPackageInterfaceProvider:CPU";
-  if (!dsp.empty()) packages += ",MyAdd:" + dsp.string() + ":MyAddOpPackageInterfaceProvider:HTP";
+static ProviderOptions UdoProviderOptions(const std::filesystem::path& host, const std::filesystem::path& dsp = {},
+                                          const std::string& op_type = "MyAdd") {
+  std::string packages = op_type + ":" + host.string() + ":MyAddOpPackageInterfaceProvider:CPU";
+  if (!dsp.empty()) packages += "," + op_type + ":" + dsp.string() + ":MyAddOpPackageInterfaceProvider:HTP";
   return {{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}, {"op_packages", packages}};
 }
 
@@ -328,6 +332,83 @@ TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd) {
   RunOpTestOnHTP("MyAdd", TestInputDef<float>({1, 32}, false, -1.0f, 1.0f),
                  {MakeAttribute("constant", kMyAddConstant)},
                  UdoProviderOptions(package_path(), dsp_path()), 11, ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd_OverridesOnnxAddQdqGroup) {
+  ScopedUdoDomain env(nullptr);
+  ModelTestBuilder builder;
+  const TestInputDef<float> input({1, 32}, false, 0.0f, 1.0f);
+  for (const std::string name : {"lhs", "rhs"}) {
+    MakeTestInput<float>(builder, name, input);
+    AddQDQNodePair<uint8_t>(builder, name + "_qdq", name, 1.0f / 255.0f, 0);
+  }
+  builder.AddNode("custom_add", "Add", {"lhs_qdq_dq_out", "rhs_qdq_dq_out"}, {"sum"});
+  AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "sum_qdq", "sum", 2.0f / 255.0f, 0);
+  auto* opset = builder.model_.add_opset_import();
+  opset->set_domain("");
+  opset->set_version(13);
+  builder.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+
+  QnnScopedTempDir graph_directory;
+  auto options = UdoProviderOptions(package_path(), dsp_path(), "Add");
+  options["dump_json_qnn_graph"] = "1";
+  options["json_qnn_graph_dir"] = graph_directory.path().string();
+  constexpr std::string_view custom_candidate = "UDO node 'custom_add', package 'MyAddOpPackage'";
+  QnnTestLogCapture custom_diagnostics;
+  Ort::SessionOptions session_options;
+  session_options.SetLogSeverityLevel(ORT_LOGGING_LEVEL_INFO);
+  AttachQnnTestLogCapture(session_options, custom_diagnostics);
+  session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
+  session_options.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");
+  RegisteredEpDeviceUniquePtr registered_ep;
+  ASSERT_NO_FATAL_FAILURE(RegisterQnnEpLibrary(registered_ep, session_options, "QNNExecutionProvider", options));
+  const auto model_data = builder.model_.SerializeAsString();
+  Ort::Session session(*GetOrtEnv(), model_data.data(), model_data.size(), session_options);
+  ASSERT_NO_FATAL_FAILURE(VerifyEPNodeAssignment(session, "QNNExecutionProvider", ExpectedEPNodeAssignment::All));
+  size_t add_count = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(graph_directory.path())) {
+    if (entry.path().extension() != ".json" ||
+        entry.path().stem().string().find("_tensor_log") != std::string::npos) continue;
+    std::ifstream stream(entry.path());
+    ASSERT_TRUE(stream.good());
+    const auto graph = nlohmann::json::parse(stream);
+    for (const auto& node : graph.at("graph").at("nodes")) {
+      if (node.at("type") == "Add") {
+        EXPECT_EQ(node.at("package"), "MyAddOpPackage");
+        ++add_count;
+      }
+    }
+  }
+  EXPECT_EQ(add_count, 1u);
+  EXPECT_GT(custom_diagnostics.CountContaining(std::string(custom_candidate) + ", mode Grouped accepted."), 0u);
+
+  std::vector<Ort::Value> outputs;
+  Ort::RunOptions run_options;
+  ASSERT_NO_FATAL_FAILURE(RunWithEP(session, run_options, builder.feeds_, outputs));
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto count = builder.feeds_.at("lhs").GetTensorTypeAndShapeInfo().GetElementCount();
+  const auto* lhs = builder.feeds_.at("lhs").GetTensorData<float>();
+  const auto* rhs = builder.feeds_.at("rhs").GetTensorData<float>();
+  ASSERT_EQ(outputs[0].GetTensorTypeAndShapeInfo().GetElementCount(), count);
+  const auto* actual = outputs[0].GetTensorData<float>();
+  for (size_t i = 0; i < count; ++i) {
+    EXPECT_NEAR(actual[i], lhs[i] + rhs[i], 3.0f * 2.0f / 255.0f);
+  }
+
+  // Keep the first session and EP library alive so unloading cannot hide a global mapping.
+  QnnTestLogCapture diagnostics;
+  Ort::SessionOptions native_options;
+  native_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
+  native_options.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");
+  native_options.SetLogSeverityLevel(ORT_LOGGING_LEVEL_VERBOSE);
+  AttachQnnTestLogCapture(native_options, diagnostics);
+  options.erase("op_packages");
+  options.erase("dump_json_qnn_graph");
+  options.erase("json_qnn_graph_dir");
+  native_options.AppendExecutionProvider_V2(*GetOrtEnv(), {Ort::ConstEpDevice(registered_ep.get())}, options);
+  Ort::Session native_session(*GetOrtEnv(), model_data.data(), model_data.size(), native_options);
+  ASSERT_NO_FATAL_FAILURE(VerifyEPNodeAssignment(native_session, "QNNExecutionProvider", ExpectedEPNodeAssignment::All));
+  EXPECT_EQ(diagnostics.CountContaining(custom_candidate), 0u);
 }
 
 TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd_AutoDomainOnly) {

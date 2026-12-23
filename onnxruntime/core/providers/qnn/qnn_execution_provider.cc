@@ -1663,6 +1663,12 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     const auto shared_qnn_backend_manager = SharedContext::GetInstance().GetSharedQnnBackendManager();
     const bool reusing_shared_backend_manager = use_shared_backend_mgr && shared_qnn_backend_manager != nullptr;
     if (reusing_shared_backend_manager) {
+      if (op_packages != shared_qnn_backend_manager->GetConfiguredOpPackages()) {
+        LOG_AND_THROW_ERROR(logger_,
+                            "This session reuses QNN resources from another session and has different op_packages. "
+                            "Use the same op_packages entries in the same order as the first session, "
+                            "or turn off EP context and HTP resource sharing for this session.");
+      }
       qnn_backend_manager_ = shared_qnn_backend_manager;
     } else {
       qnn_backend_manager_ = qnn::QnnBackendManager::Create(
@@ -1686,6 +1692,16 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
           static_cast<const ApiPtrs&>(*this), logger_);
     }
     backend_manager_ = qnn_backend_manager_;
+    // Build this session's lookup from op type to package names for graph building.
+    // Read the list backwards so the last entry for an op is tried first.
+    for (auto it = op_packages.rbegin(); it != op_packages.rend(); ++it) {
+      auto& packages = model_settings_.udo_packages[it->op_type];
+      const auto name = it->PackageName();
+      // The host and DSP libraries for one package are separate registrations but share one route.
+      if (std::find(packages.begin(), packages.end(), name) == packages.end()) {
+        packages.emplace_back(name);
+      }
+    }
 
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
     retain_compiler_backend_ = prepare_only_ && enable_htp_cross_device_prepare &&

@@ -302,7 +302,7 @@ For `onnxruntime_perf_test`, to use HTP shared-memory zero-copy, enable `enable_
 
 |`"op_packages"`|Description|
 |---|---|
-|Op package config (string)|Register custom op packages. Format: `<OpType>:<PackagePath>:<InterfaceSymbolName>[:<Target>]`. Multiple packages can be separated by commas.|
+|Op package config (string)|Register packages for [user-defined operators](#udo-workflow) or supply a custom HTP kernel for an [existing ONNX or ORT contrib operator](#use-a-custom-package-for-an-existing-onnx-operator). Format: `<OpType>:<PackagePath>:<InterfaceSymbolName>[:<Target>]`. Multiple packages can be separated by commas.|
 
 |`"dump_json_qnn_graph"`|Description|
 |---|---|
@@ -1950,17 +1950,15 @@ For an end-to-end MyAdd UDO reference, including HTP simulator and on-device com
 
 ### Overview
 
-ORT QNN EP Custom Op examples and tests target the HTP backend. The `:CPU` op-package target denotes the host registration library of an HTP package; it does not select the QNN CPU backend. A manual ORT CPU EP kernel can still be registered for accuracy comparisons. QNN CPU op packages remain supported at runtime; the supplied Custom Op examples and tests cover HTP.
+`op_packages` connects a model operator to the QNN package that provides its kernel. For this feature, model operators fall into three categories:
 
-#### Limitations
+| Operator category | Model domain and example | How to use a QNN op package |
+|---|---|---|
+| ONNX standard | `ai.onnx` (typically stored as an empty domain), e.g. `Add` | [Reuse the existing schema](#use-a-custom-package-for-an-existing-onnx-operator). |
+| ORT contrib | `com.microsoft`, e.g. `com.microsoft::GroupQueryAttention` | [Reuse the existing schema](#use-a-custom-package-for-an-existing-onnx-operator). |
+| User-defined operator (UDO) | A custom domain, e.g. `udo_domain::MyAdd` | [Register the custom domain and schema with ORT](#udo-workflow), then load the package. |
 
-Op-package generation and the Hexagon toolchain require a Linux x86_64 build host and a Python 3.10 or 3.12 generator interpreter. The generator interpreter is selected independently of the wheel's target Python version. Linux x86_64 simulator tests and Android aarch64 JIT/context execution on HTP V81 with QAIRT 2.52 were manually validated. Linux ARM64 device execution remains unvalidated.
-
-Native Windows ARM64 hybrid AOT supports consuming Linux-generated Custom Op EPContexts and requires externally prepared DSP package signing artifacts. HTP V81 was manually validated; the V73 profile still requires on-device validation. Windows JIT, graph preparation, x64, ARM64EC, and ARM64X are outside this workflow. The repository does not provide or invoke a signing tool. See the [Windows ARM64 hybrid AOT workflow](../../qcom/scripts/all/custom_op/README.md#windows-arm64-hybrid-aot) for target profiles, staging and signing requirements, execution commands, and validation results. Windows device testing remains a manual QA acceptance step; automatic CI artifact handoff is deferred.
-
-The `onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` CMake option defaults to ON for Linux x86_64 and OFF for Android. With the wrapper, set `ORT_QNN_BUILD_UDO_OP_PACKAGES=ON` to enable Android packages or `OFF` to skip package generation and its tool downloads. An enabled Android fixture checks the built DSP architecture against the device before JIT tests. The graph-preparation fixture supports Linux x86_64 and Android aarch64; other targets skip those tests. Parsing tests reside in `component/qnn_custom_op_test.cc`.
-
-Build archives include CustomOp libraries, target metadata and test scripts without executing tests or generating contexts. The packaged `custom_op/run_custom_op_tests.sh` runs JIT and context-generation/loading unit tests in separate processes on Linux x86_64 and Android aarch64. Contexts are test outputs under `custom_op_contexts/`, outside the packaged assets. Android generates its context on-device without a Linux ORT producer dependency. Linux ARM64 AOT tests consume SDK-matched contexts produced by the Linux x86_64 test stage; their build archives contain DSP packages and runtime libraries only. Android CI enables the op-package build and runs the filtered test script. No build toolchain is required on test hosts. Target settings and archive commands are in the sample README.
+Use the same `op_packages` format for all three categories. For HTP packages, `:CPU` selects the host registration library; it does not select the QNN CPU backend.
 
 ### UDO Workflow
 
@@ -2080,6 +2078,68 @@ export ORT_QNN_CUSTOM_OP_DOMAINS="udo_domain:MyAdd;other_domain:OpA,OpB"
 
 For a complete end-to-end example, see the QNN UDO unit test at
 `onnxruntime/test/providers/qnn/udo_op_test.cc` in the source tree.
+
+### Use a custom package for an existing ONNX operator
+
+Keep the model's domain, op type, and opset. The package implements the same operator without relying on the native QNN builder. Its I/O and attributes must match the node QNN EP receives, including any [layout rewrite](#layout-requirements-for-custom-packages).
+
+For `com.microsoft::GroupQueryAttention`, select HTP in `affinity_config.json` because GQA defaults to CPU affinity:
+
+```json
+{"op_type": {"GroupQueryAttention": "HTP"}}
+```
+
+```python
+import onnxruntime as ort
+import onnxruntime_qnn as qnn_ep
+
+ort.register_execution_provider_library("QNNExecutionProvider", qnn_ep.get_library_path())
+devices = [d for d in ort.get_ep_devices() if d.ep_name == "QNNExecutionProvider"]
+ep_options = {
+    "backend_path": qnn_ep.get_qnn_htp_path(),
+    "op_affinity": "/path/to/affinity_config.json",
+    "op_packages": (
+        "GroupQueryAttention:/path/to/libQnnAttentionOpPackage.so:"
+        "AttentionOpPackageInterfaceProvider:HTP"
+    ),
+}
+options = ort.SessionOptions()
+options.add_provider_for_devices(devices, ep_options)
+session = ort.InferenceSession("model.onnx", sess_options=options)
+```
+
+Use the package's exported interface symbol. Register the appropriate host package (`:CPU`) for offline x86 preparation and the Hexagon package (`:HTP`) for device execution.
+
+#### Operator signature
+
+- **Operator name:** Lookup uses only the node's `op_type`. Use the package with the domains and opset versions it implements.
+- **Inputs and outputs:** Slots keep their positions. Explicitly empty slots become `QNN_TENSOR_TYPE_NULL`; omitted trailing slots are not added. This also applies to custom-domain UDOs.
+- **Attributes:** Attributes become named QNN parameters. `INT` and `INTS` values must fit in INT32.
+
+#### Layout requirements for custom packages
+
+Implement layout-sensitive packages against the rewritten `com.ms.internal.nhwc` node. For 2D `Conv`, ORT converts the activation and output to NHWC and leaves the weights in ONNX layout.
+
+QNN may validate the node both before and after the rewrite. Verify both with your target model. If QNN claims the original node and neither the package nor native QNN accepts the rewritten node, session initialization can fail; ORT does not undo the rewrite for CPU fallback.
+
+Operators subject to NHWC rewrite in QNN-EP:
+
+| Model domain | Operators subject to NHWC rewrite |
+|---|---|
+| `ai.onnx` | `AveragePool`, `BatchNormalization`, `Conv`, `ConvTranspose`, `DepthToSpace`, `GlobalAveragePool`, `GlobalLpPool`, `GlobalMaxPool`, `GridSample`, `GroupNormalization`, `InstanceNormalization`, `LpPool`, `LRN`, `MaxPool`, `MaxRoiPool`, `MaxUnpool`, `Resize`, `RoiAlign`, `SpaceToDepth`, `Upsample` |
+| `com.microsoft` | `FusedConv`, `GridSample`, `QLinearAveragePool`, `QLinearGlobalAveragePool` |
+
+ORT renames `com.microsoft::FusedConv` to `com.ms.internal.nhwc::Conv`, so a `FusedConv` registration alone does not match the rewritten node. QNN EP opts out of this rewrite for `ConvInteger` and `QLinearConv`.
+
+#### Routing and validation
+
+- A standalone node may try fused QDQ I/O first, then its original I/O. An existing QDQ group only tries its grouped I/O; rejection sends the intact group to native QNN. Groups with an extra Clip or Reshape remain on the native path.
+- A candidate must pass package validation and op affinity. A tensor name cannot be reused with conflicting quantization encodings. Native fusions may take precedence.
+- When compiling an ONNX graph, QNN EP only tries packages from that session's `op_packages` option. For the same operator, the last entry is tried first, and a package listed for both host and DSP is tried only once. Sessions sharing a QNN backend must list the same `op_packages` entries in the same order.
+
+### Build and test limitations
+
+Op-package generation requires a Linux x86_64 host and Python 3.10 or 3.12 for the generator. See the [MyAdd sample](../../qcom/samples/qnn_udo_myadd/README.md) and the [CustomOp test guide](../../qcom/scripts/all/custom_op/README.md) for platform support, build options, and JIT/AOT workflows. Windows ARM64 supports loading Linux-generated CustomOp EPContexts with externally signed DSP packages; Windows JIT and graph preparation are outside this workflow.
 
 ### UDO References
 

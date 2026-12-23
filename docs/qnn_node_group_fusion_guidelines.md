@@ -54,7 +54,7 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
 
 **Ordering / priority** — `TryQnnFusions()` tries each factory **in vector order and returns the first non-null result**. For shared starting ops, **the more specific fusion must come first** (e.g. `TryFusion4` before `TryFusion3` before `TryFusion2`).
 
-**Starting-NodeUnit gate** — `TryQnnFusions()` only fires for `SingleNode`-type NodeUnits, with a hardcoded exception list (`Gather`/`MatMul`/`Gemm`/`Erf`/`Tanh`/`Reshape`/`Concat`) for ops that may start from a QDQ group. **If your starting op can appear as a QDQ group, you must add it to this list** or your `TryFusion` is never called.
+**Starting-NodeUnit gate** — Native fusions in `TryQnnFusions()` only run for `SingleNode`-type NodeUnits, with a hardcoded exception list (`Gather`/`MatMul`/`Gemm`/`Erf`/`Tanh`/`Reshape`/`Concat`) for ops that may start from a QDQ group. **If your starting op can appear as a QDQ group, you must add it to this list** or your `TryFusion` is never called.
 
 **Double-claim prevention is two-layered:**
 1. The dispatcher skips a starting NodeUnit already in `node_unit_to_qnn_node_group` *before* trying any fusion.
@@ -62,11 +62,11 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
 
 After a successful fusion, **every** member NodeUnit is inserted into the map. Note the first loop visits each NodeUnit only at the NodeUnit's own representative node — distinct from the group's `GetTargetNodeUnit()`, which is used in the *second* loop to decide sort order. Leftover NodeUnits become `QnnNodeUnitWrapper` single-op groups.
 
-**Dynamic registration (UDOs)** — UDOs register at runtime via `registerUDO(node_type, op_package)` in [qnn_node_group.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/qnn_node_group.cc), `std::bind`-ing extra args onto `UDOQDQFusion::TryFusion` into the same map.
+**Custom op packages** — QNN EP reads each session’s `op_packages` into its model settings. `TryUdoFusions()` checks those packages before trying native fusions from the same node.
 
 ## 3. The `TryFusion` / Pattern-Matching Convention
 
-`FusionFunc` is the registry's function type (see [qnn_node_group.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/qnn_node_group.cc)). Every `TryFusion` must match it exactly:
+`FusionFunc` is the function type for entries in the native fusion table (see [qnn_node_group.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/qnn_node_group.cc)). Each `TryFusion` registered in that table must match this signature:
 
 ```cpp
 std::unique_ptr<IQnnNodeGroup> TryFusion(
@@ -190,7 +190,7 @@ If `AddToModelBuilder` returns non-OK during Compile, the error is logged at ERR
 | `Reshape` | `SpaceToDepthFusion`, then `Rank6ToRank5Fusion` | SpaceToDepth lowering; rank-6 `Reshape→Transpose→Reshape` → rank-5 |
 | `Concat` | `SliceConcatSpaceToDepthFusion` | Strided `Slice` tiling (4 tiles) + `Concat(axis=1)` → `PreT + SpaceToDepth(DCR; two unequal-block stages for Focus order) + PostT + [Gather]` |
 | `Transpose` | `ChannelShuffleFusion`, then `TransposeReshapeTransposeFusion` | ChannelShuffle (5-node); `Transpose→Reshape→Transpose` → Reshape |
-| *(dynamic)* | `UDOQDQFusion` | `DQ→UDO→Q` → QNN custom op, via `registerUDO` |
+| Configured in `op_packages` | `UDOQDQFusion` | Runs the matching operator with a QNN custom package |
 
 ## 8. Common Pitfalls (fusion-specific)
 

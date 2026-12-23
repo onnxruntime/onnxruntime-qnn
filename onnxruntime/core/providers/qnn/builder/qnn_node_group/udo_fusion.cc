@@ -5,22 +5,19 @@
 #include "core/providers/qnn/builder/qnn_node_group/udo_fusion.h"
 
 #include <algorithm>
-#include <cassert>
 #include <gsl/gsl>
-#include <limits>
 #include <map>
+#include <limits>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include <QnnOpDef.h>
 
-#include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
-#include "core/providers/qnn/builder/qnn_node_group/utils.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/ort_api.h"
 
@@ -28,6 +25,163 @@ namespace onnxruntime {
 namespace qnn {
 
 namespace {
+
+Ort::Status GetIoSlots(const QnnModelWrapper& wrapper, const OrtNodeUnit& target,
+                       const std::map<size_t, const OrtNodeUnit*>& input_dqs,
+                       const std::map<size_t, const OrtNodeUnit*>& output_qs,
+                       std::vector<UDOQDQFusion::IoSlot>& input_slots,
+                       std::vector<UDOQDQFusion::IoSlot>& output_slots) {
+  const OrtApi& api = wrapper.GetOrtApi();
+  std::unordered_set<std::string> reserved;
+  auto get_values = [&](const auto* owner, auto count_fn, auto values_fn,
+                        std::vector<const OrtValueInfo*>& values) -> Ort::Status {
+    size_t count = 0;
+    ORT_CXX_RETURN_ON_API_FAIL(count_fn(owner, &count));
+    values.resize(count);
+    ORT_CXX_RETURN_ON_API_FAIL(values_fn(owner, values.data(), count));
+    for (const auto* value : values) {
+      if (value != nullptr) {
+        const char* name = nullptr;
+        ORT_CXX_RETURN_ON_API_FAIL(api.GetValueInfoName(value, &name));
+        if (name != nullptr) reserved.emplace(name);
+      }
+    }
+    return Ort::Status();
+  };
+  std::vector<const OrtValueInfo*> inputs, outputs;
+  RETURN_IF_ERROR(get_values(&target.GetNode(), api.Node_GetNumInputs, api.Node_GetInputs, inputs));
+  RETURN_IF_ERROR(get_values(&target.GetNode(), api.Node_GetNumOutputs, api.Node_GetOutputs, outputs));
+  const bool has_holes = std::find(inputs.begin(), inputs.end(), nullptr) != inputs.end() ||
+                         std::find(outputs.begin(), outputs.end(), nullptr) != outputs.end();
+  if (has_holes) {
+    // Reserve all graph names, including unused inputs, before binding optional slots.
+    const OrtGraph* graph = &wrapper.GetOrtGraph();
+    std::vector<const OrtValueInfo*> values;
+    RETURN_IF_ERROR(get_values(graph, api.Graph_GetNumInputs, api.Graph_GetInputs, values));
+    RETURN_IF_ERROR(get_values(graph, api.Graph_GetNumOutputs, api.Graph_GetOutputs, values));
+    RETURN_IF_ERROR(get_values(graph, api.Graph_GetNumInitializers, api.Graph_GetInitializers, values));
+    size_t count = 0;
+    ORT_CXX_RETURN_ON_API_FAIL(api.Graph_GetNumNodes(graph, &count));
+    std::vector<const OrtNode*> nodes(count);
+    ORT_CXX_RETURN_ON_API_FAIL(api.Graph_GetNodes(graph, nodes.data(), count));
+    for (const auto* node : nodes) {
+      RETURN_IF_ERROR(get_values(node, api.Node_GetNumInputs, api.Node_GetInputs, values));
+      RETURN_IF_ERROR(get_values(node, api.Node_GetNumOutputs, api.Node_GetOutputs, values));
+    }
+    for (const auto& entry : wrapper.GetModelTensorsMap()) reserved.emplace(entry.first);
+  }
+  auto bind = [&](const auto& values, const auto& definitions, const auto& edges,
+                  bool is_input, auto& slots) -> Ort::Status {
+    RETURN_IF(values.size() != definitions.size(), "Custom op I/O metadata does not match the original slots.");
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (values[i] == nullptr) {
+        RETURN_IF(definitions[i].Exists(), "Absent custom op slot has tensor metadata.");
+        const std::string base = utils::NodeUnitBaseName(target) +
+                                 (is_input ? "_null_input_" : "_null_output_") + std::to_string(i);
+        std::string name = base;
+        for (size_t suffix = 1; !reserved.emplace(name).second; ++suffix) name = base + "_" + std::to_string(suffix);
+        slots.push_back({nullptr, std::move(name)});
+      } else {
+        RETURN_IF_NOT(definitions[i].Exists(), "Present custom op slot has unrepresentable tensor metadata.");
+        const auto edge = edges.find(i);
+        const auto* definition = edge == edges.end() ? &definitions[i]
+                                 : is_input          ? &edge->second->Inputs()[0]
+                                                     : &edge->second->Outputs()[0];
+        RETURN_IF_NOT(definition->Exists() && definition->type != ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED,
+                      "Custom op boundary has unrepresentable tensor metadata.");
+        if (target.UnitType() == OrtNodeUnit::Type::QDQGroup) {
+          // A failed Q/DQ parse must not silently replace the grouped boundary with float I/O.
+          for (const auto* node : is_input ? target.GetDQNodes() : target.GetQNodes()) {
+            std::vector<const OrtValueInfo*> connected, boundary;
+            RETURN_IF_ERROR(get_values(node, is_input ? api.Node_GetNumOutputs : api.Node_GetNumInputs,
+                                       is_input ? api.Node_GetOutputs : api.Node_GetInputs, connected));
+            if (connected.empty() || connected[0] != values[i]) continue;
+            RETURN_IF_ERROR(get_values(node, is_input ? api.Node_GetNumInputs : api.Node_GetNumOutputs,
+                                       is_input ? api.Node_GetInputs : api.Node_GetOutputs, boundary));
+            RETURN_IF(boundary.empty() || boundary[0] == nullptr || !definition->quant_param.has_value(),
+                      "Custom op grouped boundary has unrepresentable quantization metadata.");
+            const char* name = nullptr;
+            ORT_CXX_RETURN_ON_API_FAIL(api.GetValueInfoName(boundary[0], &name));
+            RETURN_IF(name == nullptr || definition->name != name,
+                      "Custom op grouped boundary does not match its Q/DQ edge.");
+          }
+        }
+        slots.push_back({definition, definition->name});
+      }
+    }
+    return Ort::Status();
+  };
+  RETURN_IF_ERROR(bind(inputs, target.Inputs(), input_dqs, true, input_slots));
+  return bind(outputs, target.Outputs(), output_qs, false, output_slots);
+}
+
+bool SameQuantization(const QnnQuantParamsWrapper& lhs, const QnnQuantParamsWrapper& rhs) {
+  const auto& a = lhs.Get();
+  const auto& b = rhs.Get();
+  if (a.encodingDefinition != b.encodingDefinition || a.quantizationEncoding != b.quantizationEncoding) return false;
+  if (a.encodingDefinition != QNN_DEFINITION_DEFINED) return true;
+  auto same_scale_offsets = [](const auto* x, const auto* y, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      if (x[i].scale != y[i].scale || x[i].offset != y[i].offset) return false;
+    }
+    return true;
+  };
+  switch (a.quantizationEncoding) {
+    case QNN_QUANTIZATION_ENCODING_SCALE_OFFSET:
+      return same_scale_offsets(&a.scaleOffsetEncoding, &b.scaleOffsetEncoding, 1);
+    case QNN_QUANTIZATION_ENCODING_BW_SCALE_OFFSET:
+      return a.bwScaleOffsetEncoding.bitwidth == b.bwScaleOffsetEncoding.bitwidth &&
+             same_scale_offsets(&a.bwScaleOffsetEncoding, &b.bwScaleOffsetEncoding, 1);
+    case QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET:
+      return a.axisScaleOffsetEncoding.axis == b.axisScaleOffsetEncoding.axis &&
+             a.axisScaleOffsetEncoding.numScaleOffsets == b.axisScaleOffsetEncoding.numScaleOffsets &&
+             same_scale_offsets(a.axisScaleOffsetEncoding.scaleOffset, b.axisScaleOffsetEncoding.scaleOffset,
+                                a.axisScaleOffsetEncoding.numScaleOffsets);
+    case QNN_QUANTIZATION_ENCODING_BW_AXIS_SCALE_OFFSET: {
+      const auto& x = a.bwAxisScaleOffsetEncoding;
+      const auto& y = b.bwAxisScaleOffsetEncoding;
+      if (x.axis != y.axis || x.bitwidth != y.bitwidth || x.numElements != y.numElements) return false;
+      for (size_t i = 0; i < x.numElements; ++i) {
+        if (x.scales[i] != y.scales[i] || (x.offsets ? x.offsets[i] : 0) != (y.offsets ? y.offsets[i] : 0)) return false;
+      }
+      return true;
+    }
+    case QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION: {
+      const auto& x = *a.blockwiseExpansion;
+      const auto& y = *b.blockwiseExpansion;
+      const size_t channels = lhs.GetPerChannelScalesSize();
+      if (channels != rhs.GetPerChannelScalesSize() || x.axis != y.axis ||
+          x.numBlocksPerAxis != y.numBlocksPerAxis || x.blockScaleBitwidth != y.blockScaleBitwidth ||
+          x.blockScaleStorageType != y.blockScaleStorageType ||
+          !same_scale_offsets(x.scaleOffsets, y.scaleOffsets, channels)) return false;
+      // Init(OrtNodeUnitIODef) produces 8-bit block scales.
+      return x.blockScaleStorageType == QNN_BLOCKWISE_EXPANSION_BITWIDTH_SCALE_STORAGE_8 &&
+             std::equal(x.blocksScale8, x.blocksScale8 + channels * x.numBlocksPerAxis, y.blocksScale8);
+    }
+    default:
+      return false;
+  }
+}
+
+Ort::Status CheckExclusiveConsumer(const OrtApi& ort_api, const OrtValueInfo* value_info,
+                                   const OrtNode* expected_consumer, bool allow_multiple_uses = false) {
+  bool is_graph_output = false;
+  ORT_CXX_RETURN_ON_API_FAIL(ort_api.ValueInfo_IsGraphOutput(value_info, &is_graph_output));
+  RETURN_IF(is_graph_output, "Cannot fuse a float value that is a graph output.");
+
+  size_t num_consumers = 0;
+  ORT_CXX_RETURN_ON_API_FAIL(ort_api.ValueInfo_GetValueNumConsumers(value_info, &num_consumers));
+  RETURN_IF(num_consumers == 0 || (!allow_multiple_uses && num_consumers != 1),
+            "Cannot fuse a float value without an exclusive consumer.");
+  std::vector<const OrtNode*> consumers(num_consumers);
+  std::vector<int64_t> consumer_indices(num_consumers);
+  ORT_CXX_RETURN_ON_API_FAIL(ort_api.ValueInfo_GetValueConsumers(value_info, consumers.data(),
+                                                                 consumer_indices.data(), num_consumers));
+  for (const OrtNode* consumer : consumers) {
+    RETURN_IF(consumer != expected_consumer, "Cannot fuse a float value consumed outside the UDO candidate.");
+  }
+  return Ort::Status();
+}
 
 Ort::Status GetInputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
                               const OrtNodeUnit& node_unit,
@@ -46,6 +200,9 @@ Ort::Status GetInputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
 
   for (size_t i = 0; i < num_inputs; ++i) {
     const OrtValueInfo* input_value_info = inputs[i];
+    if (input_value_info == nullptr) {
+      continue;
+    }
 
     // Get the producer of this input
     const OrtNode* input_node = nullptr;
@@ -54,10 +211,15 @@ Ort::Status GetInputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
       const auto input_node_unit_it = node_unit_map.find(input_node);
       RETURN_IF(input_node_unit_it == node_unit_map.end(), "Input node has no OrtNodeUnit mapping.");
       const OrtNodeUnit* input_node_unit = input_node_unit_it->second;
+      if (input_node_unit->OpType() != kOpDequantizeLinear) {
+        continue;
+      }
+
+      RETURN_IF_ERROR(CheckExclusiveConsumer(ort_api, input_value_info, &node, /*allow_multiple_uses=*/true));
 
       // Check if input quant node has already been handled. Should not be the case if the calling
       // fusion function has been called in topological order, but check to be safe.
-      RETURN_IF(input_node_unit->OpType() == kOpDequantizeLinear && qnn_node_group_map.count(input_node_unit) != 0,
+      RETURN_IF(qnn_node_group_map.count(input_node_unit) != 0,
                 "Input quant node has been added");
 
       RETURN_IF(input_node_unit->UnitType() != OrtNodeUnit::Type::SingleNode, "Input node is not in single format.");
@@ -70,6 +232,7 @@ Ort::Status GetInputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
 Ort::Status GetOutputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
                                const OrtNodeUnit& node_unit,
                                const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map,
+                               const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& qnn_node_group_map,
                                /*out*/ std::map<size_t, const OrtNodeUnit*>& output_node_units) {
   const OrtApi& ort_api = qnn_model_wrapper.GetOrtApi();
   const OrtNode& node = node_unit.GetNode();
@@ -83,9 +246,12 @@ Ort::Status GetOutputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
 
   for (size_t i = 0; i < num_outputs; ++i) {
     const OrtValueInfo* output_value_info = outputs[i];
+    if (output_value_info == nullptr) {
+      continue;
+    }
 
     // Get the consumer of this output
-    size_t num_consumers;
+    size_t num_consumers = 0;
     ORT_CXX_RETURN_ON_API_FAIL(ort_api.ValueInfo_GetValueNumConsumers(output_value_info, &num_consumers));
     std::vector<const OrtNode*> output_nodes(num_consumers);
     std::vector<int64_t> output_consumer_indices(num_consumers);
@@ -93,12 +259,20 @@ Ort::Status GetOutputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
                                                                    output_nodes.data(),
                                                                    output_consumer_indices.data(),
                                                                    num_consumers));
-    if (!output_nodes.empty() && output_nodes[0] != nullptr) {
-      const OrtNode* output_node = output_nodes[0];
+    for (const OrtNode* output_node : output_nodes) {
+      if (output_node == nullptr) {
+        continue;
+      }
       const auto output_node_unit_it = node_unit_map.find(output_node);
       RETURN_IF(output_node_unit_it == node_unit_map.end(), "Output node has no OrtNodeUnit mapping.");
       const OrtNodeUnit* output_node_unit = output_node_unit_it->second;
+      if (output_node_unit->OpType() != kOpQuantizeLinear) {
+        continue;
+      }
 
+      RETURN_IF_ERROR(CheckExclusiveConsumer(ort_api, output_value_info, output_node));
+      RETURN_IF(output_consumer_indices[0] != 0, "UDO output is not the QuantizeLinear data input.");
+      RETURN_IF(qnn_node_group_map.count(output_node_unit) != 0, "Output quant node has been added.");
       RETURN_IF(output_node_unit->UnitType() != OrtNodeUnit::Type::SingleNode, "Output node is not in single format.");
       output_node_units[i] = output_node_unit;
     }
@@ -110,77 +284,46 @@ static Ort::Status CreateOrValidateOnQnn(
     const std::string& op_type,
     const std::string& op_package,
     QnnModelWrapper& qnn_model_wrapper,
-    const std::map<size_t, const OrtNodeUnit*>& input_node_units,
     const OrtNodeUnit& node_unit,
-    const std::map<size_t, const OrtNodeUnit*>& output_node_units,
+    const std::vector<UDOQDQFusion::IoSlot>& input_slots,
+    const std::vector<UDOQDQFusion::IoSlot>& output_slots,
     bool do_op_validation,
     const Ort::Logger& logger) {
-  ORT_UNUSED_PARAMETER(do_op_validation);
-
   const OrtApi& ort_api = qnn_model_wrapper.GetOrtApi();
   const std::string node_name = utils::UniqueNameGenerator().New(node_unit);
 
-  // get qnn inputs
-  const auto& inputs = node_unit.Inputs();
-  std::vector<std::string> input_names;
-  for (size_t i = 0; i < inputs.size(); i++) {
-    const OrtNodeUnit* input_edge_src_node_unit = (input_node_units.find(i) != input_node_units.end()) ? input_node_units.at(i) : nullptr;
-    if (!inputs[i].Exists()) {
-      continue;
+  std::vector<std::string> input_names, output_names;
+  auto add_slots = [&](const auto& slots, auto& names) -> Ort::Status {
+    for (const auto& slot : slots) {
+      if (slot.definition == nullptr) {
+        if (qnn_model_wrapper.IsQnnTensorWrapperExist(slot.name)) {
+          RETURN_IF(qnn_model_wrapper.GetQnnTensorWrapper(slot.name).GetTensorType() != QNN_TENSOR_TYPE_NULL,
+                    "Custom op optional slot collides with a live tensor.");
+        } else {
+          RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(QnnTensorWrapper::MakeNull(slot.name)),
+                        "Failed to add null tensor.");
+        }
+      } else {
+        TensorInfo info;
+        RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(*slot.definition, info));
+        QnnTensorWrapper tensor;
+        RETURN_IF_ERROR(qnn_model_wrapper.MakeTensorWrapper(info, slot.name, tensor));
+        if (qnn_model_wrapper.IsQnnTensorWrapperExist(slot.name)) {
+          const auto& existing = qnn_model_wrapper.GetQnnTensorWrapper(slot.name);
+          RETURN_IF(existing.GetTensorType() == QNN_TENSOR_TYPE_NULL ||
+                        existing.GetTensorDataType() != tensor.GetTensorDataType() || existing.GetTensorDims() != tensor.GetTensorDims() ||
+                        !SameQuantization(existing.GetQnnQuantParams(), tensor.GetQnnQuantParams()),
+                    "Custom op tensor name has conflicting type, shape or quantization encoding.");
+        } else {
+          RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(tensor)), "Failed to add custom op tensor.");
+        }
+      }
+      names.push_back(slot.name);
     }
-
-    // since input could come from initialize or graph input, which are not OrtNodeUnit,
-    // we have to compare the name to get the correct order
-    std::string input_name = inputs[i].name;
-    const OrtNodeUnitIODef* input_def = &inputs[i];
-    if (input_edge_src_node_unit && input_edge_src_node_unit->OpType() == kOpDequantizeLinear) {
-      input_name = input_edge_src_node_unit->Inputs()[0].name;
-      input_def = &(input_edge_src_node_unit->Inputs()[0]);
-    }
-
-    if (!qnn_model_wrapper.IsQnnTensorWrapperExist(input_name)) {
-      TensorInfo tensor_info;
-      RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(*input_def, tensor_info));
-
-      QnnTensorWrapper tensor_wrapper;
-      RETURN_IF_ERROR(qnn_model_wrapper.MakeTensorWrapper(tensor_info, input_name, tensor_wrapper));
-      RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(tensor_wrapper)),
-                    ("Failed to add tensor: " + input_name).c_str());
-    } else {
-      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, ("Tensor already added, skip it: " + input_name).c_str());
-    }
-
-    input_names.emplace_back(input_name);
-  }
-
-  // get qnn outputs
-  const auto& outputs = node_unit.Outputs();
-  std::vector<std::string> output_names;
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    const OrtNodeUnit* output_edge_dst_node_unit = (output_node_units.find(i) != output_node_units.end()) ? output_node_units.at(i) : nullptr;
-    if (!outputs[i].Exists()) {
-      continue;
-    }
-    std::string output_name = outputs[i].name;
-    const OrtNodeUnitIODef* output_def = &outputs[i];
-    if (output_edge_dst_node_unit && output_edge_dst_node_unit->OpType() == kOpQuantizeLinear) {
-      output_name = output_edge_dst_node_unit->Outputs()[0].name;
-      output_def = &(output_edge_dst_node_unit->Outputs()[0]);
-    }
-
-    TensorInfo output_info = {};
-    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(*output_def, output_info));
-    bool is_graph_output = qnn_model_wrapper.IsGraphOutput(output_name);
-
-    Qnn_TensorType_t tensor_type = is_graph_output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE;
-    QnnTensorWrapper output_tensor_wrapper(output_name,
-                                           tensor_type,
-                                           output_info.qnn_data_type,
-                                           std::move(output_info.quant_param),
-                                           std::move(output_info.shape));
-    RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(output_tensor_wrapper)), "Failed to add tensor.");
-    output_names.emplace_back(output_name);
-  }
+    return Ort::Status();
+  };
+  RETURN_IF_ERROR(add_slots(input_slots, input_names));
+  RETURN_IF_ERROR(add_slots(output_slots, output_names));
 
   // get qnn params
   size_t num_attributes = 0;
@@ -233,10 +376,13 @@ static Ort::Status CreateOrValidateOnQnn(
                       ("Failed to get values from attr " + attr_name +
                        " in op " + node_name + " to qnn_model_wrapper.")
                           .c_str());
+        RETURN_IF(optional_int64.value() < std::numeric_limits<int32_t>::min() ||
+                      optional_int64.value() > std::numeric_limits<int32_t>::max(),
+                  "Custom op INT attribute is outside the INT32 package ABI.");
         RETURN_IF_ERROR(AddQnnScalar<int32_t>(qnn_model_wrapper,
                                               node_unit.Index(),
                                               node_name,
-                                              SafeInt<int32_t>(optional_int64.value()),
+                                              static_cast<int32_t>(optional_int64.value()),
                                               attr_name,
                                               param_names));
         break;
@@ -249,7 +395,10 @@ static Ort::Status CreateOrValidateOnQnn(
                           .c_str());
         std::vector<int32_t> int32s_data(optional_int64s.value().size(), 0);
         for (size_t i = 0; i < optional_int64s.value().size(); i++) {
-          int32s_data[i] = SafeInt<int32_t>(optional_int64s.value()[i]);
+          const int64_t value = optional_int64s.value()[i];
+          RETURN_IF(value < std::numeric_limits<int32_t>::min() || value > std::numeric_limits<int32_t>::max(),
+                    "Custom op INTS attribute is outside the INT32 package ABI.");
+          int32s_data[i] = static_cast<int32_t>(value);
         }
         auto param_wrapper = createQnnParamWrapper<int32_t>(node_unit.Index(), node_name, attr_name,
                                                             {static_cast<uint32_t>(int32s_data.size())}, std::move(int32s_data));
@@ -298,28 +447,59 @@ std::unique_ptr<IQnnNodeGroup> UDOQDQFusion::TryFusion(
     const OrtNodeUnit& udo_node_unit,
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
-    const Ort::Logger& logger) {
+    const Ort::Logger& logger,
+    Mode mode) {
+  const bool fuse_qdq = mode == Mode::Fused;
+  const std::string diagnostic = "UDO node '" + udo_node_unit.Name() + "', package '" + op_package +
+                                 "', candidate " + (mode == Mode::Grouped ? "grouped" : fuse_qdq ? "fused"
+                                                                                                 : "unfused");
+  const bool is_qdq_group = udo_node_unit.UnitType() == OrtNodeUnit::Type::QDQGroup;
+  if (is_qdq_group && (udo_node_unit.GetRedundantClipNode() || udo_node_unit.GetOutputReshapeNode())) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                (diagnostic + " rejected: existing QDQ groups with extra Clip/Reshape nodes are not supported.").c_str());
+    return nullptr;
+  }
   // find all input DequantizeLinear nodes
   std::map<size_t, const OrtNodeUnit*> input_node_units;
-  Ort::Status status = GetInputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, node_unit_to_qnn_node_group, input_node_units);
-  if (!status.IsOK()) {
-    return nullptr;
-  }
-
   // find all output QuantizeLinear nodes
   std::map<size_t, const OrtNodeUnit*> output_node_units;
-  status = GetOutputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, output_node_units);
+  if (fuse_qdq) {
+    Ort::Status status = GetInputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, node_unit_to_qnn_node_group, input_node_units);
+    if (!status.IsOK()) {
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (diagnostic + " rejected: " + status.GetErrorMessage()).c_str());
+      return nullptr;
+    }
+    status = GetOutputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, node_unit_to_qnn_node_group, output_node_units);
+    if (!status.IsOK()) {
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (diagnostic + " rejected: " + status.GetErrorMessage()).c_str());
+      return nullptr;
+    }
+  }
+
+  if (fuse_qdq && input_node_units.empty() && output_node_units.empty()) {
+    return nullptr;  // The caller will validate the identical unfused I/O once.
+  }
+
+  std::vector<IoSlot> input_slots, output_slots;
+  Ort::Status status = GetIoSlots(qnn_model_wrapper, udo_node_unit, input_node_units, output_node_units,
+                                  input_slots, output_slots);
+  if (status.IsOK()) {
+    status = CreateOrValidateOnQnn(op_type, op_package, qnn_model_wrapper, udo_node_unit,
+                                   input_slots, output_slots, true, logger);
+  }
   if (!status.IsOK()) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (diagnostic + " rejected: " + status.GetErrorMessage()).c_str());
+    if (!fuse_qdq || is_qdq_group) {
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                  ("No UDO candidate accepted for node '" + udo_node_unit.Name() +
+                   "' in package '" + op_package + "'; continuing with remaining candidates or native support checks.")
+                      .c_str());
+    }
     return nullptr;
   }
 
-  // Convert UDO node
-  status = CreateOrValidateOnQnn(op_type, op_package, qnn_model_wrapper, input_node_units, udo_node_unit, output_node_units, true, logger);
-  if (!status.IsOK()) {
-    return nullptr;
-  }
-
-  return std::make_unique<UDOQDQFusion>(op_type, op_package, input_node_units, udo_node_unit, output_node_units);
+  return std::make_unique<UDOQDQFusion>(op_type, op_package, input_node_units, udo_node_unit, output_node_units,
+                                        std::move(input_slots), std::move(output_slots));
 }
 
 UDOQDQFusion::UDOQDQFusion(
@@ -327,36 +507,35 @@ UDOQDQFusion::UDOQDQFusion(
     const std::string& op_package,
     const std::map<size_t, const OrtNodeUnit*>& input_node_units,
     const OrtNodeUnit& node_unit,
-    const std::map<size_t, const OrtNodeUnit*>& output_node_units)
+    const std::map<size_t, const OrtNodeUnit*>& output_node_units,
+    std::vector<IoSlot> input_slots,
+    std::vector<IoSlot> output_slots)
     : op_type_(op_type),
       op_package_(op_package),
-      input_node_units_(input_node_units),
       node_unit_(&node_unit),
-      output_node_units_(output_node_units) {
+      input_slots_(std::move(input_slots)),
+      output_slots_(std::move(output_slots)) {
   // only return input dq nodes / node unit / output q nodes since they are the same group
-  for (auto& input_node_unit : input_node_units_) {
-    if (input_node_unit.second->OpType() == kOpDequantizeLinear) {
+  for (auto& input_node_unit : input_node_units) {
+    if (std::find(all_nodes_.begin(), all_nodes_.end(), input_node_unit.second) == all_nodes_.end()) {
       all_nodes_.push_back(input_node_unit.second);
     }
   }
   all_nodes_.push_back(node_unit_);
-  for (auto& output_node_unit : output_node_units_) {
-    if (output_node_unit.second->OpType() == kOpQuantizeLinear) {
-      all_nodes_.push_back(output_node_unit.second);
-    }
+  for (auto& output_node_unit : output_node_units) {
+    all_nodes_.push_back(output_node_unit.second);
   }
 }
 Ort::Status UDOQDQFusion::IsSupported(QnnModelWrapper& qmw, const Ort::Logger& logger) const {
-  return CreateOrValidateOnQnn(op_type_, op_package_, qmw, input_node_units_, *node_unit_, output_node_units_, true, logger);
+  return CreateOrValidateOnQnn(op_type_, op_package_, qmw, *node_unit_, input_slots_, output_slots_, true, logger);
 }
 
 Ort::Status UDOQDQFusion::AddToModelBuilder(QnnModelWrapper& qmw, const Ort::Logger& logger) const {
-  return CreateOrValidateOnQnn(op_type_, op_package_, qmw, input_node_units_, *node_unit_, output_node_units_, false, logger);
+  return CreateOrValidateOnQnn(op_type_, op_package_, qmw, *node_unit_, input_slots_, output_slots_, false, logger);
 }
 
 gsl::span<const OrtNodeUnit* const> UDOQDQFusion::GetNodeUnits() const {
-  auto res = gsl::make_span<const OrtNodeUnit* const>(all_nodes_.data(), all_nodes_.size());
-  return res;
+  return gsl::make_span<const OrtNodeUnit* const>(all_nodes_.data(), all_nodes_.size());
 }
 
 const OrtNodeUnit* UDOQDQFusion::GetTargetNodeUnit() const {

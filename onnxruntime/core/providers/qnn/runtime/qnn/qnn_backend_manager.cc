@@ -3183,13 +3183,6 @@ Ort::Status QnnBackendManager::LoadOpPackage() {
     RETURN_IF(QNN_SUCCESS != result,
               ("Failed to register op package to backend. Error: " + QnnErrorHandleToString(result)).c_str());
     ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE, "Successfully register the op package.");
-    std::string op_package_for_registration = op_package.interface;
-    std::string suffix = "InterfaceProvider";
-    if (op_package_for_registration.size() >= suffix.size() &&
-        op_package_for_registration.compare(op_package_for_registration.size() - suffix.size(), suffix.size(), suffix) == 0) {
-      op_package_for_registration.erase(op_package_for_registration.size() - suffix.size());
-    }
-    registerUDO(op_package.op_type, op_package_for_registration);
   }
 
   return Ort::Status();

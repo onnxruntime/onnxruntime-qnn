@@ -17,18 +17,29 @@ namespace qnn {
 
 class QnnModelWrapper;
 /// <summary>
-/// Represents a fusion of a DQ - UDO - Q
-/// This is translated into a QNN custom op. One day this should be implemented in the QDQ actions.
-/// The contained OrtNodeUnits are of type SingleNode since they are not a part of a QDQ node unit.
+/// Represents a UDO using an existing QDQ group or a standalone target with optional DQ/Q fusion.
 /// </summary>
 class UDOQDQFusion : public IQnnNodeGroup {
  public:
+  enum class Mode {
+    Grouped,  // Use ORT's existing QDQ group as-is, without splitting it on rejection.
+    Fused,    // Try folding nearby DQ/Q into a standalone target.
+    Unfused,  // Use the standalone target's original I/O and leave DQ/Q in place.
+  };
+
+  struct IoSlot {
+    const OrtNodeUnitIODef* definition;  // nullptr only for an absent ONNX slot.
+    std::string name;
+  };
+
   UDOQDQFusion(
       const std::string& op_type,
       const std::string& op_package,
       const std::map<size_t, const OrtNodeUnit*>& input_dq_units,
       const OrtNodeUnit& node_unit,
-      const std::map<size_t, const OrtNodeUnit*>& output_q_units);
+      const std::map<size_t, const OrtNodeUnit*>& output_q_units,
+      std::vector<IoSlot> input_slots,
+      std::vector<IoSlot> output_slots);
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(UDOQDQFusion);
 
   Ort::Status IsSupported(QnnModelWrapper& qmw, const Ort::Logger& logger) const override;
@@ -38,30 +49,31 @@ class UDOQDQFusion : public IQnnNodeGroup {
   std::string_view Type() const override { return "UDOQDQFusion"; }
 
   /// <summary>
-  /// Traverses graph to check if the given starting OrtNodeUnit is part of a valid sequence.
-  /// If so, returns a IQnnNodeGroup that contains the UDO, 2x DQ and Q OrtNodeUnits.
+  /// Validates grouped I/O for an existing QDQ group, or original/fused I/O for a standalone target.
   /// </summary>
   /// <param name="qnn_model_wrapper">Used for validation and traverse/query the graph</param>
-  /// <param name="input_dq_unit">DQ  node unit that could start the sequence</param>
+  /// <param name="udo_node_unit">UDO target node unit</param>
   /// <param name="node_to_node_unit">Maps a Node to a OrtNodeUnit.</param>
   /// <param name="node_unit_to_qnn_node_group">Maps a OrtNodeUnit to a IQnnNodeGroup.</param>
   /// <param name="logger"></param>
+  /// <param name="mode">Grouped I/O, surrounding DQ/Q fusion, or original standalone I/O</param>
   /// <returns>A valid IQnnNodeGroup on success or an empty std::unique_ptr otherwise</returns>
   static std::unique_ptr<IQnnNodeGroup> TryFusion(
       const std::string& op_type,
       const std::string& op_package,
       QnnModelWrapper& qnn_model_wrapper,
-      const OrtNodeUnit& input_dq_unit,
+      const OrtNodeUnit& udo_node_unit,
       const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
       const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
-      const Ort::Logger& logger);
+      const Ort::Logger& logger,
+      Mode mode);
 
  private:
   const std::string op_type_;
   const std::string op_package_;
-  const std::map<size_t, const OrtNodeUnit*> input_node_units_;
   const OrtNodeUnit* node_unit_;
-  const std::map<size_t, const OrtNodeUnit*> output_node_units_;
+  const std::vector<IoSlot> input_slots_;
+  const std::vector<IoSlot> output_slots_;
   std::vector<const OrtNodeUnit*> all_nodes_;
 };
 

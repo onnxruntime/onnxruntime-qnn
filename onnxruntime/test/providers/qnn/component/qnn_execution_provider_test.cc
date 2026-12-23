@@ -878,6 +878,53 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_SharedBackendManagerWithDifferentAllo
   }
 }
 
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_SharedBackendRequiresMatchingOpPackages) {
+  constexpr const char* packages = "Add:libFirst.so:FirstInterfaceProvider:HTP,Add:libSecond.so:SecondInterfaceProvider:HTP";
+  EpStubContext owner_ctx;
+  owner_ctx.session_config[EPKey("htp_share_resource_optimization")] = "1";
+  owner_ctx.session_config[EPKey("op_packages")] = packages;
+  auto owner_factory = MakeFactory(owner_ctx);
+  auto owner_ep = MakeEp(*owner_factory, owner_ctx);
+
+  for (const char* different_packages : {
+           "",
+           "Add:libFirst.so:FirstInterfaceProvider:HTP",
+           "Add:libFirst.so:FirstInterfaceProvider:HTP,Add:libSecond.so:SecondInterfaceProvider:HTP,Mul:libThird.so:ThirdInterfaceProvider:HTP",
+           "Add:libSecond.so:SecondInterfaceProvider:HTP,Add:libFirst.so:FirstInterfaceProvider:HTP",
+       }) {
+    SCOPED_TRACE(different_packages);
+    EpStubContext ctx;
+    ctx.session_config[EPKey("htp_share_resource_optimization")] = "1";
+    ctx.session_config[EPKey("op_packages")] = different_packages;
+    auto factory = MakeFactory(ctx);
+    try {
+      auto ep = MakeEp(*factory, ctx);
+      FAIL() << "Expected mismatched op_packages to be rejected.";
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string_view(e.what()).find("Use the same op_packages entries in the same order"),
+                std::string_view::npos);
+    }
+  }
+
+  EpStubContext ctx;
+  ctx.session_config[EPKey("htp_share_resource_optimization")] = "1";
+  ctx.session_config[EPKey("op_packages")] = packages;
+  auto factory = MakeFactory(ctx);
+  EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HostAndDspRegistrationsShareOnePackageRoute) {
+  EpStubContext ctx;
+  ctx.session_config[EPKey("op_packages")] =
+      "Add:libHost.so:MyAddInterfaceProvider:CPU,Add:libOther.so:OtherInterfaceProvider:HTP,Add:libDsp.so:MyAddInterfaceProvider:HTP";
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+
+  const auto& packages = GetModelSettingsForTest(*ep).udo_packages;
+  ASSERT_EQ(packages.count("Add"), 1u);
+  EXPECT_EQ(packages.at("Add"), (std::vector<std::string>{"MyAdd", "Other"}));
+}
+
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_HtpSharedResourceOptimizationInvalid_Throws) {
   for (const char* invalid_value : {"-1", "3", "abc", "1abc", "+1", " 1", "99999999999999999999999999999999999999"}) {
     SCOPED_TRACE(invalid_value);
