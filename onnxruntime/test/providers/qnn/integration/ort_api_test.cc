@@ -19,18 +19,19 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && (defined(__linux__) || defined(_WIN32))
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include "gtest/gtest.h"
 #include "onnxruntime_cxx_api.h"
-#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
 #include "onnxruntime_session_options_config_keys.h"
-#endif
 
 #include "test/providers/qnn/integration/qnn_test_utils.h"
 
@@ -58,6 +59,75 @@ class QnnInteg_OrtApiTest : public ::testing::Test {
   Ort::SessionOptions session_opts_;
 };
 
+// Assert assignment of the named source nodes, in the same QNN partition.
+// For a standalone Q or DQ this checks the conversion itself, not its neighbor.
+static void AssertQnnPartitionContains(const Ort::Session& session,
+                                       std::initializer_list<const char*> expected_nodes) {
+  std::vector<std::vector<std::string>> qnn_partitions;
+  for (const auto& partition : session.GetEpGraphAssignmentInfo()) {
+    if (partition.GetEpName() != "QNNExecutionProvider") continue;
+    auto& names = qnn_partitions.emplace_back();
+    for (const auto& node : partition.GetNodes()) {
+      names.push_back(node.GetName());
+    }
+    if (std::all_of(expected_nodes.begin(), expected_nodes.end(), [&](const char* name) {
+          return std::find(names.begin(), names.end(), name) != names.end();
+        })) {
+      return;
+    }
+  }
+  ADD_FAILURE() << "Expected one QNN partition containing " << testing::PrintToString(expected_nodes)
+                << "; QNN partitions: " << testing::PrintToString(qnn_partitions);
+}
+
+template <typename Input, typename Output>
+static void RunOrtApiModelAndAssertOutput(const Ort::Model& model, const Ort::SessionOptions& options,
+                                          std::initializer_list<const char*> expected_nodes,
+                                          const char* input_name, const char* output_name,
+                                          const std::vector<int64_t>& input_shape, std::vector<Input> input_data,
+                                          const std::vector<int64_t>& expected_shape,
+                                          const std::vector<Output>& expected_output,
+                                          float tolerance = 1e-6f) {
+  auto session_options = options.Clone();
+  session_options.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");
+  Ort::Session session{nullptr};
+  try {
+    session = Ort::Session(*ort_env, model, session_options);
+  } catch (const Ort::Exception& e) {
+    GTEST_SKIP() << "QNN HTP EP failed to compile model — coverage goal not reached: " << e.what();
+  }
+
+  AssertQnnPartitionContains(session, expected_nodes);
+
+  auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+  auto input = Ort::Value::CreateTensor<Input>(memory, input_data.data(), input_data.size(),
+                                               input_shape.data(), input_shape.size());
+  const std::vector<Ort::Value> outputs = session.Run(Ort::RunOptions{}, &input_name, &input, 1, &output_name, 1);
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto info = outputs.front().GetTensorTypeAndShapeInfo();
+  ASSERT_EQ(info.GetShape(), expected_shape);
+  ASSERT_EQ(info.GetElementType(), Ort::TypeToTensorType<Output>::type);
+  ASSERT_EQ(info.GetElementCount(), expected_output.size());
+  const Output* actual = outputs.front().GetTensorData<Output>();
+  for (size_t i = 0; i < expected_output.size(); ++i) {
+    if constexpr (std::is_floating_point_v<Output>) {
+      EXPECT_NEAR(actual[i], expected_output[i], tolerance) << "Output index " << i;
+    } else {
+      EXPECT_EQ(actual[i], expected_output[i]) << "Output index " << i;
+    }
+  }
+}
+
+static void AddU8QdqParams(Ort::Graph& graph, const std::string& prefix, float scale, uint8_t zero_point) {
+  auto scale_value = Ort::Value::CreateTensor<float>(Ort::AllocatorWithDefaultOptions(), nullptr, 0);
+  *scale_value.GetTensorMutableData<float>() = scale;
+  graph.AddInitializer(prefix + "_scale", scale_value, false);
+
+  auto zero_point_value = Ort::Value::CreateTensor<uint8_t>(Ort::AllocatorWithDefaultOptions(), nullptr, 0);
+  *zero_point_value.GetTensorMutableData<uint8_t>() = zero_point;
+  graph.AddInitializer(prefix + "_zp", zero_point_value, false);
+}
+
 #if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
 static bool MakeLinuxArm64V68QdqSessionOptions(const RegisteredQnnEp& ep, Ort::SessionOptions& out_opts) {
   // Initialize fresh options through the same HTP helper as SetUp(), with the
@@ -70,17 +140,6 @@ static bool MakeLinuxArm64V68QdqSessionOptions(const RegisteredQnnEp& ep, Ort::S
   }
   out_opts.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");
   return true;
-}
-
-static void AddU8QdqParams(Ort::Graph& graph, const std::string& prefix, float scale, uint8_t zero_point) {
-  int64_t scalar_shape[] = {};
-  auto scale_value = Ort::Value::CreateTensor<float>(Ort::AllocatorWithDefaultOptions(), scalar_shape, 0);
-  *scale_value.GetTensorMutableData<float>() = scale;
-  graph.AddInitializer(prefix + "_scale", scale_value, false);
-
-  auto zero_point_value = Ort::Value::CreateTensor<uint8_t>(Ort::AllocatorWithDefaultOptions(), scalar_shape, 0);
-  *zero_point_value.GetTensorMutableData<uint8_t>() = zero_point;
-  graph.AddInitializer(prefix + "_zp", zero_point_value, false);
 }
 
 static void ExpectAllNodesAssignedToQnn(const Ort::Session& session) {
@@ -121,25 +180,14 @@ TEST_F(QnnInteg_OrtApiTest, QDQGroup_CoversGetQDQIODefs) {
   outputs.push_back(MakeValueInfo1D("y", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, 4));
   graph.SetOutputs(outputs);
 
-  // Initializers: scale (float32 = 0.01), zp (uint8 = 0)
-  {
-    const std::vector<int64_t> shape;
-    auto scale_val = Ort::Value::CreateTensor<float>(
-        Ort::AllocatorWithDefaultOptions(), shape.data(), 0);
-    *scale_val.GetTensorMutableData<float>() = 0.01f;
-    graph.AddInitializer("scale", scale_val, false);
-
-    auto zp_val = Ort::Value::CreateTensor<uint8_t>(
-        Ort::AllocatorWithDefaultOptions(), shape.data(), 0);
-    *zp_val.GetTensorMutableData<uint8_t>() = 0;
-    graph.AddInitializer("zp", zp_val, false);
-  }
+  AddU8QdqParams(graph, "input", 0.25f, 8);
+  AddU8QdqParams(graph, "output", 0.5f, 19);
 
   // DQ: x, scale, zp → dq_out
   {
     std::vector<Ort::OpAttr> attrs;
     Ort::Node dq_node("DequantizeLinear", "", "dq",
-                      {"x", "scale", "zp"}, {"dq_out"}, attrs);
+                      {"x", "input_scale", "input_zp"}, {"dq_out"}, attrs);
     graph.AddNode(dq_node);
   }
 
@@ -154,20 +202,17 @@ TEST_F(QnnInteg_OrtApiTest, QDQGroup_CoversGetQDQIODefs) {
   {
     std::vector<Ort::OpAttr> attrs;
     Ort::Node q_node("QuantizeLinear", "", "q",
-                     {"relu_out", "scale", "zp"}, {"y"}, attrs);
+                     {"relu_out", "output_scale", "output_zp"}, {"y"}, attrs);
     graph.AddNode(q_node);
   }
 
   model.AddGraph(graph);
 
-  // Session creation triggers GetCapability + Compile → GetQDQIODefs.
-  // May fall back to CPU EP; either way, no crash is the success criterion.
-  try {
-    Ort::Session session(*ort_env, model, session_opts_);
-    SUCCEED();
-  } catch (const Ort::Exception& e) {
-    GTEST_SKIP() << "QNN HTP EP failed to compile model — coverage goal not reached: " << e.what();
-  }
+  Ort::SessionOptions qdq_options;
+  ASSERT_TRUE(MakeQnnHtpSessionOptions(*ep_, qdq_options, {{"offload_graph_io_quantization", "0"}}));
+  // Distinct encodings on both ends make incorrect QDQ IO metadata observable.
+  RunOrtApiModelAndAssertOutput<uint8_t, uint8_t>(model, qdq_options, {"dq", "relu", "q"}, "x", "y",
+                                                  {4}, {4, 8, 14, 20}, {4}, {19, 19, 22, 25});
 }
 
 // ============================================================
@@ -200,31 +245,16 @@ TEST_F(QnnInteg_OrtApiTest, TransposeAttr_CoversOrtNodeAttrHelperFoundInt64s) {
 
   model.AddGraph(graph);
 
-  try {
-    Ort::Session session(*ort_env, model, session_opts_);
-
-    float input_data[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-    int64_t input_shape[] = {1, 3, 4};
-    auto mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    auto input_tensor = Ort::Value::CreateTensor<float>(mem_info, input_data, 12, input_shape, 3);
-
-    const char* input_names[] = {"input"};
-    const char* output_names[] = {"output"};
-    auto result = session.Run(Ort::RunOptions{}, input_names, &input_tensor, 1, output_names, 1);
-
-    ASSERT_EQ(result.size(), 1u);
-    auto shape = result[0].GetTensorTypeAndShapeInfo().GetShape();
-    EXPECT_EQ(shape, (std::vector<int64_t>{1, 4, 3}));
-  } catch (const Ort::Exception& e) {
-    GTEST_SKIP() << "QNN HTP EP failed to compile model — coverage goal not reached: " << e.what();
-  }
+  RunOrtApiModelAndAssertOutput<float, float>(model, session_opts_, {"transpose"}, "input", "output",
+                                              {1, 3, 4}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
+                                              {1, 4, 3}, {1, 5, 9, 2, 6, 10, 3, 7, 11, 4, 8, 12});
 }
 
 // ============================================================
 // Test 3: LeakyRelu with alpha attribute
 //         Covers OrtNodeAttrHelper::Get(float) "found" path (lines 461-463)
 //
-// Model: float[1,4] input → LeakyRelu(alpha=0.1) → float[1,4] output
+// Model: float[4] input → LeakyRelu(alpha=0.1) → float[4] output
 //
 // During Compile, ProcessAlphaAttributeAsInput calls
 // OrtNodeAttrHelper::Get("alpha", 0.01f) which finds the attribute,
@@ -251,23 +281,10 @@ TEST_F(QnnInteg_OrtApiTest, LeakyReluAttr_CoversOrtNodeAttrHelperFoundFloat) {
 
   model.AddGraph(graph);
 
-  try {
-    Ort::Session session(*ort_env, model, session_opts_);
-
-    float input_data[4] = {1.0f, -2.0f, 3.0f, -4.0f};
-    int64_t input_shape[] = {4};
-    auto mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    auto input_tensor = Ort::Value::CreateTensor<float>(mem_info, input_data, 4, input_shape, 1);
-
-    const char* input_names[] = {"input"};
-    const char* output_names[] = {"output"};
-    auto result = session.Run(Ort::RunOptions{}, input_names, &input_tensor, 1, output_names, 1);
-
-    ASSERT_EQ(result.size(), 1u);
-    SUCCEED();  // Session compiled and ran — OrtNodeAttrHelper::GetFloat found-path covered.
-  } catch (const Ort::Exception& e) {
-    GTEST_SKIP() << "QNN HTP EP failed to compile model — coverage goal not reached: " << e.what();
-  }
+  // Allow HTP FP16 rounding; ignoring alpha (default 0.01) exceeds this bound.
+  RunOrtApiModelAndAssertOutput<float, float>(model, session_opts_, {"leakyrelu"}, "input", "output",
+                                              {4}, {1.0f, -2.0f, 3.0f, -4.0f},
+                                              {4}, {1.0f, -0.2f, 3.0f, -0.4f}, 1e-3f);
 }
 
 // ============================================================
@@ -428,25 +445,13 @@ TEST_F(QnnInteg_OrtApiTest, StandaloneDQ_CoversDequantizeLinearBranch) {
   outputs.push_back(MakeValueInfo1D("y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, 4));
   graph.SetOutputs(outputs);
 
-  // Initializers: scale (float = 0.1), zp (uint8 = 0)
-  {
-    const std::vector<int64_t> shape;
-    auto scale_val = Ort::Value::CreateTensor<float>(
-        Ort::AllocatorWithDefaultOptions(), shape.data(), 0);
-    *scale_val.GetTensorMutableData<float>() = 0.1f;
-    graph.AddInitializer("scale", scale_val, false);
-
-    auto zp_val = Ort::Value::CreateTensor<uint8_t>(
-        Ort::AllocatorWithDefaultOptions(), shape.data(), 0);
-    *zp_val.GetTensorMutableData<uint8_t>() = 0;
-    graph.AddInitializer("zp", zp_val, false);
-  }
+  AddU8QdqParams(graph, "dq", 0.25f, 8);
 
   // DQ: x, scale, zp → dq_out
   {
     std::vector<Ort::OpAttr> attrs;
     Ort::Node dq_node("DequantizeLinear", "", "dq",
-                      {"x", "scale", "zp"}, {"dq_out"}, attrs);
+                      {"x", "dq_scale", "dq_zp"}, {"dq_out"}, attrs);
     graph.AddNode(dq_node);
   }
 
@@ -459,12 +464,8 @@ TEST_F(QnnInteg_OrtApiTest, StandaloneDQ_CoversDequantizeLinearBranch) {
 
   model.AddGraph(graph);
 
-  try {
-    Ort::Session session(*ort_env, model, session_opts_);
-    SUCCEED();
-  } catch (const Ort::Exception& e) {
-    GTEST_SKIP() << "QNN HTP EP failed to compile model — coverage goal not reached: " << e.what();
-  }
+  RunOrtApiModelAndAssertOutput<uint8_t, float>(model, session_opts_, {"dq"}, "x", "y",
+                                                {4}, {4, 8, 14, 20}, {4}, {0.0f, 0.0f, 1.5f, 3.0f});
 }
 
 // ============================================================
@@ -488,19 +489,7 @@ TEST_F(QnnInteg_OrtApiTest, StandaloneQ_CoversQuantizeLinearBranch) {
   outputs.push_back(MakeValueInfo1D("y", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, 4));
   graph.SetOutputs(outputs);
 
-  // Initializers: scale (float = 0.1), zp (uint8 = 0)
-  {
-    const std::vector<int64_t> shape;
-    auto scale_val = Ort::Value::CreateTensor<float>(
-        Ort::AllocatorWithDefaultOptions(), shape.data(), 0);
-    *scale_val.GetTensorMutableData<float>() = 0.1f;
-    graph.AddInitializer("scale", scale_val, false);
-
-    auto zp_val = Ort::Value::CreateTensor<uint8_t>(
-        Ort::AllocatorWithDefaultOptions(), shape.data(), 0);
-    *zp_val.GetTensorMutableData<uint8_t>() = 0;
-    graph.AddInitializer("zp", zp_val, false);
-  }
+  AddU8QdqParams(graph, "q", 0.5f, 19);
 
   // Relu: x → relu_out
   {
@@ -513,18 +502,14 @@ TEST_F(QnnInteg_OrtApiTest, StandaloneQ_CoversQuantizeLinearBranch) {
   {
     std::vector<Ort::OpAttr> attrs;
     Ort::Node q_node("QuantizeLinear", "", "q",
-                     {"relu_out", "scale", "zp"}, {"y"}, attrs);
+                     {"relu_out", "q_scale", "q_zp"}, {"y"}, attrs);
     graph.AddNode(q_node);
   }
 
   model.AddGraph(graph);
 
-  try {
-    Ort::Session session(*ort_env, model, session_opts_);
-    SUCCEED();
-  } catch (const Ort::Exception& e) {
-    GTEST_SKIP() << "QNN HTP EP failed to compile model — coverage goal not reached: " << e.what();
-  }
+  RunOrtApiModelAndAssertOutput<float, uint8_t>(model, session_opts_, {"q"}, "x", "y",
+                                                {4}, {-2.0f, 0.0f, 1.5f, 200.0f}, {4}, {19, 19, 22, 255});
 }
 
 // ============================================================
@@ -532,7 +517,7 @@ TEST_F(QnnInteg_OrtApiTest, StandaloneQ_CoversQuantizeLinearBranch) {
 //         Covers OrtNodeAttrHelper::GetInt64s "found" path (lines 637-639)
 //         and GetFloat "found" path (lines 602-603)
 //
-// Model: float[1,4] x → Pad(opset=10, pads=[0,0,0,0], value=0.0) → float[1,4]
+// Model: float[4] x → Pad(opset=10, pads=[1,2], value=-2) → float[7]
 //
 // Pad opset < 11 reads pads and constant value as node attributes
 // (newer opsets use input tensors), so the op builder calls
@@ -546,12 +531,12 @@ TEST_F(QnnInteg_OrtApiTest, PadOpset10Attr_CoversGetInt64sAndGetFloatFound) {
   std::vector<Ort::ValueInfo> inputs, outputs;
   inputs.push_back(MakeValueInfo1D("x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, 4));
   graph.SetInputs(inputs);
-  outputs.push_back(MakeValueInfo1D("y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, 4));
+  outputs.push_back(MakeValueInfo1D("y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, 7));
   graph.SetOutputs(outputs);
 
   {
-    int64_t pads_vals[] = {0, 0};  // [start_pad, end_pad] for 1D input
-    float value_val = 0.0f;
+    int64_t pads_vals[] = {1, 2};  // [start_pad, end_pad] for 1D input
+    float value_val = -2.0f;
     const char* mode_str = "constant";
     std::vector<Ort::OpAttr> attrs;
     attrs.emplace_back("pads", pads_vals, 2, ORT_OP_ATTR_INTS);
@@ -563,20 +548,17 @@ TEST_F(QnnInteg_OrtApiTest, PadOpset10Attr_CoversGetInt64sAndGetFloatFound) {
 
   model.AddGraph(graph);
 
-  try {
-    Ort::Session session(*ort_env, model, session_opts_);
-    SUCCEED();
-  } catch (const Ort::Exception& e) {
-    GTEST_SKIP() << "QNN HTP EP failed to compile model — coverage goal not reached: " << e.what();
-  }
+  RunOrtApiModelAndAssertOutput<float, float>(model, session_opts_, {"pad"}, "x", "y",
+                                              {4}, {1.0f, 2.0f, 3.0f, 4.0f},
+                                              {7}, {-2.0f, 1.0f, 2.0f, 3.0f, 4.0f, -2.0f, -2.0f});
 }
 
 // ============================================================
 // Test 8: ArgMax with int32 attributes
 //         Covers OrtNodeAttrHelper::Get(int32_t) "found" path (lines 474-475)
 //
-// Model: float[1,4] x → ArgMax(axis=1, keepdims=1, select_last_index=0)
-//        → int64[1,1] y
+// Model: float[2,4] x → ArgMax(axis=1, keepdims=0, select_last_index=0)
+//        → int64[2] y
 //
 // Trigger: ArgMax op builder reads keepdims and select_last_index as int32
 // attributes, exercising the int32 Get "found" branch.
@@ -587,14 +569,14 @@ TEST_F(QnnInteg_OrtApiTest, ArgMaxAttr_CoversOrtNodeAttrHelperFoundInt32) {
   Ort::Graph graph;
 
   std::vector<Ort::ValueInfo> inputs, outputs;
-  inputs.push_back(MakeValueInfo2D("x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, 1, 4));
+  inputs.push_back(MakeValueInfo2D("x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, 2, 4));
   graph.SetInputs(inputs);
-  outputs.push_back(MakeValueInfo2D("y", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, 1, 1));
+  outputs.push_back(MakeValueInfo1D("y", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, 2));
   graph.SetOutputs(outputs);
 
   {
     int64_t axis_val = 1;
-    int64_t keepdims_val = 1;
+    int64_t keepdims_val = 0;
     int64_t select_last_index_val = 0;
     std::vector<Ort::OpAttr> attrs;
     attrs.emplace_back("axis", &axis_val, 1, ORT_OP_ATTR_INT);
@@ -606,12 +588,9 @@ TEST_F(QnnInteg_OrtApiTest, ArgMaxAttr_CoversOrtNodeAttrHelperFoundInt32) {
 
   model.AddGraph(graph);
 
-  try {
-    Ort::Session session(*ort_env, model, session_opts_);
-    SUCCEED();
-  } catch (const Ort::Exception& e) {
-    GTEST_SKIP() << "QNN HTP EP failed to compile model — coverage goal not reached: " << e.what();
-  }
+  RunOrtApiModelAndAssertOutput<float, int64_t>(model, session_opts_, {"argmax"}, "x", "y",
+                                                {2, 4}, {1.0f, 4.0f, 2.0f, 3.0f, -2.0f, -3.0f, -4.0f, 1.0f},
+                                                {2}, {1, 3});
 }
 
 // ============================================================
