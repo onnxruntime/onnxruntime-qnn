@@ -446,6 +446,7 @@ jobs:
           fi
 
       - name: Record QNN EP binary sizes
+        continue-on-error: true
         run: python3 qcom/scripts/all/report_qnn_ep_sizes.py --qa-tag "$QA_TAG"
 
       - name: Collect Test Archives
