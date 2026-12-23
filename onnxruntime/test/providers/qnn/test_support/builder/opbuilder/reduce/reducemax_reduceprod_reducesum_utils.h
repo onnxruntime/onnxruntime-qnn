@@ -14,6 +14,7 @@
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducemax_reduceprod_reducesum_specs.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
+#include "test/unittest_util/qdq_test_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -55,7 +56,48 @@ inline ProviderOptions MakeReduceHtpProviderOptions(const ReduceSpec& spec) {
   return options;
 }
 
-// Component, Session Snapshot and Accuracy use the same assertion boundary.
+inline GetTestModelFn BuildReduceFp32Model(const ReduceSpec& spec) {
+  return [spec](ModelTestBuilder& model) {
+    MakeTestInput<float>(model, "input", MakeReduceInput(spec));
+    std::vector<std::string> inputs{"input"};
+    if (ReduceOpHasAxesInput(spec.op_type, spec.opset)) {
+      model.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
+      inputs.push_back("axes");
+    }
+    model.MakeOutput("output");
+    model.AddNode("reduce", spec.op_type, inputs, {"output"}, "", MakeReduceAttributes(spec));
+    if (spec.shared_axes) {
+      model.MakeOutput("output_peer");
+      model.AddNode("reduce_peer", spec.op_type, inputs, {"output_peer"}, "", MakeReduceAttributes(spec, true));
+    }
+  };
+}
+
+template <typename QType>
+inline GetTestQDQModelFn<QType> BuildReduceQDQModel(const ReduceSpec& spec) {
+  return [spec](ModelTestBuilder& model, std::vector<QuantParams<QType>>& output_params) {
+    ASSERT_EQ(output_params.size(), spec.shared_axes ? 2u : 1u);
+    const auto input = MakeReduceInput(spec);
+    MakeTestInput<float>(model, "input", input);
+    const auto params = GetTestInputQuantParams<QType>(input);
+    const auto qdq_input = AddQDQNodePair<QType>(model, "qdq_in", "input", params.scale, params.zero_point);
+    std::vector<std::string> inputs{qdq_input};
+    if (ReduceOpHasAxesInput(spec.op_type, spec.opset)) {
+      model.MakeInitializer<int64_t>("axes", {static_cast<int64_t>(spec.axes.size())}, spec.axes);
+      inputs.push_back("axes");
+    }
+    model.AddNode("reduce", spec.op_type, inputs, {"reduce_out"}, "", MakeReduceAttributes(spec));
+    AddQDQNodePairWithOutputAsGraphOutput<QType>(model, "qdq_out", "reduce_out",
+                                                 output_params[0].scale, output_params[0].zero_point);
+    if (spec.shared_axes) {
+      model.AddNode("reduce_peer", spec.op_type, inputs, {"reduce_out_peer"}, "", MakeReduceAttributes(spec, true));
+      AddQDQNodePairWithOutputAsGraphOutput<QType>(model, "qdq_out_peer", "reduce_out_peer",
+                                                   output_params[1].scale, output_params[1].zero_point);
+    }
+  };
+}
+
+// Graph tiers and Accuracy use the same reduction assertions.
 // The numerical fallback therefore retains connectivity/metadata checks when a golden drifts.
 inline void AssertReduceNode(const nlohmann::json& graph, const ReduceSpec& spec,
                              const std::string& node_name, const std::string& input_name,
