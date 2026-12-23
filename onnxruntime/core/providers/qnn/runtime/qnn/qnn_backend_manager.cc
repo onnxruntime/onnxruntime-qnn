@@ -11,8 +11,10 @@
 #include <functional>
 #include <gsl/gsl>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 #include "CPU/QnnCpuCommon.h"
 #include "DSP/QnnDspCommon.h"
@@ -1499,6 +1501,56 @@ Ort::Status QnnBackendManager::BuildContextBinaryConfigs(
   return Ort::Status();
 }
 
+#ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+namespace {
+// Context binaries whose file-mapped load (contextCreateFromBinaryWithCallback) failed in this process, with the last
+// write time of the file at that point. Such a load fails the same way every time (e.g. a weight-shared binary built
+// with extended UDMA, whose shared weights QNN cannot map from the external buffer), so later loads of the unchanged
+// file skip it. A rewritten file is tried with file mapping again.
+std::mutex& MappedLoadFailuresMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::unordered_map<std::string, std::filesystem::file_time_type>& MappedLoadFailures() {
+  static std::unordered_map<std::string, std::filesystem::file_time_type> failures;
+  return failures;
+}
+
+bool MappedLoadFailedBefore(const std::string& filepath) {
+  if (filepath.empty()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(MappedLoadFailuresMutex());
+  auto& failures = MappedLoadFailures();
+  auto it = failures.find(filepath);
+  if (it == failures.end()) {
+    return false;
+  }
+  std::error_code ec;
+  const auto write_time = std::filesystem::last_write_time(filepath, ec);
+  if (ec || write_time != it->second) {
+    failures.erase(it);
+    return false;
+  }
+  return true;
+}
+
+void RememberMappedLoadFailure(const std::string& filepath) {
+  if (filepath.empty()) {
+    return;
+  }
+  std::error_code ec;
+  const auto write_time = std::filesystem::last_write_time(filepath, ec);
+  if (ec) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(MappedLoadFailuresMutex());
+  MappedLoadFailures()[filepath] = write_time;
+}
+}  // namespace
+#endif  // QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
+
 Ort::Status QnnBackendManager::CreateContextHandleFromBinary(
     void* bin_buffer,
     uint64_t buffer_length,
@@ -1512,9 +1564,18 @@ Ort::Status QnnBackendManager::CreateContextHandleFromBinary(
             "Invalid function pointer for contextCreateFromBinary.");
 
   Qnn_ErrorHandle_t rt = QNN_SUCCESS;
+  bool context_created = false;
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
-  if (use_file_mapping && file_mapper_) {
+  bool try_file_mapping = use_file_mapping && file_mapper_;
+  if (try_file_mapping && MappedLoadFailedBefore(context_bin_filepath)) {
+    try_file_mapping = false;
+    ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_VERBOSE,
+                    ("File-mapped load of " + context_bin_filepath +
+                     " failed before in this process. Loading the mapped bytes with contextCreateFromBinary.")
+                        .c_str());
+  }
+  if (try_file_mapping) {
     RETURN_IF(nullptr == qnn_interface_.contextCreateFromBinaryWithCallback,
               "Invalid function pointer for contextCreateFromBinaryWithCallback.");
 
@@ -1538,18 +1599,21 @@ Ort::Status QnnBackendManager::CreateContextHandleFromBinary(
                                                             &context,
                                                             profile_handle,
                                                             NULL);
-    if (rt != QNN_SUCCESS) {
+    if (rt == QNN_SUCCESS) {
+      context_created = true;
+    } else {
       DeallocateMappedDmaBuffers();
+      RememberMappedLoadFailure(context_bin_filepath);
       ORT_CXX_LOG_PTR(logger_ptr_, ORT_LOGGING_LEVEL_WARNING,
                       ("contextCreateFromBinaryWithCallback failed (" + QnnErrorHandleToString(rt) +
-                       "). Retrying with direct read.")
+                       "). Retrying with contextCreateFromBinary on the mapped bytes.")
                           .c_str());
     }
   }
 #endif
 
-  if (!use_file_mapping || rt != QNN_SUCCESS) {
-    if (bin_buffer == nullptr || rt != QNN_SUCCESS) {
+  if (!context_created) {
+    if (bin_buffer == nullptr) {
       if (io_dispatch.HasReadCallback()) {
         qnn::EpContextBuffer callback_buffer;
         RETURN_IF_ERROR(ReadContextBinFromCallback(context_bin_filepath, callback_buffer, io_dispatch));
@@ -1564,8 +1628,9 @@ Ort::Status QnnBackendManager::CreateContextHandleFromBinary(
             static_cast<Qnn_ContextBinarySize_t>(file_buffer.size()), &context, profile_handle);
       }
     } else {
-      // Reuse caller-supplied pre-read/embedded data, or mapped bytes when only
-      // the binary-version check disabled mapping.
+      // Reuse caller-supplied pre-read/embedded data, or the mapped bytes when the binary-version check disabled
+      // mapping or the file-mapped load failed. The mapping stays valid until this manager is destroyed, so a failed
+      // file-mapped load does not read the whole file again.
       rt = qnn_interface_.contextCreateFromBinary(
           backend_handle_, device_handle_, context_configs, bin_buffer,
           static_cast<Qnn_ContextBinarySize_t>(buffer_length), &context, profile_handle);

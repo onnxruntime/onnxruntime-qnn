@@ -252,7 +252,9 @@ class QnnBackendManager : public IBackendManager,
 
   // Shared dispatch helper used by ReloadContextForSSR and LoadCachedQnnContextFromBuffer.
   // Attempts contextCreateFromBinaryWithCallback when use_file_mapping is true; falls back to
-  // contextCreateFromBinary on failure or when file mapping is disabled/unavailable.
+  // contextCreateFromBinary on failure or when file mapping is disabled/unavailable. After a failed
+  // file-mapped load the fallback reuses the mapped bin_buffer, and later loads of the same unchanged
+  // file in this process go straight to contextCreateFromBinary.
   // bin_buffer: pre-acquired mapped or pre-read buffer; pass nullptr to read from context_bin_filepath.
   // Does NOT call AddQnnContextHandle — callers are responsible for registering the handle.
   Ort::Status CreateContextHandleFromBinary(void* bin_buffer,
