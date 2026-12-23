@@ -134,11 +134,16 @@ def test_early_failure_without_reports_does_not_reuse_old_bundle(publisher, tmp_
 
 
 @pytest.mark.parametrize(
-    "attempt,repository,upload_exit",
-    [("1", "test-repository", 0), ("2", "test-repository", 0), ("2", "test-repository", 1), ("2", "", 0)],
+    "attempt,repository,upload_exit,tag_from_env",
+    [
+        ("1", "test-repository", 0, False),
+        ("2", "test-repository", 0, True),
+        ("2", "test-repository", 1, True),
+        ("2", "", 0, True),
+    ],
 )
 def test_cli_exposes_bundle_even_if_artifactory_upload_fails_or_is_unavailable(
-    tmp_path, attempt, repository, upload_exit
+    tmp_path, attempt, repository, upload_exit, tag_from_env
 ):
     # Exercise the real publisher and CI destination with a local JFrog stub.
     checkout = tmp_path / "checkout"
@@ -163,6 +168,7 @@ def test_cli_exposes_bundle_even_if_artifactory_upload_fails_or_is_unavailable(
     )
     jf.chmod(0o755)
     github_output = tmp_path / "github-output"
+    qa_tag = "nightly-2026-12-17-aaaaaaaaaa"
     env = {
         **os.environ,
         "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
@@ -177,14 +183,14 @@ def test_cli_exposes_bundle_even_if_artifactory_upload_fails_or_is_unavailable(
         "GITHUB_SERVER_URL": "https://github.com",
         "GITHUB_REPOSITORY": "example/repository",
         "QNN_UT_RUN_ACCURACY": "1",
+        "QNN_QA_TAG": qa_tag if tag_from_env else "unused-qa-tag",
         "UNRELATED_SECRET": "must-not-be-recorded",
     }
     result = subprocess.run(
         [
             sys.executable,
             str(scripts / SCRIPT.name),
-            "--qa-tag",
-            "nightly-2026-12-17-aaaaaaaaaa",
+            *([] if tag_from_env else ["--qa-tag", qa_tag]),
             "--results-dir",
             str(results),
             "--target-os",
@@ -208,7 +214,7 @@ def test_cli_exposes_bundle_even_if_artifactory_upload_fails_or_is_unavailable(
         command = json.loads(commands.read_text())
         assert command[:2] == ["rt", "upload"]
         assert f"-test-results-123-attempt{attempt}/" in command[-1]
-        assert "/qa/nightly-2026-12-17-aaaaaaaaaa/test-results/" in command[-1]
+        assert f"/qa/{qa_tag}/test-results/" in command[-1]
     else:
         assert not commands.exists()
     if upload_exit or not repository:
@@ -224,11 +230,47 @@ def test_cli_exposes_bundle_even_if_artifactory_upload_fails_or_is_unavailable(
         metadata = json.loads(metadata_text)
         assert metadata["run_url"].endswith(f"/runs/123/attempts/{attempt}")
         assert metadata["run_qnn_accuracy"] is True
-        assert metadata["qa_tag"] == "nightly-2026-12-17-aaaaaaaaaa"
+        assert metadata["qa_tag"] == qa_tag
         assert metadata["test_step_outcome"] == "failure"
         assert metadata["qairt_version"] == "2.52.0"
         assert metadata["qairt_sdk_identity"]["sha256"] == hashlib.sha256(manifest).hexdigest()
         assert "must-not-be-recorded" not in metadata_text
+
+
+@pytest.mark.parametrize("qa_tag", [None, "nightly-test\n"])
+def test_publisher_rejects_invalid_or_missing_tag_from_environment(publisher, tmp_path, monkeypatch, capsys, qa_tag):
+    output = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("BUILD_ARTIFACTORY_REPO", "")
+    monkeypatch.setattr(publisher, "REPO_ROOT", tmp_path)
+    if qa_tag is None:
+        monkeypatch.delenv("QNN_QA_TAG", raising=False)
+    else:
+        monkeypatch.setenv("QNN_QA_TAG", qa_tag)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT),
+            "--results-dir",
+            str(tmp_path),
+            "--target-os",
+            "linux",
+            "--target-arch",
+            "x86_64_ubuntu_22_04",
+            "--build-config",
+            "Release",
+            "--target-py-version",
+            "3.12",
+            "--test-outcome",
+            "success",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        publisher.main()
+    assert exc.value.code == 2
+    assert "--qa-tag" in capsys.readouterr().err
+    assert not output.exists()
 
 
 def test_results_use_existing_sixty_day_qa_retention():
@@ -263,6 +305,8 @@ def test_workflow_publication_requires_explicit_nightly_opt_in():
         ):
             assert condition in upload["if"]
         assert "BUILD_ARTIFACTORY_REPO" not in upload["if"]
+        assert upload["env"]["QNN_QA_TAG"] == "${{ inputs.qa_tag }}"
+        assert "inputs.qa_tag" not in upload["run"]
         assert upload["continue-on-error"] and retain["continue-on-error"]
         assert validation.get("continue-on-error", False) is False
         assert steps.index(validation) < steps.index(upload) < steps.index(retain)
@@ -344,14 +388,26 @@ def test_nightly_cleanup_only_removes_selected_local_outputs(nightly_workflow, t
     assert other.is_dir()
 
 
-@pytest.mark.parametrize("requested_tag", ["nightly-custom-tag", ""])
-def test_release_shares_one_qa_tag_with_tests_and_artifacts(tmp_path, requested_tag):
+@pytest.mark.parametrize(
+    "requested_tag,valid",
+    [("nightly-custom_tag.1", True), ("", True), ("not a tag", False), ("nightly-custom-tag\n", False)],
+)
+def test_release_validates_qa_tag_before_sharing_with_tests_and_artifacts(tmp_path, requested_tag, valid):
     release = yaml.safe_load((REPO / ".github/workflows/qualcomm-internal-release.yml").read_text())
     jobs = release["jobs"]
-    setup = jobs["setup"]["steps"][0]
+    setup = next(step for step in jobs["setup"]["steps"] if step.get("id") == "tag")
     output = tmp_path / "outputs"
     env = dict(os.environ, REQUESTED_QA_TAG=requested_tag, GITHUB_SHA="a" * 40, GITHUB_OUTPUT=str(output))
-    subprocess.run(["bash", "-c", setup["run"]], env=env, check=True)
+    result = subprocess.run(
+        ["bash", "-c", setup["run"]], cwd=REPO, env=env, capture_output=True, text=True, check=False
+    )
+    assert jobs["build-artifacts"]["needs"] == "setup"
+    if not valid:
+        assert result.returncode == 1
+        assert "Invalid qa_tag" in result.stderr
+        assert not output.exists()
+        return
+    assert result.returncode == 0, result.stderr
     tag = output.read_text().strip().removeprefix("qa_tag=")
     if requested_tag:
         assert tag == requested_tag
@@ -365,4 +421,25 @@ def test_release_shares_one_qa_tag_with_tests_and_artifacts(tmp_path, requested_
     for name in ("build-linux-aarch64-manylinux_2_34", "build-linux-x86_64-ubuntu-22-04", "build-windows"):
         caller = artifacts["jobs"][name]["with"]
         assert caller["qa_tag"] == "${{ inputs.qa_tag }}"
-        assert "inputs.qa_tag != ''" in caller["publish_test_results"]
+
+
+def test_release_controls_nightly_reports_independently_from_qa_build_artifacts():
+    workflows = REPO / ".github/workflows"
+    release = yaml.safe_load((workflows / "qualcomm-internal-release.yml").read_text())
+    artifacts = yaml.safe_load((workflows / "qualcomm-internal-build-artifacts.yml").read_text())
+    release_inputs = release[True]["workflow_dispatch"]["inputs"]
+    artifacts_inputs = artifacts[True]["workflow_call"]["inputs"]
+    assert release_inputs["skip_publish_qa"]["default"] is True
+    assert release_inputs["publish_test_results"]["default"] is True
+    assert artifacts_inputs["publish_test_results"]["default"] is False
+
+    release_jobs = release["jobs"]
+    qa_upload = next(
+        step
+        for step in release_jobs["publish-qa-artifacts"]["steps"]
+        if step.get("name") == "Upload Artifacts to QA Artifactory"
+    )
+    assert qa_upload["if"] == "${{ !inputs.skip_publish_qa }}"
+    assert release_jobs["build-artifacts"]["with"]["publish_test_results"] == "${{ inputs.publish_test_results }}"
+    for name in ("build-linux-aarch64-manylinux_2_34", "build-linux-x86_64-ubuntu-22-04", "build-windows"):
+        assert artifacts["jobs"][name]["with"]["publish_test_results"] == "${{ inputs.publish_test_results }}"

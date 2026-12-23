@@ -66,7 +66,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Bundle nightly production test results and publish them to QA Artifactory."
     )
-    parser.add_argument("--qa-tag", type=valid_artifact_name, required=True)
+    parser.add_argument(
+        "--qa-tag",
+        type=valid_artifact_name,
+        default=os.environ.get("QNN_QA_TAG"),
+        help="QA tag (defaults to QNN_QA_TAG)",
+    )
     parser.add_argument("--results-dir", type=Path, required=True)
     parser.add_argument("--target-os", required=True)
     parser.add_argument("--target-arch", required=True)
@@ -74,6 +79,8 @@ def main() -> None:
     parser.add_argument("--target-py-version", required=True)
     parser.add_argument("--test-outcome", choices=("success", "failure"), required=True)
     args = parser.parse_args()
+    if args.qa_tag is None:
+        parser.error("--qa-tag or QNN_QA_TAG is required")
     run_id = os.environ["GITHUB_RUN_ID"]
     run_attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     name = valid_artifact_name(
