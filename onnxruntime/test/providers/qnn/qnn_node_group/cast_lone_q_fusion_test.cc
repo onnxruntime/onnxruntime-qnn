@@ -74,6 +74,42 @@ GetTestModelFn BuildCastAddTestCase() {
   };
 }
 
+// Gather on HTP with BOOL data emits Cast(BOOL->U8) -> Gather -> Reshape -> Cast(U8->BOOL), where the last Cast
+// produces the Gather's ONNX output. That output feeds the fused Cast -> Q (Convert), whose validation creates the
+// tensor wrapper first. Regression test for the U8->BOOL Cast being skipped (QNN_GRAPH_ERROR_UNCONNECTED_NODE).
+//
+// gather_input (BOOL) -> Gather(axis=2, scalar idx) -> Cast(FLOAT) [-> Q -> DQ] -> output
+void AddBoolGatherCastNodes(ModelTestBuilder& builder) {
+  MakeTestInput<bool>(builder, "gather_input",
+                      TestInputDef<bool>({2, 3, 4}, false,
+                                         {false, true, false, true, true, false, true, false, false, false, true, true,
+                                          true, true, false, false, false, true, false, true, true, false, false, true}));
+  builder.MakeScalarInitializer<int64_t>("gather_indices", 1);
+  builder.AddNode("gather", "Gather", {"gather_input", "gather_indices"}, {"gather_output"}, kOnnxDomain,
+                  {builder.MakeScalarAttribute("axis", static_cast<int64_t>(2))});
+  builder.AddNode(
+      "cast", "Cast", {"gather_output"}, {"cast_output"}, kOnnxDomain,
+      {builder.MakeScalarAttribute("to", static_cast<int64_t>(ONNX_NAMESPACE::TensorProto_DataType_FLOAT))});
+}
+
+template <typename QuantType>
+GetTestQDQModelFn<QuantType> BuildBoolGatherCastQDQTestCase() {
+  return [](ModelTestBuilder& builder, std::vector<QuantParams<QuantType>>& output_qparams) {
+    builder.graph_->set_name("bool_gather_cast_lone_q_fusion_graph");
+    AddBoolGatherCastNodes(builder);
+    AddQDQNodePairWithOutputAsGraphOutput<QuantType>(builder, "output_qdq", "cast_output",
+                                                     output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+}
+
+GetTestModelFn BuildBoolGatherCastTestCase() {
+  return [](ModelTestBuilder& builder) {
+    builder.graph_->set_name("bool_gather_cast_graph");
+    AddBoolGatherCastNodes(builder);
+    builder.MakeOutput("cast_output");
+  };
+}
+
 ProviderOptions GetHTPProviderOptions(const std::filesystem::path& json_dir) {
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
@@ -175,6 +211,28 @@ TEST_F(QnnHTPBackendTests, CastLoneQFusion_NoQChild_DoesNotFuse) {
   }
 
   AssertOpWithNameInQnnGraph(json_dir, "Cast", "cast");
+}
+
+// The producer of the fused Convert's input (Gather's trailing U8->BOOL Cast) must still be emitted even though the
+// Convert's fusion validation already created that tensor's wrapper.
+TEST_F(QnnHTPBackendTests, CastLoneQFusion_BoolGatherProducer_EmitsCast) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  const std::filesystem::path json_dir = "CastLoneQFusion_BoolGatherProducer_EmitsCast";
+  auto cleanup = gsl::finally([&json_dir]() { std::filesystem::remove_all(json_dir); });
+
+  std::filesystem::remove_all(json_dir);
+  ASSERT_TRUE(std::filesystem::create_directory(json_dir));
+  TestQDQModelAccuracy<uint16_t>(BuildBoolGatherCastTestCase(),
+                                 BuildBoolGatherCastQDQTestCase<uint16_t>(),
+                                 GetHTPProviderOptions(json_dir),
+                                 /*opset_version=*/21,
+                                 ExpectedEPNodeAssignment::All);
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+
+  AssertOpWithNameInQnnGraph(json_dir, "Convert", "cast_ort_qnn_ep_convert");
+  AssertOpWithNameInQnnGraph(json_dir, "Gather", "gather");
 }
 
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
