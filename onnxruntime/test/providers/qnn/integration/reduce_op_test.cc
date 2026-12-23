@@ -1,7 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && (defined(__linux__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+#if !defined(ORT_MINIMAL_BUILD)
 
 #include <cstdint>
 #include <memory>
@@ -38,4 +38,4 @@ TEST_F(QnnInteg_ReduceSum_Integration_HTPTest, ReduceSumS8Opset13_Rank6_Unsuppor
 
 }  // namespace onnxruntime::test
 
-#endif  // !defined(ORT_MINIMAL_BUILD) && (defined(__linux__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+#endif  // !defined(ORT_MINIMAL_BUILD)
