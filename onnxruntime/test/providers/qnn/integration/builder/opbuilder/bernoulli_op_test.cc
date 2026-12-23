@@ -59,14 +59,14 @@ void RunBernoulliSessionConstruction(const BernoulliSpec& spec) {
 
 }  // namespace
 
-class QnnInteg_Bernoulli_OpBuilderTest : public QnnHTPBackendTests {};
+class QnnInteg_Bernoulli_IntegrationTest : public QnnHTPBackendTests {};
 
 // Parity: exact legacy models/options and constructor assertion, without inference.
-TEST_F(QnnInteg_Bernoulli_OpBuilderTest, Bernoulli_Float32_HTP) {
+TEST_F(QnnInteg_Bernoulli_IntegrationTest, Bernoulli_Float32_HTP) {
   RunBernoulliSessionConstruction(kBernoulliFloat32Spec);
 }
 
-TEST_F(QnnInteg_Bernoulli_OpBuilderTest, Bernoulli_Int32Output_HTP) {
+TEST_F(QnnInteg_Bernoulli_IntegrationTest, Bernoulli_Int32Output_HTP) {
   RunBernoulliSessionConstruction(kBernoulliInt32OutputSpec);
 }
 
