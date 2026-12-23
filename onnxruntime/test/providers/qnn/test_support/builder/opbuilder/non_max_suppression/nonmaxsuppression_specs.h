@@ -18,6 +18,15 @@ struct NmsTranslationSpec {
   float score;
 };
 
+// Common translation contracts covered by the legacy CPU cases.
+inline const std::vector<NmsTranslationSpec> kNmsTranslationSpecs{
+    {"NonMaxSuppression_Basic", {1, 6, 4}, {1, 1, 6}, 3, 0.5f, 0.0f},
+    {"NonMaxSuppression_IouThresholdLow", {1, 4, 4}, {1, 1, 4}, 4, 0.3f, 0.0f},
+    {"NonMaxSuppression_IouThresholdHigh", {1, 3, 4}, {1, 1, 3}, 3, 0.7f, 0.0f},
+    {"NonMaxSuppression_ScoreThreshold", {1, 4, 4}, {1, 1, 4}, 4, 0.5f, 0.5f},
+    {"NonMaxSuppression_MaxBoxesLimit", {1, 3, 4}, {1, 1, 3}, 1, 0.5f, 0.0f},
+};
+
 enum class NmsProfile { Float,
                         Uint8,
                         Uint16 };
@@ -25,6 +34,13 @@ enum class NmsProfile { Float,
 struct NmsRuntimeSpec {
   const char* name;
   NmsProfile profile;
+};
+
+// Shared scenario IDs for the graph tiers and Accuracy.
+inline const std::vector<NmsRuntimeSpec> kNmsRuntimeSpecs{
+    {"NonMaxSuppression_HTP_Float", NmsProfile::Float},
+    {"NonMaxSuppression_HTP_QDQ_Uint8", NmsProfile::Uint8},
+    {"NonMaxSuppression_HTP_QDQ_Uint16", NmsProfile::Uint16},
 };
 
 inline const std::vector<float> kNmsHtpBoxes{

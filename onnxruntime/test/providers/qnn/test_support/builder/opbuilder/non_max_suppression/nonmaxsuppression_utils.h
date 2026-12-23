@@ -3,16 +3,45 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 #include "QnnOpDef.h"
 #include "QnnTypes.h"
+#include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/nonmaxsuppression_specs.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
+#include "test/unittest_util/qdq_test_utils.h"
 
 namespace onnxruntime {
 namespace test {
+
+// Use the same inputs and initializer order for Accuracy and Session Snapshot.
+inline GetTestModelFn BuildNmsModel(NmsProfile profile) {
+  return [profile](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("boxes", {1, 4, 4}, kNmsHtpBoxes);
+    builder.MakeInput<float>("scores", {1, 1, 4}, kNmsHtpScores);
+    std::string boxes = "boxes";
+    std::string scores = "scores";
+    if (profile == NmsProfile::Uint8) {
+      boxes = AddQDQNodePair<uint8_t>(builder, "qdq_boxes", boxes, kNmsBoxesScale, 0);
+      scores = AddQDQNodePair<uint8_t>(builder, "qdq_scores", scores, kNmsScoresScale, 0);
+    } else if (profile == NmsProfile::Uint16) {
+      boxes = AddQDQNodePair<uint16_t>(builder, "qdq_boxes", boxes, kNmsBoxesScale, 0, true);
+      scores = AddQDQNodePair<uint16_t>(builder, "qdq_scores", scores, kNmsScoresScale, 0, true);
+    }
+    builder.MakeInitializer<int64_t>("max_output_boxes", {}, {2});
+    builder.MakeInitializer<float>("iou_threshold", {}, {0.5f});
+    builder.MakeInitializer<float>("score_threshold", {}, {0.0f});
+    builder.AddNode("nms_node", "NonMaxSuppression",
+                    {boxes, scores, "max_output_boxes", "iou_threshold", "score_threshold"},
+                    {"selected_indices"}, kOnnxDomain,
+                    {MakeAttribute("center_point_box", int64_t{0})});
+    builder.MakeOutput<int64_t>("selected_indices", std::vector<int64_t>{2, 3});
+  };
+}
 
 // Shared by mock translation, real session snapshots and numerical fallback.
 // Locate nodes by type so legal backend-inserted input conversions remain visible.
