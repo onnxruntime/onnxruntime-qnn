@@ -13,7 +13,6 @@
 #include "core/providers/qnn/builder/qnn_op_types.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
-#include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "core/providers/qnn/builder/qnn_node_group/cast_lone_q_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/channel_shuffle_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_conv_integer_fusion.h"
@@ -41,7 +40,6 @@
 #include "core/providers/qnn/builder/qnn_node_group/tanh_gelu_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/transpose_reshape_transpose_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/udo_fusion.h"
-#include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/op_affinity/qnn_op_affinity_map.h"
 #include "core/providers/qnn/ort_api.h"
 
@@ -142,14 +140,6 @@ static std::unique_ptr<IQnnNodeGroup> TryUdoFusions(
     const Ort::Logger& logger) {
   const auto registered = udo_packages.find(target.OpType());
   if (registered == udo_packages.end()) {
-    return nullptr;
-  }
-  if (target.Domain() == kMSInternalNHWCDomain ||
-      utils::RequiresOrtNhwcRewrite(target.Domain(), target.OpType())) {
-    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
-                ("Custom op mapping does not support ORT NHWC layout conversion for node " + target.Name() +
-                 " (" + target.OpType() + "); continuing with native support checks.")
-                    .c_str());
     return nullptr;
   }
   const auto& affinity = qmw.GetModelSettings().op_affinity;

@@ -528,26 +528,6 @@ TEST(QnnUnit_UtilsTest, OstreamQnnScalar_NullStringPrintsPlaceholder) {
   EXPECT_EQ(stream.str(), "<null>");
 }
 
-TEST(QnnUnit_UtilsTest, LayoutRewriteRespectsExplicitNativePolicy) {
-  EXPECT_EQ(qnn::utils::GetQnnLayoutConversionDecision("", "MaxRoiPool"), 1);
-  EXPECT_TRUE(qnn::utils::RequiresOrtNhwcRewrite("", "MaxRoiPool"));
-  EXPECT_EQ(qnn::utils::GetQnnLayoutConversionDecision("", "ConvInteger"), 0);
-  EXPECT_FALSE(qnn::utils::RequiresOrtNhwcRewrite("", "ConvInteger"));
-  EXPECT_EQ(qnn::utils::GetQnnLayoutConversionDecision("", "QLinearConv"), 0);
-  EXPECT_FALSE(qnn::utils::RequiresOrtNhwcRewrite("", "QLinearConv"));
-}
-
-TEST(QnnUnit_UtilsTest, LayoutRewriteIncludesOrtDefaultsAndExcludesOtherDomains) {
-  EXPECT_EQ(qnn::utils::GetQnnLayoutConversionDecision("", "Conv"), -1);
-  EXPECT_TRUE(qnn::utils::RequiresOrtNhwcRewrite("", "Conv"));
-  EXPECT_TRUE(qnn::utils::RequiresOrtNhwcRewrite("", "Resize"));
-  EXPECT_TRUE(qnn::utils::RequiresOrtNhwcRewrite("com.microsoft", "FusedConv"));
-  EXPECT_TRUE(qnn::utils::RequiresOrtNhwcRewrite("com.microsoft", "QLinearAveragePool"));
-  EXPECT_FALSE(qnn::utils::RequiresOrtNhwcRewrite("example", "Conv"));
-  EXPECT_FALSE(qnn::utils::RequiresOrtNhwcRewrite("com.microsoft", "GroupQueryAttention"));
-  EXPECT_FALSE(qnn::utils::RequiresOrtNhwcRewrite("", "Add"));
-}
-
 TEST(QnnUnit_UtilsTest, OstreamQnnScalar_UnknownThrows) {
   Qnn_Scalar_t s{};
   s.dataType = static_cast<Qnn_DataType_t>(9999);

@@ -636,67 +636,24 @@ TEST_P(QnnUnit_UdoNoQdqTest, ValidatesOriginalIoOnlyOnce) {
 INSTANTIATE_TEST_SUITE_P(QnnUnit_UdoNoQdq, QnnUnit_UdoNoQdqTest, ::testing::Bool());
 
 class QnnUnit_UdoLayoutTest : public QnnUnit_UdoTest,
-                              public ::testing::WithParamInterface<bool> {};
+                              public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
 
-TEST_P(QnnUnit_UdoLayoutTest, OriginalLayoutTargetRetainsNativeFallbackBeforeValidation) {
-  grouped_target_ = GetParam();
+TEST_P(QnnUnit_UdoLayoutTest, LayoutSensitiveTargetsReachPackageValidation) {
+  const auto [rewritten, grouped] = GetParam();
+  grouped_target_ = grouped;
   udo_validation_state.expected_op_type = "MaxRoiPool";
   graph_.nodes[1].op_type = "MaxRoiPool";
-  graph_.nodes[1].domain = "";
-  // A runtime ROI input must survive even when native MaxRoiPool declines it.
-  graph_.nodes[1].inputs.push_back(&extra_);
-  graph_.inputs.push_back(&extra_);
+  graph_.nodes[1].domain = rewritten ? kMSInternalNHWCDomain : "";
   qnn::registerUDO("MaxRoiPool", "TestAttentionPackage");
   ASSERT_NO_FATAL_FAILURE(GetGroups());
-  EXPECT_TRUE(udo_validation_state.attempts.empty());
-  EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
-  EXPECT_EQ(graph_.nodes[1].domain, "");
-  EXPECT_EQ(graph_.nodes[1].inputs[1], &extra_);
-  ASSERT_EQ(groups_.size(), grouped_target_ ? 1u : 3u);
-  EXPECT_EQ(node_units_.size(), grouped_target_ ? 1u : 3u);
-  for (size_t i = 0; i < graph_.nodes.size(); ++i) {
-    EXPECT_EQ(node_unit_map_.at(graph_.nodes[i].AsNode()),
-              grouped_target_ ? original_group_ : node_units_[i].get());
-  }
-  for (const auto& group : groups_) {
-    EXPECT_EQ(group->Type(), "OrtNodeUnit");
-  }
-  if (grouped_target_) {
-    EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), original_group_);
-  }
-}
-
-INSTANTIATE_TEST_SUITE_P(QnnUnit_UdoLayout, QnnUnit_UdoLayoutTest, ::testing::Bool());
-
-TEST_F(QnnUnit_UdoTest, InternalNhwcSingletonSkipsCustomPackageValidation) {
-  graph_.nodes[1].domain = kMSInternalNHWCDomain;
-  ASSERT_NO_FATAL_FAILURE(GetGroups());
-  EXPECT_TRUE(udo_validation_state.attempts.empty());
-  ASSERT_EQ(groups_.size(), 3u);
-  EXPECT_EQ(node_units_.size(), 3u);
-  for (size_t i = 0; i < graph_.nodes.size(); ++i) {
-    EXPECT_EQ(node_unit_map_.at(graph_.nodes[i].AsNode()), node_units_[i].get());
-  }
-  for (const auto& group : groups_) {
-    EXPECT_EQ(group->Type(), "OrtNodeUnit");
-  }
-  EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
-}
-
-TEST_F(QnnUnit_UdoTest, InternalNhwcQdqGroupSkipsCustomPackageValidation) {
-  graph_.nodes[1].domain = kMSInternalNHWCDomain;
-  grouped_target_ = true;
-  ASSERT_NO_FATAL_FAILURE(GetGroups());
-  EXPECT_TRUE(udo_validation_state.attempts.empty());
+  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
   ASSERT_EQ(groups_.size(), 1u);
-  EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
-  EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), original_group_);
-  EXPECT_EQ(node_units_.size(), 1u);
-  for (const auto& node : graph_.nodes) {
-    EXPECT_EQ(node_unit_map_.at(node.AsNode()), original_group_);
-  }
-  EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+  EXPECT_EQ(groups_[0]->Type(), "UDOQDQFusion");
+  EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), grouped ? original_group_ : node_units_[1].get());
 }
+
+INSTANTIATE_TEST_SUITE_P(QnnUnit_UdoLayout, QnnUnit_UdoLayoutTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool()));
 
 TEST_F(QnnUnit_UdoTest, QdqGroupAcceptanceClaimsTheOriginalGroup) {
   grouped_target_ = true;
