@@ -3108,12 +3108,14 @@ OrtStatus* QnnEp::CompileContextModel(const OrtGraph** graphs,
   RETURN_IF_NOT_OK(qnn::GetMainContextNode(graphs, count, ort_api, main_context_pos_list));
 
   // htp_context_load_used_graphs_only: tell the backend manager which graphs this session uses. Not with shared EP
-  // contexts, where later sessions take the other graphs of the same context.
+  // contexts (later sessions take the other graphs of the same context) or HTP resource sharing: there the backend
+  // manager is shared by sessions that initialize concurrently after the setup lock is released, so its used-graph
+  // list is never written.
   if (context_load_used_graphs_only_) {
-    if (share_ep_contexts_) {
+    if (share_ep_contexts_ || htp_share_resource_optimization_) {
       ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_WARNING,
-                  "htp_context_load_used_graphs_only is ignored with ep.share_ep_contexts=1: every graph is loaded.");
-      qnn_backend_manager_->SetUsedGraphNames({});
+                  "htp_context_load_used_graphs_only is ignored with ep.share_ep_contexts=1 or "
+                  "htp_share_resource_optimization=1/2: every graph is loaded.");
     } else {
       std::vector<std::string> used_graphs;
       for (const auto& name_pair : names) {
