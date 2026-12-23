@@ -16,6 +16,7 @@
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_quant_params_wrapper.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_inference.h"
 #include "core/providers/qnn/op_affinity/qnn_op_affinity_map.h"
 #include "core/providers/qnn/ort_api.h"
 
@@ -66,7 +67,8 @@ class QnnModelWrapper {
                   const ModelSettings& model_settings,
                   std::unordered_map<std::string, std::string>* tensor_name_overrides = nullptr,
                   OpTraceCollector* op_trace_collector = nullptr,
-                  bool is_post_layout_transform = false);
+                  bool is_post_layout_transform = false,
+                  const shape::InferenceContext* shape_inference_context = nullptr);
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnModelWrapper);
 
   ~QnnModelWrapper();
@@ -137,12 +139,12 @@ class QnnModelWrapper {
   std::string GetQnnGraphName() const { return graph_name_; }
 
   std::vector<QnnTensorWrapper>&& GetGraphInputTensorWrappers() {
-    GetGraphInputOutputTensorWrapper(graph_inputs_.names, model_input_tensor_wrappers_);
+    GetGraphInputOutputTensorWrapper(graph_inputs_.names, model_input_tensor_wrappers_, /*is_input=*/true);
     return std::move(model_input_tensor_wrappers_);
   }
 
   std::vector<QnnTensorWrapper>&& GetGraphOutputTensorWrappers() {
-    GetGraphInputOutputTensorWrapper(graph_outputs_.names, model_output_tensor_wrappers_);
+    GetGraphInputOutputTensorWrapper(graph_outputs_.names, model_output_tensor_wrappers_, /*is_input=*/false);
     return std::move(model_output_tensor_wrappers_);
   }
 
@@ -497,6 +499,8 @@ class QnnModelWrapper {
   }
 
  private:
+  const shape::TensorFact* GetCompileTensorFact(const std::string& tensor_name) const;
+
   // Searches a single OrtGraph's initializer table for an entry with `tensor_name`.
   // Returns OK on hit (with `found_value_info` populated) and an EP_FAIL on miss.
   Ort::Status FindInitializerInGraph(const OrtGraph* graph,
@@ -542,7 +546,7 @@ class QnnModelWrapper {
                              bool do_op_validation = false);
 
   void GetGraphInputOutputTensorWrapper(const std::vector<std::string>& names,
-                                        std::vector<QnnTensorWrapper>& wrappers_list);
+                                        std::vector<QnnTensorWrapper>& wrappers_list, bool is_input);
 
   // Register graph inputs and outputs in ONNX declaration order. Must be called before
   // processing ops, as tensorCreateGraphTensor() order determines tensor IDs in DLC.
@@ -624,6 +628,9 @@ class QnnModelWrapper {
 
   // A flag for model wrapper users (e.g., op builders, node group fusions) to know whether pre- or post-layout transform.
   bool is_post_layout_transform_ = false;
+
+  // Borrows shape facts during capability checking or graph composition.
+  const shape::InferenceContext* shape_inference_context_ = nullptr;
 
   // Non-owning. Non-null only while a fusion candidate is being evaluated.
   FusionValidationGuard* active_fusion_validation_guard_ = nullptr;

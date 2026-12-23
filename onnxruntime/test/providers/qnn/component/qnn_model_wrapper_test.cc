@@ -8,8 +8,10 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 #include "QnnBackend.h"
 #include "QnnInterface.h"
@@ -17,8 +19,10 @@
 #include "QnnTypes.h"
 
 #include "core/providers/qnn/builder/qnn_def.h"
-#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape_ort_adapter.h"
+#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
+#include "test/providers/qnn/infra/qnn_fake_ort_graph.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
 namespace onnxruntime {
@@ -85,10 +89,12 @@ struct QnnModelWrapperTestContext : public OrtApiStubContext {
 
   std::unique_ptr<qnn::QnnModelWrapper> CreateWrapper(
       const qnn::ModelSettings& settings,
-      qnn::QnnBackendType backend_type = qnn::QnnBackendType::HTP) {
+      qnn::QnnBackendType backend_type = qnn::QnnBackendType::HTP,
+      const OrtGraph* graph = nullptr,
+      const qnn::shape::InferenceContext* shape_context = nullptr) {
     backend_manager.BackendType() = backend_type;
     ApiPtrs api_ptrs = MakeApiPtrs();
-    const OrtGraph& fake_graph = *reinterpret_cast<const OrtGraph*>(&fake_graph_sentinel_);
+    const OrtGraph& fake_graph = graph != nullptr ? *graph : *reinterpret_cast<const OrtGraph*>(&fake_graph_sentinel_);
     return std::make_unique<qnn::QnnModelWrapper>(
         fake_graph,
         api_ptrs,
@@ -96,7 +102,7 @@ struct QnnModelWrapperTestContext : public OrtApiStubContext {
         *backend_manager.Get(),
         input_info,
         output_info,
-        settings);
+        settings, nullptr, nullptr, false, shape_context);
   }
 
   bool InitializeCompositionGraph(qnn::QnnModelWrapper& wrapper) {
@@ -284,6 +290,51 @@ TEST(QnnUnit_ModelWrapperTest, GetGraphOutputTensorWrappers_ExistingTensor_Retur
   ASSERT_EQ(result.size(), 1u);
   EXPECT_EQ(result[0].GetName(), "t_out");
   EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("t_out"));
+}
+
+TEST(QnnUnit_ModelWrapperTest, GetGraphInputTensorWrappers_ElidedInputsPreserveLaterTensors) {
+  QnnModelWrapperTestContext ctx;
+  ctx.input_info.names = {"elided_first", "x", "elided_middle", "z", "elided_last"};
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  for (const std::string& name : {std::string("x"), std::string("z")}) {
+    qnn::QnnTensorWrapper tensor(name, QNN_TENSOR_TYPE_APP_WRITE, QNN_DATATYPE_FLOAT_32,
+                                 qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
+    ASSERT_TRUE(wrapper->AddTensorWrapper(std::move(tensor)));
+  }
+  const auto tensors = wrapper->GetGraphInputTensorWrappers();
+  ASSERT_EQ(tensors.size(), 2u);
+  EXPECT_EQ(tensors[0].GetName(), "x");
+  EXPECT_EQ(tensors[1].GetName(), "z");
+}
+
+TEST(QnnUnit_ModelWrapperTest, GetGraphInputOutputTensorWrappers_MissingTensorLogsCorrectSeverity) {
+  OrtApi logging_api = Ort::GetApi();
+  logging_api.Logger_GetLoggingSeverityLevel = [](const OrtLogger*, OrtLoggingLevel* level) noexcept -> OrtStatus* {
+    *level = ORT_LOGGING_LEVEL_VERBOSE;
+    return nullptr;
+  };
+  logging_api.Logger_LogMessage = [](const OrtLogger* logger, OrtLoggingLevel level, const char*,
+                                     const ORTCHAR_T*, int, const char*) noexcept -> OrtStatus* {
+    auto* levels = reinterpret_cast<std::vector<OrtLoggingLevel>*>(const_cast<OrtLogger*>(logger));
+    levels->push_back(level);
+    return nullptr;
+  };
+  OrtGlobalApiOverride api_override(&logging_api);
+  for (bool is_input : {true, false}) {
+    SCOPED_TRACE(is_input ? "input" : "output");
+    std::vector<OrtLoggingLevel> levels;
+    QnnModelWrapperTestContext ctx;
+    ctx.null_logger_ = Ort::Logger(reinterpret_cast<const OrtLogger*>(&levels));
+    (is_input ? ctx.input_info : ctx.output_info).names = {"missing", "present"};
+    auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+    qnn::QnnTensorWrapper tensor("present", is_input ? QNN_TENSOR_TYPE_APP_WRITE : QNN_TENSOR_TYPE_APP_READ,
+                                 QNN_DATATYPE_FLOAT_32, qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{4});
+    ASSERT_TRUE(wrapper->AddTensorWrapper(std::move(tensor)));
+    const auto tensors = is_input ? wrapper->GetGraphInputTensorWrappers() : wrapper->GetGraphOutputTensorWrappers();
+    ASSERT_EQ(tensors.size(), 1u);
+    EXPECT_EQ(tensors[0].GetName(), "present");
+    EXPECT_EQ(levels, std::vector<OrtLoggingLevel>{is_input ? ORT_LOGGING_LEVEL_VERBOSE : ORT_LOGGING_LEVEL_ERROR});
+  }
 }
 
 // With offload_graph_io_quantization=true and an override in the map,
@@ -1864,6 +1915,164 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_NoQuantParam_Float_NotInitializer_S
   EXPECT_EQ(info.shape[2], 4u);
   EXPECT_FALSE(info.is_initializer);
   EXPECT_EQ(info.initializer_tensor, nullptr);
+}
+
+TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_UsesExactAndQualifiedCapacityFacts) {
+  using namespace qnn::shape;
+  qnn::OrtShapeInference adapter(Ort::GetApi());
+  const RuleRegistry registry;
+  ShapeInferenceGraph graph;
+  graph.scope = "main";
+  graph.input_names = {"X", "W"};
+  TensorFact x;
+  x.dtype = 1;
+  x.rank_known = true;
+  x.dims = {Dim::Exact(2), Dim::Exact(3)};
+  graph.declared["X"] = x;
+  TensorFact w = x;
+  w.dims = {Dim::Exact(3), Dim::Exact(4)};
+  graph.declared["W"] = w;
+  TensorFact y;
+  y.dtype = 1;
+  graph.declared["Y"] = y;
+  ShapeInferenceNode node;
+  node.name = "matmul";
+  node.op_type = "MatMul";
+  node.since_version = 13;
+  node.inputs = {"X", "W"};
+  node.outputs = {"Y"};
+  graph.nodes.push_back(node);
+  InferenceContext inference(registry, std::ref(adapter));
+  ASSERT_TRUE(inference.Build(graph).IsOK());
+
+  QnnModelWrapperTestContext ctx;
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::HTP, nullptr, &inference);
+  OrtNodeUnitIODef tensor{"Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::nullopt, std::nullopt};
+  qnn::TensorInfo info;
+  Ort::Status status = wrapper->GetTensorInfo(tensor, info);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  EXPECT_EQ(info.shape, std::vector<uint32_t>({2, 4}));
+  EXPECT_FALSE(tensor.shape.has_value());  // Caller metadata is not mutated.
+
+  graph.nodes.clear();
+  graph.input_names = {"Y"};
+  graph.declared["Y"] = x;
+  graph.declared["Y"].dims[0] = Dim::Capacity(2);
+  ASSERT_TRUE(inference.Build(graph).IsOK());
+  tensor.shape = std::vector<int64_t>{-1, 3};
+  EXPECT_FALSE(wrapper->GetTensorInfo(tensor, info).IsOK());
+  EXPECT_EQ(tensor.shape, std::optional<std::vector<int64_t>>({-1, 3}));
+
+  graph.declared["Y"].capacity_qualification = CapacityQualification::kQualified;
+  ASSERT_TRUE(inference.Build(graph).IsOK());
+  info = {};
+  ASSERT_TRUE(wrapper->GetTensorInfo(tensor, info).IsOK());
+  EXPECT_EQ(info.shape, std::vector<uint32_t>({2, 3}));
+  EXPECT_EQ(tensor.shape, std::optional<std::vector<int64_t>>({-1, 3}));
+
+  graph.declared["Y"].capacity_qualification = CapacityQualification::kUnqualified;
+  ASSERT_TRUE(inference.Build(graph).IsOK());
+  tensor.shape = std::vector<int64_t>{2, 3};
+  EXPECT_FALSE(wrapper->GetTensorInfo(tensor, info).IsOK());  // Static declarations cannot bypass qualification.
+  graph.declared["Y"].dims[0] = Dim::Unknown();
+  graph.declared["Y"].capacity_qualification = CapacityQualification::kNone;
+  ASSERT_TRUE(inference.Build(graph).IsOK());
+  tensor.shape = std::vector<int64_t>{-1, 3};
+  EXPECT_FALSE(wrapper->GetTensorInfo(tensor, info).IsOK());
+}
+
+TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchDefinitionsDoNotUseMainFacts) {
+  using namespace qnn::shape;
+  const RuleRegistry registry;
+  ShapeInferenceGraph graph;
+  graph.scope = "main";
+  TensorFact fact;
+  fact.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  fact.rank_known = true;
+  fact.dims = {Dim::Exact(2), Dim::Exact(4)};
+  graph.input_names = {"X"};
+  graph.declared["X"] = fact;
+  graph.declared["shared"] = fact;
+  ShapeInferenceNode producer;
+  producer.name = "later_producer";
+  producer.op_type = "Identity";
+  producer.since_version = 13;
+  producer.inputs = {"X"};
+  producer.outputs = {"shared"};
+  graph.nodes.push_back(producer);
+  InferenceContext inference(registry);
+  ASSERT_TRUE(inference.Build(graph).IsOK());
+  ASSERT_NE(inference.GetFact("shared"), nullptr);
+
+  QnnModelWrapperTestContext ctx;
+  InstallFakeGraphApiStubs(ctx.stub_ort_api);
+  OrtGlobalApiOverride use_api(&ctx.stub_ort_api);
+  FakeGraph main_graph;
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::HTP, main_graph.AsGraph(), &inference);
+  FakeValueInfo local{"shared", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {-1, 4}};
+  FakeGraph inner_branch;
+  for (int definition_kind : {0, 1, 2}) {
+    SCOPED_TRACE(definition_kind);
+    FakeGraph branch;
+    if (definition_kind == 0) {
+      branch.inputs = {&local};
+    } else if (definition_kind == 1) {
+      branch.initializers = {&local};
+    } else {
+      branch.nodes = {{"local_producer", "Identity", "", 13, {}, {&local}}};
+    }
+    wrapper->PushBranchGraphScope(branch.AsGraph());
+    wrapper->PushBranchGraphScope(inner_branch.AsGraph());
+    OrtNodeUnitIODef tensor{"shared", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, local.shape, std::nullopt};
+    qnn::TensorInfo info{};
+    EXPECT_FALSE(wrapper->GetTensorInfo(tensor, info).IsOK());
+    EXPECT_EQ(tensor.shape, std::optional<std::vector<int64_t>>({-1, 4}));
+    wrapper->PopBranchGraphScope();
+    wrapper->PopBranchGraphScope();
+    ASSERT_TRUE(wrapper->GetTensorInfo(tensor, info).IsOK());
+    EXPECT_EQ(info.shape, std::vector<uint32_t>({2, 4}));
+  }
+}
+
+TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchCapturesUseMainFacts) {
+  using namespace qnn::shape;
+  const RuleRegistry registry;
+  ShapeInferenceGraph graph;
+  graph.scope = "main";
+  TensorFact fact;
+  fact.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  fact.rank_known = true;
+  fact.dims = {Dim::Exact(2), Dim::Exact(4)};
+  graph.input_names = {"captured"};
+  graph.declared["captured"] = fact;
+  InferenceContext inference(registry);
+  ASSERT_TRUE(inference.Build(graph).IsOK());
+  ASSERT_NE(inference.GetFact("captured"), nullptr);
+
+  QnnModelWrapperTestContext ctx;
+  InstallFakeGraphApiStubs(ctx.stub_ort_api);
+  OrtGlobalApiOverride use_api(&ctx.stub_ort_api);
+  FakeGraph main_graph;
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::HTP, main_graph.AsGraph(), &inference);
+  FakeValueInfo captured{"captured", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {-1, 4}};
+  FakeValueInfo output{"branch_output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {-1, 4}};
+  FakeGraph branch{{{"consumer", "Identity", "", 13, {&captured}, {&output}}}, {}, {&output}, {}};
+  wrapper->PushBranchGraphScope(branch.AsGraph());
+  OrtNodeUnitIODef tensor{"captured", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, captured.shape, std::nullopt};
+  qnn::TensorInfo info{};
+  ASSERT_TRUE(wrapper->GetTensorInfo(tensor, info).IsOK());
+  EXPECT_EQ(info.shape, std::vector<uint32_t>({2, 4}));
+  EXPECT_EQ(tensor.shape, std::optional<std::vector<int64_t>>({-1, 4}));
+  wrapper->PopBranchGraphScope();
+
+  // Unreadable branch definitions cannot establish that this value is a genuine capture.
+  ctx.stub_ort_api.Graph_GetNodes = [](const OrtGraph*, const OrtNode**, size_t) noexcept -> OrtStatus* {
+    return Ort::GetApi().CreateStatus(ORT_FAIL, "branch nodes unreadable");
+  };
+  wrapper->PushBranchGraphScope(branch.AsGraph());
+  EXPECT_FALSE(wrapper->GetTensorInfo(tensor, info).IsOK());
+  EXPECT_EQ(tensor.shape, std::optional<std::vector<int64_t>>({-1, 4}));
+  wrapper->PopBranchGraphScope();
 }
 
 // GetTensorInfo: tensor IS a constant initializer — covers is_initializer=true branch
