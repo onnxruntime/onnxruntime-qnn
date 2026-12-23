@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: MIT
 
 import fnmatch
+import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -42,7 +45,80 @@ def test_failed_run_keeps_incomplete_xml_and_ctest_log(publisher, tmp_path):
         assert "unrelated.whl" not in archive.namelist()
         metadata = json.loads(archive.read("metadata.json"))
         assert metadata["test_step_outcome"] == "failure"
+        assert metadata["qairt_version"] is None
+        assert metadata["qairt_sdk_identity"] is None
         assert metadata["junit_reports"] == ["provider.results.xml"]
+
+
+@pytest.mark.parametrize("manifest", [None, b"", b"version: ''\n", b"build_id: test-build\n", b"\xff\xff"])
+def test_missing_or_invalid_sdk_metadata_keeps_failed_results(publisher, tmp_path, monkeypatch, manifest):
+    results = tmp_path / "results"
+    results.mkdir()
+    if manifest is not None:
+        (results / "qairt-sdk.yaml").write_bytes(manifest)
+    # An unrelated SDK installed on the test machine must not supply provenance.
+    sdk = tmp_path / "unrelated-sdk"
+    sdk.mkdir()
+    (sdk / "sdk.yaml").write_text("version: 9.99.0\n")
+    monkeypatch.setenv("QAIRT_SDK_ROOT", str(sdk))
+    output = tmp_path / "failed-results.zip"
+    publisher.prepare_results(results, output, {"test_step_outcome": "failure"})
+    with zipfile.ZipFile(output) as archive:
+        metadata = json.loads(archive.read("metadata.json"))
+        assert metadata["qairt_version"] is None
+        assert metadata["qairt_sdk_identity"] is None
+        assert metadata["test_step_outcome"] == "failure"
+
+
+@pytest.mark.parametrize(
+    "target,config,multi_config",
+    [
+        ("linux-aarch64_manylinux_2_34", "Release", False),
+        ("windows-arm64", "Release", False),
+        ("windows-arm64", "RelWithDebInfo", True),
+    ],
+)
+def test_sdk_metadata_survives_archive_handoff(publisher, tmp_path, monkeypatch, target, config, multi_config):
+    monkeypatch.syspath_prepend(str(REPO / "qcom/scripts/all"))
+    archiver = importlib.import_module("archive_tests")
+
+    producer = tmp_path / "producer"
+    configured = producer / "build" / target / config
+    binaries = configured / config if multi_config else configured
+    binaries.mkdir(parents=True)
+    (binaries / "onnxruntime_provider_test").write_text("test binary")
+    manifest = b"version: '2.52.0'\nbuild_id: test-build\n"
+    (configured / "qairt-sdk.yaml").write_bytes(manifest)
+    if target.startswith("windows"):
+        archiver.archive_windows(target, config, repo_root=producer)
+    else:
+        archiver.archive_linux(target, config, repo_root=producer)
+    prefix = "" if config == "Release" else f"{config}-"
+    archive_path = producer / "build" / f"onnxruntime-tests-{prefix}{target}"
+    member = f"build/{target}/{config}/qairt-sdk.yaml"
+    if target.startswith("windows"):
+        with zipfile.ZipFile(str(archive_path) + ".zip") as archive:
+            content = archive.read(member)
+    else:
+        with tarfile.open(str(archive_path) + ".tar.bz2", "r:bz2") as archive:
+            content = archive.extractfile(member).read()
+    consumer = tmp_path / "consumer"
+    extracted = consumer / "build" / target / config
+    extracted.mkdir(parents=True)
+    (extracted / "qairt-sdk.yaml").write_bytes(content)
+    results = extracted / config if multi_config else extracted
+    results.mkdir(exist_ok=True)
+    shutil.rmtree(producer)
+    output = consumer / "test-results.zip"
+    publisher.prepare_results(results, output, {"test_step_outcome": "success"})
+    with zipfile.ZipFile(output) as archive:
+        metadata = json.loads(archive.read("metadata.json"))
+        assert metadata["qairt_version"] == "2.52.0"
+        assert metadata["qairt_sdk_identity"] == {
+            "schema": "qairt-sdk-manifest-v1",
+            "sha256": hashlib.sha256(manifest).hexdigest(),
+        }
+        assert str(producer) not in archive.read("metadata.json").decode()
 
 
 def test_early_failure_without_reports_does_not_reuse_old_bundle(publisher, tmp_path):
@@ -57,8 +133,13 @@ def test_early_failure_without_reports_does_not_reuse_old_bundle(publisher, tmp_
         assert metadata["test_step_outcome"] == "failure"
 
 
-@pytest.mark.parametrize("attempt", ["1", "2"])
-def test_cli_publishes_unique_attempt_and_safe_metadata(tmp_path, attempt):
+@pytest.mark.parametrize(
+    "attempt,repository,upload_exit",
+    [("1", "test-repository", 0), ("2", "test-repository", 0), ("2", "test-repository", 1), ("2", "", 0)],
+)
+def test_cli_exposes_bundle_even_if_artifactory_upload_fails_or_is_unavailable(
+    tmp_path, attempt, repository, upload_exit
+):
     # Exercise the real publisher and CI destination with a local JFrog stub.
     checkout = tmp_path / "checkout"
     scripts = checkout / "qcom/scripts/artifactory"
@@ -68,16 +149,25 @@ def test_cli_publishes_unique_attempt_and_safe_metadata(tmp_path, attempt):
     results = checkout / "build/windows-arm64/Release"
     results.mkdir(parents=True)
     (results / "provider.results.xml").write_text('<testsuites tests="1" failures="1"/>')
+    ctest_logs = results / "Testing/Temporary"
+    ctest_logs.mkdir(parents=True)
+    (ctest_logs / "LastTest.log").write_text("Provider process failed")
+    manifest = b"version: 2.52.0\nbuild_id: test-build\n"
+    (results / "qairt-sdk.yaml").write_bytes(manifest)
     commands = tmp_path / "commands.json"
     jf = tmp_path / "jf"
     jf.write_text(
-        f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\nPath({str(commands)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+        f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
+        f"Path({str(commands)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+        f"raise SystemExit({upload_exit})\n"
     )
     jf.chmod(0o755)
+    github_output = tmp_path / "github-output"
     env = {
         **os.environ,
         "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
-        "BUILD_ARTIFACTORY_REPO": "test-repository",
+        "BUILD_ARTIFACTORY_REPO": repository,
+        "GITHUB_OUTPUT": str(github_output),
         "GITHUB_SHA": "a" * 40,
         "GITHUB_REF": "refs/heads/main",
         "GITHUB_ACTOR": "test-user",
@@ -89,7 +179,7 @@ def test_cli_publishes_unique_attempt_and_safe_metadata(tmp_path, attempt):
         "QNN_UT_RUN_ACCURACY": "1",
         "UNRELATED_SECRET": "must-not-be-recorded",
     }
-    subprocess.run(
+    result = subprocess.run(
         [
             sys.executable,
             str(scripts / SCRIPT.name),
@@ -109,21 +199,35 @@ def test_cli_publishes_unique_attempt_and_safe_metadata(tmp_path, attempt):
             "failure",
         ],
         env=env,
-        check=True,
+        check=False,
         capture_output=True,
+        text=True,
     )
-    command = json.loads(commands.read_text())
-    assert command[:2] == ["rt", "upload"]
-    assert f"-test-results-123-attempt{attempt}/" in command[-1]
-    assert "/qa/nightly-2026-12-17-aaaaaaaaaa/test-results/" in command[-1]
-    output = next((checkout / "build/nightly-test-results").glob("*.zip"))
+    assert result.returncode == upload_exit, result.stderr
+    if repository:
+        command = json.loads(commands.read_text())
+        assert command[:2] == ["rt", "upload"]
+        assert f"-test-results-123-attempt{attempt}/" in command[-1]
+        assert "/qa/nightly-2026-12-17-aaaaaaaaaa/test-results/" in command[-1]
+    else:
+        assert not commands.exists()
+    if upload_exit or not repository:
+        assert "::warning::" in result.stdout
+
+    outputs = dict(line.split("=", 1) for line in github_output.read_text().splitlines())
+    assert outputs["bundle_name"] == f"windows-arm64-Release-py3.12-test-results-123-attempt{attempt}"
+    output = Path(outputs["bundle_path"])
+    assert output == checkout / "build/nightly-test-results" / f"{outputs['bundle_name']}.zip"
     with zipfile.ZipFile(output) as archive:
+        assert archive.read("Testing/Temporary/LastTest.log") == b"Provider process failed"
         metadata_text = archive.read("metadata.json").decode()
         metadata = json.loads(metadata_text)
         assert metadata["run_url"].endswith(f"/runs/123/attempts/{attempt}")
         assert metadata["run_qnn_accuracy"] is True
         assert metadata["qa_tag"] == "nightly-2026-12-17-aaaaaaaaaa"
         assert metadata["test_step_outcome"] == "failure"
+        assert metadata["qairt_version"] == "2.52.0"
+        assert metadata["qairt_sdk_identity"]["sha256"] == hashlib.sha256(manifest).hexdigest()
         assert "must-not-be-recorded" not in metadata_text
 
 
@@ -144,18 +248,100 @@ def test_workflow_publication_requires_explicit_nightly_opt_in():
     assert definition["workflow_call"]["inputs"]["publish_test_results"]["default"] is False
     for job in ("build", "test"):
         steps = workflow["jobs"][job]["steps"]
-        upload = next(
-            step for step in steps if step.get("name") == "Upload Nightly Production Test Results to Artifactory"
+        upload = next(step for step in steps if step.get("id") == "nightly_test_results")
+        retain = next(
+            step for step in steps if step.get("name") == "Retain Nightly Production Test Results in GitHub Actions"
         )
+        validation = next(step for step in steps if step.get("id") == "platform_validation")
         for condition in (
-            "always()",
+            "!cancelled()",
             "inputs.publish_test_results",
             "inputs.nightly_build",
             "!inputs.qnn_internal_test_symbols",
+            "steps.platform_validation.outcome == 'success'",
             "steps.platform_validation.outcome == 'failure'",
         ):
             assert condition in upload["if"]
-        assert any(step.get("id") == "platform_validation" for step in steps)
+        assert "BUILD_ARTIFACTORY_REPO" not in upload["if"]
+        assert upload["continue-on-error"] and retain["continue-on-error"]
+        assert validation.get("continue-on-error", False) is False
+        assert steps.index(validation) < steps.index(upload) < steps.index(retain)
+        assert "steps.nightly_test_results.outputs.bundle_path != ''" in retain["if"]
+        assert retain["with"]["path"] == "${{ steps.nightly_test_results.outputs.bundle_path }}"
+        if job == "build":
+            for step in steps:
+                if step.get("uses") == "./.github/actions/upload-ci-artifact":
+                    assert steps.index(step) < steps.index(upload)
+
+
+@pytest.fixture
+def nightly_workflow():
+    return yaml.safe_load((REPO / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml").read_text())
+
+
+def test_nightly_cleanup_follows_uploads_and_runs_on_failure(nightly_workflow):
+    definition = nightly_workflow.get("on", nightly_workflow.get(True))
+    assert definition["workflow_call"]["inputs"]["clean_nightly_outputs"]["default"] is False
+    for job in ("build", "test"):
+        steps = nightly_workflow["jobs"][job]["steps"]
+        cleanup = next(step for step in steps if step.get("name") == "Clean Linux nightly production outputs")
+        assert cleanup["if"].startswith("${{ always() &&")
+        assert "inputs.clean_nightly_outputs" in cleanup["if"]
+        assert "!inputs.qnn_internal_test_symbols" in cleanup["if"]
+        assert cleanup["continue-on-error"] is True
+        for index, step in enumerate(steps):
+            if step.get("uses", "").startswith(("actions/upload-artifact@", "./.github/actions/upload-ci-artifact")):
+                assert index < steps.index(cleanup)
+
+    callers = yaml.safe_load((REPO / ".github/workflows/qualcomm-internal-build-artifacts.yml").read_text())
+    enabled = {
+        name: job["with"]["clean_nightly_outputs"]
+        for name, job in callers["jobs"].items()
+        if "clean_nightly_outputs" in job.get("with", {})
+    }
+    assert enabled == {
+        "build-linux-aarch64-manylinux_2_34": "${{ inputs.nightly_build }}",
+        "build-linux-x86_64-ubuntu-22-04": "${{ inputs.nightly_build }}",
+    }
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux cleanup uses Bash and POSIX paths")
+@pytest.mark.parametrize(
+    "arch,config,prefix,removed",
+    [
+        ("x86_64_ubuntu_22_04", "Release", "", True),
+        ("aarch64_manylinux_2_34", "RelWithDebInfo", "RelWithDebInfo-", True),
+        ("x86_64_ubuntu_22_04-internal-symbols", "Release", "", False),
+        ("x86_64_ubuntu_22_04", "unexpected", "unexpected-", False),
+    ],
+)
+def test_nightly_cleanup_only_removes_selected_local_outputs(nightly_workflow, tmp_path, arch, config, prefix, removed):
+    cleanup = next(
+        step
+        for step in nightly_workflow["jobs"]["build"]["steps"]
+        if step.get("name") == "Clean Linux nightly production outputs"
+    )
+    workspace = tmp_path / "workspace with spaces"
+    build = workspace / "build"
+    output = build / f"linux-{arch}"
+    output.mkdir(parents=True)
+    (output / "CTestTestfile.cmake").touch()
+    archive = build / f"onnxruntime-tests-{prefix}linux-{arch}.tar.bz2"
+    archive.touch()
+    other = build / "linux-aarch64_manylinux_2_34-internal-symbols"
+    other.mkdir()
+
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", cleanup["run"]],
+        env={**os.environ, "GITHUB_WORKSPACE": str(workspace), "BUILD_DIR_ARCH": arch, "BUILD_CONFIG_DIR": config},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == (0 if removed else 1), result.stdout + result.stderr
+    assert output.exists() is not removed
+    assert archive.exists() is not removed
+    assert other.is_dir()
 
 
 @pytest.mark.parametrize("requested_tag", ["nightly-custom-tag", ""])

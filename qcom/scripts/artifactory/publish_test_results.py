@@ -3,9 +3,12 @@
 # SPDX-License-Identifier: MIT
 
 import argparse
+import hashlib
 import json
 import logging
 import os
+import re
+import subprocess
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,10 +17,41 @@ from artifactory import QaArtifactory, initialize_logging, valid_artifact_name
 from publish_qa import REPO_ROOT
 
 
+def read_qairt_metadata(results_dir: Path) -> dict:
+    unavailable = {"qairt_version": None, "qairt_sdk_identity": None}
+    # Multi-config Windows puts binaries one level below the configured build.
+    for directory in (results_dir, results_dir.parent):
+        manifest = directory / "qairt-sdk.yaml"
+        try:
+            content = manifest.read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logging.warning("Could not read the configured QAIRT SDK manifest.")
+            return unavailable
+        try:
+            version = re.search(r"(?mi)^[ \t]*version[ \t]*:[ \t]*([^\r\n]*)", content.decode("utf-8-sig"))
+        except UnicodeDecodeError:
+            version = None
+        value = version[1].strip().strip("\"'") if version else ""
+        if not value:
+            logging.warning("The configured QAIRT SDK manifest has no readable version.")
+            return unavailable
+        return {
+            "qairt_version": value,
+            "qairt_sdk_identity": {
+                "schema": "qairt-sdk-manifest-v1",
+                "sha256": hashlib.sha256(content).hexdigest(),
+            },
+        }
+    logging.warning("No configured QAIRT SDK manifest is available; publishing results without SDK metadata.")
+    return unavailable
+
+
 def prepare_results(results_dir: Path, output: Path, metadata: dict) -> None:
     reports = sorted(path for path in results_dir.glob("*.results.xml") if path.is_file())
     logs = sorted(path for path in (results_dir / "Testing" / "Temporary").glob("*.log") if path.is_file())
-    metadata = {**metadata, "junit_reports": [path.name for path in reports]}
+    metadata = {**metadata, **read_qairt_metadata(results_dir), "junit_reports": [path.name for path in reports]}
     if not reports:
         logging.warning("No JUnit reports were produced; publishing metadata and available CTest logs.")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -29,7 +63,9 @@ def prepare_results(results_dir: Path, output: Path, metadata: dict) -> None:
 
 def main() -> None:
     initialize_logging("publish_test_results.py")
-    parser = argparse.ArgumentParser(description="Publish nightly production test evidence to QA Artifactory.")
+    parser = argparse.ArgumentParser(
+        description="Bundle nightly production test results and publish them to QA Artifactory."
+    )
     parser.add_argument("--qa-tag", type=valid_artifact_name, required=True)
     parser.add_argument("--results-dir", type=Path, required=True)
     parser.add_argument("--target-os", required=True)
@@ -62,10 +98,25 @@ def main() -> None:
     }
     output = REPO_ROOT / "build" / "nightly-test-results" / f"{name}.zip"
     prepare_results(args.results_dir, output, metadata)
+    # Make this run's completed bundle available even if the remote upload fails.
+    if github_output := os.environ.get("GITHUB_OUTPUT"):
+        with Path(github_output).open("a", encoding="utf-8") as stream:
+            stream.write(f"bundle_name={name}\nbundle_path={output}\n")
+
+    if not os.environ.get("BUILD_ARTIFACTORY_REPO"):
+        print("::warning::Artifactory is not configured for nightly test results.")
+        return
     client = QaArtifactory(args.qa_tag)
     destination = f"{client.artifact_root}/test-results/{name}/"
     logging.info("Publishing test results to %s", destination)
-    client.upload(output.parent, output.name, destination)
+    try:
+        client.upload(output.parent, output.name, destination)
+    except (OSError, subprocess.CalledProcessError):
+        print(
+            "::warning::Nightly test results could not be uploaded to Artifactory. The ZIP is available for GitHub Actions upload.",
+            flush=True,
+        )
+        raise
 
 
 if __name__ == "__main__":
