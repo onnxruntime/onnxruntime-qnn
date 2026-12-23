@@ -399,17 +399,31 @@ Ort::Status GemmOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
         continue;
       }
 
-      if (activation_widened) {
-        bool was_handled = false;
+      // Only extend ordinary FC handling to the per-axis bias mismatch in #1223.
+      // Other encodings must keep the generic path, including per-channel activations.
+      const bool quantized_fc_bias = IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
+                                     !use_matmul_path && plan.lowering != Lowering::kDecomposed &&
+                                     inputs[2].quant_param.has_value();
+      if (activation_widened || quantized_fc_bias) {
         const auto& act_quant_param =
             qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]).GetQnnQuantParams();
-        TensorInfo weight_info{};
-        RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(inputs[1], weight_info));
-        RETURN_IF_ERROR(utils::ProcessBiasForQuantizedOp(qnn_model_wrapper, logger, node_unit, inputs[2],
-                                                         act_quant_param, weight_info.quant_param,
-                                                         input_names, was_handled));
-        if (was_handled) {
-          continue;
+        const auto& weight_quant_param =
+            qnn_model_wrapper.GetQnnTensorWrapper(input_names[1]).GetQnnQuantParams();
+        bool per_axis_bias = false;
+        if (!activation_widened && inputs[2].quant_param->block_size.value_or(0) == 0 &&
+            act_quant_param.IsPerTensor(/*include_bw*/ true) &&
+            weight_quant_param.IsPerTensor(/*include_bw*/ true)) {
+          int64_t axis = 0;
+          RETURN_IF_ERROR(qnn_model_wrapper.IsPerChannelQuantized(inputs[2], per_axis_bias, axis));
+        }
+        if (activation_widened || per_axis_bias) {
+          bool was_handled = false;
+          RETURN_IF_ERROR(utils::ProcessBiasForQuantizedOp(qnn_model_wrapper, logger, node_unit, inputs[2],
+                                                           act_quant_param, weight_quant_param,
+                                                           input_names, was_handled));
+          if (was_handled) {
+            continue;
+          }
         }
       }
     }
