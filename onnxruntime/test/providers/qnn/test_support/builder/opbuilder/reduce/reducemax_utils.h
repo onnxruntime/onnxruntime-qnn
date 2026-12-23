@@ -17,10 +17,6 @@
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
-#include "core/providers/qnn/builder/qnn_model_wrapper.h"
-#endif
-
 namespace onnxruntime::test {
 
 inline TestInputDef<float> MakeReduceMaxInput(const ReduceMaxSpec& spec) {
@@ -135,34 +131,5 @@ inline void AssertReduceMaxQDQGraph(const nlohmann::json& json, const ReduceMaxS
   AssertQnnGraphNode(nodes.at("qdq_out_dq"), "Dequantize", {"qdq_out_q_out"}, {"qdq_out_dq_out"});
   AssertQnnGraphTensor(tensors.at("qdq_out_dq_out"), spec.output_shape, QNN_DATATYPE_FLOAT_32);
 }
-
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
-inline void AssertReduceMaxBuilderGraph(qnn::QnnModelWrapper& wrapper, const ReduceMaxSpec& spec, uint32_t dtype) {
-  ASSERT_NO_FATAL_FAILURE(AssertReduceMaxGraph(wrapper.GetQnnJSONGraph(), spec, dtype));
-  // An axes initializer is translated into a parameter.
-  EXPECT_FALSE(wrapper.IsQnnTensorWrapperExist("axes"));
-  EXPECT_EQ(wrapper.GetQnnTensorWrapper("input").GetTensorType(), QNN_TENSOR_TYPE_APP_WRITE);
-  EXPECT_EQ(wrapper.GetQnnTensorWrapper("output").GetTensorType(), QNN_TENSOR_TYPE_APP_READ);
-}
-
-template <typename QType>
-inline void AssertReduceMaxQDQBuilderGraph(qnn::QnnModelWrapper& wrapper, const ReduceMaxSpec& spec,
-                                           const QuantParams<QType>& input_params,
-                                           const QuantParams<QType>& output_params) {
-  const auto& graph = wrapper.GetQnnJSONGraph();
-  constexpr uint32_t dtype = std::is_same_v<QType, int8_t> ? QNN_DATATYPE_SFIXED_POINT_8 : QNN_DATATYPE_UFIXED_POINT_8;
-  ASSERT_NO_FATAL_FAILURE(AssertReduceMaxGraph(graph, spec, dtype));
-  const auto& tensors = graph.at("graph").at("tensors");
-  AssertReduceMaxTensorQuantization(tensors.at("input"), input_params);
-  AssertReduceMaxTensorQuantization(tensors.at("output"), output_params);
-  EXPECT_EQ(tensors.at("input").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
-  EXPECT_EQ(tensors.at("output").at("type"), QNN_TENSOR_TYPE_APP_READ);
-  EXPECT_FALSE(wrapper.IsQnnTensorWrapperExist("axes"));
-}
-
-inline void AssertReduceMaxRejectedGraph(const qnn::QnnModelWrapper& wrapper) {
-  EXPECT_FALSE(wrapper.IsQnnTensorWrapperExist("output"));
-}
-#endif
 
 }  // namespace onnxruntime::test

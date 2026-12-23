@@ -39,8 +39,7 @@ std::vector<ReduceSumSpec> GetReduceSumSnapshotSpecs() {
 
 // CPU reference/calibration finishes before the mock OrtApi is installed.
 template <typename QType>
-void CalibrateReduceSnapshot(const GetTestModelFn& build, int opset,
-                             QuantParams<QType>& params, std::vector<float>* input_values = nullptr) {
+void RunReduceSnapshotCalibration(const GetTestModelFn& build, int opset, QuantParams<QType>& params) {
   ModelTestBuilder reference;
   build(reference);
   for (const auto& [domain, version] : std::unordered_map<std::string, int>{{"", opset}, {kMSDomain, 1}}) {
@@ -57,11 +56,6 @@ void CalibrateReduceSnapshot(const GetTestModelFn& build, int opset,
   const auto info = outputs[0].GetTensorTypeAndShapeInfo();
   ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
   params = GetDataQuantParams<QType>(gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()));
-  if (input_values) {
-    const auto& feed = reference.feeds_.at("input");
-    const auto* data = feed.GetTensorData<float>();
-    input_values->assign(data, data + feed.GetTensorTypeAndShapeInfo().GetElementCount());
-  }
 }
 
 template <typename QType>
@@ -72,11 +66,41 @@ const OrtValueInfo* RegisterReduceZeroPoint(const char* name, QType value) {
     return g_mock_init_reg.AddScalarUint8(name, value);
 }
 
+template <typename QType>
+void AssertReduceMaxQDQBuilderGraph(qnn::QnnModelWrapper& wrapper, const ReduceMaxSpec& spec,
+                                    const QuantParams<QType>& input_params,
+                                    const QuantParams<QType>& output_params) {
+  const auto& graph = wrapper.GetQnnJSONGraph();
+  constexpr uint32_t dtype = std::is_same_v<QType, int8_t> ? QNN_DATATYPE_SFIXED_POINT_8 : QNN_DATATYPE_UFIXED_POINT_8;
+  ASSERT_NO_FATAL_FAILURE(AssertReduceMaxGraph(graph, spec, dtype));
+  const auto& tensors = graph.at("graph").at("tensors");
+  AssertReduceMaxTensorQuantization(tensors.at("input"), input_params);
+  AssertReduceMaxTensorQuantization(tensors.at("output"), output_params);
+  EXPECT_EQ(tensors.at("input").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
+  EXPECT_EQ(tensors.at("output").at("type"), QNN_TENSOR_TYPE_APP_READ);
+  EXPECT_FALSE(wrapper.IsQnnTensorWrapperExist("axes"));
+}
+
+template <typename QType>
+void AssertReduceSumQDQBuilderGraph(qnn::QnnModelWrapper& wrapper, const ReduceSumSpec& spec,
+                                    const QuantParams<QType>& input_params,
+                                    const QuantParams<QType>& output_params) {
+  const auto& graph = wrapper.GetQnnJSONGraph();
+  constexpr uint32_t dtype = std::is_same_v<QType, int8_t> ? QNN_DATATYPE_SFIXED_POINT_8 : QNN_DATATYPE_UFIXED_POINT_8;
+  ASSERT_NO_FATAL_FAILURE(AssertReduceSumGraph(graph, spec, dtype));
+  const auto& tensors = graph.at("graph").at("tensors");
+  AssertReduceSumTensorQuantization(tensors.at("input"), input_params);
+  AssertReduceSumTensorQuantization(tensors.at("output"), output_params);
+  EXPECT_EQ(tensors.at("input").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
+  EXPECT_EQ(tensors.at("output").at("type"), QNN_TENSOR_TYPE_APP_READ);
+  EXPECT_FALSE(wrapper.IsQnnTensorWrapperExist("axes"));
+}
+
 template <typename QType, typename Spec, typename GraphCheck>
 void RunReduceQDQSnapshot(const char* op_type, const Spec& spec, const GetTestModelFn& build_float,
                           const TestInputDef<float>& input_def, GraphCheck check_graph) {
   QuantParams<QType> output_params;
-  ASSERT_NO_FATAL_FAILURE(CalibrateReduceSnapshot<QType>(build_float, spec.opset, output_params));
+  ASSERT_NO_FATAL_FAILURE(RunReduceSnapshotCalibration<QType>(build_float, spec.opset, output_params));
   const auto input_params = GetTestInputQuantParams<QType>(input_def);
   g_mock_init_reg.clear();
   const bool axes_input = ReduceOpHasAxesInput(op_type, spec.opset);
