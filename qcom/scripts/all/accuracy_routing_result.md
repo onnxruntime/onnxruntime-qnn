@@ -204,6 +204,10 @@ after Artifactory uploads. A separate test job downloads and extracts that archi
 plus shared testdata. Ubuntu prepares aligned goldens and runs the same baseline
 and testcase routing flow; ARM64 retains its existing validation. Failed test jobs
 can be rerun using retained Actions inputs without rebuilding.
+
+Set `build_test_same_runner: false` when running internal-symbol tests for either
+target. The CI callers already set this value; use it for manual runs as well.
+
 See [Shared Linux CI and coverage flow](#shared-linux-ci-and-coverage-flow) for
 the version metadata included in the archive. Native Linux `x86_64` retains its
 existing same-runner build/test path; it has no internal-symbol archive/extraction

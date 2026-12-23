@@ -5,6 +5,7 @@ import ast
 import json
 import re
 import shutil
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -22,7 +23,9 @@ def test_linux_validation_has_archive_dependency_and_post_test_cleanup():
     build = workflow["jobs"]["build"]
     test = workflow["jobs"]["test"]
     assert test["needs"] == ["build"]
-    assert "inputs.target_os == 'linux' && inputs.qnn_internal_test_symbols" in test["if"]
+    callers = yaml.safe_load((REPO / ".github/workflows/qualcomm-internal-build-and-test.yml").read_text())["jobs"]
+    for lane in ("build-and-test-linux-x86_64-ubuntu-22-04", "build-and-test-linux-arm64"):
+        assert callers[lane]["with"]["build_test_same_runner"] is False
     build_ids = {s.get("id") for s in build["steps"]}
     assert "linux_snapshot_routing" not in build_ids
     test_ids = {s.get("id") for s in test["steps"]}
@@ -82,14 +85,37 @@ def workflow():
     return yaml.safe_load((REPO / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml").read_text())
 
 
+@pytest.mark.parametrize("target_arch", ["x86_64_ubuntu_22_04", "aarch64_manylinux_2_34"])
+@pytest.mark.parametrize("run_tests", [True, False], ids=["test", "build-only"])
+def test_manual_same_runner_rejected_only_when_internal_symbol_tests_are_requested(workflow, target_arch, run_tests):
+    steps = workflow["jobs"]["build"]["steps"]
+    validation = next(step for step in steps if step.get("name") == "Validate Linux internal-symbol test runner")
+    assert steps.index(validation) < next(
+        i for i, step in enumerate(steps) if step.get("name") == "Initialize submodules"
+    )
+    inputs = workflow[True]["workflow_dispatch"]["inputs"]
+    context = {
+        "inputs": {
+            "target_os": "linux",
+            "target_arch": target_arch,
+            "qnn_internal_test_symbols": True,
+            "build_test_same_runner": inputs["build_test_same_runner"]["default"],
+            "run_tests": run_tests,
+        }
+    }
+    assert _evaluate_condition(validation["if"], context) is run_tests
+    if run_tests:
+        result = subprocess.run(["bash", "-c", validation["run"]], capture_output=True, check=False, text=True)
+        assert result.returncode == 1
+        assert "build_test_same_runner: false" in result.stdout
+
+
 @pytest.mark.parametrize(
     "target_os,target_arch,symbols,same_runner,upload_archive,prefix,owner,publish,cleanup",
     [
         ("linux", "x86_64", True, True, False, "build", "build", False, False),
         ("linux", "x86_64", False, True, False, "build", "build", False, False),
-        ("linux", "x86_64_ubuntu_22_04", True, True, False, "archive", "test", True, True),
         ("linux", "x86_64_ubuntu_22_04", True, False, False, "archive", "test", True, True),
-        ("linux", "aarch64_manylinux_2_34", True, True, False, "archive", "test", True, True),
         ("linux", "aarch64_manylinux_2_34", True, False, True, "archive", "test", True, True),
         ("linux", "x86_64_ubuntu_22_04", False, True, True, "archive", "build", False, False),
         ("windows", "arm64", True, False, False, "archive", "test", True, False),
@@ -115,6 +141,10 @@ def test_supported_targets_keep_available_tasks(
     }
     build = workflow["jobs"]["build"]
     test = workflow["jobs"]["test"]
+    validation = next(
+        step for step in build["steps"] if step.get("name") == "Validate Linux internal-symbol test runner"
+    )
+    assert not _evaluate_condition(validation["if"], context)
     build_step = next(step for step in build["steps"] if step.get("name", "").startswith("Build "))
     selector = next(expr for expr in re.findall(r"\$\{\{.*?\}\}", build_step["run"]) if "'archive'" in expr)
     selected_prefix = _evaluate_condition(selector, context)
@@ -131,9 +161,11 @@ def test_supported_targets_keep_available_tasks(
     assert _evaluate_condition(test["if"], context) is (owner == "test")
     archive_versions = _evaluate_condition(test["env"]["QNN_TEST_INPUTS_FROM_ARCHIVE"], context)
     assert archive_versions == ("1" if target_os == "linux" and symbols and owner == "test" else "0")
-    for name in ("Publish Test Report", "Upload Test Results"):
-        report = next(step for step in build["steps"] if step.get("name") == name)
-        assert _evaluate_condition(report["if"], context) is (owner == "build")
+    for outcome in ("success", "failure", "skipped") if owner == "build" else ("skipped",):
+        context["steps"] = {"platform_validation": {"outcome": outcome}}
+        for name in ("Publish Test Report", "Upload Test Results"):
+            report = next(step for step in build["steps"] if step.get("name") == name)
+            assert _evaluate_condition(report["if"], context) is (outcome != "skipped")
     action = next(
         step for step in build["steps"] if step.get("uses") == "./.github/actions/internal-symbol-test-inputs"
     )
