@@ -204,10 +204,10 @@ after Artifactory uploads. A separate test job downloads and extracts that archi
 plus shared testdata. Ubuntu prepares aligned goldens and runs the same baseline
 and testcase routing flow; ARM64 retains its existing validation. Failed test jobs
 can be rerun using retained Actions inputs without rebuilding.
-The archive includes the configured QAIRT metadata, CMake cache, and ORT runtime
-version needed to resolve versions on the test runner. Native Linux `x86_64`
-retains its existing same-runner build/test path; it has no internal-symbol
-archive/extraction handoff.
+See [Shared Linux CI and coverage flow](#shared-linux-ci-and-coverage-flow) for
+the version metadata included in the archive. Native Linux `x86_64` retains its
+existing same-runner build/test path; it has no internal-symbol archive/extraction
+handoff.
 
 Producer outputs are cleaned on the build runner after publication. Extracted
 test outputs and goldens are cleaned on the test runner after result uploads.

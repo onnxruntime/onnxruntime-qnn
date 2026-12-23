@@ -272,6 +272,25 @@ def test_incomplete_archive_metadata_never_falls_back_to_consumer_paths(tmp_path
     assert result.stdout == ""
 
 
+@pytest.mark.parametrize("query,tools", [("qairt", ("QAIRT",)), ("ort", ("ORT",)), ("both", ("QAIRT", "ORT"))])
+@pytest.mark.parametrize("archive_inputs", [False, True], ids=["native", "archive"])
+def test_missing_version_diagnostics_match_lookup_mode(tmp_path, query, tools, archive_inputs):
+    result = run([f"--bin-dir={tmp_path}", query], archive_inputs=archive_inputs)
+    assert result.returncode == 3
+    assert result.stdout == ""
+    lines = result.stderr.splitlines()
+    assert len(lines) == len(tools)
+    hints = (
+        {"QAIRT": "extracted qairt-sdk.yaml", "ORT": "extracted ort-runtime-version.txt or ort-source-version.txt"}
+        if archive_inputs
+        else {"QAIRT": "CMakeCache.txt (onnxruntime_QNN_HOME)", "ORT": "CMakeCache.txt (onnxruntime_ORT_HOME)"}
+    )
+    for tool, line in zip(tools, lines, strict=True):
+        assert f"{tool} version undeterminable for {tmp_path}" in line
+        assert hints[tool] in line
+    assert ("CMakeCache.txt" if archive_inputs else "extracted") not in result.stderr
+
+
 def test_archive_version_resolution_needs_no_cmake_cache(tmp_path):
     (tmp_path / "qairt-sdk.yaml").write_text("version: 2.53.0\n")
     (tmp_path / "ort-source-version.txt").write_text("1.30.0\n")

@@ -197,6 +197,17 @@ resolve_ort_version() {
     return 1
 }
 
+_rtv_log_unresolved_version() {
+    local tool="$1" bin_dir="$2" hint
+    case "${tool}:${QNN_TEST_INPUTS_FROM_ARCHIVE:-0}" in
+        QAIRT:1) hint="check the extracted qairt-sdk.yaml" ;;
+        ORT:1) hint="check the extracted ort-runtime-version.txt or ort-source-version.txt" ;;
+        QAIRT:*) hint="check CMakeCache.txt (onnxruntime_QNN_HOME) and the configured SDK manifest (sdk.yaml or qairt-sdk.yaml)" ;;
+        ORT:*) hint="check CMakeCache.txt (onnxruntime_ORT_HOME) or _deps/ort_core-src/VERSION_NUMBER" ;;
+    esac
+    _rtv_log_err "${tool} version undeterminable for ${bin_dir}; ${hint}."
+}
+
 _rtv_usage() {
     cat >&2 <<EOF
 Usage: $(basename "${BASH_SOURCE[0]}") --bin-dir=<path> [qairt|ort|both]
@@ -247,7 +258,7 @@ main() {
                 printf '%s\n' "${v}"
                 return 0
             fi
-            _rtv_log_err "QAIRT version undeterminable for ${bin_dir}; archive inputs require qairt-sdk.yaml."
+            _rtv_log_unresolved_version QAIRT "${bin_dir}"
             return 3
             ;;
         ort)
@@ -256,18 +267,18 @@ main() {
                 printf '%s\n' "${v}"
                 return 0
             fi
-            _rtv_log_err "ORT version undeterminable for ${bin_dir}; archive inputs require a producer ORT version stamp."
+            _rtv_log_unresolved_version ORT "${bin_dir}"
             return 3
             ;;
         both)
             local qv ov rc=0
             if ! qv="$(resolve_qairt_version "${bin_dir}")"; then
                 rc=3
-                _rtv_log_err "QAIRT version undeterminable for ${bin_dir}; archive inputs require qairt-sdk.yaml."
+                _rtv_log_unresolved_version QAIRT "${bin_dir}"
             fi
             if ! ov="$(resolve_ort_version "${bin_dir}")"; then
                 rc=3
-                _rtv_log_err "ORT version undeterminable for ${bin_dir}; archive inputs require a producer ORT version stamp."
+                _rtv_log_unresolved_version ORT "${bin_dir}"
             fi
             if [ "${rc}" -ne 0 ]; then
                 return 3
