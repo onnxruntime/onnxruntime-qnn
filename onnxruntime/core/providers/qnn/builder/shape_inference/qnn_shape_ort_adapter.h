@@ -26,13 +26,12 @@ class OrtShapeInference {
   ~OrtShapeInference();
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(OrtShapeInference);
 
-  shape::StandardInference CompileInference();
   // The public editor requires output element types; pass Core's results in output slot order.
   // Unknown types stay unresolved rather than being guessed from inputs.
-  Ort::Status InferCompileShapes(const shape::InferenceNode& node,
-                                 gsl::span<const std::optional<shape::TensorFact>> inputs,
-                                 gsl::span<const int32_t> output_dtypes,
-                                 std::vector<std::optional<shape::TensorFact>>& outputs);
+  Ort::Status operator()(const shape::ShapeInferenceNode& node,
+                         gsl::span<const std::optional<shape::TensorFact>> inputs,
+                         gsl::span<const int32_t> output_dtypes,
+                         std::vector<std::optional<shape::TensorFact>>& outputs);
 
  private:
   const OrtApi& api_;
@@ -41,17 +40,12 @@ class OrtShapeInference {
 
 // Refines copied metadata with compatible fixed shapes and qualified capacity behavior.
 // Original graph declarations and quantization information stay unchanged.
-void RefineCompileShape(OrtNodeUnitIODef& tensor, const shape::InferenceContext& context);
+void RefineCompileShape(OrtNodeUnitIODef& tensor, const shape::TensorFact& fact);
 void RefineNodeUnitShapes(OrtNodeUnit& node_unit, const shape::InferenceContext& context);
 
 // Main-graph scope name. Partition views share it because ORT keeps value names stable between
 // the full graph and the fused subgraph it hands to Compile.
 constexpr const char* kShapeMainScope = "main";
-
-shape::TensorFact ShapeFactFromValueInfo(Ort::ConstValueInfo value_info);
-
-Ort::Status BuildShapeInferenceGraph(const OrtApi& ort_api, const OrtGraph& graph, const std::string& scope,
-                                     shape::InferenceGraph& out);
 
 // I/O of a fused/EPContext node in ORT kernel-context order; constant initializers are
 // excluded from inputs but keep their original ORT index positions.

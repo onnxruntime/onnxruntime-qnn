@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -299,7 +300,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_F(QnnUnit_NodeGroupTest, ShapeInferenceEnablesReshapeTransposeFusion) {
   using namespace qnn::shape;
-  InferenceGraph inference_graph;
+  ShapeInferenceGraph inference_graph;
   inference_graph.scope = "main";
   inference_graph.input_names = {"x"};
   inference_graph.output_names = {"y"};
@@ -317,13 +318,13 @@ TEST_F(QnnUnit_NodeGroupTest, ShapeInferenceEnablesReshapeTransposeFusion) {
   target.rank_known = true;
   target.dims = {Dim::Exact(3)};
   inference_graph.initializers.push_back({"target", target, true, std::vector<int64_t>{2, 3, 1}});
-  InferenceNode reshape;
+  ShapeInferenceNode reshape;
   reshape.name = "reshape";
   reshape.op_type = "Reshape";
   reshape.since_version = 14;
   reshape.inputs = {"x", "target"};
   reshape.outputs = {"r"};
-  InferenceNode transpose;
+  ShapeInferenceNode transpose;
   transpose.name = "transpose";
   transpose.op_type = "Transpose";
   transpose.since_version = 13;
@@ -334,7 +335,7 @@ TEST_F(QnnUnit_NodeGroupTest, ShapeInferenceEnablesReshapeTransposeFusion) {
   const RuleRegistry registry;
   const OrtApi& api = *OrtGetApiBase()->GetApi(ORT_API_VERSION);
   qnn::OrtShapeInference adapter(api);
-  InferenceContext inference(registry, adapter.CompileInference());
+  InferenceContext inference(registry, std::ref(adapter));
   {
     OrtGlobalApiOverride real_api(&api);
     ASSERT_TRUE(inference.Build(inference_graph).IsOK());

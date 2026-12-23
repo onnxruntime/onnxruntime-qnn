@@ -9,6 +9,7 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <string>
 #include <vector>
@@ -54,9 +55,9 @@ TensorFact UnknownDecl(int32_t dtype) {
   return fact;
 }
 
-InferenceNode Node(const std::string& name, const std::string& op, std::vector<std::string> inputs,
-                   std::vector<std::string> outputs, int since_version = 13, const std::string& domain = "") {
-  InferenceNode node;
+ShapeInferenceNode Node(const std::string& name, const std::string& op, std::vector<std::string> inputs,
+                        std::vector<std::string> outputs, int since_version = 13, const std::string& domain = "") {
+  ShapeInferenceNode node;
   node.name = name;
   node.op_type = op;
   node.domain = domain;
@@ -66,8 +67,8 @@ InferenceNode Node(const std::string& name, const std::string& op, std::vector<s
   return node;
 }
 
-InferenceInitializer IntInit(const std::string& name, std::vector<int64_t> values, bool immutable = true) {
-  InferenceInitializer init;
+ShapeInferenceInitializer IntInit(const std::string& name, std::vector<int64_t> values, bool immutable = true) {
+  ShapeInferenceInitializer init;
   init.name = name;
   init.fact = Decl(kDtypeInt64, {static_cast<int64_t>(values.size())});
   init.immutable = immutable;
@@ -76,8 +77,8 @@ InferenceInitializer IntInit(const std::string& name, std::vector<int64_t> value
 }
 
 // X [N,3,4] -> Transpose(0,2,1) -> T -> Reshape(T, [0,-1]) -> R -> Identity -> Y
-InferenceGraph StaticChainGraph(int64_t batch = -1) {
-  InferenceGraph g;
+ShapeInferenceGraph StaticChainGraph(int64_t batch = -1) {
+  ShapeInferenceGraph g;
   g.scope = "main";
   g.input_names = {"X"};
   g.output_names = {"Y"};
@@ -86,7 +87,7 @@ InferenceGraph StaticChainGraph(int64_t batch = -1) {
   for (const char* name : {"T", "R", "Y"}) {
     g.declared[name] = UnknownDecl(kFloat);
   }
-  InferenceNode transpose = Node("tr", "Transpose", {"X"}, {"T"});
+  ShapeInferenceNode transpose = Node("tr", "Transpose", {"X"}, {"T"});
   transpose.attributes["perm"].ints = std::vector<int64_t>{0, 2, 1};
   g.nodes.push_back(transpose);
   g.nodes.push_back(Node("rs", "Reshape", {"T", "shape"}, {"R"}, 14));
@@ -104,24 +105,34 @@ TEST(QnnUnit_ShapeInferenceTest, CheckedArithmeticRejectsOverflow) {
 }
 
 TEST(QnnUnit_ShapeInferenceTest, MergeCapacityRequiresSameFixedExtent) {
+  const RuleRegistry registry;
+  InferenceContext context(registry);
+  ShapeInferenceGraph graph;
+  graph.scope = "main";
+  graph.input_names = {"X"};
   TensorFact existing = Decl(kDtypeInt64, {-1});
   existing.dims[0] = Dim::Capacity(6);
-  TensorFact incoming = existing;
+  graph.declared["X"] = existing;
+  InferenceSnapshot snapshot;
+  auto& incoming = snapshot.facts[{"main", "X"}];
+  incoming = existing;
   incoming.dims[0] = Dim::Exact(6);
-  std::string reason;
-  ASSERT_TRUE(MergeFacts(existing, incoming, reason)) << reason;
-  EXPECT_EQ(existing.dims[0], Dim::Capacity(6));
+  ASSERT_TRUE(context.Build(graph, &snapshot).IsOK());
+  ASSERT_NE(context.GetFact("X"), nullptr);
+  EXPECT_EQ(context.GetFact("X")->dims[0], Dim::Capacity(6));
 
   incoming.dims[0] = Dim::Capacity(4);
-  EXPECT_FALSE(MergeFacts(existing, incoming, reason));
-  EXPECT_NE(reason.find("dimension P=6 contradicts P=4"), std::string::npos);
-  EXPECT_EQ(existing.dims[0], Dim::Capacity(6));
+  auto status = context.Build(graph, &snapshot);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_NE(status.GetErrorMessage().find("dimension P=6 contradicts P=4"), std::string::npos);
+  EXPECT_EQ(context.GetFact("X")->dims[0], Dim::Capacity(6));
 
-  existing.compile_values = std::vector<int64_t>{6};
+  graph.declared["X"].compile_values = std::vector<int64_t>{6};
   incoming = existing;
   incoming.compile_values = std::vector<int64_t>{4};
-  EXPECT_FALSE(MergeFacts(existing, incoming, reason));
-  EXPECT_NE(reason.find("compile-known shape/control values contradict"), std::string::npos);
+  status = context.Build(graph, &snapshot);
+  ASSERT_FALSE(status.IsOK());
+  EXPECT_NE(status.GetErrorMessage().find("compile-known shape/control values contradict"), std::string::npos);
 }
 
 TEST(QnnUnit_ShapeInferenceTest, SubgraphPresenceIsRecordedWithoutCopyingBodies) {
@@ -139,8 +150,8 @@ TEST(QnnUnit_ShapeInferenceTest, SubgraphPresenceIsRecordedWithoutCopyingBodies)
   FakeGraph graph;
   graph.nodes = {{"", "Loop", "", 13}, {"", "Loop", "", 13}};
   OrtGlobalApiOverride api_override(&env.stub_ort_api);
-  InferenceGraph inferred;
-  ASSERT_TRUE(qnn::BuildShapeInferenceGraph(env.stub_ort_api, *graph.AsGraph(), "main", inferred).IsOK());
+  ShapeInferenceGraph inferred;
+  ASSERT_TRUE(ShapeInferenceGraph::BuildFromOrtGraph(env.stub_ort_api, *graph.AsGraph(), "main", inferred).IsOK());
   ASSERT_EQ(inferred.nodes.size(), 2u);
   EXPECT_TRUE(inferred.nodes[0].has_subgraphs);
   EXPECT_TRUE(inferred.nodes[1].has_subgraphs);
@@ -148,7 +159,7 @@ TEST(QnnUnit_ShapeInferenceTest, SubgraphPresenceIsRecordedWithoutCopyingBodies)
     *count = 0;
     return nullptr;
   };
-  ASSERT_TRUE(qnn::BuildShapeInferenceGraph(env.stub_ort_api, *graph.AsGraph(), "main", inferred).IsOK());
+  ASSERT_TRUE(ShapeInferenceGraph::BuildFromOrtGraph(env.stub_ort_api, *graph.AsGraph(), "main", inferred).IsOK());
   ASSERT_EQ(inferred.nodes.size(), 2u);
   EXPECT_FALSE(inferred.nodes[0].has_subgraphs);
   EXPECT_FALSE(inferred.nodes[1].has_subgraphs);
@@ -158,7 +169,7 @@ TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherInfersOrdinaryOpWithoutLocalF
   qnn::OrtShapeInference adapter(Ort::GetApi());
   const RuleRegistry registry;
   ASSERT_EQ(registry.Find("", "MatMul", 13), nullptr);
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"X", "W"};
   graph.output_names = {"Y"};
@@ -166,7 +177,7 @@ TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherInfersOrdinaryOpWithoutLocalF
   graph.declared["W"] = Decl(kFloat, {3, 4});
   graph.declared["Y"] = UnknownDecl(kFloat);
   graph.nodes.push_back(Node("matmul", "MatMul", {"X", "W"}, {"Y"}));
-  InferenceContext context(registry, adapter.CompileInference());
+  InferenceContext context(registry, std::ref(adapter));
   ASSERT_TRUE(context.Build(graph).IsOK());
   const TensorFact* output = context.GetFact("Y");
   ASSERT_NE(output, nullptr);
@@ -176,23 +187,26 @@ TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherInfersOrdinaryOpWithoutLocalF
   EXPECT_FALSE(graph.declared["Y"].rank_known);  // Overlay, not original graph mutation.
 
   OrtNodeUnitIODef copied{"Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{-1, 4}, std::nullopt};
-  qnn::RefineCompileShape(copied, context);
+  qnn::RefineCompileShape(copied, *output);
   EXPECT_EQ(copied.shape, output->ExactShape());  // Capability and Compose use this same helper.
   copied.shape = std::vector<int64_t>{7, 4};
-  qnn::RefineCompileShape(copied, context);
+  qnn::RefineCompileShape(copied, *output);
   EXPECT_EQ(copied.shape, std::optional<std::vector<int64_t>>({7, 4}));
+  copied.shape = std::vector<int64_t>{-1};
+  qnn::RefineCompileShape(copied, *output);
+  EXPECT_EQ(copied.shape, std::optional<std::vector<int64_t>>(std::vector<int64_t>{-1}));
 }
 
 TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherReusesCompleteCoreFacts) {
   const RuleRegistry registry;
   bool invoked = false;
-  StandardInference service = [&](const InferenceNode&, gsl::span<const std::optional<TensorFact>>,
+  StandardInference service = [&](const ShapeInferenceNode&, gsl::span<const std::optional<TensorFact>>,
                                   gsl::span<const int32_t>,
                                   std::vector<std::optional<TensorFact>>&) {
     invoked = true;
     return MAKE_EP_FAIL("test standard inference unavailable");
   };
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"X"};
   graph.declared["X"] = Decl(9, {2, 3});
@@ -211,7 +225,7 @@ TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherReusesCompleteCoreFacts) {
 TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherPreservesCoreNodeOrder) {
   const RuleRegistry registry;
   std::vector<std::string> visited;
-  InferenceContext context(registry, [&](const InferenceNode& node,
+  InferenceContext context(registry, [&](const ShapeInferenceNode& node,
                                          gsl::span<const std::optional<TensorFact>> inputs,
                                          gsl::span<const int32_t>,
                                          std::vector<std::optional<TensorFact>>& outputs) {
@@ -219,7 +233,7 @@ TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherPreservesCoreNodeOrder) {
     outputs[0] = inputs[0];
     return Ort::Status();
   });
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"X"};
   graph.declared["X"] = Decl(kFloat, {2, 3});
@@ -243,12 +257,12 @@ TEST(QnnUnit_ShapeInferenceTest, InferenceErrorsDiscardPartialResultsAndKeepDiag
                           return MAKE_EP_FAIL("supplement failed");
                         });
     }
-    StandardInference standard = [](const InferenceNode&, gsl::span<const std::optional<TensorFact>>,
+    StandardInference standard = [](const ShapeInferenceNode&, gsl::span<const std::optional<TensorFact>>,
                                     gsl::span<const int32_t>, std::vector<std::optional<TensorFact>>& outputs) {
       outputs[0] = Decl(kFloat, {2, 3});
       return MAKE_EP_FAIL("standard inference failed");
     };
-    InferenceGraph graph;
+    ShapeInferenceGraph graph;
     graph.scope = "main";
     graph.declared["Y"] = UnknownDecl(kFloat);
     graph.nodes.push_back(Node("error", "Error", {}, {"Y"}, 1, "test"));
@@ -270,17 +284,17 @@ TEST(QnnUnit_ShapeInferenceTest, EmptyRegistryUsesStandardShapeAndCastInference)
   for (const char* op : {"Identity", "Cast", "Transpose", "Shape", "Reshape"}) {
     EXPECT_EQ(registry.Find("", op, 13), nullptr);
   }
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"X"};
   graph.declared["X"] = Decl(kFloat, {2, 3});
   graph.declared["S"] = UnknownDecl(kDtypeInt64);
   graph.declared["I"] = UnknownDecl(kDtypeInt32);
   graph.nodes.push_back(Node("shape", "Shape", {"X"}, {"S"}));
-  InferenceNode cast = Node("cast", "Cast", {"S"}, {"I"});
+  ShapeInferenceNode cast = Node("cast", "Cast", {"S"}, {"I"});
   cast.attributes["to"].i = kDtypeInt32;
   graph.nodes.push_back(cast);
-  InferenceContext context(registry, adapter.CompileInference());
+  InferenceContext context(registry, std::ref(adapter));
   ASSERT_TRUE(context.Build(graph).IsOK());
   EXPECT_EQ(context.GetFact("S")->ExactShape(), std::vector<int64_t>({2}));
   EXPECT_EQ(context.GetFact("I")->ExactShape(), std::vector<int64_t>({2}));
@@ -300,14 +314,14 @@ TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherMergesSupplementAfterStandard
                       outputs[0] = supplement;
                       return Ort::Status();
                     });
-  StandardInference standard = [&](const InferenceNode&, gsl::span<const std::optional<TensorFact>>,
+  StandardInference standard = [&](const ShapeInferenceNode&, gsl::span<const std::optional<TensorFact>>,
                                    gsl::span<const int32_t>,
                                    std::vector<std::optional<TensorFact>>& outputs) {
     standard_called = true;
     outputs[0] = Decl(kDtypeInt64, {2});
     return Ort::Status();
   };
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.declared["Y"] = UnknownDecl(kDtypeInt64);
   graph.nodes.push_back(Node("supplement", "Supplement", {}, {"Y"}, 1, "test"));
@@ -332,13 +346,13 @@ TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherRejectsConflictingSupplement)
                       outputs[0] = supplement;
                       return Ort::Status();
                     });
-  StandardInference standard = [](const InferenceNode&, gsl::span<const std::optional<TensorFact>>,
+  StandardInference standard = [](const ShapeInferenceNode&, gsl::span<const std::optional<TensorFact>>,
                                   gsl::span<const int32_t>,
                                   std::vector<std::optional<TensorFact>>& outputs) {
     outputs[0] = Decl(kDtypeInt64, {6});
     return Ort::Status();
   };
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.declared["Y"] = UnknownDecl(kDtypeInt64);
   graph.nodes.push_back(Node("supplement", "Supplement", {}, {"Y"}, 1, "test"));
@@ -355,14 +369,14 @@ TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherRejectsConflictingSupplement)
 TEST(QnnUnit_ShapeInferenceTest, StandardAdapterUsesImmutableControlValuesOnly) {
   qnn::OrtShapeInference adapter(Ort::GetApi());
   const RuleRegistry registry;  // No local Reshape formula: exercise the actual standard service.
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"X"};
   graph.declared["X"] = Decl(kFloat, {2, 3});
   graph.initializers.push_back(IntInit("target", {3, 2}));
   graph.declared["Y"] = UnknownDecl(kFloat);
   graph.nodes.push_back(Node("reshape", "Reshape", {"X", "target"}, {"Y"}, 14));
-  InferenceContext context(registry, adapter.CompileInference());
+  InferenceContext context(registry, std::ref(adapter));
   ASSERT_TRUE(context.Build(graph).IsOK());
   ASSERT_NE(context.GetFact("Y"), nullptr);
   EXPECT_EQ(context.GetFact("Y")->ExactShape(), std::optional<std::vector<int64_t>>({3, 2}));
@@ -377,10 +391,10 @@ TEST(QnnUnit_ShapeInferenceTest, CapacityFeedsStandardInferenceWithoutFoldingRun
   TensorFact input = Decl(kDtypeInt64, {2, -1});
   input.dims[1] = Dim::Capacity(6);
   input.capacity_qualification = CapacityQualification::kQualified;
-  const InferenceNode transpose = Node("transpose", "Transpose", {"X"}, {"Y"});
+  const ShapeInferenceNode transpose = Node("transpose", "Transpose", {"X"}, {"Y"});
   std::vector<std::optional<TensorFact>> outputs;
-  Ort::Status status = adapter.InferCompileShapes(transpose, std::vector<std::optional<TensorFact>>{input},
-                                                  std::vector<int32_t>{kDtypeInt64}, outputs);
+  Ort::Status status = adapter(transpose, std::vector<std::optional<TensorFact>>{input},
+                               std::vector<int32_t>{kDtypeInt64}, outputs);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(outputs[0].has_value());
   EXPECT_EQ(outputs[0]->CompileShape(), std::vector<int64_t>({6, 2}));
@@ -389,9 +403,9 @@ TEST(QnnUnit_ShapeInferenceTest, CapacityFeedsStandardInferenceWithoutFoldingRun
   EXPECT_EQ(input.dims[1], Dim::Capacity(6));
 
   TensorFact control = Decl(kDtypeInt64, {2});
-  const InferenceNode reshape = Node("reshape", "Reshape", {"X", "target"}, {"Y"}, 14);
-  status = adapter.InferCompileShapes(reshape, std::vector<std::optional<TensorFact>>{Decl(kDtypeInt64, {3, 4}), control},
-                                      std::vector<int32_t>{kDtypeInt64}, outputs);
+  const ShapeInferenceNode reshape = Node("reshape", "Reshape", {"X", "target"}, {"Y"}, 14);
+  status = adapter(reshape, std::vector<std::optional<TensorFact>>{Decl(kDtypeInt64, {3, 4}), control},
+                   std::vector<int32_t>{kDtypeInt64}, outputs);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(outputs[0].has_value());
   EXPECT_FALSE(outputs[0]->HasFixedShape());  // A fixed control tensor shape does not prove its values.
@@ -404,9 +418,9 @@ TEST(QnnUnit_ShapeInferenceTest, CapacityDownstreamNeedsQualificationEvenWithSta
   input.dims[0] = Dim::Capacity(6);
   input.capacity_qualification = CapacityQualification::kQualified;
   std::vector<std::optional<TensorFact>> outputs;
-  const Ort::Status status = adapter.InferCompileShapes(Node("not", "Not", {"X"}, {"Y"}),
-                                                        std::vector<std::optional<TensorFact>>{input},
-                                                        std::vector<int32_t>{9}, outputs);
+  const Ort::Status status = adapter(Node("not", "Not", {"X"}, {"Y"}),
+                                     std::vector<std::optional<TensorFact>>{input},
+                                     std::vector<int32_t>{9}, outputs);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(outputs[0].has_value());
   EXPECT_EQ(outputs[0]->dims[0], Dim::Exact(6));
@@ -415,14 +429,14 @@ TEST(QnnUnit_ShapeInferenceTest, CapacityDownstreamNeedsQualificationEvenWithSta
   EXPECT_FALSE(outputs[0]->compile_values.has_value());
 
   RuleRegistry registry;
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"X"};
   graph.output_names = {"Y"};
   graph.declared["X"] = input;
   graph.declared["Y"] = Decl(9, {6, 2});
   graph.nodes.push_back(Node("not", "Not", {"X"}, {"Y"}));
-  InferenceContext context(registry, adapter.CompileInference());
+  InferenceContext context(registry, std::ref(adapter));
   ASSERT_TRUE(context.Build(graph).IsOK());
   EXPECT_EQ(context.GetFact("Y")->CompileShape(), std::vector<int64_t>({6, 2}));
   EXPECT_EQ(context.GetFact("Y")->capacity_qualification, CapacityQualification::kUnqualified);
@@ -464,14 +478,14 @@ TEST(QnnUnit_ShapeInferenceTest, CapacityDownstreamNeedsQualificationEvenWithSta
 
 TEST(QnnUnit_ShapeInferenceTest, StandardInferenceCannotQualifyCapacityConsumers) {
   const RuleRegistry registry;
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"X"};
   graph.declared["X"] = Decl(9, {6, 2});
   graph.declared["X"].capacity_qualification = CapacityQualification::kQualified;
   graph.declared["Y"] = UnknownDecl(9);
   graph.nodes.push_back(Node("not", "Not", {"X"}, {"Y"}));
-  InferenceContext context(registry, [](const InferenceNode&, gsl::span<const std::optional<TensorFact>>,
+  InferenceContext context(registry, [](const ShapeInferenceNode&, gsl::span<const std::optional<TensorFact>>,
                                         gsl::span<const int32_t>, std::vector<std::optional<TensorFact>>& outputs) {
     outputs[0] = Decl(9, {6, 2});
     outputs[0]->capacity_qualification = CapacityQualification::kQualified;
@@ -489,36 +503,36 @@ TEST(QnnUnit_ShapeInferenceTest, StandardInferenceCannotQualifyCapacityConsumers
 
 TEST(QnnUnit_ShapeInferenceTest, StandardAdapterRejectsUnsupportedViewsWithoutGuessing) {
   qnn::OrtShapeInference adapter(Ort::GetApi());
-  InferenceNode node = Node("not", "Not", {"X"}, {"Y"});
+  ShapeInferenceNode node = Node("not", "Not", {"X"}, {"Y"});
   std::vector<std::optional<TensorFact>> outputs;
   const std::vector<std::optional<TensorFact>> inputs{Decl(9, {2, 3})};
   const std::vector<int32_t> output_dtypes{9};
   node.attributes_complete = false;
-  Ort::Status status = adapter.InferCompileShapes(node, inputs, output_dtypes, outputs);
+  Ort::Status status = adapter(node, inputs, output_dtypes, outputs);
   EXPECT_FALSE(status.IsOK());
   EXPECT_FALSE(outputs[0].has_value());
   EXPECT_FALSE(status.GetErrorMessage().empty());
   node.attributes_complete = true;
   node.domain = "unknown";
-  EXPECT_FALSE(adapter.InferCompileShapes(node, inputs, output_dtypes, outputs).IsOK());
+  EXPECT_FALSE(adapter(node, inputs, output_dtypes, outputs).IsOK());
   node.domain.clear();
   node.has_subgraphs = true;
-  EXPECT_FALSE(adapter.InferCompileShapes(node, inputs, output_dtypes, outputs).IsOK());
+  EXPECT_FALSE(adapter(node, inputs, output_dtypes, outputs).IsOK());
   node.has_subgraphs = false;
-  EXPECT_FALSE(adapter.InferCompileShapes(node, inputs, std::vector<int32_t>{kDtypeUndefined}, outputs).IsOK());
+  EXPECT_FALSE(adapter(node, inputs, std::vector<int32_t>{kDtypeUndefined}, outputs).IsOK());
   EXPECT_FALSE(outputs[0].has_value());  // No first-input dtype guess.
 }
 
 TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherDoesNotInventNonZeroBounds) {
   qnn::OrtShapeInference adapter(Ort::GetApi());
   const RuleRegistry registry;
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"X"};
   graph.declared["X"] = Decl(kFloat, {2, 3});
   graph.declared["Y"] = UnknownDecl(kDtypeInt64);
   graph.nodes.push_back(Node("nz", "NonZero", {"X"}, {"Y"}, 9));
-  InferenceContext context(registry, adapter.CompileInference());
+  InferenceContext context(registry, std::ref(adapter));
   ASSERT_TRUE(context.Build(graph).IsOK());
   const TensorFact* output = context.GetFact("Y");
   ASSERT_NE(output, nullptr);
@@ -532,14 +546,14 @@ TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherDoesNotInventNonZeroBounds) {
 TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherRebuildsAfterAttributeChanges) {
   qnn::OrtShapeInference adapter(Ort::GetApi());
   const RuleRegistry registry;
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"X"};
   graph.declared["X"] = Decl(kFloat, {2, 3});
   graph.declared["Y"] = Decl(kFloat, {-1, -1});
   graph.nodes.push_back(Node("tr", "Transpose", {"X"}, {"Y"}));
   graph.nodes[0].attributes["perm"].ints = std::vector<int64_t>{1, 0};
-  InferenceContext ctx(registry, adapter.CompileInference());
+  InferenceContext ctx(registry, std::ref(adapter));
   ASSERT_TRUE(ctx.Build(graph).IsOK());
   EXPECT_EQ(ctx.GetFact("Y")->ExactShape(), std::vector<int64_t>({3, 2}));
 
@@ -556,7 +570,7 @@ TEST(QnnUnit_ShapeInferenceTest, StandardDispatcherRebuildsAfterAttributeChanges
 // Snapshot ownership does not depend on an operator-specific lowering.
 TEST(QnnUnit_ShapeInferenceTest, SnapshotKeepsCapacityAndCompileKnownControls) {
   const RuleRegistry registry;
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"Y", "S"};
   TensorFact y = Decl(kDtypeInt64, {2, -1});
@@ -588,27 +602,36 @@ TEST(QnnUnit_ShapeInferenceTest, SnapshotKeepsCapacityAndCompileKnownControls) {
 }
 
 TEST(QnnUnit_ShapeInferenceTest, CapacityQualificationRequiresAnExplicitResult) {
+  const RuleRegistry registry;
+  InferenceContext context(registry);
+  ShapeInferenceGraph graph;
+  graph.scope = "main";
+  graph.input_names = {"X"};
   TensorFact fact = Decl(kDtypeInt64, {-1, 2});
   fact.dims[0] = Dim::Capacity(6);
   fact.capacity_qualification = CapacityQualification::kQualified;
-  TensorFact incoming = fact;
-  incoming.capacity_qualification = CapacityQualification::kNone;
-  std::string reason;
-  ASSERT_TRUE(MergeFacts(fact, incoming, reason)) << reason;
-  EXPECT_EQ(fact.capacity_qualification, CapacityQualification::kQualified);
-  incoming.capacity_qualification = CapacityQualification::kUnqualified;
-  ASSERT_TRUE(MergeFacts(fact, incoming, reason)) << reason;
-  EXPECT_EQ(fact.capacity_qualification, CapacityQualification::kUnqualified);
-  EXPECT_EQ(fact.dims[0], Dim::Capacity(6));
-  incoming.capacity_qualification = CapacityQualification::kQualified;
-  ASSERT_TRUE(MergeFacts(fact, incoming, reason)) << reason;
-  EXPECT_EQ(fact.capacity_qualification, CapacityQualification::kQualified);
+  InferenceSnapshot snapshot;
+  auto& incoming = snapshot.facts[{"main", "X"}];
+  incoming = fact;
+  for (const auto qualification : {CapacityQualification::kNone, CapacityQualification::kUnqualified,
+                                   CapacityQualification::kQualified}) {
+    graph.declared["X"] = fact;
+    incoming.capacity_qualification = qualification;
+    ASSERT_TRUE(context.Build(graph, &snapshot).IsOK());
+    const auto* merged = context.GetFact("X");
+    ASSERT_NE(merged, nullptr);
+    EXPECT_EQ(merged->capacity_qualification, qualification == CapacityQualification::kNone
+                                                  ? fact.capacity_qualification
+                                                  : qualification);
+    EXPECT_EQ(merged->dims[0], Dim::Capacity(6));
+    fact = *merged;
+  }
 }
 
 TEST(QnnUnit_ShapeInferenceTest, StandardInferenceSpecializesExactChain) {
   qnn::OrtShapeInference adapter(Ort::GetApi());
   const RuleRegistry registry;
-  InferenceContext ctx(registry, adapter.CompileInference());
+  InferenceContext ctx(registry, std::ref(adapter));
   ASSERT_TRUE(ctx.Build(StaticChainGraph(2)).IsOK());
   const TensorFact* y = ctx.GetFact("Y");
   ASSERT_NE(y, nullptr);
@@ -622,8 +645,8 @@ TEST(QnnUnit_ShapeInferenceTest, StandardInferenceSpecializesExactChain) {
 TEST(QnnUnit_ShapeInferenceTest, SpecializedInputsInIsolatedContexts) {
   qnn::OrtShapeInference adapter(Ort::GetApi());
   const RuleRegistry registry;
-  InferenceContext ctx2(registry, adapter.CompileInference());
-  InferenceContext ctx4(registry, adapter.CompileInference());
+  InferenceContext ctx2(registry, std::ref(adapter));
+  InferenceContext ctx4(registry, std::ref(adapter));
   ASSERT_TRUE(ctx2.Build(StaticChainGraph(2)).IsOK());
   ASSERT_TRUE(ctx4.Build(StaticChainGraph(4)).IsOK());
   EXPECT_EQ(ctx2.GetFact("Y")->ExactShape(), std::vector<int64_t>({2, 12}));
@@ -631,7 +654,7 @@ TEST(QnnUnit_ShapeInferenceTest, SpecializedInputsInIsolatedContexts) {
   EXPECT_EQ(ctx2.GetFact("X")->dims[0].symbol, "N");
 
   // Unresolved symbols are preserved, never guessed as 1.
-  InferenceContext unresolved(registry, adapter.CompileInference());
+  InferenceContext unresolved(registry, std::ref(adapter));
   ASSERT_TRUE(unresolved.Build(StaticChainGraph()).IsOK());
   EXPECT_EQ(unresolved.GetFact("X")->dims[0], Dim::Symbolic("N"));
   EXPECT_FALSE(unresolved.GetFact("Y")->HasExactShape());
@@ -645,7 +668,7 @@ TEST(QnnUnit_ShapeInferenceTest, RuleDisagreeingWithDeclarationKeepsDeclaration)
                       outputs[0] = Decl(kFloat, {2, 12});
                       return Ort::Status();
                     });
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.declared["Y"] = Decl(kFloat, {3, 8});
   graph.nodes.push_back(Node("conflict", "Conflict", {}, {"Y"}, 1, "test"));
@@ -663,7 +686,7 @@ TEST(QnnUnit_ShapeInferenceTest, RuleDisagreeingWithDeclarationKeepsDeclaration)
 TEST(QnnUnit_ShapeInferenceTest, MissingRuleAndOverridableInitializerStayUnresolved) {
   qnn::OrtShapeInference adapter(Ort::GetApi());
   const RuleRegistry registry;
-  InferenceGraph g;
+  ShapeInferenceGraph g;
   g.scope = "main";
   g.input_names = {"X"};
   g.declared["X"] = Decl(kFloat, {2, 6});
@@ -672,7 +695,7 @@ TEST(QnnUnit_ShapeInferenceTest, MissingRuleAndOverridableInitializerStayUnresol
   g.initializers.push_back(IntInit("shape", {3, 4}, /*immutable=*/false));
   g.nodes.push_back(Node("unknown_op", "NoSuchOp", {"X"}, {"U"}));
   g.nodes.push_back(Node("rs", "Reshape", {"X", "shape"}, {"R"}, 14));
-  InferenceContext ctx(registry, adapter.CompileInference());
+  InferenceContext ctx(registry, std::ref(adapter));
   ASSERT_TRUE(ctx.Build(g).IsOK());
   EXPECT_FALSE(ctx.GetFact("U")->rank_known);
   EXPECT_FALSE(ctx.GetFact("shape")->compile_values.has_value());
@@ -683,7 +706,7 @@ TEST(QnnUnit_ShapeInferenceTest, MissingRuleAndOverridableInitializerStayUnresol
 TEST(QnnUnit_ShapeInferenceTest, OverridableInitializerDiscardsInheritedCompileValues) {
   qnn::OrtShapeInference adapter(Ort::GetApi());
   const RuleRegistry registry;
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"X", "target"};
   graph.declared["X"] = Decl(kFloat, {2, 3});
@@ -695,7 +718,7 @@ TEST(QnnUnit_ShapeInferenceTest, OverridableInitializerDiscardsInheritedCompileV
   TensorFact target = graph.declared["target"];
   target.compile_values = std::vector<int64_t>{3, 2};
   inherited.facts.emplace(ValueId{"main", "target"}, target);
-  InferenceContext context(registry, adapter.CompileInference());
+  InferenceContext context(registry, std::ref(adapter));
   ASSERT_TRUE(context.Build(graph, &inherited).IsOK());
   EXPECT_FALSE(context.GetFact("target")->compile_values.has_value());
   EXPECT_FALSE(context.GetFact("Y")->HasFixedShape());
@@ -704,13 +727,13 @@ TEST(QnnUnit_ShapeInferenceTest, OverridableInitializerDiscardsInheritedCompileV
 TEST(QnnUnit_ShapeInferenceTest, RebuildRecomputesGraphAndInputDependentFacts) {
   qnn::OrtShapeInference adapter(Ort::GetApi());
   const RuleRegistry registry;
-  const InferenceGraph graph = StaticChainGraph(2);
-  InferenceContext ctx(registry, adapter.CompileInference());
+  const ShapeInferenceGraph graph = StaticChainGraph(2);
+  InferenceContext ctx(registry, std::ref(adapter));
   ASSERT_TRUE(ctx.Build(graph).IsOK());
   EXPECT_EQ(ctx.GetFact("T")->ExactShape(), std::vector<int64_t>({2, 4, 3}));
   EXPECT_EQ(ctx.GetFact("Y")->ExactShape(), std::vector<int64_t>({2, 12}));
 
-  InferenceGraph changed = graph;
+  ShapeInferenceGraph changed = graph;
   changed.nodes[0].attributes["perm"].ints = std::vector<int64_t>{0, 1, 2};  // Layout change.
   ASSERT_TRUE(ctx.Build(changed).IsOK());
   EXPECT_EQ(ctx.GetFact("T")->ExactShape(), std::vector<int64_t>({2, 3, 4}));
@@ -739,18 +762,18 @@ TEST(QnnUnit_ShapeInferenceTest, NestedGraphWithoutRuleRemainsUnresolved) {
   qnn::OrtShapeInference adapter(Ort::GetApi());
   const RuleRegistry registry;
 
-  InferenceGraph g;
+  ShapeInferenceGraph g;
   g.scope = "main";
   g.input_names = {"X"};
   g.declared["X"] = Decl(kFloat, {2, 5});
   g.declared["outer"] = UnknownDecl(kFloat);
   g.declared["W"] = UnknownDecl(kFloat);
   g.nodes.push_back(Node("id", "Identity", {"X"}, {"outer"}));
-  InferenceNode wrap = Node("wrap", "Loop", {}, {"W"});
+  ShapeInferenceNode wrap = Node("wrap", "Loop", {}, {"W"});
   wrap.has_subgraphs = true;
   g.nodes.push_back(wrap);
 
-  InferenceContext ctx(registry, adapter.CompileInference());
+  InferenceContext ctx(registry, std::ref(adapter));
   ASSERT_TRUE(ctx.Build(g).IsOK());
   ASSERT_NE(ctx.GetFact("outer"), nullptr);
   EXPECT_EQ(ctx.GetFact("outer")->ExactShape(), std::vector<int64_t>({2, 5}));
@@ -776,7 +799,7 @@ struct HandoffFixture {
                         outputs[0]->capacity_qualification = CapacityQualification::kQualified;
                         return Ort::Status();
                       });
-    InferenceGraph graph;
+    ShapeInferenceGraph graph;
     graph.scope = "main";
     graph.input_names = {"I"};
     TensorFact input = Decl(kDtypeInt64, {-1, 2});
@@ -790,8 +813,8 @@ struct HandoffFixture {
 
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(HandoffFixture);
 
-  static InferenceGraph Partition() {
-    InferenceGraph graph;
+  static ShapeInferenceGraph Partition() {
+    ShapeInferenceGraph graph;
     graph.scope = "main";
     graph.input_names = {"I"};
     graph.output_names = {"Z"};
@@ -808,7 +831,7 @@ TEST(QnnUnit_ShapeContractTest, InheritedCapacityIsFixedAtRun) {
   HandoffFixture fixture;
   ShapeContract contract;
   {
-    InferenceContext partition(fixture.registry, fixture.adapter.CompileInference());
+    InferenceContext partition(fixture.registry, std::ref(fixture.adapter));
     ASSERT_TRUE(partition.Build(HandoffFixture::Partition(), &fixture.snapshot).IsOK());
     const TensorFact* i = partition.GetFact("I");
     ASSERT_NE(i, nullptr);
@@ -845,9 +868,9 @@ TEST(QnnUnit_ShapeContractTest, PartitionWithoutInheritedBoundIsNotInvented) {
 
 TEST(QnnUnit_ShapeContractTest, InheritedContradictionFailsRevalidation) {
   HandoffFixture fixture;
-  InferenceGraph p = HandoffFixture::Partition();
+  ShapeInferenceGraph p = HandoffFixture::Partition();
   p.declared["I"] = Decl(kDtypeInt64, {-1, 3});  // Changed layout: axis 1 no longer matches.
-  InferenceContext partition(fixture.registry, fixture.adapter.CompileInference());
+  InferenceContext partition(fixture.registry, std::ref(fixture.adapter));
   const Ort::Status status = partition.Build(p, &fixture.snapshot);
   EXPECT_FALSE(status.IsOK());
   EXPECT_NE(status.GetErrorMessage().find("inherited"), std::string::npos);
@@ -855,7 +878,7 @@ TEST(QnnUnit_ShapeContractTest, InheritedContradictionFailsRevalidation) {
 
 TEST(QnnUnit_ShapeContractTest, EveryDimNeedsExactValueOrCapacity) {
   HandoffFixture fixture;
-  InferenceContext context(fixture.registry, fixture.adapter.CompileInference());
+  InferenceContext context(fixture.registry, std::ref(fixture.adapter));
   ASSERT_TRUE(context.Build(HandoffFixture::Partition(), &fixture.snapshot).IsOK());
   ShapeContract contract;
   Ort::Status status = BuildPartitionContract(context, std::vector<PartitionIo>{{"I", 0}},
@@ -891,7 +914,7 @@ TEST(QnnUnit_ShapeContractTest, EveryDimNeedsExactValueOrCapacity) {
 
 TEST(QnnUnit_ShapeContractTest, SerializationRoundTripAndRejection) {
   HandoffFixture fixture;
-  InferenceContext partition(fixture.registry, fixture.adapter.CompileInference());
+  InferenceContext partition(fixture.registry, std::ref(fixture.adapter));
   ASSERT_TRUE(partition.Build(HandoffFixture::Partition(), &fixture.snapshot).IsOK());
   ShapeContract contract;
   ASSERT_TRUE(BuildPartitionContract(partition, std::vector<PartitionIo>{{"I", 0}},
@@ -1112,45 +1135,9 @@ TEST(QnnUnit_ShapeContractTest, BindToWrapperAcceptsWeakerExactOutputDeclaration
   }
 }
 
-TEST(QnnUnit_ShapeContractTest, CompileSignatureKeepsUnresolvedDims) {
-  const RuleRegistry registry;
-  const InferenceGraph graph = StaticChainGraph();
-  InferenceContext ctx(registry);
-  ASSERT_TRUE(ctx.Build(graph).IsOK());
-  CompileSignature unresolved = DeriveCompileSignature(graph, ctx);
-  ASSERT_EQ(unresolved.inputs.size(), 1u);
-  EXPECT_TRUE(unresolved.inputs[0].rank_known);
-  EXPECT_EQ(unresolved.inputs[0].dtype, kFloat);
-  EXPECT_EQ(unresolved.inputs[0].dims, std::vector<int64_t>({-1, 3, 4}));
-
-  const InferenceGraph specialized = StaticChainGraph(2);
-  ASSERT_TRUE(ctx.Build(specialized).IsOK());
-  CompileSignature s = DeriveCompileSignature(specialized, ctx);
-  ASSERT_EQ(s.inputs.size(), 1u);
-  EXPECT_TRUE(s.inputs[0].rank_known);
-  EXPECT_EQ(s.inputs[0].dims, std::vector<int64_t>({2, 3, 4}));
-  EXPECT_EQ(s.inputs[0].symbols, std::vector<std::string>({"N", "", ""}));
-}
-
 TEST(QnnUnit_ShapeContractTest, UnknownRankIsNotScalarOrAnExactLegacyContract) {
-  const RuleRegistry registry;
-  InferenceGraph graph;
-  graph.scope = "main";
-  graph.input_names = {"unknown", "scalar"};
-  TensorFact unknown;
-  unknown.dtype = kFloat;
-  graph.declared["unknown"] = unknown;
-  unknown.rank_known = true;
-  graph.declared["scalar"] = unknown;
-  InferenceContext context(registry);
-  ASSERT_TRUE(context.Build(graph).IsOK());
   ShapeContract contract;
-  contract.signature = DeriveCompileSignature(graph, context);
-  ASSERT_EQ(contract.signature.inputs.size(), 2u);
-  EXPECT_FALSE(contract.signature.inputs[0].rank_known);
-  EXPECT_TRUE(contract.signature.inputs[1].rank_known);
-  EXPECT_TRUE(contract.signature.inputs[0].dims.empty());
-  EXPECT_TRUE(contract.signature.inputs[1].dims.empty());
+  contract.signature.inputs = {{"unknown", kFloat, {}, {}, false}, {"scalar", kFloat, {}, {}, true}};
   ShapeContract restored;
   ASSERT_TRUE(DeserializeContract(SerializeContract(contract), restored).IsOK());
   EXPECT_FALSE(restored.signature.inputs[0].rank_known);

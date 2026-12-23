@@ -21,8 +21,8 @@ class QnnModel;
 class GraphInfo;
 struct QnnModelContext;
 
-// Complete static declarations retain the existing path, including existing padded operators.
-bool NeedsShapeHandling(const OrtGraph& graph, const Ort::Logger* logger = nullptr);
+// Incomplete or unreadable tensor metadata requires shape handling.
+bool HasNonStaticTensorMetadata(const OrtGraph& graph, const Ort::Logger& logger);
 
 // Owns compile-only inference state; models retain their runtime contracts independently.
 class QnnEpShape {
@@ -35,8 +35,9 @@ class QnnEpShape {
   const shape::InferenceContext* GetCapabilityContext() const { return capability_context.get(); }
   void RefineCapabilityNodeUnits(std::vector<std::unique_ptr<OrtNodeUnit>>& node_units) const;
   void ResetCompileState();
-  Ort::Status ComposeGraph(const OrtApi& api, QnnModel& model, const QnnModelContext& context,
-                           QnnBackendType backend, std::optional<shape::ShapeContract>& contract);
+  Ort::Status PreparePartitionShape(const OrtApi& api, const QnnModelContext& context, QnnBackendType backend,
+                                    std::unique_ptr<shape::InferenceContext>& partition_context,
+                                    std::optional<shape::ShapeContract>& contract);
   Ort::Status BuildPartitionShapeContract(const OrtApi& api, const OrtGraph& graph, const OrtNode& fused_node,
                                           shape::InferenceContext& partition_context, shape::ShapeContract& contract,
                                           QnnBackendType backend, const Ort::Logger& logger);

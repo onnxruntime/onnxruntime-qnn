@@ -37,7 +37,7 @@ struct Dim {
     kUnknown,   // Nothing proven.
     kExact,     // Compile-known value.
     kSymbolic,  // Named symbol not specialized to a compile-time value.
-    kCapacity,  // Fixed padded extent, not an actual runtime count.
+    kCapacity,  // Fixed allocation extent for a data-dependent dimension.
   };
 
   Kind kind = Kind::kUnknown;
@@ -71,8 +71,10 @@ struct TensorFact {
   std::vector<Dim> dims;
   // Only proven compile-known contents, never sample data or runtime count expressions.
   std::optional<std::vector<int64_t>> compile_values;
-  // Shape inference alone does not establish padding-safe execution.
+  // Capacity-backed execution requires explicit qualification.
   CapacityQualification capacity_qualification = CapacityQualification::kNone;
+
+  static TensorFact FromValueInfo(Ort::ConstValueInfo value_info);
 
   bool HasExactShape() const;
   std::optional<std::vector<int64_t>> ExactShape() const;
@@ -105,7 +107,7 @@ struct AttributeValue {
   std::optional<std::vector<float>> floats;
 };
 
-struct InferenceNode {
+struct ShapeInferenceNode {
   std::string name;
   std::string domain;
   std::string op_type;
@@ -119,7 +121,7 @@ struct InferenceNode {
   bool has_subgraphs = false;
 };
 
-struct InferenceInitializer {
+struct ShapeInferenceInitializer {
   std::string name;
   TensorFact fact;
   // Constant initializers may be folded; overridable ones (also graph inputs) must not be.
@@ -128,13 +130,16 @@ struct InferenceInitializer {
 };
 
 // Owned, handle-free description of one graph view used by inference.
-struct InferenceGraph {
+struct ShapeInferenceGraph {
   std::string scope;
   std::vector<std::string> input_names;  // Non-initializer graph inputs, declaration order.
   std::vector<std::string> output_names;
   std::map<std::string, TensorFact> declared;  // Declared value info for inputs/outputs/intermediates.
-  std::vector<InferenceInitializer> initializers;
-  std::vector<InferenceNode> nodes;  // Core's stable topological order, including captured dependencies.
+  std::vector<ShapeInferenceInitializer> initializers;
+  std::vector<ShapeInferenceNode> nodes;  // Core's stable topological order, including captured dependencies.
+
+  static Ort::Status BuildFromOrtGraph(const OrtApi& ort_api, const OrtGraph& graph, const std::string& scope,
+                                       ShapeInferenceGraph& out);
 };
 
 enum class InferenceSeverity : uint8_t {
@@ -150,18 +155,15 @@ struct InferenceDiagnostic {
   std::string message;
 };
 
-// Merges `incoming` into `existing`; returns false (with a reason) on contradiction.
-bool MergeFacts(TensorFact& existing, const TensorFact& incoming, std::string& reason);
-
 class InferenceContext;
 
 // Read-only view handed to rules. Rules must not create QNN nodes or execute operators.
 class RuleContext {
  public:
-  RuleContext(InferenceContext& ctx, const InferenceGraph& graph, const InferenceNode& node)
+  RuleContext(InferenceContext& ctx, const ShapeInferenceGraph& graph, const ShapeInferenceNode& node)
       : ctx_(ctx), graph_(graph), node_(node) {}
 
-  const InferenceNode& Node() const { return node_; }
+  const ShapeInferenceNode& Node() const { return node_; }
   const TensorFact* Input(size_t index) const;
   size_t NumInputs() const { return node_.inputs.size(); }
   std::optional<int64_t> GetInt(const std::string& name) const;
@@ -170,8 +172,8 @@ class RuleContext {
 
  private:
   InferenceContext& ctx_;
-  const InferenceGraph& graph_;
-  const InferenceNode& node_;
+  const ShapeInferenceGraph& graph_;
+  const ShapeInferenceNode& node_;
 };
 
 // A rule supplies supplementary facts; capacity-influenced results require explicit qualification.
@@ -181,7 +183,7 @@ using InferenceRule = std::function<Ort::Status(RuleContext& ctx, std::vector<st
 // Compile-only ordinary ONNX inference over effective dimensions, including proven capacities.
 // Output dtypes come from Core, not a parallel per-op type table.
 // An error leaves the node unresolved and supplies a diagnostic.
-using StandardInference = std::function<Ort::Status(const InferenceNode&,
+using StandardInference = std::function<Ort::Status(const ShapeInferenceNode&,
                                                     gsl::span<const std::optional<TensorFact>> inputs,
                                                     gsl::span<const int32_t> output_dtypes,
                                                     std::vector<std::optional<TensorFact>>& outputs)>;
@@ -220,7 +222,7 @@ class InferenceContext {
 
   // Merges inherited facts into the graph inputs before propagation. Inherited contradictions
   // return an error; disagreements inside the graph retain declarations and report kMismatch.
-  Ort::Status Build(const InferenceGraph& graph, const InferenceSnapshot* inherited = nullptr);
+  Ort::Status Build(const ShapeInferenceGraph& graph, const InferenceSnapshot* inherited = nullptr);
 
   void Invalidate();
 
@@ -238,7 +240,7 @@ class InferenceContext {
  private:
   friend class RuleContext;
 
-  void InferGraph(const InferenceGraph& graph);
+  void InferGraph(const ShapeInferenceGraph& graph);
   void SetFact(const ValueId& id, const TensorFact& fact, const std::string& origin);
   void AddDiagnostic(InferenceSeverity severity, std::string value_or_node, std::string message);
 

@@ -223,9 +223,6 @@ class QnnModelWrapper {
     return is_constant_initializer;
   }
 
-  // Effective compile facts, including explicit capacity and padding markers.
-  const shape::TensorFact* GetCompileTensorFact(const std::string& tensor_name) const;
-
   // static bool GetOnnxShape(const NodeArg& node_arg, std::vector<uint32_t>& shape);
   static bool GetOnnxShape(const std::optional<std::vector<int64_t>>& onnx_shape, std::vector<uint32_t>& shape);
 
@@ -502,6 +499,8 @@ class QnnModelWrapper {
   }
 
  private:
+  const shape::TensorFact* GetCompileTensorFact(const std::string& tensor_name) const;
+
   // Searches a single OrtGraph's initializer table for an entry with `tensor_name`.
   // Returns OK on hit (with `found_value_info` populated) and an EP_FAIL on miss.
   Ort::Status FindInitializerInGraph(const OrtGraph* graph,
@@ -629,6 +628,8 @@ class QnnModelWrapper {
 
   // A flag for model wrapper users (e.g., op builders, node group fusions) to know whether pre- or post-layout transform.
   bool is_post_layout_transform_ = false;
+
+  // Borrows shape facts during capability checking or graph composition.
   const shape::InferenceContext* shape_inference_context_ = nullptr;
 
   // Non-owning. Non-null only while a fusion candidate is being evaluated.

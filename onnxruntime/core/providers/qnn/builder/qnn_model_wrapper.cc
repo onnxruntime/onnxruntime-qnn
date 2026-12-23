@@ -950,8 +950,8 @@ const shape::TensorFact* QnnModelWrapper::GetCompileTensorFact(const std::string
     return nullptr;
   }
 
-  // Branch definitions shadow main-graph facts. Only genuine captures may use the main context;
-  // unreadable scope metadata cannot prove that a same-named value is a capture.
+  // Use outer shape facts only for values captured by the branch.
+  // A local definition or an unreadable branch blocks the lookup.
   try {
     for (auto it = branch_graph_scope_stack_.rbegin(); it != branch_graph_scope_stack_.rend(); ++it) {
       const Ort::ConstGraph branch(*it);
@@ -981,7 +981,7 @@ Ort::Status QnnModelWrapper::GetTensorInfo(const OrtNodeUnitIODef& tensor, Tenso
   if (const shape::TensorFact* fact = GetCompileTensorFact(name)) {
     RETURN_IF(fact->HasUnqualifiedCapacity(),
               ("Unqualified capacity behavior for tensor " + name).c_str());
-    RefineCompileShape(resolved, *shape_inference_context_);
+    RefineCompileShape(resolved, *fact);
   }
 
   // Fill in quantization param info.

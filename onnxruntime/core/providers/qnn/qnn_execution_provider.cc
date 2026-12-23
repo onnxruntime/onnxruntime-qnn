@@ -2404,10 +2404,11 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
 
   // GetCapability errors drop this EP's claims instead of failing session initialization.
   // Keep EPContext nodes claimed so Compile reports signature mismatches as fatal errors.
-  if (is_qnn_ctx_model) {
+  if (is_qnn_ctx_model && ep->artifact_signature_error_.empty()) {
     Ort::Status signature_status = qnn::ValidateArtifactSignatures(graph);
     if (!signature_status.IsOK()) {
-      ep->RecordFatalInitError(signature_status.GetErrorMessage());
+      ep->artifact_signature_error_ = signature_status.GetErrorMessage();
+      ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_ERROR, ep->artifact_signature_error_.c_str());
     }
   }
 
@@ -2760,14 +2761,6 @@ OrtStatus* QnnEp::GetOnnxGraphCapability(const OrtGraph* graph, OrtEpGraphSuppor
   return nullptr;
 }
 
-void QnnEp::RecordFatalInitError(const std::string& message) {
-  if (fatal_init_error_.empty()) {
-    fatal_init_error_ = message;
-  }
-  ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR,
-              ("QNN EP fatal initialization error: " + message).c_str());
-}
-
 OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
                                    const OrtNode** fused_nodes,
                                    size_t count,
@@ -2871,9 +2864,13 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
           (fs::path(json_qnn_graph_dir_) / fs::path(fused_node_name + ".json")).string();
     }
 
+    std::unique_ptr<qnn::shape::InferenceContext> partition_shape_context;
     std::optional<qnn::shape::ShapeContract> shape_contract;
-    RETURN_IF_NOT_OK(shape_.ComposeGraph(ort_api, *qnn_model, context, qnn_backend_manager_->GetQnnBackendType(),
-                                         shape_contract));
+    RETURN_IF_NOT_OK(shape_.PreparePartitionShape(ort_api, context, qnn_backend_manager_->GetQnnBackendType(),
+                                                  partition_shape_context, shape_contract));
+    context.shape_context = partition_shape_context.get();
+    context.shape_contract = shape_contract ? &*shape_contract : nullptr;
+    RETURN_IF_NOT_OK(qnn_model->ComposeGraph(context));
     if (qnn_backend_manager_->GetQnnBackendType() == qnn::QnnBackendType::HTP &&
         htp_graph_configs.enable_htp_predication) {
       ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, "HTP graph predication enabled during preparation.");
@@ -3491,8 +3488,8 @@ OrtStatus* ORT_API_CALL QnnEp::CompileImpl(_In_ OrtEp* this_ptr,
   // Models own runtime contracts; release compile-only facts on every exit.
   auto release_shape_state = gsl::finally([ep]() { ep->shape_.ResetCompileState(); });
 
-  if (!ep->fatal_init_error_.empty()) {
-    return ep->ort_api.CreateStatus(ORT_EP_FAIL, ep->fatal_init_error_.c_str());
+  if (!ep->artifact_signature_error_.empty()) {
+    return ep->ort_api.CreateStatus(ORT_EP_FAIL, ep->artifact_signature_error_.c_str());
   }
 
   // Early fail without actual compile and make session initialization immediately terminate.
@@ -3750,7 +3747,7 @@ OrtStatus* QnnEp::ReloadCompiledContext(const OrtGraph** graphs,
       RETURN_IF_NOT_OK(qnn_model->AttachShapeContract(std::move(contract_it->second),
                                                       qnn::QnnModel::PhysicalBindingMode::kVerify,
                                                       &tensor_name_overrides_));
-    } else if (qnn::NeedsShapeHandling(*graphs[graph_idx], &logger_)) {
+    } else if (qnn::HasNonStaticTensorMetadata(*graphs[graph_idx], logger_)) {
       return ort_api.CreateStatus(ORT_EP_FAIL,
                                   ("prepare_and_load: no owned shape contract for " + fused_node_name).c_str());
     }

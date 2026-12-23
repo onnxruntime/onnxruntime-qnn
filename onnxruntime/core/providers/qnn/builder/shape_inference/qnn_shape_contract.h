@@ -30,9 +30,6 @@ struct CompileSignature {
   std::vector<SignatureEntry> inputs;
 };
 
-// Derives the compiled input signature from specialized graph-input facts.
-CompileSignature DeriveCompileSignature(const InferenceGraph& graph, const InferenceContext& ctx);
-
 // Fixed public I/O and capacity qualification. No tail values or runtime counts are persisted.
 // Lowering may omit public inputs from physical QNN bindings.
 struct IoContract {
@@ -45,7 +42,7 @@ struct IoContract {
   bool rank_known = true;
 };
 
-// Compiled allocation shape: exact values, with capacity for padded dims.
+// Compiled allocation shape from exact or capacity dimensions.
 std::vector<int64_t> FixedShape(gsl::span<const Dim> dims);
 
 // Immutable QNN-side descriptor captured after preparation or context load.
@@ -90,7 +87,7 @@ Ort::Status BuildPartitionContract(const InferenceContext& ctx,
                                    ShapeContract& contract);
 
 // Validates one actual partition input before physical binding: dtype, rank and every dim must
-// equal its compiled exact value or capacity. A padded input's extent never encodes a count.
+// equal its compiled exact value or capacity.
 Ort::Status ValidateRunInput(const IoContract& input, int32_t dtype,
                              gsl::span<const int64_t> shape);
 

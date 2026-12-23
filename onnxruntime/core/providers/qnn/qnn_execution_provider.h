@@ -122,7 +122,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
   qnn::QnnBackendType GetSelectedBackendType() const;
   OrtStatus* ValidateCapabilityPreconditions(bool is_qnn_ctx_model);
   OrtStatus* GetOnnxGraphCapability(const OrtGraph*, OrtEpGraphSupportInfo*, size_t, bool,
-                                    bool enable_shape_inference = true);
+                                    bool enable_shape_inference);
 #ifdef USE_QAIRT_API
   OrtStatus* ValidateQairtProviderOptions();
   OrtStatus* GetQairtCapability(const OrtGraph*, OrtEpGraphSupportInfo*, size_t);
@@ -168,8 +168,6 @@ class QnnEp : public OrtEp, public ApiPtrs {
                                     const OrtNode** fused_nodes,
                                     size_t count,
                                     OrtNodeComputeInfo** node_compute_infos);
-
-  void RecordFatalInitError(const std::string& message);
 
   OrtStatus* CreateEPContextNodes(const OrtGraph* graph,
                                   const OrtNode** fused_nodes,
@@ -372,8 +370,8 @@ class QnnEp : public OrtEp, public ApiPtrs {
   mutable std::optional<qnn::OnnxGraphIo> onnx_graph_io_;
 
   qnn::QnnEpShape shape_;
-  // Fatal artifact signature error found in GetCapability; CompileImpl reports it.
-  std::string fatal_init_error_;
+  // Full-model signature validation runs in GetCapability; Compile reports the error.
+  std::string artifact_signature_error_;
 
   // Genie pathway-specific variables
   std::shared_ptr<qnn::GenieBackendManager> genie_backend_manager_;

@@ -142,8 +142,6 @@ bool MergeDim(Dim& existing, const Dim& incoming, std::string& reason) {
   return true;
 }
 
-}  // namespace
-
 bool MergeFacts(TensorFact& existing, const TensorFact& incoming, std::string& reason) {
   if (incoming.dtype != kDtypeUndefined) {
     if (existing.dtype != kDtypeUndefined && existing.dtype != incoming.dtype) {
@@ -187,6 +185,8 @@ bool MergeFacts(TensorFact& existing, const TensorFact& incoming, std::string& r
 
   return true;
 }
+
+}  // namespace
 
 // RuleContext
 
@@ -288,7 +288,7 @@ InferenceSnapshot InferenceContext::Snapshot() const {
 
 namespace {
 
-void SeedInitializerFact(const InferenceInitializer& init, TensorFact& fact) {
+void SeedInitializerFact(const ShapeInferenceInitializer& init, TensorFact& fact) {
   fact = init.fact;
   if (init.immutable) {
     if (init.int64_data && init.int64_data->size() <= kMaxCompileValues && fact.rank_known && fact.dims.size() <= 1) {
@@ -302,8 +302,8 @@ void SeedInitializerFact(const InferenceInitializer& init, TensorFact& fact) {
 
 }  // namespace
 
-void InferenceContext::InferGraph(const InferenceGraph& graph) {
-  for (const InferenceInitializer& init : graph.initializers) {
+void InferenceContext::InferGraph(const ShapeInferenceGraph& graph) {
+  for (const ShapeInferenceInitializer& init : graph.initializers) {
     TensorFact fact;
     SeedInitializerFact(init, fact);
     // A newly overridable initializer invalidates any inherited compile-known contents.
@@ -315,7 +315,7 @@ void InferenceContext::InferGraph(const InferenceGraph& graph) {
   }
 
   // BuildGraph preserves Graph_GetNodes' producer-before-consumer ordering.
-  for (const InferenceNode& node : graph.nodes) {
+  for (const ShapeInferenceNode& node : graph.nodes) {
     std::vector<std::optional<TensorFact>> inferred(node.outputs.size());
     const bool capacity_input = std::any_of(node.inputs.begin(), node.inputs.end(), [&](const std::string& name) {
       const TensorFact* input = GetFact({graph.scope, name});
@@ -402,7 +402,7 @@ void InferenceContext::InferGraph(const InferenceGraph& graph) {
   }
 }
 
-Ort::Status InferenceContext::Build(const InferenceGraph& graph, const InferenceSnapshot* inherited) {
+Ort::Status InferenceContext::Build(const ShapeInferenceGraph& graph, const InferenceSnapshot* inherited) {
   Invalidate();
   root_scope_ = graph.scope;
 

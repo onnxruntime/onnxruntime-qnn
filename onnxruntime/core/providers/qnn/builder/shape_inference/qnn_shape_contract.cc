@@ -51,25 +51,6 @@ std::string ShapeToString(gsl::span<const int64_t> shape) {
 }
 }  // namespace
 
-CompileSignature DeriveCompileSignature(const InferenceGraph& graph, const InferenceContext& ctx) {
-  CompileSignature signature;
-  for (const std::string& name : graph.input_names) {
-    SignatureEntry entry;
-    entry.name = name;
-    entry.rank_known = false;
-    if (const TensorFact* fact = ctx.GetFact(name)) {
-      entry.rank_known = fact->rank_known;
-      entry.dtype = fact->dtype;
-      for (const Dim& d : fact->dims) {
-        entry.dims.push_back(d.IsFixed() ? d.value : -1);
-        entry.symbols.push_back(d.symbol);
-      }
-    }
-    signature.inputs.push_back(std::move(entry));
-  }
-  return signature;
-}
-
 namespace {
 bool IsCapacity(const Dim& d) { return d.IsCapacity(); }
 
@@ -82,12 +63,12 @@ Ort::Status ValidateIo(const IoContract& io, const char* kind) {
   if (!io.rank_known) {
     return ContractError(std::string(kind) + " " + io.name + " has no proven rank");
   }
-  const bool padded = std::any_of(io.dims.begin(), io.dims.end(), IsCapacity);
+  const bool has_capacity = std::any_of(io.dims.begin(), io.dims.end(), IsCapacity);
   if (io.capacity_qualification != CapacityQualification::kNone &&
       io.capacity_qualification != CapacityQualification::kQualified) {
     return CapacityError(std::string(kind) + " " + io.name + " has unqualified capacity behavior");
   }
-  if (padded && io.capacity_qualification == CapacityQualification::kNone) {
+  if (has_capacity && io.capacity_qualification == CapacityQualification::kNone) {
     return ContractError(std::string(kind) + " " + io.name +
                          " has a capacity dim but no qualification");
   }

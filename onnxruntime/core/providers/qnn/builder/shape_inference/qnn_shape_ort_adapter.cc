@@ -31,7 +31,7 @@ std::unordered_set<std::string> ConstantInitializerNames(const Ort::ConstGraph& 
   return names;
 }
 
-void ReadAttributes(const Ort::ConstNode& node, shape::InferenceNode& out) {
+void ReadAttributes(const Ort::ConstNode& node, shape::ShapeInferenceNode& out) {
   for (const Ort::ConstOpAttr& attr : node.GetAttributes()) {
     shape::AttributeValue value;
     switch (attr.GetType()) {
@@ -124,27 +124,27 @@ std::optional<std::vector<int64_t>> ReadSmallIntInitializer(const OrtApi& ort_ap
 }
 
 void BuildGraph(const OrtApi& ort_api, const Ort::ConstGraph& graph, const std::string& scope,
-                shape::InferenceGraph& out) {
-  out = shape::InferenceGraph{};
+                shape::ShapeInferenceGraph& out) {
+  out = shape::ShapeInferenceGraph{};
   out.scope = scope;
 
   const std::unordered_set<std::string> constant_inits = ConstantInitializerNames(graph);
   for (const Ort::ConstValueInfo& input : graph.GetInputs()) {
     const std::string name = input.GetName();
-    out.declared.emplace(name, ShapeFactFromValueInfo(input));
+    out.declared.emplace(name, shape::TensorFact::FromValueInfo(input));
     if (constant_inits.count(name) == 0 && !input.IsConstantInitializer()) {
       out.input_names.push_back(name);
     }
   }
   for (const Ort::ConstValueInfo& output : graph.GetOutputs()) {
     out.output_names.push_back(output.GetName());
-    out.declared.emplace(output.GetName(), ShapeFactFromValueInfo(output));
+    out.declared.emplace(output.GetName(), shape::TensorFact::FromValueInfo(output));
   }
 
   for (const Ort::ConstValueInfo& init : graph.GetInitializers()) {
-    shape::InferenceInitializer entry;
+    shape::ShapeInferenceInitializer entry;
     entry.name = init.GetName();
-    entry.fact = ShapeFactFromValueInfo(init);
+    entry.fact = shape::TensorFact::FromValueInfo(init);
     // Initializers that are also graph inputs can be overridden at Run and must not be folded.
     entry.immutable = init.IsConstantInitializer();
     if (entry.immutable) {
@@ -154,7 +154,7 @@ void BuildGraph(const OrtApi& ort_api, const Ort::ConstGraph& graph, const std::
   }
 
   for (const Ort::ConstNode& node : graph.GetNodes()) {
-    shape::InferenceNode n;
+    shape::ShapeInferenceNode n;
     n.name = node.GetName();
     n.domain = node.GetDomain();
     n.op_type = node.GetOperatorType();
@@ -169,7 +169,7 @@ void BuildGraph(const OrtApi& ort_api, const Ort::ConstGraph& graph, const std::
       }
       const std::string name = o.GetName();
       n.outputs.push_back(name);
-      out.declared.emplace(name, ShapeFactFromValueInfo(o));
+      out.declared.emplace(name, shape::TensorFact::FromValueInfo(o));
     }
     ReadAttributes(node, n);
     size_t num_subgraphs = 0;
@@ -186,19 +186,10 @@ OrtShapeInference::~OrtShapeInference() {
   }
 }
 
-shape::StandardInference OrtShapeInference::CompileInference() {
-  return [this](const shape::InferenceNode& node,
-                gsl::span<const std::optional<shape::TensorFact>> inputs,
-                gsl::span<const int32_t> output_dtypes,
-                std::vector<std::optional<shape::TensorFact>>& outputs) {
-    return InferCompileShapes(node, inputs, output_dtypes, outputs);
-  };
-}
-
-Ort::Status OrtShapeInference::InferCompileShapes(const shape::InferenceNode& node,
-                                                  gsl::span<const std::optional<shape::TensorFact>> inputs,
-                                                  gsl::span<const int32_t> output_dtypes,
-                                                  std::vector<std::optional<shape::TensorFact>>& outputs) {
+Ort::Status OrtShapeInference::operator()(const shape::ShapeInferenceNode& node,
+                                          gsl::span<const std::optional<shape::TensorFact>> inputs,
+                                          gsl::span<const int32_t> output_dtypes,
+                                          std::vector<std::optional<shape::TensorFact>>& outputs) {
   outputs.assign(node.outputs.size(), std::nullopt);
 #if defined(ORT_MINIMAL_BUILD)
   return MAKE_EP_FAIL("standard shape inference requires the full-build Model Editor API");
@@ -454,13 +445,17 @@ Ort::Status OrtShapeInference::InferCompileShapes(const shape::InferenceNode& no
 #endif
 }
 
-void RefineCompileShape(OrtNodeUnitIODef& tensor, const shape::InferenceContext& context) {
-  const shape::TensorFact* fact = context.GetFact(tensor.name);
-  if (fact == nullptr || !fact->HasFixedShape() || fact->HasUnqualifiedCapacity() ||
-      (tensor.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED && static_cast<int32_t>(tensor.type) != fact->dtype)) {
+void RefineCompileShape(OrtNodeUnitIODef& tensor, const shape::TensorFact& fact) {
+  if (fact.HasUnqualifiedCapacity() ||
+      (tensor.type != ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED && static_cast<int32_t>(tensor.type) != fact.dtype)) {
     return;
   }
-  const std::vector<int64_t> dims = *fact->CompileShape();
+  auto shape = fact.CompileShape();
+  if (!shape) {
+    return;
+  }
+  const auto& dims = *shape;
+  // Keep the declared rank and known dimensions if the inferred shape disagrees.
   if (tensor.shape) {
     if (tensor.shape->size() != dims.size()) {
       return;
@@ -471,14 +466,14 @@ void RefineCompileShape(OrtNodeUnitIODef& tensor, const shape::InferenceContext&
       }
     }
   }
-  tensor.shape = dims;
+  tensor.shape = std::move(*shape);
   if (tensor.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED) {
-    tensor.type = static_cast<ONNXTensorElementDataType>(fact->dtype);
+    tensor.type = static_cast<ONNXTensorElementDataType>(fact.dtype);
   }
 }
 
-shape::TensorFact ShapeFactFromValueInfo(Ort::ConstValueInfo value_info) {
-  shape::TensorFact fact;
+shape::TensorFact shape::TensorFact::FromValueInfo(Ort::ConstValueInfo value_info) {
+  TensorFact fact;
   Ort::ConstTypeInfo type_info = value_info.TypeInfo();
   if (type_info.GetONNXType() != ONNX_TYPE_TENSOR) {
     return fact;  // Sequence/optional/map values stay unresolved.
@@ -494,11 +489,11 @@ shape::TensorFact ShapeFactFromValueInfo(Ort::ConstValueInfo value_info) {
   for (size_t i = 0; i < dims.size(); ++i) {
     const std::string symbol = i < symbols.size() && symbols[i] != nullptr ? symbols[i] : "";
     if (dims[i] >= 0) {
-      fact.dims.push_back(shape::Dim::Exact(dims[i]));
+      fact.dims.push_back(Dim::Exact(dims[i]));
     } else if (!symbol.empty()) {
-      fact.dims.push_back(shape::Dim::Symbolic(symbol));
+      fact.dims.push_back(Dim::Symbolic(symbol));
     } else {
-      fact.dims.push_back(shape::Dim::Unknown());
+      fact.dims.push_back(Dim::Unknown());
     }
     fact.dims.back().symbol = symbol;
   }
@@ -506,19 +501,20 @@ shape::TensorFact ShapeFactFromValueInfo(Ort::ConstValueInfo value_info) {
 }
 
 void RefineNodeUnitShapes(OrtNodeUnit& node_unit, const shape::InferenceContext& context) {
+  auto refine = [&context](OrtNodeUnitIODef& tensor) {
+    if (const auto* fact = context.GetFact(tensor.name)) {
+      RefineCompileShape(tensor, *fact);
+    }
+  };
   auto inputs = node_unit.Inputs();
   auto outputs = node_unit.Outputs();
-  for (auto& input : inputs) {
-    RefineCompileShape(input, context);
-  }
-  for (auto& output : outputs) {
-    RefineCompileShape(output, context);
-  }
+  std::for_each(inputs.begin(), inputs.end(), refine);
+  std::for_each(outputs.begin(), outputs.end(), refine);
   node_unit.SetIODefs(std::move(inputs), std::move(outputs));
 }
 
-Ort::Status BuildShapeInferenceGraph(const OrtApi& ort_api, const OrtGraph& graph, const std::string& scope,
-                                     shape::InferenceGraph& out) {
+Ort::Status shape::ShapeInferenceGraph::BuildFromOrtGraph(const OrtApi& ort_api, const OrtGraph& graph,
+                                                          const std::string& scope, ShapeInferenceGraph& out) {
   try {
     BuildGraph(ort_api, Ort::ConstGraph(&graph), scope, out);
   } catch (const Ort::Exception& e) {
@@ -545,7 +541,7 @@ Ort::Status GetNodeIo(const OrtGraph& graph, const OrtNode& node,
       if (constant_inits.count(name) != 0) {
         continue;
       }
-      const shape::TensorFact fact = ShapeFactFromValueInfo(node_inputs[i]);
+      const shape::TensorFact fact = shape::TensorFact::FromValueInfo(node_inputs[i]);
       inputs.push_back({name, static_cast<uint32_t>(i), fact.dtype, fact.dims, shape::CapacityQualification::kNone, fact.rank_known});
     }
     const std::vector<Ort::ConstValueInfo> node_outputs = ort_node.GetOutputs();
@@ -553,7 +549,7 @@ Ort::Status GetNodeIo(const OrtGraph& graph, const OrtNode& node,
       if (IsNull(node_outputs[i])) {
         continue;
       }
-      const shape::TensorFact fact = ShapeFactFromValueInfo(node_outputs[i]);
+      const shape::TensorFact fact = shape::TensorFact::FromValueInfo(node_outputs[i]);
       outputs.push_back({node_outputs[i].GetName(), static_cast<uint32_t>(i), fact.dtype, fact.dims, shape::CapacityQualification::kNone,
                          fact.rank_known});
     }

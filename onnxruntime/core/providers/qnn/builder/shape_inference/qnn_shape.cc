@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -36,9 +37,28 @@ bool CanRemoveSingletonDims(gsl::span<const uint32_t> logical, gsl::span<const u
   }
   return axis == physical.size();
 }
+
+shape::CompileSignature DeriveCompileSignature(const shape::ShapeInferenceGraph& graph, const shape::InferenceContext& ctx) {
+  shape::CompileSignature signature;
+  for (const std::string& name : graph.input_names) {
+    shape::SignatureEntry entry;
+    entry.name = name;
+    entry.rank_known = false;
+    if (const auto* fact = ctx.GetFact(name)) {
+      entry.rank_known = fact->rank_known;
+      entry.dtype = fact->dtype;
+      for (const auto& dim : fact->dims) {
+        entry.dims.push_back(dim.IsFixed() ? dim.value : -1);
+        entry.symbols.push_back(dim.symbol);
+      }
+    }
+    signature.inputs.push_back(std::move(entry));
+  }
+  return signature;
+}
 }  // namespace
 
-bool NeedsShapeHandling(const OrtGraph& graph, const Ort::Logger* logger) {
+bool HasNonStaticTensorMetadata(const OrtGraph& graph, const Ort::Logger& logger) {
   try {
     auto is_static = [](const Ort::ConstValueInfo& value) {
       if (static_cast<const OrtValueInfo*>(value) == nullptr) {
@@ -67,7 +87,7 @@ bool NeedsShapeHandling(const OrtGraph& graph, const Ort::Logger* logger) {
     for (const auto& node : view.GetNodes()) {
       for (const auto& subgraph : node.GetSubgraphs()) {
         const OrtGraph* nested = static_cast<const OrtGraph*>(subgraph.sub_graph);
-        if (nested == nullptr || NeedsShapeHandling(*nested, logger)) {
+        if (nested == nullptr || HasNonStaticTensorMetadata(*nested, logger)) {
           return true;
         }
       }
@@ -80,9 +100,7 @@ bool NeedsShapeHandling(const OrtGraph& graph, const Ort::Logger* logger) {
     }
     return false;
   } catch (const Ort::Exception& e) {
-    if (logger != nullptr) {
-      ORT_CXX_LOG((*logger), ORT_LOGGING_LEVEL_VERBOSE, e.what());
-    }
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, e.what());
     return true;  // Unreadable metadata cannot establish a static graph.
   }
 }
@@ -107,7 +125,7 @@ Ort::Status ValidateArtifactSignatures(const OrtGraph* graph) {
       if (!inputs_read) {
         for (const Ort::ConstValueInfo& input : ort_graph.GetInputs()) {
           if (!input.IsConstantInitializer()) {
-            effective_inputs.emplace(input.GetName(), qnn::ShapeFactFromValueInfo(input));
+            effective_inputs.emplace(input.GetName(), shape::TensorFact::FromValueInfo(input));
             if (input.GetConsumers().empty() && !input.IsGraphOutput()) {
               unused_inputs.insert(input.GetName());
             }
@@ -231,7 +249,7 @@ void QnnEpShape::RefineCapabilityNodeUnits(std::vector<std::unique_ptr<OrtNodeUn
 }
 
 void QnnEpShape::BuildCapabilityShapeContext(const OrtApi& api, const OrtGraph* graph, const Ort::Logger& logger) {
-  if (!NeedsShapeHandling(*graph, &logger)) {
+  if (!HasNonStaticTensorMetadata(*graph, logger)) {
     ResetCompileState();
     return;
   }
@@ -241,8 +259,8 @@ void QnnEpShape::BuildCapabilityShapeContext(const OrtApi& api, const OrtGraph* 
     ResetCompileState();
   };
 
-  qnn::shape::InferenceGraph inference_graph;
-  Ort::Status status = qnn::BuildShapeInferenceGraph(api, *graph, qnn::kShapeMainScope, inference_graph);
+  qnn::shape::ShapeInferenceGraph inference_graph;
+  Ort::Status status = shape::ShapeInferenceGraph::BuildFromOrtGraph(api, *graph, kShapeMainScope, inference_graph);
   if (!status.IsOK()) {
     skip(status.GetErrorMessage());
     return;
@@ -251,8 +269,7 @@ void QnnEpShape::BuildCapabilityShapeContext(const OrtApi& api, const OrtGraph* 
   if (!standard_inference) {
     standard_inference = std::make_unique<qnn::OrtShapeInference>(api);
   }
-  auto context = std::make_unique<qnn::shape::InferenceContext>(registry,
-                                                                standard_inference->CompileInference());
+  auto context = std::make_unique<shape::InferenceContext>(registry, std::ref(*standard_inference));
   // Each capability view is rebuilt; layout/fusion changes cannot leave cached facts behind.
   status = context->Build(inference_graph);
   if (!status.IsOK()) {
@@ -263,28 +280,24 @@ void QnnEpShape::BuildCapabilityShapeContext(const OrtApi& api, const OrtGraph* 
 
   LogShapeMismatches(*context, "graph", logger);
 
-  signature = qnn::shape::DeriveCompileSignature(inference_graph, *context);
+  signature = DeriveCompileSignature(inference_graph, *context);
   snapshot = context->Snapshot();
   capability_context = std::move(context);
 }
 
-Ort::Status QnnEpShape::ComposeGraph(const OrtApi& api, QnnModel& model, const QnnModelContext& context,
-                                     QnnBackendType backend, std::optional<shape::ShapeContract>& contract) {
-  QnnModelContext composition = context;
-  std::unique_ptr<shape::InferenceContext> partition_context;
-  contract.reset();
-  if (NeedsShapeHandling(context.ort_graph, &context.logger)) {
-    if (!standard_inference) {
-      standard_inference = std::make_unique<OrtShapeInference>(api);
-    }
-    partition_context = std::make_unique<shape::InferenceContext>(registry, standard_inference->CompileInference());
-    contract.emplace();
-    RETURN_IF_ERROR(BuildPartitionShapeContract(api, context.ort_graph, context.fused_node, *partition_context,
-                                                *contract, backend, context.logger));
-    composition.shape_context = partition_context.get();
-    composition.shape_contract = &*contract;
+Ort::Status QnnEpShape::PreparePartitionShape(const OrtApi& api, const QnnModelContext& context, QnnBackendType backend,
+                                              std::unique_ptr<shape::InferenceContext>& partition_context,
+                                              std::optional<shape::ShapeContract>& contract) {
+  if (!HasNonStaticTensorMetadata(context.ort_graph, context.logger)) {
+    return Ort::Status();
   }
-  return model.ComposeGraph(composition);
+  if (!standard_inference) {
+    standard_inference = std::make_unique<OrtShapeInference>(api);
+  }
+  partition_context = std::make_unique<shape::InferenceContext>(registry, std::ref(*standard_inference));
+  contract.emplace();
+  return BuildPartitionShapeContract(api, context.ort_graph, context.fused_node, *partition_context,
+                                     *contract, backend, context.logger);
 }
 
 Ort::Status QnnEpShape::BuildPartitionShapeContract(const OrtApi& api, const OrtGraph& graph, const OrtNode& fused_node,
@@ -296,8 +309,8 @@ Ort::Status QnnEpShape::BuildPartitionShapeContract(const OrtApi& api, const Ort
   std::vector<qnn::shape::IoContract> wrapper_outputs;
   RETURN_IF_ERROR(qnn::GetNodeIo(graph, fused_node, wrapper_inputs, wrapper_outputs));
 
-  qnn::shape::InferenceGraph inference_graph;
-  Ort::Status status = qnn::BuildShapeInferenceGraph(api, graph, qnn::kShapeMainScope, inference_graph);
+  qnn::shape::ShapeInferenceGraph inference_graph;
+  Ort::Status status = shape::ShapeInferenceGraph::BuildFromOrtGraph(api, graph, kShapeMainScope, inference_graph);
   if (status.IsOK()) {
     // Start from validated inherited full-graph facts, then recompute this partition's view.
     status = partition_context.Build(inference_graph, snapshot ? &*snapshot : nullptr);

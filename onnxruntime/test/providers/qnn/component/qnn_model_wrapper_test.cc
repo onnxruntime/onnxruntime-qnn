@@ -8,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -1920,7 +1921,7 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_UsesExactAndQualifiedCapacityFacts)
   using namespace qnn::shape;
   qnn::OrtShapeInference adapter(Ort::GetApi());
   const RuleRegistry registry;
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   graph.input_names = {"X", "W"};
   TensorFact x;
@@ -1934,14 +1935,14 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_UsesExactAndQualifiedCapacityFacts)
   TensorFact y;
   y.dtype = 1;
   graph.declared["Y"] = y;
-  InferenceNode node;
+  ShapeInferenceNode node;
   node.name = "matmul";
   node.op_type = "MatMul";
   node.since_version = 13;
   node.inputs = {"X", "W"};
   node.outputs = {"Y"};
   graph.nodes.push_back(node);
-  InferenceContext inference(registry, adapter.CompileInference());
+  InferenceContext inference(registry, std::ref(adapter));
   ASSERT_TRUE(inference.Build(graph).IsOK());
 
   QnnModelWrapperTestContext ctx;
@@ -1967,8 +1968,6 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_UsesExactAndQualifiedCapacityFacts)
   info = {};
   ASSERT_TRUE(wrapper->GetTensorInfo(tensor, info).IsOK());
   EXPECT_EQ(info.shape, std::vector<uint32_t>({2, 3}));
-  EXPECT_EQ(wrapper->GetCompileTensorFact("Y")->dims[0], Dim::Capacity(2));
-  EXPECT_EQ(wrapper->GetCompileTensorFact("Y")->capacity_qualification, CapacityQualification::kQualified);
   EXPECT_EQ(tensor.shape, std::optional<std::vector<int64_t>>({-1, 3}));
 
   graph.declared["Y"].capacity_qualification = CapacityQualification::kUnqualified;
@@ -1985,7 +1984,7 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_UsesExactAndQualifiedCapacityFacts)
 TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchDefinitionsDoNotUseMainFacts) {
   using namespace qnn::shape;
   const RuleRegistry registry;
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   TensorFact fact;
   fact.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
@@ -1994,7 +1993,7 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchDefinitionsDoNotUseMainFacts)
   graph.input_names = {"X"};
   graph.declared["X"] = fact;
   graph.declared["shared"] = fact;
-  InferenceNode producer;
+  ShapeInferenceNode producer;
   producer.name = "later_producer";
   producer.op_type = "Identity";
   producer.since_version = 13;
@@ -2024,14 +2023,12 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchDefinitionsDoNotUseMainFacts)
     }
     wrapper->PushBranchGraphScope(branch.AsGraph());
     wrapper->PushBranchGraphScope(inner_branch.AsGraph());
-    EXPECT_EQ(wrapper->GetCompileTensorFact("shared"), nullptr);
     OrtNodeUnitIODef tensor{"shared", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, local.shape, std::nullopt};
     qnn::TensorInfo info{};
     EXPECT_FALSE(wrapper->GetTensorInfo(tensor, info).IsOK());
     EXPECT_EQ(tensor.shape, std::optional<std::vector<int64_t>>({-1, 4}));
     wrapper->PopBranchGraphScope();
     wrapper->PopBranchGraphScope();
-    EXPECT_NE(wrapper->GetCompileTensorFact("shared"), nullptr);
     ASSERT_TRUE(wrapper->GetTensorInfo(tensor, info).IsOK());
     EXPECT_EQ(info.shape, std::vector<uint32_t>({2, 4}));
   }
@@ -2040,7 +2037,7 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchDefinitionsDoNotUseMainFacts)
 TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchCapturesUseMainFacts) {
   using namespace qnn::shape;
   const RuleRegistry registry;
-  InferenceGraph graph;
+  ShapeInferenceGraph graph;
   graph.scope = "main";
   TensorFact fact;
   fact.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
@@ -2061,7 +2058,6 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchCapturesUseMainFacts) {
   FakeValueInfo output{"branch_output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {-1, 4}};
   FakeGraph branch{{{"consumer", "Identity", "", 13, {&captured}, {&output}}}, {}, {&output}, {}};
   wrapper->PushBranchGraphScope(branch.AsGraph());
-  EXPECT_NE(wrapper->GetCompileTensorFact("captured"), nullptr);
   OrtNodeUnitIODef tensor{"captured", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, captured.shape, std::nullopt};
   qnn::TensorInfo info{};
   ASSERT_TRUE(wrapper->GetTensorInfo(tensor, info).IsOK());
@@ -2074,7 +2070,6 @@ TEST(QnnUnit_ModelWrapperTest, GetTensorInfo_BranchCapturesUseMainFacts) {
     return Ort::GetApi().CreateStatus(ORT_FAIL, "branch nodes unreadable");
   };
   wrapper->PushBranchGraphScope(branch.AsGraph());
-  EXPECT_EQ(wrapper->GetCompileTensorFact("captured"), nullptr);
   EXPECT_FALSE(wrapper->GetTensorInfo(tensor, info).IsOK());
   EXPECT_EQ(tensor.shape, std::optional<std::vector<int64_t>>({-1, 4}));
   wrapper->PopBranchGraphScope();
