@@ -68,27 +68,25 @@ void RunReduceTranslation(const char* op_type, const Spec& spec, ONNXTensorEleme
   const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
-  ASSERT_NO_FATAL_FAILURE(check_graph(wrapper->GetQnnJSONGraph()));
-  EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("axes"));  // initializer becomes a parameter, not a data edge
-  EXPECT_EQ(wrapper->GetQnnTensorWrapper("input").GetTensorType(), QNN_TENSOR_TYPE_APP_WRITE);
-  EXPECT_EQ(wrapper->GetQnnTensorWrapper("output").GetTensorType(), QNN_TENSOR_TYPE_APP_READ);
+  ASSERT_NO_FATAL_FAILURE(check_graph(*wrapper));
 }
 
 void RunReduceMaxTranslation(const ReduceMaxSpec& spec) {
-  RunReduceTranslation("ReduceMax", spec, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, [&](const auto& graph) {
-    AssertReduceMaxGraph(graph, spec, QNN_DATATYPE_FLOAT_32);
+  RunReduceTranslation("ReduceMax", spec, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, [&](auto& wrapper) {
+    AssertReduceMaxBuilderGraph(wrapper, spec, QNN_DATATYPE_FLOAT_32);
   });
 }
 
 void RunReduceSumTranslation(const ReduceSumSpec& spec) {
   const bool int32 = spec.profile == ReduceSumProfile::Int32;
   const auto dtype = int32 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-  RunReduceTranslation("ReduceSum", spec, dtype, [&](const auto& graph) {
-    AssertReduceSumGraph(graph, spec, int32 ? QNN_DATATYPE_INT_32 : QNN_DATATYPE_FLOAT_32);
+  RunReduceTranslation("ReduceSum", spec, dtype, [&](auto& wrapper) {
+    AssertReduceSumBuilderGraph(wrapper, spec, int32 ? QNN_DATATYPE_INT_32 : QNN_DATATYPE_FLOAT_32);
   });
 }
 
-void AssertReduceAxesRejection(const char* op, int opset, bool empty_noop) {
+void AssertReduceAxesRejection(const char* op, int opset, bool empty_noop,
+                               void (*check_graph)(const qnn::QnnModelWrapper&)) {
   g_mock_init_reg.clear();
   if (empty_noop) g_mock_init_reg.AddTensorInt64("axes", {0}, {});
   OpBuilderTestContext ctx;
@@ -107,7 +105,7 @@ void AssertReduceAxesRejection(const char* op, int opset, bool empty_noop) {
   EXPECT_NE(std::string(status.GetErrorMessage()).find(empty_noop ? "does not support NoOp" : "must be an initializer"),
             std::string::npos)
       << status.GetErrorMessage();
-  EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("output"));
+  check_graph(*wrapper);
 }
 
 }  // namespace
@@ -121,8 +119,8 @@ INSTANTIATE_TEST_SUITE_P(
 class QnnUnit_ReduceProd_OpBuilderTest : public ::testing::TestWithParam<ReduceProdSpec> {};
 TEST_P(QnnUnit_ReduceProd_OpBuilderTest, EmitsDeclaredDtypeShapeAndAxes) {
   const auto& spec = GetParam();
-  RunReduceTranslation("ReduceProd", spec, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, [&](const auto& graph) {
-    AssertReduceProdGraph(graph, spec);
+  RunReduceTranslation("ReduceProd", spec, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, [&](auto& wrapper) {
+    AssertReduceProdBuilderGraph(wrapper, spec);
   });
 }
 INSTANTIATE_TEST_SUITE_P(
@@ -136,12 +134,12 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<ReduceSumSpec>& info) { return std::string(info.param.case_id); });
 
 // Enhancements: common early rejections, before QNN backend validation.
-TEST(QnnUnit_ReduceMax_ValidationTest, DynamicAxesRejected) { AssertReduceAxesRejection("ReduceMax", 18, false); }
-TEST(QnnUnit_ReduceProd_ValidationTest, DynamicAxesRejected) { AssertReduceAxesRejection("ReduceProd", 18, false); }
-TEST(QnnUnit_ReduceSum_ValidationTest, DynamicAxesRejected) { AssertReduceAxesRejection("ReduceSum", 13, false); }
-TEST(QnnUnit_ReduceMax_ValidationTest, EmptyAxesNoopRejected) { AssertReduceAxesRejection("ReduceMax", 18, true); }
-TEST(QnnUnit_ReduceProd_ValidationTest, EmptyAxesNoopRejected) { AssertReduceAxesRejection("ReduceProd", 18, true); }
-TEST(QnnUnit_ReduceSum_ValidationTest, EmptyAxesNoopRejected) { AssertReduceAxesRejection("ReduceSum", 13, true); }
+TEST(QnnUnit_ReduceMax_ValidationTest, DynamicAxesRejected) { AssertReduceAxesRejection("ReduceMax", 18, false, AssertReduceMaxRejectedGraph); }
+TEST(QnnUnit_ReduceProd_ValidationTest, DynamicAxesRejected) { AssertReduceAxesRejection("ReduceProd", 18, false, AssertReduceProdRejectedGraph); }
+TEST(QnnUnit_ReduceSum_ValidationTest, DynamicAxesRejected) { AssertReduceAxesRejection("ReduceSum", 13, false, AssertReduceSumRejectedGraph); }
+TEST(QnnUnit_ReduceMax_ValidationTest, EmptyAxesNoopRejected) { AssertReduceAxesRejection("ReduceMax", 18, true, AssertReduceMaxRejectedGraph); }
+TEST(QnnUnit_ReduceProd_ValidationTest, EmptyAxesNoopRejected) { AssertReduceAxesRejection("ReduceProd", 18, true, AssertReduceProdRejectedGraph); }
+TEST(QnnUnit_ReduceSum_ValidationTest, EmptyAxesNoopRejected) { AssertReduceAxesRejection("ReduceSum", 13, true, AssertReduceSumRejectedGraph); }
 
 TEST(QnnUnit_ReduceMax_ValidationTest, NegativeUnsortedAxesNormalizeToUint32) {
   RunReduceMaxTranslation({"NegativeUnsortedAxes", ReduceMaxProfile::Float, 18, {2, 3, 4}, {1, 3, 1}, {-1, 0}, true});
@@ -164,8 +162,7 @@ TEST(QnnUnit_ReduceProd_ValidationTest, HtpRejectedBeforeTranslation) {
     const auto status = builder->IsOpSupported(*wrapper, node, ctx.ort_logger);
     ASSERT_FALSE(status.IsOK());
     EXPECT_NE(std::string(status.GetErrorMessage()).find("not supported by HTP backend"), std::string::npos);
-    EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("input"));
-    EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("output"));
+    AssertReduceProdHtpRejectedGraph(*wrapper);
   }
 }
 

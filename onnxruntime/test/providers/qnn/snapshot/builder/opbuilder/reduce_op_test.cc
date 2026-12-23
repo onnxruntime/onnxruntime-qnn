@@ -105,15 +105,7 @@ void RunReduceQDQSnapshot(const char* op_type, const Spec& spec, const GetTestMo
   const auto status = builder->AddToModelBuilder(*wrapper, unit, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
-  const auto& graph = wrapper->GetQnnJSONGraph();
-  constexpr uint32_t qnn_dtype = std::is_same_v<QType, int8_t> ? QNN_DATATYPE_SFIXED_POINT_8 : QNN_DATATYPE_UFIXED_POINT_8;
-  ASSERT_NO_FATAL_FAILURE(check_graph(graph, qnn_dtype));
-  const auto& tensors = graph.at("graph").at("tensors");
-  ASSERT_NO_FATAL_FAILURE(AssertQnnTensorScaleOffset(tensors.at("input"), input_params.scale, -static_cast<int32_t>(input_params.zero_point)));
-  ASSERT_NO_FATAL_FAILURE(AssertQnnTensorScaleOffset(tensors.at("output"), output_params.scale, -static_cast<int32_t>(output_params.zero_point)));
-  EXPECT_EQ(tensors.at("input").at("type"), QNN_TENSOR_TYPE_APP_WRITE);
-  EXPECT_EQ(tensors.at("output").at("type"), QNN_TENSOR_TYPE_APP_READ);
-  EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("axes"));
+  ASSERT_NO_FATAL_FAILURE(check_graph(*wrapper, input_params, output_params));
   if (::testing::Test::HasFailure()) return;
   AssertSnapshotJson(*wrapper, spec.case_id, "snapshot/builder/opbuilder/reduce");
 }
@@ -139,10 +131,7 @@ void RunReduceSumFp32Snapshot(const ReduceSumSpec& spec) {
   const auto status = builder->AddToModelBuilder(*wrapper, unit, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
-  ASSERT_NO_FATAL_FAILURE(AssertReduceSumGraph(wrapper->GetQnnJSONGraph(), spec, QNN_DATATYPE_FLOAT_32));
-  EXPECT_EQ(wrapper->GetQnnTensorWrapper("input").GetTensorType(), QNN_TENSOR_TYPE_APP_WRITE);
-  EXPECT_EQ(wrapper->GetQnnTensorWrapper("output").GetTensorType(), QNN_TENSOR_TYPE_APP_READ);
-  EXPECT_FALSE(wrapper->IsQnnTensorWrapperExist("axes"));
+  ASSERT_NO_FATAL_FAILURE(AssertReduceSumBuilderGraph(*wrapper, spec, QNN_DATATYPE_FLOAT_32));
   if (::testing::Test::HasFailure()) return;
   AssertSnapshotJson(*wrapper, spec.case_id, "snapshot/builder/opbuilder/reduce");
 }
@@ -150,8 +139,8 @@ void RunReduceSumFp32Snapshot(const ReduceSumSpec& spec) {
 void RunReduceMaxSnapshot(const ReduceMaxSpec& spec) {
   const auto build_float = BuildReduceMaxFp32Model(spec);
   const auto input = MakeReduceMaxInput(spec);
-  const auto check_graph = [&](const auto& graph, uint32_t dtype) {
-    AssertReduceMaxGraph(graph, spec, dtype);
+  const auto check_graph = [&](auto& wrapper, const auto& input_params, const auto& output_params) {
+    AssertReduceMaxQDQBuilderGraph(wrapper, spec, input_params, output_params);
   };
   if (spec.profile == ReduceMaxProfile::S8) {
     RunReduceQDQSnapshot<int8_t>("ReduceMax", spec, build_float, input, check_graph);
@@ -167,8 +156,8 @@ void RunReduceSumSnapshot(const ReduceSumSpec& spec) {
   }
   const auto build_float = BuildReduceSumFp32Model(spec);
   const auto input = MakeReduceSumInput(spec);
-  const auto check_graph = [&](const auto& graph, uint32_t dtype) {
-    AssertReduceSumGraph(graph, spec, dtype);
+  const auto check_graph = [&](auto& wrapper, const auto& input_params, const auto& output_params) {
+    AssertReduceSumQDQBuilderGraph(wrapper, spec, input_params, output_params);
   };
   if (spec.profile == ReduceSumProfile::S8) {
     RunReduceQDQSnapshot<int8_t>("ReduceSum", spec, build_float, input, check_graph);
