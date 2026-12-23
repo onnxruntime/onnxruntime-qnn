@@ -319,7 +319,7 @@ adb -s ${DEVICE_SERIAL} push "${TC}/test_data_set_0/."        ${DEVICE_DIR}/test
 
 ### 4d — Run on device (host and skel op-package registration)
 
-On-device HTP requires the op package registered for **both** processors in one
+On-device JIT requires the op package registered for **both** processors in one
 comma-separated `op_packages` string:
 
 - **Host entry (`:CPU`)** — absolute path to the aarch64-android lib, target `:CPU`
@@ -392,13 +392,13 @@ adb -s ${DEVICE_SERIAL} shell "cd ${DEVICE_DIR} && \
   ./onnxruntime_plugin_ep_onnx_test \
     --plugin_ep_libs 'QNNExecutionProvider|${DEVICE_DIR}/libonnxruntime_providers_qnn.so' \
     --plugin_eps 'QNNExecutionProvider' \
-    --plugin_ep_options 'backend_type|htp offload_graph_io_quantization|0 op_packages|MyAdd:${DEVICE_DIR}/libQnnMyAddOpPackage.so:MyAddOpPackageInterfaceProvider:CPU,MyAdd:libQnnMyAddOpPackage.so:MyAddOpPackageInterfaceProvider:HTP' \
+    --plugin_ep_options 'backend_type|htp offload_graph_io_quantization|0 op_packages|MyAdd:libQnnMyAddOpPackage.so:MyAddOpPackageInterfaceProvider:HTP' \
     -a 0.04 -t 0.02 -j 1 ${DEVICE_DIR}"
 ```
 
 Expected output: `Succeeded: 1` for both runs. The generated `.onnx` and `.bin`
-must be non-empty. The context run still needs both `op_packages` entries, but
-must succeed without `ORT_QNN_CUSTOM_OP_DOMAINS`.
+must be non-empty. The fresh process loading the EPContext only needs the DSP
+package (`:HTP`) and does not need `ORT_QNN_CUSTOM_OP_DOMAINS`.
 
 ---
 

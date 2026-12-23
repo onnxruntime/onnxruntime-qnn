@@ -498,7 +498,6 @@ std::unique_ptr<IQnnNodeGroup> UDOQDQFusion::TryFusion(
     return nullptr;
   }
 
-  ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_INFO, (diagnostic + " passed validation.").c_str());
   return std::make_unique<UDOQDQFusion>(op_type, op_package, input_node_units, udo_node_unit, output_node_units,
                                         std::move(input_slots), std::move(output_slots));
 }

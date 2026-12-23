@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 namespace onnxruntime {
 namespace qnn {
@@ -18,6 +19,20 @@ struct OpPackage {
   std::string path;
   std::string interface;
   std::string target;
+
+  bool operator==(const OpPackage& other) const {
+    return op_type == other.op_type && path == other.path &&
+           interface == other.interface && target == other.target;
+  }
+
+  std::string_view PackageName() const {
+    constexpr std::string_view suffix = "InterfaceProvider";
+    std::string_view name = interface;
+    if (name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix) {
+      name.remove_suffix(suffix.size());
+    }
+    return name;
+  }
 };
 
 }  // namespace qnn

@@ -21,9 +21,11 @@ class QnnModelWrapper;
 /// </summary>
 class UDOQDQFusion : public IQnnNodeGroup {
  public:
-  enum class Mode { Grouped,
-                    Fused,
-                    Unfused };
+  enum class Mode {
+    Grouped,  // Use ORT's existing QDQ group as-is, without splitting it on rejection.
+    Fused,    // Try folding nearby DQ/Q into a standalone target.
+    Unfused,  // Use the standalone target's original I/O and leave DQ/Q in place.
+  };
 
   struct IoSlot {
     const OrtNodeUnitIODef* definition;  // nullptr only for an absent ONNX slot.

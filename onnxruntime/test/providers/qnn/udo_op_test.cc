@@ -3,6 +3,7 @@
 
 #if !defined(ORT_MINIMAL_BUILD)
 
+#include <cstdlib>
 #include <fstream>
 #ifdef _WIN32
 #include <windows.h>
@@ -17,10 +18,6 @@
 #include "onnxruntime_lite_custom_op.h"
 #include "onnxruntime_cxx_api.h"
 #include "onnxruntime_c_api.h"
-
-#if QNN_EP_INTERNAL_SYMBOL_ACCESS
-#include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
-#endif
 
 #include "nlohmann/json.hpp"
 
@@ -338,12 +335,6 @@ TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd) {
 }
 
 TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd_OverridesOnnxAddQdqGroup) {
-#if QNN_EP_INTERNAL_SYMBOL_ACCESS
-  struct ScopedRegistry {
-    std::unordered_map<std::string, std::vector<std::string>> saved;
-    ScopedRegistry() { qnn::SwapUDORegistrationsForTesting(saved); }
-    ~ScopedRegistry() { qnn::SwapUDORegistrationsForTesting(saved); }
-  } registry;
   ScopedUdoDomain env(nullptr);
   ModelTestBuilder builder;
   const TestInputDef<float> input({1, 32}, false, 0.0f, 1.0f);
@@ -362,7 +353,11 @@ TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd_OverridesOnnxAddQdqGroup) {
   auto options = UdoProviderOptions(package_path(), dsp_path(), "Add");
   options["dump_json_qnn_graph"] = "1";
   options["json_qnn_graph_dir"] = graph_directory.path().string();
+  constexpr std::string_view custom_candidate = "UDO node 'custom_add', package 'MyAddOpPackage'";
+  QnnTestLogCapture custom_diagnostics;
   Ort::SessionOptions session_options;
+  session_options.SetLogSeverityLevel(ORT_LOGGING_LEVEL_INFO);
+  AttachQnnTestLogCapture(session_options, custom_diagnostics);
   session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
   session_options.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");
   RegisteredEpDeviceUniquePtr registered_ep;
@@ -385,6 +380,7 @@ TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd_OverridesOnnxAddQdqGroup) {
     }
   }
   EXPECT_EQ(add_count, 1u);
+  EXPECT_GT(custom_diagnostics.CountContaining(std::string(custom_candidate) + ", mode Grouped accepted."), 0u);
 
   std::vector<Ort::Value> outputs;
   Ort::RunOptions run_options;
@@ -398,9 +394,21 @@ TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd_OverridesOnnxAddQdqGroup) {
   for (size_t i = 0; i < count; ++i) {
     EXPECT_NEAR(actual[i], lhs[i] + rhs[i], 3.0f * 2.0f / 255.0f);
   }
-#else
-  GTEST_SKIP() << "Native-op override test requires internal symbols to isolate the package registry";
-#endif
+
+  // Keep the first session and EP library alive so unloading cannot hide a global mapping.
+  QnnTestLogCapture diagnostics;
+  Ort::SessionOptions native_options;
+  native_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
+  native_options.AddConfigEntry(kOrtSessionOptionsRecordEpGraphAssignmentInfo, "1");
+  native_options.SetLogSeverityLevel(ORT_LOGGING_LEVEL_VERBOSE);
+  AttachQnnTestLogCapture(native_options, diagnostics);
+  options.erase("op_packages");
+  options.erase("dump_json_qnn_graph");
+  options.erase("json_qnn_graph_dir");
+  native_options.AppendExecutionProvider_V2(*GetOrtEnv(), {Ort::ConstEpDevice(registered_ep.get())}, options);
+  Ort::Session native_session(*GetOrtEnv(), model_data.data(), model_data.size(), native_options);
+  ASSERT_NO_FATAL_FAILURE(VerifyEPNodeAssignment(native_session, "QNNExecutionProvider", ExpectedEPNodeAssignment::All));
+  EXPECT_EQ(diagnostics.CountContaining(custom_candidate), 0u);
 }
 
 TEST_F(QnnHTPUdoTests, UDO_Op_MyAdd_AutoDomainOnly) {

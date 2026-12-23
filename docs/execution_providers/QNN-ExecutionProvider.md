@@ -2135,7 +2135,7 @@ ORT renames `com.microsoft::FusedConv` to `com.ms.internal.nhwc::Conv`, so a `Fu
 
 - A standalone node may try fused QDQ I/O first, then its original I/O. An existing QDQ group only tries its grouped I/O; rejection sends the intact group to native QNN. Groups with an extra Clip or Reshape remain on the native path.
 - A candidate must pass package validation and op affinity. A tensor name cannot be reused with conflicting quantization encodings. Native fusions may take precedence.
-- Package registrations are shared across sessions and tried newest first. Serialize package registration and graph preparation.
+- When compiling an ONNX graph, QNN EP only tries packages from that session's `op_packages` option. For the same operator, the last entry is tried first, and a package listed for both host and DSP is tried only once. Sessions sharing a QNN backend must list the same `op_packages` entries in the same order.
 
 ### Build and test limitations
 

@@ -120,71 +120,70 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
     {kOpSequenceConstruct, {SequenceAtFusion::TryFusion, SequenceLengthFusion::TryFusion}},
     {kOpTranspose, {ChannelShuffleFusion::TryFusion, TransposeReshapeTransposeFusion::TryFusion}}};
 
-// UDO candidates can accept QDQ groups that native fusion entry points exclude.
-static std::unordered_map<std::string, std::vector<std::string>> udo_packages;
-
-void SwapUDORegistrationsForTesting(std::unordered_map<std::string, std::vector<std::string>>& packages) {
-  udo_packages.swap(packages);
-}
-
-void registerUDO(const std::string& node_type, const std::string& op_package) {
-  // shortcut: registration is process-wide; use session-owned candidates when adding session isolation.
-  auto& packages = udo_packages[node_type];
-  packages.insert(packages.begin(), op_package);
-}
-
 static std::unique_ptr<IQnnNodeGroup> TryUdoFusions(
     QnnModelWrapper& qmw, const OrtNodeUnit& target,
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& claimed,
     const Ort::Logger& logger) {
+  const auto& settings = qmw.GetModelSettings();
+  const auto& udo_packages = settings.udo_packages;
   const auto registered = udo_packages.find(target.OpType());
   if (registered == udo_packages.end()) {
     return nullptr;
   }
-  const auto& affinity = qmw.GetModelSettings().op_affinity;
-  const auto target_affinity = affinity.Evaluate(target.OpType(), qmw.GetQnnBackendType());
-  if (!target_affinity.IsOK()) {
-    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
-                ("UDO node '" + target.Name() + "' rejected by op affinity: " + target_affinity.GetErrorMessage()).c_str());
-    return nullptr;
-  }
-  using Mode = UDOQDQFusion::Mode;
+
+  // This path supports standard ONNX ops (ai.onnx), ORT contrib ops (com.microsoft), and ops from custom domains (UDOs).
+  // We get a QDQ group if ORT's selector already formed one; otherwise, we get a standalone node.
+  // 1. Grouped: If ORT already formed a QDQ group, try it as-is. Don't split it if the package rejects it.
+  // 2. Fused: For a standalone node, first try folding in any nearby DQ/Q that can safely be absorbed.
+  // 3. Unfused: If the fused attempt doesn't work, try the node's original I/O and leave the DQ/Q in place.
   const bool grouped = target.UnitType() == OrtNodeUnit::Type::QDQGroup;
-  const std::array<Mode, 2> modes{grouped ? Mode::Grouped : Mode::Fused, Mode::Unfused};
-  const gsl::span<const Mode> attempts(modes.data(), grouped ? 1 : modes.size());
+  const std::array modes{grouped ? UDOQDQFusion::Mode::Grouped : UDOQDQFusion::Mode::Fused,
+                         UDOQDQFusion::Mode::Unfused};
+  const gsl::span<const UDOQDQFusion::Mode> attempts(modes.data(), grouped ? 1 : modes.size());
+
   for (const auto& package : registered->second) {
-    for (const Mode mode : attempts) {
+    for (const auto mode : attempts) {
       QnnModelWrapper::FusionValidationGuard validation_guard(qmw);
       auto candidate = UDOQDQFusion::TryFusion(target.OpType(), package, qmw, target,
                                                node_to_node_unit, claimed, logger, mode);
       if (!candidate) {
         continue;
       }
+
+      // Check affinity before committing the candidate. An existing QDQ group counts as one NodeUnit.
       bool members_supported = true;
       for (const OrtNodeUnit* member : candidate->GetNodeUnits()) {
-        if (member == &target) {
-          continue;
-        }
-        const auto member_affinity = affinity.Evaluate(member->OpType(), qmw.GetQnnBackendType());
+        const auto member_affinity = settings.op_affinity.Evaluate(member->OpType(), qmw.GetQnnBackendType());
         if (!member_affinity.IsOK()) {
           ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
                       ("UDO node '" + target.Name() + "', package '" + package + "' rejected by op affinity for member '" +
                        member->Name() + "': " + member_affinity.GetErrorMessage())
                           .c_str());
+          if (member == &target) {
+            return nullptr;  // Every candidate uses the same target.
+          }
           members_supported = false;
           break;
         }
       }
+
       if (!members_supported) {
         continue;
       }
+
       validation_guard.Commit();
+      const char* mode_name = grouped ? "Grouped" : mode == UDOQDQFusion::Mode::Fused ? "Fused"
+                                                                                      : "Unfused";
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_INFO,
+                  ("UDO node '" + target.Name() + "', package '" + package + "', mode " + mode_name + " accepted.").c_str());
       return candidate;
     }
   }
+
   return nullptr;
 }
+
 /// <summary>
 /// Given a starting NodeUnit, this function tries all possible fusions that start with that NodeUnit.
 /// If successful, returns a IQnnNodeGroup object that represents the fusion of various NodeUnits.
@@ -202,10 +201,12 @@ static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
+  // Try this session's UDO packages directly so they don't change the shared native fusion table.
   if (auto candidate = TryUdoFusions(qnn_model_wrapper, starting_node_unit, node_to_node_unit,
                                      node_unit_to_qnn_node_group, logger)) {
     return candidate;
   }
+
   // For now, all fusions involve standalone node units (i.e., no wrapping DQ/Q nodes) except
   // MatMul/Gemm w/ LPBQ encodings, Erf, Tanh, Reshape, Concat, and a few others.
   if (starting_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode &&
@@ -292,8 +293,7 @@ static Ort::Status GetQnnNodeGroupsImpl(/*out*/ std::vector<std::unique_ptr<IQnn
     }
 
     std::unique_ptr<IQnnNodeGroup> fused_node_group = TryQnnFusions(qnn_model_wrapper, *node_unit,
-                                                                    node_to_node_unit, node_unit_to_qnn_node_group,
-                                                                    logger);
+                                                                    node_to_node_unit, node_unit_to_qnn_node_group, logger);
 
     if (fused_node_group) {
       const size_t index = qnn_node_groups.size();

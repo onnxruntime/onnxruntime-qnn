@@ -278,6 +278,8 @@ class QnnBackendManager : public IBackendManager,
       bool enable_htp_graph_splitting = false,
       uint32_t htp_graph_splitting_num_prepare_threads = UINT32_MAX);
 
+  const std::vector<OpPackage>& GetConfiguredOpPackages() const { return op_packages_; }
+
   // Below functions are especially for multi-SoC EP context scenarios.
   Ort::Status SetupBackendExceptDeviceAndContext();
 

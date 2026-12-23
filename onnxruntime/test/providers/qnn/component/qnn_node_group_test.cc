@@ -35,7 +35,6 @@ namespace {
 class QnnUnit_NodeGroupTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    qnn::SwapUDORegistrationsForTesting(saved_udo_packages_);
     InstallFakeGraphApiStubs(ctx_.stub_ort_api);
     ctx_.stub_ort_api.Graph_GetModelPath = [](const OrtGraph*, const ORTCHAR_T** out) noexcept -> OrtStatus* {
       *out = ORT_TSTR("");
@@ -56,11 +55,6 @@ class QnnUnit_NodeGroupTest : public ::testing::Test {
     backend_ = std::make_unique<StubBackendManager>(ctx_.MakeApiPtrs(), logger_);
   }
 
-  void TearDown() override {
-    qnn::SwapUDORegistrationsForTesting(saved_udo_packages_);
-  }
-
-  std::unordered_map<std::string, std::vector<std::string>> saved_udo_packages_;
   // These dependencies outlive graph/model objects owned by derived fixtures.
   OrtApiStubContext ctx_;
   std::unique_ptr<OrtGlobalApiOverride> api_guard_;
@@ -241,7 +235,7 @@ class QnnUnit_NodeGroupFusionValidationTest : public QnnUnit_NodeGroupTest,
 TEST_P(QnnUnit_NodeGroupFusionValidationTest, GetQnnNodeGroups_ValidationRegistrationsFollowAcceptance) {
   const auto& test_case = GetParam();
   if (test_case.register_udo) {
-    qnn::registerUDO("Reshape", "RejectedTestPackage");
+    settings_.udo_packages["Reshape"].push_back("RejectedTestPackage");
   }
   fusion_validation_state.reject_transpose = test_case.reject_on_backend;
   fusion_validation_state.reject_first_transpose = test_case.accept_later_candidate;
@@ -374,7 +368,7 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
   void SetUp() override {
     QnnUnit_NodeGroupTest::SetUp();
     udo_validation_state = {};
-    qnn::registerUDO("GroupQueryAttention", "TestAttentionPackage");
+    settings_.udo_packages["GroupQueryAttention"].push_back("TestAttentionPackage");
     ctx_.stub_ort_api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo* vi, bool* out) noexcept -> OrtStatus* {
       *out = reinterpret_cast<const FakeValueInfo*>(vi)->initializer_value != nullptr;
       return nullptr;
@@ -494,10 +488,10 @@ class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
   std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> groups_;
 };
 
-TEST_F(QnnUnit_UdoTest, DefaultCpuAffinitySkipsUdoValidation) {
-  settings_ = {};
+TEST_F(QnnUnit_UdoTest, DefaultCpuAffinityRejectsValidatedCandidate) {
+  settings_.op_affinity = {};
   ASSERT_NO_FATAL_FAILURE(GetGroups());
-  EXPECT_TRUE(udo_validation_state.attempts.empty());
+  EXPECT_EQ(udo_validation_state.attempts.size(), 1u);
   ASSERT_EQ(groups_.size(), 3u);
   for (const auto& group : groups_) {
     EXPECT_EQ(group->Type(), "OrtNodeUnit");
@@ -644,7 +638,7 @@ TEST_P(QnnUnit_UdoLayoutTest, LayoutSensitiveTargetsReachPackageValidation) {
   udo_validation_state.expected_op_type = "MaxRoiPool";
   graph_.nodes[1].op_type = "MaxRoiPool";
   graph_.nodes[1].domain = rewritten ? kMSInternalNHWCDomain : "";
-  qnn::registerUDO("MaxRoiPool", "TestAttentionPackage");
+  settings_.udo_packages["MaxRoiPool"].push_back("TestAttentionPackage");
   ASSERT_NO_FATAL_FAILURE(GetGroups());
   ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
   ASSERT_EQ(groups_.size(), 1u);
@@ -711,9 +705,9 @@ TEST_F(QnnUnit_UdoTest, QdqGroupPreservesOptionalInputAndOutputSlots) {
 
 TEST_F(QnnUnit_UdoTest, QdqGroupAffinityRejectionRetainsOriginalGroup) {
   grouped_target_ = true;
-  settings_ = {};
+  settings_.op_affinity = {};
   ASSERT_NO_FATAL_FAILURE(GetGroups());
-  EXPECT_TRUE(udo_validation_state.attempts.empty());
+  EXPECT_EQ(udo_validation_state.attempts.size(), 1u);
   ASSERT_EQ(groups_.size(), 1u);
   EXPECT_EQ(groups_[0]->Type(), "OrtNodeUnit");
   EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), original_group_);
