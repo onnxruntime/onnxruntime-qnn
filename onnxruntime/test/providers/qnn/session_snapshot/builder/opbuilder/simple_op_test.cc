@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include "gtest/gtest.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 
@@ -93,6 +94,28 @@ INSTANTIATE_TEST_SUITE_P(
     , QnnSnapshot_SimpleOp_Session_SumTest, ::testing::ValuesIn(kSimpleSumSpecs),
     [](const ::testing::TestParamInfo<SimpleSumSpec>& i) { return std::string(i.param.name); });
 
+namespace {
+
+GetTestModelFn BuildDepthToSpaceQDQU8ConvSessionModel(const DepthToSpaceSpec& spec) {
+  return [build = BuildDepthToSpaceQDQU8ConvModel(spec)](ModelTestBuilder& builder) {
+    // Identity Conv and shuffle preserve the legacy input extrema [0, 32].
+    std::vector<QuantParams<uint8_t>> qparams{{32.f / 255.f, 0}};
+    build(builder, qparams);
+  };
+}
+
+}  // namespace
+
+class QnnSnapshot_DepthToSpace_SessionTest : public QnnHTPBackendTests {};
+
+TEST_F(QnnSnapshot_DepthToSpace_SessionTest, ConvQuantizedInputCrdU8) {
+  const auto& spec = kDepthToSpaceConvQuantizedInputCrdU8;
+  ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  AssertSessionSnapshotJson(BuildDepthToSpaceQDQU8ConvSessionModel(spec), options, spec.opset, spec.golden_name, "session_snapshot/builder/opbuilder/simple_g07", [&](const nlohmann::json& graph) { AssertDepthToSpaceQuantizedProducerGraph(graph, spec); }, __FILE__);
+}
 }  // namespace test
 }  // namespace onnxruntime
 #endif
