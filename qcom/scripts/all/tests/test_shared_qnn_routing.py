@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[4]
-RUNNER = REPO / "qcom/scripts/all/run_snapshot_accuracy.sh"
+RUNNER = REPO / "qcom/scripts/all/run_snapshot_routing.sh"
 COVERAGE = REPO / "qcom/scripts/linux/generate_coverage.sh"
 ACCURACY = "QnnAcc_Clip_AccuracyTest"
 
@@ -50,7 +50,7 @@ import fnmatch, json, os, sys
 from pathlib import Path
 inventory = {{
  'QnnHTPBackendTests': ['Legacy'], 'QnnUnit_CoreTest': ['Core'], 'QnnInteg_CoreTest': ['Public'],
- 'QnnSnapshot_Clip_OpBuilderTest': ['Match', 'Drift', 'Both'],
+ 'QnnSnapshot_Clip_OpBuilderTest': ['Match', 'Drift'],
  'QnnSnapshot_Clip_SessionTest': ['Both'],
  '{ACCURACY}': ['Match', 'Drift', 'Both', 'Unpaired'],
 }}
@@ -63,12 +63,17 @@ elif missing == 'case': inventory['{ACCURACY}'].remove('Drift')
 elif missing == 'variant': inventory['QnnAcc_Clip_Accuracy_QDQTest'] = inventory.pop('{ACCURACY}')
 elif missing == 'matched': inventory['{ACCURACY}'].remove('Match')
 if os.environ.get('EXTRA_ACCURACY') == '1': inventory['QnnAcc_Clip_GraphIoTest'] = ['Independent']
+if os.environ.get('EXTRA_INTEGRATION') == '1':
+ inventory['QnnInteg_Clip_IntegrationTest'] = ['Match', 'Drift', 'Unpaired']
+ inventory['{ACCURACY}'] = ['Both', 'Unpaired']
+if os.environ.get('GRAPH_COLLISION') == '1': inventory['QnnSnapshot_Clip_OpBuilderTest'].append('Both')
 args = sys.argv[1:]
 flt = next((a.split('=',1)[1] for a in args if a.startswith('--gtest_filter=')), '*')
 positive, _, negative = flt.partition('-')
 def selected(name):
  return any(fnmatch.fnmatchcase(name,p) for p in (positive or '*').split(':')) and not any(fnmatch.fnmatchcase(name,p) for p in negative.split(':') if p)
 if '--gtest_list_tests' in args:
+ if os.environ.get('FAIL_TARGET_LIST') == '1' and 'QnnInteg_' in flt: sys.exit(99)
  for suite,names in inventory.items():
   chosen = [n for n in names if selected(suite+'.'+n)]
   if chosen:
@@ -209,9 +214,11 @@ def test_linux_and_coverage_share_inventory_selection_and_failure_paths(provider
     regular_events = [json.loads(line) for line in log.read_text().splitlines()]
     assert {name.split(".")[-1] for name in regular_events if name.startswith(ACCURACY)} == expected
     accuracy_report = ET.parse(build / "snapshot_accuracy_results/accuracy.results.xml").getroot()
-    assert accuracy_report.get("tests") == "4"
+    assert accuracy_report.get("tests") == "5"  # four Accuracy and one ordinary Integration
     assert {
-        case.get("name") for case in accuracy_report.findall("testsuite/testcase") if case.find("skipped") is None
+        case.get("name")
+        for case in accuracy_report.findall("testsuite/testcase")
+        if case.get("classname") == ACCURACY and case.find("skipped") is None
     } == expected
     log.unlink()
     coverage = subprocess.run(
@@ -244,10 +251,10 @@ def test_active_ubuntu_caller_assigns_each_tier_to_one_owner():
     steps = workflow["jobs"]["build"]["steps"]
     baseline = next(step for step in steps if step.get("id") == "platform_validation")
     routed = next(step for step in steps if step.get("id") == "linux_snapshot_routing")
-    assert "x86_64_ubuntu_22_04" in baseline["env"]["QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY"]
+    assert "x86_64_ubuntu_22_04" in baseline["env"]["QNN_UT_SNAPSHOT_ROUTING"]
     assert "x86_64_ubuntu_22_04" in routed["if"]
     assert "outputs.ready" not in routed["if"]  # artifact preparation cannot suppress owned tests
-    assert "run_snapshot_accuracy.sh" in routed["run"]
+    assert "run_snapshot_routing.sh" in routed["run"]
     assert "observe_provider_routing.py" not in str(steps)
 
 
@@ -306,9 +313,9 @@ def test_selector_rejects_untrusted_or_incomplete_verdicts(provider, mutation, e
     actual = subprocess.run(
         [
             sys.executable,
-            str(REPO / "qcom/scripts/all/select_accuracy_from_routing.py"),
+            str(REPO / "qcom/scripts/all/select_tests_from_routing.py"),
             f"--verdict={verdict}",
-            f"--accuracy-list={results / 'routing_accuracy_tests.txt'}",
+            f"--target-list={results / 'routing_accuracy_tests.txt'}",
             f"--output={output}",
             f"--source-commit={source}",
             "--qairt-version=2.52",
@@ -324,7 +331,7 @@ def test_selector_rejects_untrusted_or_incomplete_verdicts(provider, mutation, e
     if expected_exit:
         assert not output.exists()
     else:
-        assert set(output.read_text().split(":")) == {
+        assert set(output.read_text().split(":")) == {"QnnInteg_CoreTest.Public"} | {
             f"{ACCURACY}.{name}" for name in ("Match", "Drift", "Both", "Unpaired")
         }
 
@@ -359,7 +366,7 @@ def test_actual_routing_step_runs_without_artifact_and_records_baseline_failure(
     )
     assert actual.returncode == 0, actual.stderr
     events = [json.loads(line) for line in log.read_text().splitlines()]
-    assert sum(name.startswith("QnnSnapshot_") for name in events) == 4
+    assert sum(name.startswith("QnnSnapshot_") for name in events) == 3
     assert [name for name in events if name.startswith(ACCURACY)] == [ACCURACY + ".Unpaired"]
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert Path(outputs["snapshot_junit_path"]).exists()
@@ -380,7 +387,7 @@ def test_crash_or_timeout_cannot_be_reclassified_as_golden_drift(tmp_path, exit_
     actual = subprocess.run(
         [
             sys.executable,
-            str(REPO / "qcom/scripts/all/select_accuracy_from_routing.py"),
+            str(REPO / "qcom/scripts/all/select_tests_from_routing.py"),
             f"--snapshot-json={report}",
             f"--snapshot-exit={exit_code}",
             "--check-snapshot-exit",
@@ -431,8 +438,8 @@ def test_all_snapshots_require_exact_accuracy_partners(provider, caller, missing
     result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
     assert result.returncode == expected_exit, result.stdout + result.stderr
     if expected_exit:
-        assert "Missing executable Accuracy partners" in result.stdout + result.stderr
-        assert "Accuracy setup failed" in result.stdout + result.stderr
+        assert "Missing executable Accuracy or Integration partners" in result.stdout + result.stderr
+        assert "Routing setup failed" in result.stdout + result.stderr
     if caller == "coverage":
         assert "coverage-capture" in log.read_text()
         assert (build / "coverage/coverage.xml").exists()
@@ -496,3 +503,233 @@ def test_coverage_preserves_routing_evidence_after_full_accuracy_fallback(provid
     assert all(case["runner_action"] == "unknown" for case in data["accuracy_decisions"])
     assert (build / "accuracy_results.json").is_file()
     assert (build / "coverage/coverage.xml").is_file()
+
+
+@pytest.mark.parametrize("caller", ["runner", "coverage"])
+@pytest.mark.parametrize(
+    "mode,option",
+    [
+        ("match", ""),
+        ("mixed", ""),
+        ("absent", ""),
+        ("error", ""),
+        ("match", "--force-accuracy"),
+        ("match", "inventory_failure"),
+        ("match", "graph_collision"),
+    ],
+)
+def test_mixed_accuracy_integration_and_ordinary_tests_execute_once(provider, caller, mode, option):
+    build, env, log = provider
+    env |= {"EXTRA_INTEGRATION": "1", "FAKE_MODE": mode}
+    if option == "inventory_failure":
+        env["FAIL_TARGET_LIST"] = "1"
+    if option == "graph_collision":
+        env["GRAPH_COLLISION"] = "1"
+    args = ["--force-accuracy"] if option == "--force-accuracy" else []
+    if caller == "runner":
+        baseline = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source qcom/scripts/linux/qnn_test_stages.sh; qnn_run_provider "$1" "$2" --gtest_filter="-${QNN_NON_ROUTED_EXCLUSIONS}"',
+                "fixture",
+                str(build / "onnxruntime_provider_test"),
+                str(build),
+            ],
+            cwd=REPO,
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        assert baseline.returncode == 0
+        command = ["bash", str(RUNNER), f"--build-dir={build}", *args]
+    else:
+        command = ["bash", str(COVERAGE), f"--build-dir={build.parent}", "--config=Release", *args]
+    result = subprocess.run(command, cwd=REPO, env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == (1 if mode == "error" or option == "inventory_failure" else 0), result.stderr
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    if caller == "coverage":
+        assert events.pop() == "coverage-capture"
+    assert len(events) == len(set(events)), "ordinary and routed execution must not overlap"
+    ordinary = {
+        "QnnHTPBackendTests.Legacy",
+        "QnnUnit_CoreTest.Core",
+        "QnnInteg_CoreTest.Public",
+        "QnnInteg_Clip_IntegrationTest.Unpaired",
+    }
+    assert ordinary <= set(events)
+    expected_targets = {f"{ACCURACY}.Unpaired"}
+    full_run = mode in ("absent", "error") or option in ("--force-accuracy", "inventory_failure")
+    if full_run:
+        expected_targets |= {
+            f"{ACCURACY}.Both",
+            "QnnInteg_Clip_IntegrationTest.Match",
+            "QnnInteg_Clip_IntegrationTest.Drift",
+        }
+    elif mode == "mixed":
+        expected_targets.add("QnnInteg_Clip_IntegrationTest.Drift")
+    elif option == "graph_collision":
+        expected_targets.add(f"{ACCURACY}.Both")
+    actual_targets = {
+        identity for identity in events if identity.startswith((ACCURACY, "QnnInteg_Clip_IntegrationTest"))
+    }
+    assert actual_targets == expected_targets | {"QnnInteg_Clip_IntegrationTest.Unpaired"}
+    xml = ET.parse(build / "snapshot_accuracy_results/accuracy.results.xml").getroot()
+    cases = {case.get("classname") + "." + case.get("name"): case for case in xml.findall("testsuite/testcase")}
+    for identity in actual_targets | {"QnnInteg_CoreTest.Public"}:
+        assert cases[identity].find("skipped") is None
+    if mode == "match" and not full_run:
+        assert cases["QnnInteg_Clip_IntegrationTest.Match"].find("skipped") is not None
+    if option != "inventory_failure" and mode != "error":
+        summary = (
+            (build / "snapshot_accuracy_results/accuracy_gate_summary.txt")
+            if caller == "runner"
+            else (build / "accuracy_gate_summary.txt")
+        )
+        assert "ordinary Integration 2" in summary.read_text()
+    if not full_run:
+        assert xml.get("tests") == "6"  # two Accuracy, three Integration and one general Integration
+    if option != "inventory_failure":
+        assert events.index("QnnInteg_Clip_IntegrationTest.Unpaired") < events.index(
+            "QnnSnapshot_Clip_OpBuilderTest.Match"
+        )
+
+
+def test_coverage_skip_accuracy_keeps_all_integration(provider):
+    build, env, log = provider
+    result = subprocess.run(
+        [
+            "bash",
+            str(COVERAGE),
+            f"--build-dir={build.parent}",
+            "--config=Release",
+            "--skip-accuracy",
+        ],
+        cwd=REPO,
+        env=env | {"EXTRA_INTEGRATION": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(events) == len(set(events))
+    assert not any(identity.startswith("QnnAcc_") for identity in events)
+    assert {identity for identity in events if identity.startswith("QnnInteg_")} == {
+        "QnnInteg_CoreTest.Public",
+        *("QnnInteg_Clip_IntegrationTest." + name for name in ("Match", "Drift", "Unpaired")),
+    }
+
+
+@pytest.mark.parametrize("mode", ["compare", "force", "generate"])
+def test_legacy_runner_and_force_option_preserve_target_selection(provider, mode):
+    build, env, log = provider
+    env |= {"EXTRA_INTEGRATION": "1", "FAKE_MODE": "mixed" if mode == "compare" else "match"}
+    results = []
+    for legacy in (False, True):
+        if log.exists():
+            log.unlink()
+        script = RUNNER.with_name("run_snapshot_accuracy.sh") if legacy else RUNNER
+        options = []
+        if mode == "force":
+            options = ["--force-accuracy" if legacy else "--force-targets"]
+        elif mode == "generate":
+            options = ["--generate-goldens"]
+        result = subprocess.run(
+            ["bash", str(script), f"--build-dir={build}", *options],
+            cwd=REPO,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        assert len(events) == len(set(events))
+        verdict = json.loads((build / "snapshot_accuracy_results/selection.json").read_text())
+        assert (
+            verdict["mode"] == {"compare": "compare", "force": "force_accuracy", "generate": "generate_goldens"}[mode]
+        )
+        results.append((events, verdict))
+    assert results[0] == results[1]
+
+
+def test_legacy_exporter_and_selector_cli_match_primary_entry_points(provider):
+    build, env, _ = provider
+    subprocess.run(["bash", str(RUNNER), f"--build-dir={build}"], cwd=REPO, env=env, capture_output=True, check=True)
+    directory = build / "snapshot_accuracy_results"
+    original = json.loads((directory / "selection.json").read_text())
+    outputs = []
+    for legacy in (False, True):
+        exporter = "export_accuracy_routing.py" if legacy else "export_snapshot_routing.py"
+        selector = "select_accuracy_from_routing.py" if legacy else "select_tests_from_routing.py"
+        list_option = "--accuracy-list" if legacy else "--target-list"
+        verdict = directory / f"compat-verdict-{legacy}.json"
+        command = [
+            sys.executable,
+            str(REPO / "qcom/scripts/all" / exporter),
+            f"--snapshot-json={directory / 'snapshot_results.json'}",
+            f"--snapshot-list={directory / 'snapshot_tests.txt'}",
+            f"{list_option}={directory / 'routing_accuracy_tests.txt'}",
+            f"--manifest={Path(env['QNN_UT_SNAPSHOT_GOLDEN_DIR']) / 'manifest.json'}",
+            f"--output={verdict}",
+            f"--source-commit={original['producer']['source_commit_sha']}",
+            "--qairt-version=2.52",
+            "--ort-version=1.30",
+            "--mode=compare",
+            "--runner-exit=0",
+            "--snapshot-exit=0",
+            "--selection-complete",
+        ]
+        subprocess.run(command, cwd=REPO, env=env, capture_output=True, check=True)
+        selected = directory / f"compat-filter-{legacy}.txt"
+        subprocess.run(
+            [
+                sys.executable,
+                str(REPO / "qcom/scripts/all" / selector),
+                f"--verdict={verdict}",
+                f"{list_option}={directory / 'routing_accuracy_tests.txt'}",
+                f"--snapshot-list={directory / 'snapshot_tests.txt'}",
+                "--routed-only",
+                f"--output={selected}",
+                f"--source-commit={original['producer']['source_commit_sha']}",
+                "--qairt-version=2.52",
+                "--ort-version=1.30",
+            ],
+            cwd=REPO,
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+        subprocess.run(
+            [
+                sys.executable,
+                str(REPO / "qcom/scripts/all" / selector),
+                "--check-accuracy-completeness" if legacy else "--check-graph-partners",
+                f"--snapshot-list={directory / 'snapshot_tests.txt'}",
+                f"{list_option}={directory / 'routing_accuracy_tests.txt'}",
+            ],
+            cwd=REPO,
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+        outputs.append((json.loads(verdict.read_text()), selected.read_text()))
+    assert outputs[0] == outputs[1]
+
+
+def test_new_and_legacy_junit_output_keys_reference_the_same_report(provider):
+    build, env, _ = provider
+    output = build / "github-output"
+    subprocess.run(
+        ["bash", str(RUNNER), f"--build-dir={build}"],
+        cwd=REPO,
+        env=env | {"GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        check=True,
+    )
+    paths = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert paths["target_junit_path"] == paths["accuracy_junit_path"]
+    root = ET.parse(paths["target_junit_path"]).getroot()
+    assert root.get("tests") == "5"
+    assert root.get("skipped") == "3"

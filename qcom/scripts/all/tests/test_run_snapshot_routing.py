@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "run_snapshot_accuracy.sh"
+SCRIPT = Path(__file__).resolve().parent.parent / "run_snapshot_routing.sh"
 
 
 def write_executable(path: Path, content: str) -> None:

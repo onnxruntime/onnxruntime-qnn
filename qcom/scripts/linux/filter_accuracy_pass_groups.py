@@ -1,64 +1,21 @@
 #!/usr/bin/env python3
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: MIT
-#
-# Filter accuracy-PASSING op groups from a gtest JSON report.
-#
-# Input:  path to accuracy_results.json (gtest --gtest_output=json)
-# Output: one passing group name per line (sorted), to stdout.
-# Exit:   0 = at least one group passed; 1 = zero groups passed; 2 = parse error.
-#
-# A group passes iff every QnnAcc_<Group>_Accuracy[_<Variant>]Test case has
-# result=COMPLETED and no failures. SKIPPED / NOTRUN cases count as not passed.
 
-import json
-import re
+"""Compatibility entry point for filter_passing_routing_groups.py."""
+
+import importlib.util
 import sys
+from pathlib import Path
 
-
-def filter_pass_groups(data):
-    """Return sorted list of group names where all accuracy cases passed."""
-    pattern = re.compile(r"^QnnAcc_(.+?)_Accuracy(?:_\w+)?Test")
-    group_all_pass = {}
-
-    for suite in data.get("testsuites", []):
-        m = pattern.match(suite.get("name", ""))
-        if not m:
-            continue
-        group = m.group(1)
-        for case in suite.get("testsuite", []):
-            result = case.get("result")
-            status = case.get("status")
-            has_failures = bool(case.get("failures"))
-            passed = (result == "COMPLETED") and (not has_failures)
-            if result == "SKIPPED" or status == "NOTRUN":
-                passed = False
-            group_all_pass[group] = group_all_pass.get(group, True) and passed
-        group_all_pass.setdefault(group, False)
-
-    return sorted(g for g, ok in group_all_pass.items() if ok)
-
-
-def main():
-    if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <accuracy_results.json>", file=sys.stderr)
-        return 2
-
-    try:
-        with open(sys.argv[1]) as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        print(f"Error reading {sys.argv[1]}: {e}", file=sys.stderr)
-        return 2
-
-    groups = filter_pass_groups(data)
-    if not groups:
-        return 1
-
-    for g in groups:
-        print(g)
-    return 0
-
+_script = Path(__file__).resolve().with_name("filter_passing_routing_groups.py")
+sys.path.insert(0, str(_script.parent))
+_spec = importlib.util.spec_from_file_location("filter_passing_routing_groups_compat", _script)
+if _spec is None or _spec.loader is None:
+    raise ImportError(f"Cannot load {_script}")
+_impl = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_impl)
+globals().update({name: value for name, value in vars(_impl).items() if not name.startswith("_")})
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(_impl.main())
