@@ -25,6 +25,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateConcatOpBuilder("Concat", *this);
   CreateConvOpBuilder("Conv", *this);
   CreateConvOpBuilder("ConvTranspose", *this);
+  CreateCoshOpBuilder("Cosh", *this);
   CreateCumSumOpBuilder("CumSum", *this);
   CreateEinsumOpBuilder("Einsum", *this);
   CreateExpandOpBuilder("Expand", *this);

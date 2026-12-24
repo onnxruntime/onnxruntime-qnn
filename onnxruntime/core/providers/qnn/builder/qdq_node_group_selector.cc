@@ -1964,6 +1964,7 @@ void OrtSelectorManager::CreateSelectors() {
       {"Buffer", {}},
       {"Ceil", {}},
       {"Cos", {}},
+      {"Cosh", {}},
       {"DepthToSpace", {}},
       {"Elu", {}},
       {"Erf", {}},
