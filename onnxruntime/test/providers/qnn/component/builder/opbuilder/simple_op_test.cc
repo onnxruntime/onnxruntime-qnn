@@ -10,9 +10,11 @@
 #include <nlohmann/json.hpp>
 #include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/max_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/min_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/spacetodepth_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_specs.h"
 
 namespace onnxruntime {
@@ -398,6 +400,40 @@ INSTANTIATE_TEST_SUITE_P(
     , QnnUnit_SimpleOp_SingleInputTest, ::testing::Values("Sum", "Max", "Min"),
     [](const ::testing::TestParamInfo<const char*>& i) { return std::string(i.param); });
 
+namespace {
+
+void RunSpaceToDepthFp32Component(const SpaceToDepthSpec& spec) {
+  OpBuilderTestContext ctx;
+  InstallGraphStubs(ctx);
+  ctx.input_info.names = {"input"};
+  ctx.input_info.indices["input"] = 0;
+  ctx.output_info.names = {"output"};
+  ctx.output_info.indices["output"] = 0;
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  ASSERT_NO_FATAL_FAILURE(InitializeGraph(ctx, *wrapper));
+
+  auto node = MakeMockNodeUnit("SpaceToDepth",
+                               {MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.input_nhwc)},
+                               {MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.output_nhwc)},
+                               "SpaceToDepth_node", kMSInternalNHWCDomain, 1, 0,
+                               {FakeOpAttr::MakeInt64("blocksize", spec.block_size)});
+  const auto* builder = qnn::GetOpBuilder("SpaceToDepth");
+  ASSERT_NE(builder, nullptr);
+  const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  AssertSpaceToDepthGraph(wrapper->GetQnnJSONGraph(), spec, QNN_DATATYPE_FLOAT_32, true);
+}
+
+}  // namespace
+
+TEST(QnnUnit_SpaceToDepth_ComponentTest, Fp32Block2AttributesAndLayout) {
+  RunSpaceToDepthFp32Component(kSpaceToDepthFp32Block2);
+}
+
+TEST(QnnUnit_SpaceToDepth_ComponentTest, Fp32Block3AttributesAndLayout) {
+  RunSpaceToDepthFp32Component(kSpaceToDepthFp32Block3);
+}
 }  // namespace test
 }  // namespace onnxruntime
 #endif
