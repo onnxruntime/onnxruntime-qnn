@@ -34,13 +34,4 @@ inline const std::vector<SplitSpec> kSplitSpecs = {
     {"U8_Opset13_Noop", {1, 2}, {1}, 0, -1, 13, SplitQuantType::UInt8, false, 1},
 };
 
-// Preserve the literal legacy input sequence in both paired tiers.
-template <typename T>
-std::vector<T> SplitInputValues(const SplitSpec& spec) {
-  size_t count = 1;
-  for (int64_t dim : spec.shape) count *= static_cast<size_t>(dim);
-  std::vector<T> values(count);
-  for (size_t i = 0; i < count; ++i) values[i] = static_cast<T>(i + spec.input_start);
-  return values;
-}
 }  // namespace onnxruntime::test

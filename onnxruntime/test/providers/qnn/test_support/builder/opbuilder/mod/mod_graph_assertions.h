@@ -9,13 +9,18 @@
 
 #include "gtest/gtest.h"
 
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
+#endif
 #include "test/providers/qnn/test_support/builder/opbuilder/mod/mod_specs.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime::test {
 
-inline void AssertModGraph(qnn::QnnModelWrapper& wrapper, const ModSpec& spec) {
-  const auto& graph = wrapper.GetQnnJSONGraph().at("graph");
+inline void AssertModGraph(const nlohmann::json& json, const ModSpec& spec,
+                           const std::string& dividend_name, const std::string& divisor_name,
+                           const std::string& output_name) {
+  const auto& graph = json.at("graph");
   const auto& nodes = graph.at("nodes");
   const auto& tensors = graph.at("tensors");
   // BaseOp narrows each dynamic INT64 input. Mod then casts both inputs to
@@ -60,9 +65,9 @@ inline void AssertModGraph(qnn::QnnModelWrapper& wrapper, const ModSpec& spec) {
   };
   const std::vector<uint32_t> output_shape{1, 4, 5};
   const std::vector<uint32_t> divisor_shape{1, 5};
-  check_tensor("dividend", QNN_DATATYPE_INT_64, output_shape, QNN_TENSOR_TYPE_APP_WRITE);
-  check_tensor("output", QNN_DATATYPE_INT_64, output_shape, QNN_TENSOR_TYPE_APP_READ);
-  check_tensor("divisor", spec.divisor_is_initializer ? QNN_DATATYPE_INT_32 : QNN_DATATYPE_INT_64,
+  check_tensor(dividend_name, QNN_DATATYPE_INT_64, output_shape, QNN_TENSOR_TYPE_APP_WRITE);
+  check_tensor(output_name, QNN_DATATYPE_INT_64, output_shape, QNN_TENSOR_TYPE_APP_READ);
+  check_tensor(divisor_name, spec.divisor_is_initializer ? QNN_DATATYPE_INT_32 : QNN_DATATYPE_INT_64,
                divisor_shape, spec.divisor_is_initializer ? QNN_TENSOR_TYPE_STATIC : QNN_TENSOR_TYPE_APP_WRITE);
 
   const auto* div = find_node("ElementWiseDivide");
@@ -94,7 +99,7 @@ inline void AssertModGraph(qnn::QnnModelWrapper& wrapper, const ModSpec& spec) {
 
   const auto* cast_a = find_cast(float_a);
   const auto* cast_b = find_cast(float_b);
-  const auto* output_cast = find_cast("output");
+  const auto* output_cast = find_cast(output_name);
   ASSERT_NE(cast_a, nullptr);
   ASSERT_NE(cast_b, nullptr);
   ASSERT_NE(output_cast, nullptr);
@@ -103,29 +108,35 @@ inline void AssertModGraph(qnn::QnnModelWrapper& wrapper, const ModSpec& spec) {
   const auto narrowed_a = cast_a->at("input_names").at(0).get<std::string>();
   const auto* narrow_a_cast = find_cast(narrowed_a);
   ASSERT_NE(narrow_a_cast, nullptr);
-  EXPECT_EQ(narrow_a_cast->at("input_names"), nlohmann::json(std::vector<std::string>{"dividend"}));
+  EXPECT_EQ(narrow_a_cast->at("input_names"), nlohmann::json(std::vector<std::string>{dividend_name}));
   check_tensor(narrowed_a, QNN_DATATYPE_INT_32, output_shape, QNN_TENSOR_TYPE_NATIVE);
   EXPECT_EQ(output_cast->at("input_names"), nlohmann::json(std::vector<std::string>{sub_out}));
 
   const auto narrowed_b = cast_b->at("input_names").at(0).get<std::string>();
   if (spec.divisor_is_initializer) {
-    EXPECT_EQ(narrowed_b, "divisor");
+    EXPECT_EQ(narrowed_b, divisor_name);
+  } else {
+    const auto* narrow_b_cast = find_cast(narrowed_b);
+    ASSERT_NE(narrow_b_cast, nullptr);
+    EXPECT_EQ(narrow_b_cast->at("input_names"), nlohmann::json(std::vector<std::string>{divisor_name}));
+    check_tensor(narrowed_b, QNN_DATATYPE_INT_32, divisor_shape, QNN_TENSOR_TYPE_NATIVE);
+  }
+}
+
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+inline void AssertModGraph(qnn::QnnModelWrapper& wrapper, const ModSpec& spec) {
+  ASSERT_NO_FATAL_FAILURE(AssertModGraph(wrapper.GetQnnJSONGraph(), spec, "dividend", "divisor", "output"));
+  if (spec.divisor_is_initializer) {
     const auto& tensor = wrapper.GetQnnTensorWrapper("divisor").GetQnnTensor();
     const auto& buffer = qnn::GetQnnTensorClientBuf(tensor);
     std::vector<int32_t> expected;
     expected.reserve(spec.divisor.size());
-    for (const auto value : spec.divisor) {
-      expected.push_back(static_cast<int32_t>(value));
-    }
+    for (const auto value : spec.divisor) expected.push_back(static_cast<int32_t>(value));
     ASSERT_EQ(buffer.dataSize, expected.size() * sizeof(int32_t));
     ASSERT_NE(buffer.data, nullptr);
     EXPECT_EQ(std::memcmp(buffer.data, expected.data(), buffer.dataSize), 0);
-  } else {
-    const auto* narrow_b_cast = find_cast(narrowed_b);
-    ASSERT_NE(narrow_b_cast, nullptr);
-    EXPECT_EQ(narrow_b_cast->at("input_names"), nlohmann::json(std::vector<std::string>{"divisor"}));
-    check_tensor(narrowed_b, QNN_DATATYPE_INT_32, divisor_shape, QNN_TENSOR_TYPE_NATIVE);
   }
 }
+#endif
 
 }  // namespace onnxruntime::test

@@ -155,7 +155,9 @@ struct ClipQDQFloatSpec {
   SnapshotBackend snapshot_backend;
   SnapshotBackend accuracy_backend;
   ONNXTensorElementDataType qdq_dtype;
-  QdqDataSpec data;
+  // Rank-5 models expose quantized graph IO; rank-4 calibration is derived
+  // from the shared deterministic float input and CPU output ranges.
+  std::optional<QdqDataSpec> graph_io_data;
   std::vector<int64_t> shape;
   std::optional<float> min_val;
   std::optional<float> max_val;
@@ -172,7 +174,7 @@ inline const ClipQDQFloatSpec kClipU8DefaultMinMaxRank4Spec = {
     SnapshotBackend::HTP,
     SnapshotBackend::HTP,  // integration: QnnHTPBackendTests.Clip_U8_DefaultMinMax_Rank4
     ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
-    {0.1f, 0},
+    std::nullopt,
     {1, 3, 4, 4},
     std::nullopt,
     std::nullopt,
@@ -184,7 +186,7 @@ inline const ClipQDQFloatSpec kClipU16DefaultMinMaxRank4Spec = {
     SnapshotBackend::HTP,
     SnapshotBackend::HTP,  // integration: QnnHTPBackendTests.Clip_U16_DefaultMinMax_Rank4
     ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16,
-    {0.1f, 0},
+    std::nullopt,
     {1, 3, 4, 4},
     std::nullopt,
     std::nullopt,
@@ -197,7 +199,7 @@ inline const ClipQDQFloatSpec kClipU8Rank4Spec = {
     SnapshotBackend::HTP,
     SnapshotBackend::HTP,  // integration: QnnHTPBackendTests.Clip_U8_Rank4
     ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
-    {0.1f, 0},
+    std::nullopt,
     {1, 3, 4, 4},
     -5.0f,
     5.0f,
@@ -209,7 +211,7 @@ inline const ClipQDQFloatSpec kClipU16Rank4Spec = {
     SnapshotBackend::HTP,
     SnapshotBackend::HTP,  // integration: QnnHTPBackendTests.Clip_U16_Rank4
     ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16,
-    {0.1f, 0},
+    std::nullopt,
     {1, 3, 4, 4},
     -5.0f,
     5.0f,
@@ -223,7 +225,7 @@ inline const ClipQDQFloatSpec kClipU8Rank5Spec = {
     SnapshotBackend::HTP,
     SnapshotBackend::HTP,
     ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
-    {1.0f, 0},
+    QdqDataSpec{1.0f, 0},
     {1, 1, 2, 2, 2},
     5.0f,
     100.0f,
