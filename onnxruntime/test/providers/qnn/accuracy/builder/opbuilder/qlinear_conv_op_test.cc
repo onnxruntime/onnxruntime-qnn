@@ -33,8 +33,10 @@ void RunQLinearConvAccuracy(const QLinearConvSpec& spec) {
   verification.tensor_verifier = ElementwiseAbsoluteVerifier{0.05f};
   verification.graph_verifier = &graph_verifier;
   // Avoid U8/S8 accumulation saturation in the CPU reference on affected x64 kernels.
-  verification.enable_cpu_avx2_precision = spec.dtypes == QLinearConvDTypes::MixedU8S8U8;
-  RunQnnModelTest(BuildQLinearConvModel(spec), options, spec.opset, verification);
+  RunQnnModelTest(BuildQLinearConvModel(spec), options, spec.opset, verification,
+                  OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, /*verify_outputs=*/true,
+                  /*custom_op_domain=*/nullptr,
+                  /*enable_cpu_avx2_precision=*/spec.dtypes == QLinearConvDTypes::MixedU8S8U8);
 }
 
 }  // namespace

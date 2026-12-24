@@ -59,8 +59,6 @@ struct EPVerificationParams {
 
   // optional graph verification function (uses public ORT Session API)
   const std::function<void(const Ort::Session&)>* graph_verifier{nullptr};
-  // Opt into the overflow-safe x64 quantized kernels for the CPU reference.
-  bool enable_cpu_avx2_precision = false;
 };
 
 // Verify equality of two output tensors.

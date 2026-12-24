@@ -2006,14 +2006,15 @@ inline GetTestQDQModelFn<QuantType> BuildQDQOpTestCase(
  * \param verification_params Describes node assignment, output verification, and graph verification.
  * \param log_severity The logger's minimum severity level.
  * \param verify_outputs True to verify that the outputs match (within tolerance).
- * \param ep_graph_checker Function called on the Session after EP assignment. Used to check node
- *                         EP assignment via public API.
+ * \param custom_op_domain Optional custom operators for both sessions.
+ * \param enable_cpu_avx2_precision Use overflow-safe x64 quantized kernels in the CPU reference.
  */
 void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions provider_options,
                      int opset_version, const EPVerificationParams& verification_params,
                      OrtLoggingLevel log_severity = OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
                      bool verify_outputs = true,
-                     Ort::CustomOpDomain* custom_op_domain = nullptr);
+                     Ort::CustomOpDomain* custom_op_domain = nullptr,
+                     bool enable_cpu_avx2_precision = false);
 
 enum class BackendSupport {
   SUPPORT_UNKNOWN,
