@@ -1996,6 +1996,75 @@ TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_HtpPerfModeOnCpuBackend_
   EXPECT_EQ(s, nullptr);
 }
 
+// ep.dynamic.qos is a no-op for QNN: alone, and in either order with workload_type.
+TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_Qos_AloneIsNoOp) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  auto* ep_ptr = static_cast<OrtEp*>(ep.get());
+
+  const char* keys[] = {"ep.dynamic.qos"};
+  const char* vals[] = {"High"};
+  OrtStatus* s = ep_ptr->SetDynamicOptions(ep_ptr, keys, vals, 1);
+  EXPECT_EQ(s, nullptr);
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_Qos_WithValidWorkloadType_BothOrdersSucceed) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  auto* ep_ptr = static_cast<OrtEp*>(ep.get());
+
+  const char* qos_first_keys[] = {"ep.dynamic.qos", "ep.dynamic.workload_type"};
+  const char* qos_last_keys[] = {"ep.dynamic.workload_type", "ep.dynamic.qos"};
+  const char* qos_first_vals[] = {"High", "Efficient"};
+  const char* qos_last_vals[] = {"Efficient", "High"};
+
+  OrtStatus* s = ep_ptr->SetDynamicOptions(ep_ptr, qos_first_keys, qos_first_vals, 2);
+  EXPECT_EQ(s, nullptr) << "qos first";
+  s = ep_ptr->SetDynamicOptions(ep_ptr, qos_last_keys, qos_last_vals, 2);
+  EXPECT_EQ(s, nullptr) << "qos last";
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_Qos_DoesNotMaskInvalidWorkloadType) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  auto* ep_ptr = static_cast<OrtEp*>(ep.get());
+
+  const char* qos_first_keys[] = {"ep.dynamic.qos", "ep.dynamic.workload_type"};
+  const char* qos_last_keys[] = {"ep.dynamic.workload_type", "ep.dynamic.qos"};
+  const char* qos_first_vals[] = {"High", "invalid"};
+  const char* qos_last_vals[] = {"invalid", "High"};
+
+  for (int order = 0; order < 2; ++order) {
+    SCOPED_TRACE(order == 0 ? "qos first" : "qos last");
+    OrtStatus* s = order == 0 ? ep_ptr->SetDynamicOptions(ep_ptr, qos_first_keys, qos_first_vals, 2)
+                              : ep_ptr->SetDynamicOptions(ep_ptr, qos_last_keys, qos_last_vals, 2);
+    ASSERT_NE(s, nullptr);
+    const auto* rec = reinterpret_cast<const StatusRecord*>(s);
+    EXPECT_EQ(rec->code, ORT_INVALID_ARGUMENT);
+    EXPECT_EQ(rec->msg, "Invalid EP Workload Type.");
+    ctx.stub_ort_api.ReleaseStatus(s);
+  }
+}
+
+// Unrelated unknown keys are still rejected, even alongside qos.
+TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_Qos_UnknownKeyStillRejected) {
+  EpStubContext ctx;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  auto* ep_ptr = static_cast<OrtEp*>(ep.get());
+
+  const char* keys[] = {"ep.dynamic.qos", "ep.dynamic.nonexistent_option"};
+  const char* vals[] = {"High", "anything"};
+  OrtStatus* s = ep_ptr->SetDynamicOptions(ep_ptr, keys, vals, 2);
+  ASSERT_NE(s, nullptr);
+  const auto* rec = reinterpret_cast<const StatusRecord*>(s);
+  EXPECT_EQ(rec->code, ORT_INVALID_ARGUMENT);
+  ctx.stub_ort_api.ReleaseStatus(s);
+}
+
 TEST_F(QnnUnit_ExecutionProviderTest, SetDynamicOptions_EmptyOptionList_Succeeds) {
   EpStubContext ctx;
   auto factory = MakeFactory(ctx);
