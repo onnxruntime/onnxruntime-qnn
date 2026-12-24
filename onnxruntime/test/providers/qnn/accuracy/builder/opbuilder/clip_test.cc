@@ -25,11 +25,9 @@
 // which conflict with the QNN-EP-internal kOnnxDomain copy that
 // clip_test.cc receives via infra/qnn_unit_test_utils.h → ort_api.h.
 //
-// Whole file gated on QNN_EP_ENABLE_ACCURACY_TESTS (enabled for QNN provider-test
-// builds; see cmake/onnxruntime_unittests.cmake).
-// When OFF, file compiles to nothing.
+// Included in non-minimal QNN provider-test builds.
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+#if !defined(ORT_MINIMAL_BUILD)
 
 #include <cstdint>
 #include <numeric>
@@ -406,4 +404,4 @@ INSTANTIATE_TEST_SUITE_P(
 }  // namespace test
 }  // namespace onnxruntime
 
-#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+#endif  // !defined(ORT_MINIMAL_BUILD)

@@ -3,7 +3,7 @@
 //
 // Accuracy and full-assignment tests for CumSum focused graph contracts.
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+#if !defined(ORT_MINIMAL_BUILD)
 
 #include <cstdint>
 #include <string>
@@ -90,4 +90,4 @@ INSTANTIATE_TEST_SUITE_P(
 }  // namespace test
 }  // namespace onnxruntime
 
-#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+#endif  // !defined(ORT_MINIMAL_BUILD)

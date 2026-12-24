@@ -216,9 +216,9 @@ fi
 
 accuracy_json="${bin_dir}/snapshot_accuracy_results/accuracy_results.json"
 if [ ! -f "${accuracy_json}" ]; then
-    die "Accuracy report not found: ${accuracy_json}. The accuracy tier must run to \
-prove which groups pass (is QNN_EP_ENABLE_ACCURACY_TESTS enabled?). Refusing to publish \
-goldens with no pass evidence."
+    die "Accuracy report not found: ${accuracy_json}. Verify that onnxruntime_provider_test \
+lists QnnAcc_* tests with --gtest_list_tests, then rerun Accuracy validation. \
+Refusing to publish goldens with no pass evidence."
 fi
 log_info "Accuracy report: ${accuracy_json}"
 
