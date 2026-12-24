@@ -99,7 +99,7 @@ void AssertReduceSumQDQBuilderGraph(qnn::QnnModelWrapper& wrapper, const ReduceS
 template <typename QType, typename Spec, typename GraphCheck>
 void RunReduceQDQSnapshot(const char* op_type, const Spec& spec, const GetTestModelFn& build_float,
                           const TestInputDef<float>& input_def, GraphCheck check_graph) {
-  QuantParams<QType> output_params;
+  QuantParams<QType> output_params{};
   ASSERT_NO_FATAL_FAILURE(RunReduceSnapshotCalibration<QType>(build_float, spec.opset, output_params));
   const auto input_params = GetTestInputQuantParams<QType>(input_def);
   g_mock_init_reg.clear();
