@@ -6,7 +6,6 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_builder_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_utils.h"
 
 namespace onnxruntime::test {
@@ -23,7 +22,7 @@ TEST_P(QnnSnapshot_FusedMatMul_OpBuilderTest, Case) {
 
   auto wrapper = MakeSnapshotWrapperHtpJson(ctx, htp, {kFusedMatMulInputA, kFusedMatMulInputB}, {kFusedMatMulOutput});
   ASSERT_NE(wrapper, nullptr);
-  ASSERT_NO_FATAL_FAILURE(BuildFusedMatMulBuilderModel(*wrapper, ctx, spec));
+  ASSERT_NO_FATAL_FAILURE(BuildFusedMatMulMockModel(*wrapper, ctx, spec));
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
   ASSERT_NO_FATAL_FAILURE(AssertFusedMatMulGraph(wrapper->GetQnnJSONGraph(), spec));
   ASSERT_NO_FATAL_FAILURE(AssertFusedMatMulAlphaConstant(*wrapper, spec));

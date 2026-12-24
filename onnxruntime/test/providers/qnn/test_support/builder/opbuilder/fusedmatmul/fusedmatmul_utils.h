@@ -6,7 +6,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <functional>
+#include <numeric>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -14,6 +18,12 @@
 #include "QnnOpDef.h"
 #include "QnnTypes.h"
 
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+#include "core/providers/qnn/builder/op_builder_factory.h"
+#include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#endif  // QNN_EP_INTERNAL_SYMBOL_ACCESS
+
+#include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_specs.h"
 
 namespace onnxruntime::test {
@@ -126,5 +136,204 @@ inline void AssertFusedMatMulGraph(
   ASSERT_NO_FATAL_FAILURE(AssertFusedMatMulFloatTensor(tensors.at(output_name), spec.output_shape, dtype,
                                                        qdq ? QNN_TENSOR_TYPE_NATIVE : QNN_TENSOR_TYPE_APP_READ));
 }
+
+inline std::array<TestInputDef<float>, 2> MakeFusedMatMulInputs(const FusedMatMulSpec& spec) {
+  const auto input = [](const std::vector<int64_t>& shape) {
+    const auto size = std::accumulate(shape.begin(), shape.end(), size_t{1}, std::multiplies<>{});
+    return TestInputDef<float>(shape, false, GetFloatDataInRange(-1.0f, 1.0f, size));
+  };
+  return {input(spec.a_shape), input(spec.b_shape)};
+}
+
+inline void BuildFusedMatMulNode(ModelTestBuilder& builder, const FusedMatMulSpec& spec,
+                                 const std::string& input_a, const std::string& input_b, const char* output) {
+  builder.AddNode(kFusedMatMulNode, "FusedMatMul", {input_a, input_b}, {output}, kMSDomain,
+                  {builder.MakeScalarAttribute("transA", static_cast<int64_t>(spec.trans_a)),
+                   builder.MakeScalarAttribute("transB", static_cast<int64_t>(spec.trans_b)),
+                   builder.MakeScalarAttribute("transBatchA", static_cast<int64_t>(!spec.batch_perm_a.empty())),
+                   builder.MakeScalarAttribute("transBatchB", static_cast<int64_t>(!spec.batch_perm_b.empty())),
+                   builder.MakeScalarAttribute("alpha", spec.alpha)});
+}
+
+inline GetTestModelFn BuildFusedMatMulFloatModel(const FusedMatMulSpec& spec,
+                                                 const std::array<TestInputDef<float>, 2>& inputs) {
+  return [spec, inputs](ModelTestBuilder& builder) {
+    if (spec.data == FusedMatMulData::Fp16) {
+      MakeTestInput<Ort::Float16_t>(builder, kFusedMatMulInputA, ConvertToFP16InputDef(inputs[0]));
+      MakeTestInput<Ort::Float16_t>(builder, kFusedMatMulInputB, ConvertToFP16InputDef(inputs[1]));
+    } else {
+      MakeTestInput<float>(builder, kFusedMatMulInputA, inputs[0]);
+      MakeTestInput<float>(builder, kFusedMatMulInputB, inputs[1]);
+    }
+    builder.MakeOutput(kFusedMatMulOutput);
+    BuildFusedMatMulNode(builder, spec, kFusedMatMulInputA, kFusedMatMulInputB, kFusedMatMulOutput);
+  };
+}
+
+template <typename QType>
+GetTestQDQModelFn<QType> BuildFusedMatMulQDQModel(const FusedMatMulSpec& spec,
+                                                  const std::array<TestInputDef<float>, 2>& inputs) {
+  return [spec, inputs](ModelTestBuilder& builder, std::vector<QuantParams<QType> >& output_qparams) {
+    constexpr bool use_contrib_qdq = std::is_same_v<QType, uint16_t>;
+    MakeTestInput<float>(builder, kFusedMatMulInputA, inputs[0]);
+    const auto params_a = GetTestInputQuantParams<QType>(inputs[0]);
+    const auto a = AddQDQNodePair<QType>(builder, "qdq_input_a", kFusedMatMulInputA,
+                                         params_a.scale, params_a.zero_point, use_contrib_qdq);
+    MakeTestInput<float>(builder, kFusedMatMulInputB, inputs[1]);
+    const auto params_b = GetTestInputQuantParams<QType>(inputs[1]);
+    const auto b = AddQDQNodePair<QType>(builder, "qdq_input_b", kFusedMatMulInputB,
+                                         params_b.scale, params_b.zero_point, use_contrib_qdq);
+    BuildFusedMatMulNode(builder, spec, a, b, "op_output");
+    const auto& y = output_qparams.at(0);
+    AddQDQNodePairWithOutputAsGraphOutput<QType>(builder, "qdq_output", "op_output",
+                                                 y.scale, y.zero_point, use_contrib_qdq);
+  };
+}
+
+inline ProviderOptions MakeFusedMatMulQDQProviderOptions() {
+  return {{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
+}
+
+template <typename QType>
+void AssertFusedMatMulQDQGraph(const nlohmann::json& json, const FusedMatMulSpec& spec,
+                               const std::array<TestInputDef<float>, 2>& inputs,
+                               const QuantParams<QType>& output_params) {
+  const auto& graph = json.at("graph");
+  const auto& nodes = graph.at("nodes");
+  const auto& tensors = graph.at("tensors");
+  const auto dtype = std::is_same_v<QType, uint16_t> ? QNN_DATATYPE_UFIXED_POINT_16 : QNN_DATATYPE_UFIXED_POINT_8;
+
+  const auto assert_pair = [&](const std::string& source, const std::string& quantized, const std::string& dequantized,
+                               const std::vector<int64_t>& shape, const QuantParams<QType>& params,
+                               Qnn_TensorType_t source_kind, Qnn_TensorType_t result_kind) {
+    const auto* quantize = static_cast<const nlohmann::json*>(nullptr);
+    const auto* dequantize = static_cast<const nlohmann::json*>(nullptr);
+    for (const auto& node : nodes) {
+      if (node.at("type") == QNN_OP_QUANTIZE && node.at("output_names") == nlohmann::json::array({quantized})) {
+        ASSERT_EQ(quantize, nullptr);
+        quantize = &node;
+      }
+      if (node.at("type") == QNN_OP_DEQUANTIZE && node.at("output_names") == nlohmann::json::array({dequantized})) {
+        ASSERT_EQ(dequantize, nullptr);
+        dequantize = &node;
+      }
+    }
+    ASSERT_NE(quantize, nullptr);
+    ASSERT_NE(dequantize, nullptr);
+    EXPECT_EQ(quantize->at("input_names"), nlohmann::json::array({source}));
+    EXPECT_EQ(dequantize->at("input_names"), nlohmann::json::array({quantized}));
+    AssertFusedMatMulFloatTensor(tensors.at(source), shape, QNN_DATATYPE_FLOAT_32, source_kind);
+    AssertFusedMatMulFloatTensor(tensors.at(dequantized), shape, QNN_DATATYPE_FLOAT_32, result_kind);
+    const auto& tensor = tensors.at(quantized);
+    EXPECT_EQ(tensor.at("dims"), nlohmann::json(shape));
+    EXPECT_EQ(tensor.at("type"), QNN_TENSOR_TYPE_NATIVE);
+    EXPECT_EQ(tensor.at("data_type"), dtype);
+    const auto& quant = tensor.at("quant_params");
+    EXPECT_EQ(quant.at("definition"), QNN_DEFINITION_DEFINED);
+    EXPECT_EQ(quant.at("encoding"), QNN_QUANTIZATION_ENCODING_SCALE_OFFSET);
+    EXPECT_FLOAT_EQ(quant.at("scale_offset").at("scale").get<float>(), params.scale);
+    EXPECT_EQ(quant.at("scale_offset").at("offset"), -static_cast<int32_t>(params.zero_point));
+  };
+  ASSERT_NO_FATAL_FAILURE(assert_pair(kFusedMatMulInputA, "qdq_input_a_q_out", "qdq_input_a_dq_out",
+                                      spec.a_shape, GetTestInputQuantParams<QType>(inputs[0]),
+                                      QNN_TENSOR_TYPE_APP_WRITE, QNN_TENSOR_TYPE_NATIVE));
+  ASSERT_NO_FATAL_FAILURE(assert_pair(kFusedMatMulInputB, "qdq_input_b_q_out", "qdq_input_b_dq_out",
+                                      spec.b_shape, GetTestInputQuantParams<QType>(inputs[1]),
+                                      QNN_TENSOR_TYPE_APP_WRITE, QNN_TENSOR_TYPE_NATIVE));
+  ASSERT_NO_FATAL_FAILURE(assert_pair("op_output", "qdq_output_q_out", "qdq_output_dq_out",
+                                      spec.output_shape, output_params,
+                                      QNN_TENSOR_TYPE_NATIVE, QNN_TENSOR_TYPE_APP_READ));
+  ASSERT_NO_FATAL_FAILURE(
+      AssertFusedMatMulGraph(json, spec, {"qdq_input_a_dq_out", "qdq_input_b_dq_out"}, "op_output"));
+}
+
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+inline void BuildFusedMatMulMockModel(qnn::QnnModelWrapper& wrapper, OpBuilderTestContext& ctx,
+                                      const FusedMatMulSpec& spec) {
+  const auto* builder = qnn::GetOpBuilder("FusedMatMul");
+  ASSERT_NE(builder, nullptr);
+
+  const auto dtype = spec.data == FusedMatMulData::Fp16 ? ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+                                                        : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  FakeValueInfo input_a{kFusedMatMulInputA, dtype, spec.a_shape, nullptr, nullptr, {}};
+  FakeValueInfo input_b{kFusedMatMulInputB, dtype, spec.b_shape, nullptr, nullptr, {}};
+  FakeValueInfo output{kFusedMatMulOutput, dtype, spec.output_shape, nullptr, nullptr, {}};
+  const float alpha = spec.alpha;
+  // The generic fake graph's attribute decoder handles integer, string, and
+  // integer-array payloads. Provide alpha's float payload only in this mock.
+  FakeOpAttr alpha_attr{"alpha", OrtOpAttrType::ORT_OP_ATTR_FLOAT, {}, 0, {}};
+  static_assert(sizeof(alpha_attr.int64_value) >= sizeof(alpha));
+  std::memcpy(&alpha_attr.int64_value, &alpha, sizeof(alpha));
+  auto trans_a = FakeOpAttr::MakeInt64("transA", spec.trans_a);
+  auto trans_b = FakeOpAttr::MakeInt64("transB", spec.trans_b);
+  auto batch_a = FakeOpAttr::MakeInt64("transBatchA", !spec.batch_perm_a.empty());
+  auto batch_b = FakeOpAttr::MakeInt64("transBatchB", !spec.batch_perm_b.empty());
+  FakeNode node{kFusedMatMulNode,
+                "FusedMatMul",
+                "com.microsoft",
+                1,
+                {&input_a, &input_b},
+                {&output},
+                {{trans_a.name, &trans_a},
+                 {trans_b.name, &trans_b},
+                 {batch_a.name, &batch_a},
+                 {batch_b.name, &batch_b},
+                 {alpha_attr.name, &alpha_attr}}};
+
+  OrtApi api{};
+  InstallFakeGraphApiStubs(api);
+  api.ReadOpAttr = [](const OrtOpAttr* attr, OrtOpAttrType type, void* buffer,
+                      size_t buffer_size, size_t* out_size) noexcept -> OrtStatus* {
+    const auto& fake = *reinterpret_cast<const FakeOpAttr*>(attr);
+    if (type != fake.type || (type != OrtOpAttrType::ORT_OP_ATTR_FLOAT && type != OrtOpAttrType::ORT_OP_ATTR_INT)) {
+      return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "Unexpected FusedMatMul attribute type");
+    }
+    *out_size = type == OrtOpAttrType::ORT_OP_ATTR_FLOAT ? sizeof(float) : sizeof(int64_t);
+    if (buffer != nullptr) {
+      if (buffer_size < *out_size) {
+        return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "FusedMatMul attribute buffer is too small");
+      }
+      std::memcpy(buffer, &fake.int64_value, *out_size);
+    }
+    return nullptr;
+  };
+
+  OrtGlobalApiOverride scoped_api(&api);
+  OrtNodeUnit unit(node.AsNode(), api);
+  const auto status = builder->AddToModelBuilder(wrapper, unit, ctx.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+}
+
+inline void AssertFusedMatMulAlphaConstant(qnn::QnnModelWrapper& wrapper, const FusedMatMulSpec& spec) {
+  if (spec.alpha == 1.0f) {
+    return;
+  }
+  for (const auto& node : wrapper.GetQnnJSONGraph().at("graph").at("nodes")) {
+    if (node.at("type") != QNN_OP_ELEMENT_WISE_MULTIPLY) {
+      continue;
+    }
+    const auto name = node.at("input_names").at(1).get<std::string>();
+    ASSERT_TRUE(wrapper.IsQnnTensorWrapperExist(name));
+    // Ordinary static bytes are not included in JSON. Check the actual buffer
+    // attached to the multiplier that the graph oracle just verified.
+    const auto& tensor = wrapper.GetQnnTensorWrapper(name).GetQnnTensor();
+    const auto& buffer = qnn::GetQnnTensorClientBuf(tensor);
+    ASSERT_NE(buffer.data, nullptr);
+    if (spec.data == FusedMatMulData::Fp16) {
+      uint16_t bits{};
+      ASSERT_EQ(buffer.dataSize, sizeof(bits));
+      std::memcpy(&bits, buffer.data, sizeof(bits));
+      EXPECT_EQ(bits, Ort::Float16_t(spec.alpha).val);
+    } else {
+      float value{};
+      ASSERT_EQ(buffer.dataSize, sizeof(value));
+      std::memcpy(&value, buffer.data, sizeof(value));
+      EXPECT_FLOAT_EQ(value, spec.alpha);
+    }
+    return;
+  }
+  FAIL() << "No emitted alpha multiplier";
+}
+#endif  // QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 }  // namespace onnxruntime::test
