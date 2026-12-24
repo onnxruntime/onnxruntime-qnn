@@ -49,8 +49,8 @@ class QnnUnit_StftInitializerContractTest : public ::testing::TestWithParam<Stft
                MakeMockIODef("window", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{16}),
                MakeMockIODef("frame_length", type, std::vector<int64_t>{})};
     outputs_ = {MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{1, 15, 9, 2})};
-    AddScalar("frame_step", 8);
-    AddScalar("frame_length", 16);
+    InitializeStftScalarInitializer("frame_step", 8);
+    InitializeStftScalarInitializer("frame_length", 16);
     MockInitSpec window;
     window.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
     window.dims = {16};
@@ -61,7 +61,7 @@ class QnnUnit_StftInitializerContractTest : public ::testing::TestWithParam<Stft
     wrapper_ = context_.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::HTP);
   }
 
-  void AddScalar(const char* name, int64_t value) {
+  void InitializeStftScalarInitializer(const char* name, int64_t value) {
     MockInitSpec spec;
     spec.elem_type = GetParam().type;
     if (spec.elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) {
@@ -75,7 +75,7 @@ class QnnUnit_StftInitializerContractTest : public ::testing::TestWithParam<Stft
     g_mock_init_reg.Add(name, std::move(spec));
   }
 
-  Ort::Status Run() {
+  Ort::Status RunStftInitializerContract() {
     const auto* builder = qnn::GetOpBuilder("STFT");
     if (builder == nullptr) return Ort::Status("STFT builder not registered", ORT_FAIL);
     OrtErrorCode error_code = ORT_OK;
@@ -98,7 +98,7 @@ class QnnUnit_StftInitializerContractTest : public ::testing::TestWithParam<Stft
 };
 
 TEST_P(QnnUnit_StftInitializerContractTest, AcceptsValidConstantParameters) {
-  const auto status = Run();
+  const auto status = RunStftInitializerContract();
   EXPECT_TRUE(status.IsOK()) << status.GetErrorMessage();
 }
 
@@ -108,7 +108,7 @@ TEST_P(QnnUnit_StftInitializerContractTest, RejectsDynamicParameterBeforeUnpacki
   auto& initializers = g_mock_init_reg.vi_array;
   initializers.erase(std::remove(initializers.begin(), initializers.end(), value_info), initializers.end());
   g_mock_init_reg.name_to_vi.erase(test_case.input);
-  const auto status = Run();
+  const auto status = RunStftInitializerContract();
   ASSERT_FALSE(status.IsOK());
   const std::string expected = std::string("STFT ") + test_case.input + " must be a constant initializer";
   EXPECT_NE(std::string(status.GetErrorMessage()).find(expected), std::string::npos) << status.GetErrorMessage();
@@ -125,7 +125,7 @@ TEST_P(QnnUnit_StftInitializerContractTest, RejectsNonScalarInitializer) {
     spec.raw_bytes.resize(static_cast<size_t>(element_count) *
                           (test_case.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 ? sizeof(int32_t) : sizeof(int64_t)));
     inputs_[input_index].shape = spec.dims;
-    const auto status = Run();
+    const auto status = RunStftInitializerContract();
     ASSERT_FALSE(status.IsOK());
     EXPECT_NE(std::string(status.GetErrorMessage()).find("expected size"), std::string::npos) << status.GetErrorMessage();
   }
@@ -144,7 +144,7 @@ TEST_P(QnnUnit_StftInitializerContractTest, RejectsNonPositiveOrOverflowingScala
       std::memcpy(spec.raw_bytes.data(), &value, sizeof(value));
     }
     Ort::Status status;
-    ASSERT_NO_THROW(status = Run());
+    ASSERT_NO_THROW(status = RunStftInitializerContract());
     ASSERT_FALSE(status.IsOK());
     EXPECT_NE(std::string(status.GetErrorMessage()).find("positive and fit in uint32"), std::string::npos)
         << status.GetErrorMessage();
