@@ -51,7 +51,9 @@ def test_failed_run_keeps_incomplete_xml_and_ctest_log(publisher, tmp_path):
 
 
 @pytest.mark.parametrize("manifest", [None, b"", b"version: ''\n", b"build_id: test-build\n", b"\xff\xff"])
-def test_missing_or_invalid_sdk_metadata_keeps_failed_results(publisher, tmp_path, monkeypatch, manifest):
+def test_missing_sdk_version_keeps_failed_results_and_available_manifest_identity(
+    publisher, tmp_path, monkeypatch, manifest
+):
     results = tmp_path / "results"
     results.mkdir()
     if manifest is not None:
@@ -66,7 +68,9 @@ def test_missing_or_invalid_sdk_metadata_keeps_failed_results(publisher, tmp_pat
     with zipfile.ZipFile(output) as archive:
         metadata = json.loads(archive.read("metadata.json"))
         assert metadata["qairt_version"] is None
-        assert metadata["qairt_sdk_identity"] is None
+        assert metadata["qairt_sdk_identity"] == (
+            {"schema": "qairt-sdk-manifest-v1", "sha256": hashlib.sha256(manifest).hexdigest()} if manifest else None
+        )
         assert metadata["test_step_outcome"] == "failure"
 
 
@@ -151,6 +155,8 @@ def test_cli_exposes_bundle_even_if_artifactory_upload_fails_or_is_unavailable(
     scripts.mkdir(parents=True)
     for name in ("publish_test_results.py", "publish_qa.py", "artifactory.py"):
         (scripts / name).write_bytes((SCRIPT.parent / name).read_bytes())
+    (scripts.parent / "all").mkdir()
+    shutil.copy2(SCRIPT.parent.parent / "all/qairt_sdk_identity.py", scripts.parent / "all")
     results = checkout / "build/windows-arm64/Release"
     results.mkdir(parents=True)
     (results / "provider.results.xml").write_text('<testsuites tests="1" failures="1"/>')
@@ -306,12 +312,15 @@ def test_workflow_publication_requires_explicit_nightly_opt_in():
             assert condition in upload["if"]
         assert "BUILD_ARTIFACTORY_REPO" not in upload["if"]
         assert upload["env"]["QNN_QA_TAG"] == "${{ inputs.qa_tag }}"
+        assert upload["env"]["NIGHTLY_TEST_OUTCOME"] == "${{ steps.platform_validation.outcome }}"
+        assert '--test-outcome "${{ env.NIGHTLY_TEST_OUTCOME }}"' in upload["run"]
         assert "inputs.qa_tag" not in upload["run"]
         assert upload["continue-on-error"] and retain["continue-on-error"]
         assert validation.get("continue-on-error", False) is False
         assert steps.index(validation) < steps.index(upload) < steps.index(retain)
         assert "steps.nightly_test_results.outputs.bundle_path != ''" in retain["if"]
         assert retain["with"]["path"] == "${{ steps.nightly_test_results.outputs.bundle_path }}"
+        assert retain["with"]["retention-days"] == 7
         if job == "build":
             for step in steps:
                 if step.get("uses") == "./.github/actions/upload-ci-artifact":

@@ -145,9 +145,11 @@ commit, run URL, platform, build configuration, Accuracy setting, and test-step
 outcome. It also records the QAIRT SDK version and manifest SHA-256 from the
 configured build.
 Test archives carry that manifest to runners on other machines. If the manifest
-is missing or unreadable, the SDK fields are null and available results are still
-published. Missing JUnit reports are recorded as an empty list, including when
-tests fail before writing a report. The artifact name includes the platform,
+is missing, empty, or cannot be read, both SDK fields are null. If the file can
+be read but its version cannot be parsed, only the version is null; the manifest
+SHA-256 is still recorded. Available results are published either way. Missing
+JUnit reports are recorded as an empty list, including when tests fail before
+writing a report. The artifact name includes the platform,
 configuration, Python version, run ID, and attempt. Existing GitHub test-result
 artifacts remain available.
 Results are stored under `qa/<qa_tag>/test-results/`, alongside the nightly build

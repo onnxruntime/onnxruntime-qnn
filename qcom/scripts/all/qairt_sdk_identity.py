@@ -9,13 +9,16 @@ import json
 from pathlib import Path
 
 
+def sdk_manifest_identity(content: bytes) -> dict[str, str]:
+    """Identify a QAIRT build by its manifest bytes rather than its install path."""
+    return {"schema": "qairt-sdk-manifest-v1", "sha256": hashlib.sha256(content).hexdigest()}
+
+
 def sdk_identity(sdk: Path) -> dict[str, str]:
     manifest = sdk / "sdk.yaml"
     if not manifest.is_file() or not manifest.stat().st_size:
         raise ValueError(f"Missing QAIRT build manifest: {manifest}")
-    # sdk.yaml includes the SDK version and build_id; directory names and Docker
-    # mount paths do not identify a release build.
-    return {"schema": "qairt-sdk-manifest-v1", "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}
+    return sdk_manifest_identity(manifest.read_bytes())
 
 
 def require_build_sdk(build: Path, sdk: Path) -> dict[str, str]:

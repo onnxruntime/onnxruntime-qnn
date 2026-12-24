@@ -424,13 +424,15 @@ jobs:
           name: "${{ inputs.target_os }}-${{ inputs.target_arch }}-py${{ inputs.target_py_vsn }}-pdb-zip"
           src_pattern: "${{inputs.target_os}}-${{ inputs.target_arch }}/${{ env.BUILD_CONFIG_DIR }}/dist/onnxruntime-qnn-*-win-*-pdb.zip"
 
+      # The two runners share the publisher command but bind their own test outcome.
       - name: Bundle Nightly Production Test Results and Upload to Artifactory
         id: nightly_test_results
         if: ${{ !cancelled() && inputs.publish_test_results && inputs.nightly_build && !inputs.qnn_internal_test_symbols && inputs.has_code_changes && inputs.run_tests && inputs.build_test_same_runner && github.event.pull_request.head.repo.fork != true && (steps.platform_validation.outcome == 'success' || steps.platform_validation.outcome == 'failure') }}
         continue-on-error: true
         env:
           QNN_QA_TAG: ${{ inputs.qa_tag }}
-        run: >
+          NIGHTLY_TEST_OUTCOME: ${{ steps.platform_validation.outcome }}
+        run: &bundle_nightly_test_results >
           "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
           qcom/scripts/artifactory/publish_test_results.py
           --results-dir "build/${{ inputs.target_os }}-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}"
@@ -438,9 +440,10 @@ jobs:
           --target-arch "${{ inputs.target_arch }}"
           --build-config "${{ inputs.build_config }}"
           --target-py-version "${{ inputs.target_py_vsn }}"
-          --test-outcome "${{ steps.platform_validation.outcome }}"
+          --test-outcome "${{ env.NIGHTLY_TEST_OUTCOME }}"
 
-      - name: Retain Nightly Production Test Results in GitHub Actions
+      - &retain_nightly_test_results
+        name: Retain Nightly Production Test Results in GitHub Actions
         if: ${{ !cancelled() && steps.nightly_test_results.outputs.bundle_path != '' }}
         continue-on-error: true
         uses: actions/upload-artifact@v7
@@ -599,25 +602,10 @@ jobs:
         continue-on-error: true
         env:
           QNN_QA_TAG: ${{ inputs.qa_tag }}
-        run: >
-          "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
-          qcom/scripts/artifactory/publish_test_results.py
-          --results-dir "build/${{ inputs.target_os }}-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}"
-          --target-os "${{ inputs.target_os }}"
-          --target-arch "${{ inputs.target_arch }}"
-          --build-config "${{ inputs.build_config }}"
-          --target-py-version "${{ inputs.target_py_vsn }}"
-          --test-outcome "${{ steps.platform_validation.outcome }}"
+          NIGHTLY_TEST_OUTCOME: ${{ steps.platform_validation.outcome }}
+        run: *bundle_nightly_test_results
 
-      - name: Retain Nightly Production Test Results in GitHub Actions
-        if: ${{ !cancelled() && steps.nightly_test_results.outputs.bundle_path != '' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.nightly_test_results.outputs.bundle_name }}
-          path: ${{ steps.nightly_test_results.outputs.bundle_path }}
-          retention-days: 7
-          if-no-files-found: warn
+      - *retain_nightly_test_results
 
       - name: Clean Linux internal-symbol test outputs
         if: ${{ always() && inputs.target_os == 'linux' && inputs.qnn_internal_test_symbols && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') }}
