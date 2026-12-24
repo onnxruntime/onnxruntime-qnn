@@ -3,14 +3,17 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <algorithm>
+#include <cstdint>
 #include <set>
 #include <string>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 #include "gtest/gtest.h"
+#include "QnnOpDef.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/max_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/min_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_specs.h"
@@ -397,6 +400,45 @@ TEST_P(QnnUnit_SimpleOp_SingleInputTest, RejectedBeforeEmission) {
 INSTANTIATE_TEST_SUITE_P(
     , QnnUnit_SimpleOp_SingleInputTest, ::testing::Values("Sum", "Max", "Min"),
     [](const ::testing::TestParamInfo<const char*>& i) { return std::string(i.param); });
+
+TEST(QnnUnit_Xor_ComponentTest, ReusedBooleanInput_PreservesBothEdges) {
+  const qnn::IOpBuilder* builder = qnn::GetOpBuilder("Xor");
+  ASSERT_NE(builder, nullptr);
+  OpBuilderTestContext ctx;
+  ctx.input_info.names = {"input"};
+  ctx.input_info.indices["input"] = 0;
+  ctx.output_info.names = {"Y"};
+  ctx.output_info.indices["Y"] = 0;
+  static int graph_token;
+  int context_token{};
+  ctx.qnn_interface.graphCreate = [](Qnn_ContextHandle_t, const char*, const QnnGraph_Config_t**, Qnn_GraphHandle_t* graph) -> Qnn_ErrorHandle_t {
+    *graph = &graph_token;
+    return QNN_GRAPH_NO_ERROR;
+  };
+  ctx.qnn_interface.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) -> Qnn_ErrorHandle_t { return QNN_TENSOR_NO_ERROR; };
+  ctx.qnn_interface.graphAddNode = [](Qnn_GraphHandle_t, Qnn_OpConfig_t) -> Qnn_ErrorHandle_t { return QNN_GRAPH_NO_ERROR; };
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::HTP);
+  ctx.graph_emitter = ctx.backend_manager.Get()->CreateGraphEmitter();
+  ASSERT_TRUE(wrapper->CreateQnnGraph(*ctx.graph_emitter, &context_token, "reused_boolean_input", nullptr));
+  const std::vector<int64_t> shape{1, 4};
+  const auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, shape);
+  const auto output = MakeMockIODef("Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, shape);
+  auto node = MakeMockNodeUnit("Xor", {input, input}, {output}, "Xor_node", "", 17);
+  const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_EQ(wrapper->GetModelTensorsMap().size(), 2u);
+  const auto& cached_input = wrapper->GetQnnTensorWrapper("input");
+  EXPECT_EQ(cached_input.GetTensorDataType(), QNN_DATATYPE_BOOL_8);
+  EXPECT_EQ(cached_input.GetTensorType(), QNN_TENSOR_TYPE_APP_WRITE);
+  EXPECT_FALSE(cached_input.GetQnnQuantParams().IsQuantized());
+  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  const auto& graph = wrapper->GetQnnJSONGraph().at("graph");
+  const auto& nodes = graph.at("nodes");
+  ASSERT_EQ(nodes.size(), 1u);
+  AssertQnnGraphNode(nodes.begin().value(), QNN_OP_ELEMENT_WISE_XOR, {"input", "input"}, {"Y"});
+  AssertQnnGraphTensor(graph.at("tensors").at("input"), shape, static_cast<uint32_t>(QNN_DATATYPE_BOOL_8));
+  AssertQnnGraphTensor(graph.at("tensors").at("Y"), shape, static_cast<uint32_t>(QNN_DATATYPE_BOOL_8));
+}
 
 }  // namespace test
 }  // namespace onnxruntime
