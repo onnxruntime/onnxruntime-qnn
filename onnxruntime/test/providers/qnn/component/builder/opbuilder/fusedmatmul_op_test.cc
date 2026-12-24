@@ -6,7 +6,6 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_builder_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_utils.h"
 
 namespace onnxruntime::test {
@@ -33,7 +32,7 @@ TEST_P(QnnUnit_FusedMatMul_OpBuilderTest, Case) {
   const auto context = reinterpret_cast<Qnn_ContextHandle_t>(&ctx.fake_graph_sentinel_);
   ASSERT_TRUE(wrapper->CreateQnnGraph(*ctx.graph_emitter, context, kFusedMatMulNode));
 
-  ASSERT_NO_FATAL_FAILURE(BuildFusedMatMulBuilderModel(*wrapper, ctx, spec));
+  ASSERT_NO_FATAL_FAILURE(BuildFusedMatMulMockModel(*wrapper, ctx, spec));
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
   ASSERT_NO_FATAL_FAILURE(AssertFusedMatMulGraph(wrapper->GetQnnJSONGraph(), spec));
   AssertFusedMatMulAlphaConstant(*wrapper, spec);

@@ -10,7 +10,7 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_session_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/fusedmatmul/fusedmatmul_utils.h"
 
 namespace onnxruntime::test {
 namespace {
