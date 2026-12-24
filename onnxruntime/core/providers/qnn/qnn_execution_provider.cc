@@ -3948,6 +3948,7 @@ OrtStatus* ORT_API_CALL QnnEp::SetDynamicOptionsImpl(_In_ OrtEp* this_ptr,
                                                      _In_reads_(num_options) const char* const* option_keys,
                                                      _In_reads_(num_options) const char* const* option_values,
                                                      _In_ size_t num_options) noexcept {
+  // TODO: Switch to kOrtEpDynamicOptionsQos after the ORT uplevel (i.e) 1.33.0
   constexpr const char* kEpDynamicOptionsQos = "ep.dynamic.qos";
 
   QnnEp* ep = static_cast<QnnEp*>(this_ptr);
