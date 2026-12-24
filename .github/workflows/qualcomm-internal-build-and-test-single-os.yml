@@ -9,8 +9,8 @@ permissions:
 
 on:
   workflow_call:
-    inputs: &common_inputs
-      has_code_changes:
+    inputs:
+      has_code_changes: &input_has_code_changes
         description: |
           If false, the job runs checkout + (skipped) steps only and skips ALL heavy work
           (submodule init, build, tests, uploads), reporting success so required status checks
@@ -18,113 +18,156 @@ on:
           (build-artifacts.yml) and direct workflow_dispatch are unaffected.
         default: true
         type: boolean
-      target_os:
+      target_os: &input_target_os
         description: "The OS for which to build: windows or linux"
         default: windows
         type: string
-      target_arch:
+      target_arch: &input_target_arch
         description: |
           The architecture for which to build.
           [Linux] aarch64_manylinux_2_34, aarch64_oe_gcc11_2, x86_64, or x86_64_ubuntu_22_04.
           [Windows] arm64, arm64ec, arm64x, or x86_64.
         default: arm64
         type: string
-      target_py_vsn:
+      target_py_vsn: &input_target_py_vsn
         description: "Build a wheel for this version of Python (3.11, 3.12, 3.13, 3.14, None)"
         default: "3.12"
         type: string
-      nightly_build:
+      nightly_build: &input_nightly_build
         description: "If true, include a verbose version string in wheel file names."
         type: boolean
         default: true
-      build_config:
+      build_config: &input_build_config
         description: "Specify the type of build: Debug, Release, or RelWithDebInfo."
         default: "Release"
         type: string
-      qnn_internal_test_symbols:
+      qnn_internal_test_symbols: &input_qnn_internal_test_symbols
         description: "Enable QNN EP internal test symbols for supported targets."
         default: false
         type: boolean
-      version_suffix:
+      version_suffix: &input_version_suffix
         description: "Version suffix. If set, the specified suffix will be appended to the version string."
         type: string
         default: ""
-      build_runner_os:
+      build_runner_os: &input_build_runner_os
         description: "The OS of the build machine to use. Leave blank to use target_os."
         type: string
         default: ""
-      build_runner_arch:
+      build_runner_arch: &input_build_runner_arch
         description: "The architecture of the build machine to use. X64 Windows are faster, but ARM64 can produce ARM64 wheels."
         default: "X64"
         type: string
-      build_test_same_runner:
+      build_test_same_runner: &input_build_test_same_runner
         description: "If true, run tests on the same runner that built them."
         default: true
         type: boolean
-      test_runner_arch:
+      test_runner_arch: &input_test_runner_arch
         description: "The architecture of the test machine to use: X64 or (Windows only) ARM64."
         default: "X64"
         type: string
-      run_tests:
+      run_tests: &input_run_tests
         description: "If true, also run unit tests"
         default: true
         type: boolean
-      test_wheel:
+      run_qnn_accuracy:
+        description: "Include QnnAcc_* in Linux x86_64 and Windows provider tests without changing the artifact build settings."
+        default: false
+        type: boolean
+      publish_test_results:
+        description: "Publish nightly production test results to Artifactory, including failed runs."
+        default: false
+        type: boolean
+      clean_nightly_outputs:
+        description: "Clean local Linux nightly production outputs after artifact uploads."
+        default: false
+        type: boolean
+      qa_tag:
+        description: "QA folder tag for nightly production test results."
+        default: ""
+        type: string
+      test_wheel: &input_test_wheel
         description: "If true, also run a smoke test on the wheel."
         default: false
         type: boolean
-      upload_test_archive:
+      upload_test_archive: &input_upload_test_archive
         description: "If true, build and publish the test archive to Artifactory; internal-symbol Actions handoff is separate."
         default: false
         type: boolean
-      upload_wheel:
+      upload_wheel: &input_upload_wheel
         description: "If true, publish the wheel to Artifactory; target_py_vsn controls wheel generation."
         default: true
         type: boolean
-      build_nuget:
+      build_nuget: &input_build_nuget
         default: false
         type: boolean
-      upload_nuget:
+      upload_nuget: &input_upload_nuget
         default: false
         type: boolean
-      build_archive:
+      build_archive: &input_build_archive
         default: false
         type: boolean
-      upload_archive:
+      upload_archive: &input_upload_archive
         default: false
         type: boolean
-      build_pdb_archive:
+      build_pdb_archive: &input_build_pdb_archive
         description: "If true (Windows only), build an archive containing just the PDB debug symbols."
         default: false
         type: boolean
-      upload_pdb_archive:
+      upload_pdb_archive: &input_upload_pdb_archive
         description: "If true, upload the PDB archive as a CI artifact."
         default: false
         type: boolean
-      testdata_archive_artifact_name:
+      testdata_archive_artifact_name: &input_testdata_archive_artifact_name
         description: |
           Artifact name to download as the testdata archive in the test step.
           Empty disables the download.
         type: string
         default: ""
-      build_aar:
+      build_aar: &input_build_aar
         description: |
           If true, also build the Android AAR during the Android build.
           Must be set together with upload_aar (the two inputs are always coupled;
           setting only one is a configuration error).
         default: false
         type: boolean
-      upload_aar:
+      upload_aar: &input_upload_aar
         description: |
           If true, upload the Android AAR (and its POM sidecar) as CI artifacts.
           Must be set together with build_aar (see build_aar's description).
         default: false
         type: boolean
   workflow_dispatch:
-    inputs: *common_inputs
+    # GitHub allows up to 25 manual inputs. Keep nightly-only controls under workflow_call.
+    inputs:
+      has_code_changes: *input_has_code_changes
+      target_os: *input_target_os
+      target_arch: *input_target_arch
+      target_py_vsn: *input_target_py_vsn
+      nightly_build: *input_nightly_build
+      build_config: *input_build_config
+      qnn_internal_test_symbols: *input_qnn_internal_test_symbols
+      version_suffix: *input_version_suffix
+      build_runner_os: *input_build_runner_os
+      build_runner_arch: *input_build_runner_arch
+      build_test_same_runner: *input_build_test_same_runner
+      test_runner_arch: *input_test_runner_arch
+      run_tests: *input_run_tests
+      test_wheel: *input_test_wheel
+      upload_test_archive: *input_upload_test_archive
+      upload_wheel: *input_upload_wheel
+      build_nuget: *input_build_nuget
+      upload_nuget: *input_upload_nuget
+      build_archive: *input_build_archive
+      upload_archive: *input_upload_archive
+      build_pdb_archive: *input_build_pdb_archive
+      upload_pdb_archive: *input_upload_pdb_archive
+      testdata_archive_artifact_name: *input_testdata_archive_artifact_name
+      build_aar: *input_build_aar
+      upload_aar: *input_upload_aar
 
 env:
   ORT_NIGHTLY_BUILD: "${{ inputs.nightly_build == true && '1' || '0' }}"
+  QNN_UT_RUN_ACCURACY: "${{ inputs.run_qnn_accuracy && '1' || '0' }}"
 
   # Cross compilation on Windows adds a folder to the build directory.
   BUILD_CONFIG_DIR: "${{ (inputs.target_os == 'windows' && ((inputs.build_runner_arch == 'X64' && inputs.target_arch != 'x86_64') || (inputs.build_runner_arch == 'ARM64' && inputs.target_arch != 'arm64'))) && format('{0}/{0}', inputs.build_config) || inputs.build_config }}"
@@ -381,6 +424,35 @@ jobs:
           name: "${{ inputs.target_os }}-${{ inputs.target_arch }}-py${{ inputs.target_py_vsn }}-pdb-zip"
           src_pattern: "${{inputs.target_os}}-${{ inputs.target_arch }}/${{ env.BUILD_CONFIG_DIR }}/dist/onnxruntime-qnn-*-win-*-pdb.zip"
 
+      # The two runners share the publisher command but bind their own test outcome.
+      - name: Bundle Nightly Production Test Results and Upload to Artifactory
+        id: nightly_test_results
+        if: ${{ !cancelled() && inputs.publish_test_results && inputs.nightly_build && !inputs.qnn_internal_test_symbols && inputs.has_code_changes && inputs.run_tests && inputs.build_test_same_runner && github.event.pull_request.head.repo.fork != true && (steps.platform_validation.outcome == 'success' || steps.platform_validation.outcome == 'failure') }}
+        continue-on-error: true
+        env:
+          QNN_QA_TAG: ${{ inputs.qa_tag }}
+          NIGHTLY_TEST_OUTCOME: ${{ steps.platform_validation.outcome }}
+        run: &bundle_nightly_test_results >
+          "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
+          qcom/scripts/artifactory/publish_test_results.py
+          --results-dir "build/${{ inputs.target_os }}-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}"
+          --target-os "${{ inputs.target_os }}"
+          --target-arch "${{ inputs.target_arch }}"
+          --build-config "${{ inputs.build_config }}"
+          --target-py-version "${{ inputs.target_py_vsn }}"
+          --test-outcome "${{ env.NIGHTLY_TEST_OUTCOME }}"
+
+      - &retain_nightly_test_results
+        name: Retain Nightly Production Test Results in GitHub Actions
+        if: ${{ !cancelled() && steps.nightly_test_results.outputs.bundle_path != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.nightly_test_results.outputs.bundle_name }}
+          path: ${{ steps.nightly_test_results.outputs.bundle_path }}
+          retention-days: 7
+          if-no-files-found: warn
+
       - name: Prune Docker leftovers
         if: ${{ always() && inputs.target_os == 'linux' }}
         continue-on-error: true
@@ -388,6 +460,29 @@ jobs:
           df -h /var . || true
           docker image prune -f
           docker builder prune -f --filter until=72h
+
+      # Both runners clean only their local copy, after all artifact uploads.
+      - &clean_linux_nightly_outputs
+        name: Clean Linux nightly production outputs
+        if: ${{ always() && inputs.clean_nightly_outputs && inputs.nightly_build && inputs.has_code_changes && !inputs.qnn_internal_test_symbols && inputs.target_os == 'linux' && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') }}
+        continue-on-error: true
+        run: |
+          case "${BUILD_DIR_ARCH}" in
+            x86_64_ubuntu_22_04|aarch64_manylinux_2_34) ;;
+            *) echo "::warning::Refusing to clean unexpected build target: ${BUILD_DIR_ARCH}"; exit 1 ;;
+          esac
+          case "${BUILD_CONFIG_DIR}" in
+            Release) config_prefix='' ;;
+            Debug|RelWithDebInfo) config_prefix="${BUILD_CONFIG_DIR}-" ;;
+            *) echo "::warning::Refusing to clean unexpected build configuration: ${BUILD_CONFIG_DIR}"; exit 1 ;;
+          esac
+          build_root="${GITHUB_WORKSPACE:?}/build"
+          if [ -L "${build_root}" ]; then
+            echo "::warning::Refusing to clean a symlinked build directory."
+            exit 1
+          fi
+          rm -rf -- "${build_root}/linux-${BUILD_DIR_ARCH}"
+          rm -f -- "${build_root}/onnxruntime-tests-${config_prefix}linux-${BUILD_DIR_ARCH}.tar.bz2"
 
       - name: Clean Linux internal-symbol build outputs
         if: ${{ always() && inputs.target_os == 'linux' && inputs.qnn_internal_test_symbols && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') }}
@@ -459,6 +554,7 @@ jobs:
           name: ${{ inputs.testdata_archive_artifact_name }}
 
       - name: Test ${{inputs.target_os}} ${{inputs.target_arch}} py${{ inputs.target_py_vsn != 'None' && inputs.target_py_vsn || 'none'}}
+        id: platform_validation
         if: ${{ inputs.has_code_changes && !(inputs.target_os == 'windows' && inputs.qnn_internal_test_symbols) }}
         run: >
           "${{ inputs.target_os == 'windows' && 'python.exe' || 'python3' }}"
@@ -500,6 +596,17 @@ jobs:
           path: |
             ${{ github.workspace }}/build/${{inputs.target_os}}-${{env.BUILD_DIR_ARCH}}/${{ env.BUILD_CONFIG_DIR }}/*.results.xml
 
+      - name: Bundle Nightly Production Test Results and Upload to Artifactory
+        id: nightly_test_results
+        if: ${{ !cancelled() && inputs.publish_test_results && inputs.nightly_build && !inputs.qnn_internal_test_symbols && inputs.has_code_changes && github.event.pull_request.head.repo.fork != true && (steps.platform_validation.outcome == 'success' || steps.platform_validation.outcome == 'failure') }}
+        continue-on-error: true
+        env:
+          QNN_QA_TAG: ${{ inputs.qa_tag }}
+          NIGHTLY_TEST_OUTCOME: ${{ steps.platform_validation.outcome }}
+        run: *bundle_nightly_test_results
+
+      - *retain_nightly_test_results
+
       - name: Clean Linux internal-symbol test outputs
         if: ${{ always() && inputs.target_os == 'linux' && inputs.qnn_internal_test_symbols && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') }}
         continue-on-error: true
@@ -512,6 +619,8 @@ jobs:
           rm -f -- \
             "${GITHUB_WORKSPACE}/build/onnxruntime-tests-${{ inputs.build_config != 'Release' && format('{0}-', inputs.build_config) || '' }}linux-${BUILD_DIR_ARCH}.tar.bz2" \
             "${GITHUB_WORKSPACE}/build/onnxruntime-testdata.tar.bz2"
+
+      - *clean_linux_nightly_outputs
 
   test-windows-arm64-qdc:
     # A WoS QDC test takes around 2 hours, tying up Linux CI resources.

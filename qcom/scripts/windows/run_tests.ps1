@@ -65,15 +65,21 @@ $NewBuildDirectoryBackslashes = ($NewBuildDirectory -replace "/", "\\")
 
 # CTest passes its filter on the command line, overriding GTEST_FILTER.
 # Both Snapshot and SessionSnapshot use QnnSnapshot_* suite names.
-$ProviderTestFilterPattern = '"--gtest_filter=-(?:QnnAcc_\*(?::\*QnnSnapshot_\*)?|\*QnnSnapshot_\*)"'
+$ProviderTestFilterPattern = '"--gtest_filter=(?:-(?:QnnAcc_\*(?::\*QnnSnapshot_\*)?|\*QnnSnapshot_\*)|\*)"'
 $ProviderTestFilter = '"--gtest_filter=-QnnAcc_*"'
-if ($SkipQnnSnapshots) {
+$RunQnnAccuracy = $env:QNN_UT_RUN_ACCURACY -eq "1"
+if ($SkipQnnSnapshots -or $RunQnnAccuracy) {
     if (-not (Select-String -LiteralPath $CTestTestFile -Pattern $ProviderTestFilterPattern -Quiet)) {
-        throw "Cannot exclude QNN snapshots: the expected provider CTest filter was not found."
+        throw "Cannot configure QNN provider tests: the expected CTest filter was not found."
     }
+}
+if ($SkipQnnSnapshots) {
     # Keep Accuracy in the ARM64 shadow lane until dedicated routing exists.
     $ProviderTestFilter = '"--gtest_filter=-*QnnSnapshot_*"'
     Write-Host "Excluding QNN Snapshot/SessionSnapshot tests: no ARM64 golden producer is available."
+} elseif ($RunQnnAccuracy) {
+    $ProviderTestFilter = '"--gtest_filter=*"'
+    Write-Host "Including QnnAcc_* in provider tests."
 }
 
 # Rewrite CTestTestfile.cmake

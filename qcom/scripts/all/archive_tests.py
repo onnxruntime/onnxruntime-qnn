@@ -45,6 +45,7 @@ _TOP_LEVEL_EXACT_NAMES = {
     "ctest.exe",
     "python_test_files.txt",
     "custom_op_policy.txt",
+    "qairt-sdk.yaml",
 }
 _TOP_LEVEL_PYTHON_TEST_RE = re.compile(r"^onnxruntime_test_python.*\.py$")
 _QCOM_SCRIPTS_RE = re.compile(r"^qcom/scripts/")
@@ -286,7 +287,7 @@ def archive_windows(
     # Multi-config generators (VS) nest config again: build/<plat>/Release/Release/
     if (release_dir / config).is_dir():
         nested = release_dir / config
-        outer_keep = ["CTestTestfile.cmake", "ctest.exe", "run_tests.ps1"]
+        outer_keep = ["CTestTestfile.cmake", "ctest.exe", "run_tests.ps1", "qairt-sdk.yaml"]
         archive_path.unlink(missing_ok=True)
         logging.info(f"Creating per-arch archive at {archive_path}")
         with zipfile.ZipFile(archive_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
