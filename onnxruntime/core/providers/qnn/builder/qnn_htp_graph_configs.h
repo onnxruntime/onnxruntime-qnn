@@ -109,6 +109,16 @@ inline void PopulateHtpGraphConfigs(
     graph_predication_config->customConfig = htp_graph_predication_config;
   }
 #endif
+
+  if (configs.disable_htp_advanced_activation_fusion) {
+    gsl::not_null<QnnHtpGraph_CustomConfig_t*> htp_advanced_act_fusion_config = configs_builder.PushCustomConfig();
+    htp_advanced_act_fusion_config->option = QNN_HTP_GRAPH_CONFIG_OPTION_ADVANCED_ACTIVATION_FUSION;
+    htp_advanced_act_fusion_config->advancedActivationFusion = false;
+
+    gsl::not_null<QnnGraph_Config_t*> advanced_act_fusion_config = configs_builder.PushConfig();
+    advanced_act_fusion_config->option = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
+    advanced_act_fusion_config->customConfig = htp_advanced_act_fusion_config;
+  }
 }
 
 }  // namespace qnn
