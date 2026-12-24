@@ -1,11 +1,26 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS && \
-    (defined(__linux__) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
 #include <string>
+#include <vector>
+#include <gsl/gsl>
 #include "gtest/gtest.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
+
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/neg_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sign_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/round_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/log_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sqrt_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -15,12 +30,12 @@ class QnnAcc_SimpleOp_Accuracy_SumTest : public QnnHTPBackendTests,
 
 TEST_P(QnnAcc_SimpleOp_Accuracy_SumTest, Case) {
   const auto& spec = GetParam();
-  const auto options = SimpleSumProviderOptions();
+  const auto options = MakeSumProviderOptions();
   if (spec.uint16) {
-    TestQDQModelAccuracy(BuildSimpleSumF32(spec), BuildSimpleSumQDQ<uint16_t>(spec),
+    TestQDQModelAccuracy(BuildSumFp32Model(spec), BuildSumQDQModel<uint16_t>(spec),
                          options, spec.opset, ExpectedEPNodeAssignment::All);
   } else {
-    TestQDQModelAccuracy(BuildSimpleSumF32(spec), BuildSimpleSumQDQ<uint8_t>(spec),
+    TestQDQModelAccuracy(BuildSumFp32Model(spec), BuildSumQDQModel<uint8_t>(spec),
                          options, spec.opset, ExpectedEPNodeAssignment::All);
   }
 }
@@ -28,6 +43,223 @@ TEST_P(QnnAcc_SimpleOp_Accuracy_SumTest, Case) {
 INSTANTIATE_TEST_SUITE_P(
     , QnnAcc_SimpleOp_Accuracy_SumTest, ::testing::ValuesIn(kSimpleSumSpecs),
     [](const ::testing::TestParamInfo<SimpleSumSpec>& i) { return std::string(i.param.name); });
+
+namespace {
+
+template <typename QType>
+void RunUnaryQDQAccuracy(const GetTestModelFn& f32, const GetTestQDQModelFn<QType>& qdq,
+                         ProviderOptions options, int opset, QDQTolerance tolerance,
+                         const std::function<void(const nlohmann::json&)>& assert_graph) {
+  const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+  const auto owned_dir = std::filesystem::temp_directory_path() /
+                         ("qnn_unary_accuracy_" + std::string(info->test_suite_name()) + "." + info->name());
+  std::error_code ec;
+  std::filesystem::remove_all(owned_dir, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(owned_dir, ec)) << ec.message();
+  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(owned_dir, ec); });
+  options["dump_json_qnn_graph"] = "1";
+  options["json_qnn_graph_dir"] = owned_dir.string();
+  // Respect the maintained helper's explicit QNN_DUMP_JSON behavior without
+  // changing the environment/artifact root or cleaning its retained output.
+  const auto actual_dir = QNNTestEnvironment::GetInstance().dump_json()
+                              ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
+                              : owned_dir;
+  TestQDQModelAccuracy(f32, qdq, options, opset, ExpectedEPNodeAssignment::All, tolerance);
+  // The helper's __aarch64__-only v68 skip must propagate before graph checks.
+  if (::testing::Test::IsSkipped() || ::testing::Test::HasFatalFailure()) return;
+  std::vector<std::filesystem::path> files;
+  for (const auto& entry : std::filesystem::directory_iterator(actual_dir)) {
+    if (entry.path().extension() == ".json" &&
+        entry.path().filename().string().find("_tensor_log") == std::string::npos) {
+      files.push_back(entry.path());
+    }
+  }
+  ASSERT_EQ(files.size(), 1u) << "Expected the actual compiled unary graph in " << actual_dir;
+  std::ifstream stream(files[0]);
+  ASSERT_TRUE(stream.is_open());
+  nlohmann::json json;
+  ASSERT_NO_THROW(stream >> json);
+  ASSERT_NO_FATAL_FAILURE(assert_graph(json));
+}
+
+void AssertAbsZeroAndSignedReference(const AbsSpec& spec) {
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(model, BuildAbsFp32Model(spec), spec.opset);
+  std::vector<Ort::Value> outputs;
+  InferenceModelCPU(model->model_data, "abs_signed_reference", model->builder.feeds_, outputs);
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+  ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  ASSERT_EQ(info.GetElementCount(), 6u);
+  const std::vector<float> expected{10.0f, 2.0f, 0.0f, 0.0f, 2.0f, 10.0f};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_FLOAT_EQ(outputs[0].GetTensorData<float>()[i], expected[i]);
+  }
+  // HTP output was checked by the normal QDQ oracle above. This scenario
+  // includes zero/signed inputs; QDQ does not preserve a negative-zero sign bit.
+}
+
+}  // namespace
+
+class QnnAcc_Abs_AccuracyTest : public QnnHTPBackendTests {};
+
+TEST_F(QnnAcc_Abs_AccuracyTest, QDQU8_Legacy) {
+  const auto& spec = kAbsQDQU8LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
+  RunUnaryQDQAccuracy<uint8_t>(BuildAbsFp32Model(spec), BuildAbsQDQModel<uint8_t>(spec, output_params),
+                               MakeAbsProviderOptions(), spec.opset, QDQTolerance(),
+                               [&spec, &output_params](const nlohmann::json& graph) {
+                                 AssertAbsQDQGraph(graph, spec, *output_params);
+                               });
+}
+
+TEST_F(QnnAcc_Abs_AccuracyTest, QDQU16_Legacy) {
+  const auto& spec = kAbsQDQU16LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
+  RunUnaryQDQAccuracy<uint16_t>(BuildAbsFp32Model(spec), BuildAbsQDQModel<uint16_t>(spec, output_params),
+                                MakeAbsProviderOptions(), spec.opset, QDQTolerance(),
+                                [&spec, &output_params](const nlohmann::json& graph) {
+                                  AssertAbsQDQGraph(graph, spec, *output_params);
+                                });
+}
+
+TEST_F(QnnAcc_Abs_AccuracyTest, QDQU8_ZeroAndSignedValues) {
+  const auto& spec = kAbsQDQU8ZeroAndSignedValuesSpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
+  RunUnaryQDQAccuracy<uint8_t>(BuildAbsFp32Model(spec), BuildAbsQDQModel<uint8_t>(spec, output_params),
+                               MakeAbsProviderOptions(), spec.opset, QDQTolerance(),
+                               [&spec, &output_params](const nlohmann::json& graph) {
+                                 AssertAbsQDQGraph(graph, spec, *output_params);
+                               });
+  if (::testing::Test::IsSkipped() || ::testing::Test::HasFatalFailure()) return;
+  AssertAbsZeroAndSignedReference(spec);
+}
+
+class QnnAcc_Neg_AccuracyTest : public QnnHTPBackendTests {};
+
+TEST_F(QnnAcc_Neg_AccuracyTest, QDQU8_Legacy) {
+  const auto& spec = kNegQDQU8LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
+  RunUnaryQDQAccuracy<uint8_t>(BuildNegFp32Model(spec), BuildNegQDQModel<uint8_t>(spec, output_params),
+                               MakeNegProviderOptions(), spec.opset, QDQTolerance(),
+                               [&spec, &output_params](const nlohmann::json& graph) {
+                                 AssertNegQDQGraph(graph, spec, *output_params);
+                               });
+}
+
+class QnnAcc_Sign_AccuracyTest : public QnnHTPBackendTests {};
+
+TEST_F(QnnAcc_Sign_AccuracyTest, QDQU8_Legacy) {
+  const auto& spec = kSignQDQU8LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
+  RunUnaryQDQAccuracy<uint8_t>(BuildSignFp32Model(spec), BuildSignQDQModel<uint8_t>(spec, output_params),
+                               MakeSignProviderOptions(), spec.opset, QDQTolerance(),
+                               [&spec, &output_params](const nlohmann::json& graph) {
+                                 AssertSignQDQGraph(graph, spec, *output_params);
+                               });
+}
+
+TEST_F(QnnAcc_Sign_AccuracyTest, QDQU16_Legacy) {
+  const auto& spec = kSignQDQU16LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
+  RunUnaryQDQAccuracy<uint16_t>(BuildSignFp32Model(spec), BuildSignQDQModel<uint16_t>(spec, output_params),
+                                MakeSignProviderOptions(), spec.opset, QDQTolerance(),
+                                [&spec, &output_params](const nlohmann::json& graph) {
+                                  AssertSignQDQGraph(graph, spec, *output_params);
+                                });
+}
+
+class QnnAcc_Round_AccuracyTest : public QnnHTPBackendTests {};
+
+TEST_F(QnnAcc_Round_AccuracyTest, QDQU8_Legacy) {
+  const auto& spec = kRoundQDQU8LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
+  RunUnaryQDQAccuracy<uint8_t>(BuildRoundFp32Model(spec), BuildRoundQDQModel<uint8_t>(spec, output_params),
+                               MakeRoundProviderOptions(), spec.opset, QDQTolerance(),
+                               [&spec, &output_params](const nlohmann::json& graph) {
+                                 AssertRoundQDQGraph(graph, spec, *output_params);
+                               });
+}
+
+class QnnAcc_Ceil_AccuracyTest : public QnnHTPBackendTests {};
+
+TEST_F(QnnAcc_Ceil_AccuracyTest, QDQU8_Legacy) {
+  const auto& spec = kCeilQDQU8LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
+  RunUnaryQDQAccuracy<uint8_t>(BuildCeilFp32Model(spec), BuildCeilQDQModel<uint8_t>(spec, output_params),
+                               MakeCeilProviderOptions(), spec.opset, GetV79OrLaterTieRoundingTolerance(11),
+                               [&spec, &output_params](const nlohmann::json& graph) {
+                                 AssertCeilQDQGraph(graph, spec, *output_params);
+                               });
+}
+
+TEST_F(QnnAcc_Ceil_AccuracyTest, QDQU16_Legacy) {
+  const auto& spec = kCeilQDQU16LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
+  RunUnaryQDQAccuracy<uint16_t>(BuildCeilFp32Model(spec), BuildCeilQDQModel<uint16_t>(spec, output_params),
+                                MakeCeilProviderOptions(), spec.opset, QDQTolerance(),
+                                [&spec, &output_params](const nlohmann::json& graph) {
+                                  AssertCeilQDQGraph(graph, spec, *output_params);
+                                });
+}
+
+class QnnAcc_Floor_AccuracyTest : public QnnHTPBackendTests {};
+
+TEST_F(QnnAcc_Floor_AccuracyTest, QDQU8_Legacy) {
+  const auto& spec = kFloorQDQU8LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
+  RunUnaryQDQAccuracy<uint8_t>(BuildFloorFp32Model(spec), BuildFloorQDQModel<uint8_t>(spec, output_params),
+                               MakeFloorProviderOptions(), spec.opset, QDQTolerance(),
+                               [&spec, &output_params](const nlohmann::json& graph) {
+                                 AssertFloorQDQGraph(graph, spec, *output_params);
+                               });
+}
+
+class QnnAcc_Exp_AccuracyTest : public QnnHTPBackendTests {};
+
+TEST_F(QnnAcc_Exp_AccuracyTest, QDQU8_Legacy) {
+  const auto& spec = kExpQDQU8LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
+  RunUnaryQDQAccuracy<uint8_t>(BuildExpFp32Model(spec), BuildExpQDQModel<uint8_t>(spec, output_params),
+                               MakeExpProviderOptions(), spec.opset, QDQTolerance(),
+                               [&spec, &output_params](const nlohmann::json& graph) {
+                                 AssertExpQDQGraph(graph, spec, *output_params);
+                               });
+}
+
+class QnnAcc_Log_AccuracyTest : public QnnHTPBackendTests {};
+
+TEST_F(QnnAcc_Log_AccuracyTest, QDQU8_Legacy) {
+  const auto& spec = kLogQDQU8LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
+  RunUnaryQDQAccuracy<uint8_t>(BuildLogFp32Model(spec), BuildLogQDQModel<uint8_t>(spec, output_params),
+                               MakeLogProviderOptions(), spec.opset, QDQTolerance(),
+                               [&spec, &output_params](const nlohmann::json& graph) {
+                                 AssertLogQDQGraph(graph, spec, *output_params);
+                               });
+}
+
+TEST_F(QnnAcc_Log_AccuracyTest, QDQU16_Legacy) {
+  const auto& spec = kLogQDQU16LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
+  RunUnaryQDQAccuracy<uint16_t>(BuildLogFp32Model(spec), BuildLogQDQModel<uint16_t>(spec, output_params),
+                                MakeLogProviderOptions(), spec.opset, QDQTolerance(),
+                                [&spec, &output_params](const nlohmann::json& graph) {
+                                  AssertLogQDQGraph(graph, spec, *output_params);
+                                });
+}
+
+class QnnAcc_Sqrt_AccuracyTest : public QnnHTPBackendTests {};
+
+TEST_F(QnnAcc_Sqrt_AccuracyTest, QDQU8_Legacy) {
+  const auto& spec = kSqrtQDQU8LegacySpec;
+  auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
+  RunUnaryQDQAccuracy<uint8_t>(BuildSqrtFp32Model(spec), BuildSqrtQDQModel<uint8_t>(spec, output_params),
+                               MakeSqrtProviderOptions(), spec.opset, QDQTolerance(),
+                               [&spec, &output_params](const nlohmann::json& graph) {
+                                 AssertSqrtQDQGraph(graph, spec, *output_params);
+                               });
+}
 
 }  // namespace test
 }  // namespace onnxruntime
