@@ -358,10 +358,9 @@ Ort::Status AddUnidirectionGRU(QnnModelWrapper& qnn_model_wrapper,
     if (reset.onnx_name.empty()) {
       const std::string default_reset_name =
           utils::UniqueNameGenerator().New(node_unit, "_GRU_default_reset_false_" + direction);
-      // Keep the synthesized value consistent with ONNX scalar inputs: GetOnnxShape lowers 0D
-      // tensors to QNN's one-element scalar representation.
+      // QNN validates reset as a rank-0 BOOL_8 scalar; preserve that shape for the implicit default too.
       QnnTensorWrapper default_reset(default_reset_name, QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_BOOL_8,
-                                     QnnQuantParamsWrapper(), std::vector<uint32_t>{1}, std::vector<uint8_t>{0});
+                                     QnnQuantParamsWrapper(), std::vector<uint32_t>{}, std::vector<uint8_t>{0});
       RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(default_reset)),
                     "Failed to add default false reset tensor for StatefulGru.");
       qnn_gru_input_names[reset.qnn_slot] = default_reset_name;
@@ -1058,10 +1057,9 @@ Ort::Status AddUnidirectionLSTM(QnnModelWrapper& qnn_model_wrapper,
     if (reset.onnx_name.empty()) {
       const std::string default_reset_name =
           utils::UniqueNameGenerator().New(node_unit, "_LSTM_default_reset_false_" + direction);
-      // Keep the synthesized value consistent with ONNX scalar inputs: GetOnnxShape lowers 0D
-      // tensors to QNN's one-element scalar representation.
+      // QNN validates reset as a rank-0 BOOL_8 scalar; preserve that shape for the implicit default too.
       QnnTensorWrapper default_reset(default_reset_name, QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_BOOL_8,
-                                     QnnQuantParamsWrapper(), std::vector<uint32_t>{1}, std::vector<uint8_t>{0});
+                                     QnnQuantParamsWrapper(), std::vector<uint32_t>{}, std::vector<uint8_t>{0});
       RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(default_reset)),
                     "Failed to add default false reset tensor for StatefulLstm.");
       qnn_lstm_input_names[reset.qnn_slot] = default_reset_name;

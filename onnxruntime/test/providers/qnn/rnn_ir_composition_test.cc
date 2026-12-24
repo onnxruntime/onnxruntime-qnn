@@ -3,7 +3,12 @@
 
 #if !defined(ORT_MINIMAL_BUILD)
 
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
 #include <string>
+
+#include "nlohmann/json.hpp"
 
 #include "test/providers/qnn/qnn_test_utils.h"
 
@@ -18,6 +23,58 @@
 
 namespace onnxruntime {
 namespace test {
+
+static std::filesystem::path CreateQnnGraphDumpDir(const std::string& op_type) {
+  const auto* test_info = ::testing::UnitTest::GetInstance()->current_test_info();
+  const std::string test_name = test_info == nullptr ? "unknown" : test_info->name();
+  const auto dump_dir = std::filesystem::temp_directory_path() /
+                        ("QnnStateful" + op_type + "ResetRank_" + test_name);
+  std::filesystem::remove_all(dump_dir);
+  std::filesystem::create_directories(dump_dir);
+  return dump_dir;
+}
+
+static void AssertStatefulResetInputIsScalar(const std::filesystem::path& dump_dir,
+                                             const std::string& qnn_op_type,
+                                             size_t reset_input_index) {
+  bool found_op = false;
+  for (const auto& entry : std::filesystem::directory_iterator{dump_dir}) {
+    if (entry.path().extension() != ".json" ||
+        entry.path().stem().string().find("_tensor_log") != std::string::npos) {
+      continue;
+    }
+
+    std::ifstream stream(entry.path());
+    ASSERT_TRUE(stream.good()) << "Could not read QNN graph JSON: " << entry.path();
+    nlohmann::json graph_json;
+    ASSERT_NO_THROW(graph_json = nlohmann::json::parse(stream)) << "Invalid QNN graph JSON: " << entry.path();
+    ASSERT_TRUE(graph_json.contains("graph"));
+    ASSERT_TRUE(graph_json["graph"].contains("nodes"));
+    ASSERT_TRUE(graph_json["graph"].contains("tensors"));
+
+    for (const auto& [node_name, node] : graph_json["graph"]["nodes"].items()) {
+      if (node.value("type", std::string{}) != qnn_op_type) {
+        continue;
+      }
+
+      found_op = true;
+      ASSERT_TRUE(node.contains("input_names")) << "QNN node " << node_name << " has no inputs";
+      const auto& input_names = node["input_names"];
+      ASSERT_GT(input_names.size(), reset_input_index)
+          << "QNN node " << node_name << " does not expose reset input slot " << reset_input_index;
+      const std::string reset_name = input_names[reset_input_index].get<std::string>();
+      ASSERT_FALSE(reset_name.empty()) << "QNN reset input name is empty for node " << node_name;
+      const auto& tensors = graph_json["graph"]["tensors"];
+      ASSERT_TRUE(tensors.contains(reset_name)) << "QNN reset tensor is missing: " << reset_name;
+      const auto& dims = tensors[reset_name]["dims"];
+      ASSERT_TRUE(dims.is_array()) << "QNN reset dimensions are not an array: " << reset_name;
+      EXPECT_TRUE(dims.empty()) << "Stateful " << qnn_op_type << " reset tensor '" << reset_name
+                                << "' must have rank 0, got dims " << dims;
+    }
+  }
+
+  ASSERT_TRUE(found_op) << "Could not find QNN op " << qnn_op_type << " in " << dump_dir;
+}
 
 static void RunIrLSTMCompositionTest(uint32_t seq_len, uint32_t batch_size,
                                      uint32_t input_size, uint32_t hidden_size,
@@ -153,8 +210,13 @@ static void RunIrStatefulLSTMCompositionTest(uint32_t seq_len, uint32_t batch_si
                                              uint32_t input_size, uint32_t hidden_size,
                                              bool has_B, bool has_H, bool has_C,
                                              bool has_reset = false) {
+  const auto json_qnn_graph_dir = CreateQnnGraphDumpDir("Lstm");
+  auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
+
   ProviderOptions provider_options;
   provider_options["backend_type"] = "ir";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
 
   ModelTestBuilder builder;
 
@@ -234,13 +296,19 @@ static void RunIrStatefulLSTMCompositionTest(uint32_t seq_len, uint32_t batch_si
   RegisterQnnEpLibrary(registered_ep_device, session_options, "QNNExecutionProvider", provider_options);
 
   Ort::Session session(*GetOrtEnv(), model_data.data(), model_data.size(), session_options);
+  AssertStatefulResetInputIsScalar(json_qnn_graph_dir, "Lstm", /*reset_input_index=*/24);
 }
 
 static void RunIrStatefulGRUCompositionTest(uint32_t seq_len, uint32_t batch_size,
                                             uint32_t input_size, uint32_t hidden_size,
                                             bool has_B, bool has_H, bool has_reset = false) {
+  const auto json_qnn_graph_dir = CreateQnnGraphDumpDir("Gru");
+  auto cleanup = gsl::finally([&json_qnn_graph_dir]() { std::filesystem::remove_all(json_qnn_graph_dir); });
+
   ProviderOptions provider_options;
   provider_options["backend_type"] = "ir";
+  provider_options["dump_json_qnn_graph"] = "1";
+  provider_options["json_qnn_graph_dir"] = json_qnn_graph_dir.string();
 
   ModelTestBuilder builder;
 
@@ -310,6 +378,7 @@ static void RunIrStatefulGRUCompositionTest(uint32_t seq_len, uint32_t batch_siz
   RegisterQnnEpLibrary(registered_ep_device, session_options, "QNNExecutionProvider", provider_options);
 
   Ort::Session session(*GetOrtEnv(), model_data.data(), model_data.size(), session_options);
+  AssertStatefulResetInputIsScalar(json_qnn_graph_dir, "Gru", /*reset_input_index=*/14);
 }
 
 TEST_F(QnnIRBackendTests, LSTM_FP32_IR_forward_wo_P) {
