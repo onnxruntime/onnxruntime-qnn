@@ -64,6 +64,7 @@ def run_preflight(
     golden_dir: Path | None = None,
     working_dir: Path | None = None,
     golden_profile: str = GOLDEN_PROFILE,
+    archive_inputs: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -86,6 +87,7 @@ def run_preflight(
         {
             "BUILD_ARTIFACTORY_REPO": "test-repo",
             "GITHUB_ENV": str(github_env),
+            "QNN_TEST_INPUTS_FROM_ARCHIVE": "1" if archive_inputs else "0",
             "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
         }
     )
@@ -110,6 +112,33 @@ def run_preflight(
         cwd=working_dir,
     )
     return result, github_env, golden_dir
+
+
+def test_archive_preflight_uses_producer_versions_despite_existing_host_paths(tmp_path: Path, build_dir: Path):
+    (build_dir / "qairt-sdk.yaml").write_text(f"version: {QAIRT_VERSION}\n")
+    (build_dir / "ort-source-version.txt").write_text(ORT_VERSION)
+    (tmp_path / "qairt/sdk.yaml").write_text("version: 9.99.0\n")
+    (tmp_path / "ort/VERSION_NUMBER").write_text("9.99.0\n")
+    source_zip = tmp_path / "goldens.zip"
+    create_zip(source_zip, {"qairt_version": QAIRT_VERSION, "ort_version": ORT_VERSION})
+    result, github_env, golden_dir = run_preflight(tmp_path, build_dir, source_zip, archive_inputs=True)
+    assert result.returncode == 0, result.stderr
+    assert github_env.read_text().endswith(f"QNN_UT_SNAPSHOT_GOLDEN_DIR={golden_dir}\n")
+    assert (golden_dir / "manifest.json").is_file()
+
+
+@pytest.mark.parametrize("missing", ["qairt", "ort", "both"])
+def test_missing_archive_versions_disable_goldens_even_with_compatible_host_sdk(tmp_path, build_dir, missing):
+    if missing not in ("qairt", "both"):
+        (build_dir / "qairt-sdk.yaml").write_text(f"version: {QAIRT_VERSION}\n")
+    if missing not in ("ort", "both"):
+        (build_dir / "ort-source-version.txt").write_text(ORT_VERSION)
+    source_zip = tmp_path / "goldens.zip"
+    create_zip(source_zip, {"qairt_version": QAIRT_VERSION, "ort_version": ORT_VERSION})
+    result, github_env, golden_dir = run_preflight(tmp_path, build_dir, source_zip, archive_inputs=True)
+    assert result.returncode == 0, result.stderr
+    assert github_env.read_text() == "QNN_UT_SNAPSHOT_GOLDEN_DIR=\n"
+    assert not golden_dir.exists()
 
 
 @pytest.mark.parametrize(

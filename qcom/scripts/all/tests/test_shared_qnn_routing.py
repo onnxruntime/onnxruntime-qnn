@@ -153,6 +153,33 @@ Path(a[a.index('--output')+1]).write_text('<coverage/>')
     return build, env, log
 
 
+@pytest.mark.parametrize("missing", [None, "qairt", "ort", "both"])
+def test_archive_routing_keeps_accuracy_without_producer_versions(provider, missing):
+    build, env, log = provider
+    if missing not in ("qairt", "both"):
+        (build / "qairt-sdk.yaml").write_text("version: 2.52\n")
+    if missing not in ("ort", "both"):
+        (build / "ort-source-version.txt").write_text("1.30\n")
+    # These cached absolute paths exist, but describe a different installation.
+    (build.parents[2] / "sdk/sdk.yaml").write_text("version: 9.99.0\n")
+    (build / "_deps/ort_core-src/VERSION_NUMBER").write_text("9.99.0\n")
+    result = subprocess.run(
+        ["bash", str(RUNNER), f"--build-dir={build}"],
+        check=False,
+        cwd=REPO,
+        env=env | {"QNN_TEST_INPUTS_FROM_ARCHIVE": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    verdict = json.loads((build / "snapshot_accuracy_results/selection.json").read_text())
+    assert verdict["versions_match"] is (missing is None)
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    accuracy = {event.removeprefix(ACCURACY + ".") for event in events if event.startswith(ACCURACY + ".")}
+    assert accuracy == ({"Unpaired"} if missing is None else {"Match", "Drift", "Both", "Unpaired"})
+    assert len(events) == len(set(events))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX Linux provider fixture")
 @pytest.mark.parametrize(
     "mode,force,expected,exit_code",
@@ -240,8 +267,9 @@ def test_active_ubuntu_caller_assigns_each_tier_to_one_owner():
         for job in caller["jobs"].values()
         if job.get("with", {}).get("target_arch") == "x86_64_ubuntu_22_04"
     )
-    assert active["qnn_internal_test_symbols"] and active["run_tests"] and active["build_test_same_runner"]
-    steps = workflow["jobs"]["build"]["steps"]
+    assert active["qnn_internal_test_symbols"] and active["run_tests"]
+    assert active["build_test_same_runner"] is False
+    steps = workflow["jobs"]["test"]["steps"]
     baseline = next(step for step in steps if step.get("id") == "platform_validation")
     routed = next(step for step in steps if step.get("id") == "linux_snapshot_routing")
     assert "x86_64_ubuntu_22_04" in baseline["env"]["QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY"]
@@ -336,7 +364,7 @@ def test_actual_routing_step_runs_without_artifact_and_records_baseline_failure(
 ):
     build, env, log = provider
     workflow = yaml.safe_load((REPO / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml").read_text())
-    step = next(step for step in workflow["jobs"]["build"]["steps"] if step.get("id") == "linux_snapshot_routing")
+    step = next(step for step in workflow["jobs"]["test"]["steps"] if step.get("id") == "linux_snapshot_routing")
     output = build.parents[2] / "github-output"
     artifact_dir = build.parents[2] / "artifact"
     artifact_dir.mkdir()
