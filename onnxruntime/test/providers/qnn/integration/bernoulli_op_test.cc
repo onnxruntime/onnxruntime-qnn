@@ -1,21 +1,17 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD)
+#if !defined(ORT_MINIMAL_BUILD) && (defined(__linux__) || defined(_WIN32))
 
-#include <cstdint>
 #include <memory>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "test/providers/qnn/integration/qnn_test_utils.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/bernoulli/bernoulli_specs.h"
 
-extern std::unique_ptr<Ort::Env> ort_env;
-
 namespace onnxruntime::test {
-
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 namespace {
 
@@ -40,17 +36,12 @@ void RunBernoulliSessionConstruction(const BernoulliSpec& spec) {
   std::unique_ptr<ModelAndBuilder> model;
   CreateModelInMemory(model, BuildBernoulliModel(spec), spec.opset);
 
+  RegisteredQnnEp ep{kQnnExecutionProvider};
+  ASSERT_TRUE(ep.valid) << ep.error_message;
+
   Ort::SessionOptions so;
   so.SetGraphOptimizationLevel(ORT_ENABLE_ALL);
-  ProviderOptions options;
-#if defined(_WIN32)
-  options["backend_path"] = "QnnHtp.dll";
-#else
-  options["backend_path"] = "libQnnHtp.so";
-#endif
-
-  RegisteredEpDeviceUniquePtr registered_ep_device;
-  RegisterQnnEpLibrary(registered_ep_device, so, kQnnExecutionProvider, options);
+  ASSERT_TRUE(MakeQnnHtpSessionOptions(ep, so)) << "Failed to attach the QNN HTP backend to the session options.";
   // Preserve the legacy construction oracle; this does not prove QNN node assignment.
   ASSERT_NO_THROW({
     Ort::Session session(*ort_env, model->model_data.data(), model->model_data.size(), so);
@@ -70,8 +61,6 @@ TEST_F(QnnInteg_Bernoulli_IntegrationTest, Bernoulli_Int32Output_HTP) {
   RunBernoulliSessionConstruction(kBernoulliInt32OutputSpec);
 }
 
-#endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
-
 }  // namespace onnxruntime::test
 
-#endif  // !defined(ORT_MINIMAL_BUILD)
+#endif  // !defined(ORT_MINIMAL_BUILD) && (defined(__linux__) || defined(_WIN32))

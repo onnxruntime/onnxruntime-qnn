@@ -95,7 +95,9 @@ void AssertBernoulliCast(const std::vector<BernoulliValidationRecord>& records,
   ASSERT_EQ(cast.outputs.size(), 1u);
   ASSERT_EQ(less.inputs.size(), 2u);
   ASSERT_EQ(less.outputs.size(), 1u);
-  const std::vector<uint32_t> shape(spec.shape.begin(), spec.shape.end());
+  std::vector<uint32_t> shape(spec.shape.size());
+  std::transform(spec.shape.begin(), spec.shape.end(), shape.begin(),
+                 [](int64_t dim) { return static_cast<uint32_t>(dim); });
   const auto output_dtype = spec.dtype.has_value() ? QNN_DATATYPE_INT_32 : QNN_DATATYPE_FLOAT_32;
 
   EXPECT_EQ(cast.inputs[0].dtype, QNN_DATATYPE_BOOL_8);
