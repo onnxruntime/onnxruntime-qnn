@@ -12,7 +12,7 @@
 #include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/bernoulli/bernoulli_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/bernoulli/bernoulli_specs.h"
 
 namespace onnxruntime::test {
 namespace {
@@ -68,6 +68,19 @@ void InstallBernoulliValidationStubs(OpBuilderTestContext& ctx,
     captured.push_back(std::move(record));
     return QNN_SUCCESS;
   };
+}
+
+MockNodeUnit MakeBernoulliNode(const BernoulliSpec& spec) {
+  std::vector<FakeOpAttr> attributes;
+  if (spec.dtype.has_value()) {
+    attributes.push_back(FakeOpAttr::MakeInt64("dtype", *spec.dtype));
+  }
+  const auto output_dtype = spec.dtype.has_value() ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32
+                                                   : ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  return MakeMockNodeUnit("Bernoulli",
+                          {MakeMockIODef("prob", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.shape)},
+                          {MakeMockIODef("out", output_dtype, spec.shape)},
+                          "Bernoulli", "", spec.opset, 0, std::move(attributes));
 }
 
 void AssertBernoulliCast(const std::vector<BernoulliValidationRecord>& records,
