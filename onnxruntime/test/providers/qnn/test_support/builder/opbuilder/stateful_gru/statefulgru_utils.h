@@ -159,10 +159,12 @@ inline GetTestModelFn BuildStatefulGruModel(const StatefulGruSpec& spec) {
 }
 
 inline void CompleteStatefulGruModel(ModelTestBuilder& builder, int opset) {
-  for (const auto& [domain, version] : std::array<std::pair<const char*, int>, 3>{{{"", opset}, {kMSDomain, 1}, {kQtiAiswDomain, 1}}}) {
+  for (const auto& opset_import : std::array<std::pair<const char*, int>, 3>{{{"", opset}, {kMSDomain, 1}, {kQtiAiswDomain, 1}}}) {
+    const char* domain = opset_import.first;
+    const int version = opset_import.second;
     const auto& imports = builder.model_.opset_import();
     const auto existing = std::find_if(imports.begin(), imports.end(),
-                                       [&](const auto& entry) { return entry.domain() == domain; });
+                                       [domain](const auto& entry) { return entry.domain() == domain; });
     if (existing != imports.end()) {
       if (existing->version() != version) throw std::invalid_argument("Conflicting StatefulGru model opset");
       continue;

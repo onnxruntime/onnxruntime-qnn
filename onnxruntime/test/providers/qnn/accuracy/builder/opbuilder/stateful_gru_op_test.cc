@@ -50,23 +50,19 @@ void AssertStatefulGruAccuracyGraph(const StatefulGruSpec& s, const ProviderOpti
   else
     ASSERT_NO_FATAL_FAILURE(AssertStatefulGruQDQGraph(graph, s));
 }
-ProviderOptions MakeStatefulGruAccuracyOptions(const StatefulGruSpec& s) {
+ProviderOptions MakeStatefulGruAccuracyOptions(const StatefulGruSpec& s, const QnnScopedTempDir& dump_dir) {
   ProviderOptions options{{"backend_type", "htp"}};
   if (s.kind != StatefulGruDataKind::Fp32) options["offload_graph_io_quantization"] = "0";
-  const auto directory = QNNTestEnvironment::GetInstance().CreateTestcaseDirs();
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.is_regular_file() && entry.path().extension() == ".json") {
-      EXPECT_TRUE(std::filesystem::remove(entry.path()));
-    }
-  }
   options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
+  options["json_qnn_graph_dir"] = dump_dir.path().string();
   return options;
 }
 void RunStatefulGruAssignmentAccuracy(const StatefulGruSpec& s) {
   QNN_SKIP_TEST_ON_LINUX_X86_64("qti_aisw StatefulGru requires HTP hardware; not supported on the x86_64 simulator.");
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  const auto options = MakeStatefulGruAccuracyOptions(s);
+  // Keep the graph dump path short when CI runs from a nested Windows build directory.
+  const QnnScopedTempDir dump_dir;
+  const auto options = MakeStatefulGruAccuracyOptions(s, dump_dir);
   ModelTestBuilder helper;
   const auto model = SerializeStatefulGruModel(BuildStatefulGruModel(s), helper, 21);
   RegisteredEpDeviceUniquePtr device;
@@ -253,21 +249,24 @@ TEST_F(QnnAcc_StatefulGru_AccuracyTest, StatefulGRU_Fp32_reset_restores_initial_
   QNN_SKIP_TEST_ON_LINUX_X86_64("qti_aisw StatefulGru requires HTP hardware; not supported on the x86_64 simulator.");
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const auto& spec = kStatefulGruParitySpecs[13];
-  const auto options = MakeStatefulGruAccuracyOptions(spec);
+  const QnnScopedTempDir dump_dir;
+  const auto options = MakeStatefulGruAccuracyOptions(spec, dump_dir);
   RunStatefulGruResetAccuracy(spec, BuildStatefulGruFp32Model(spec), "StatefulGRU_ResetBehavior", options, 21, "sgru_reset");
 }
 TEST_F(QnnAcc_StatefulGru_AccuracyTest, StatefulGRU_Fp32_matches_standard_gru_across_inferences) {
   QNN_SKIP_TEST_ON_LINUX_X86_64("qti_aisw StatefulGru requires HTP hardware; not supported on the x86_64 simulator.");
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const auto& spec = kStatefulGruParitySpecs[14];
-  const auto options = MakeStatefulGruAccuracyOptions(spec);
+  const QnnScopedTempDir dump_dir;
+  const auto options = MakeStatefulGruAccuracyOptions(spec, dump_dir);
   RunStatefulGruNumericsAccuracy(spec, BuildStatefulGruFp32Model(spec), BuildStatefulGruCpuReferenceModel(spec), "StatefulGRU_Numerics", options, 21, "sgru_reset", {"initial_h"}, 1e-2f);
 }
 TEST_F(QnnAcc_StatefulGru_AccuracyTest, StatefulGRU_Fp32_omitted_reset_retains_state) {
   QNN_SKIP_TEST_ON_LINUX_X86_64("qti_aisw StatefulGru requires HTP hardware; not supported on the x86_64 simulator.");
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
   const auto& spec = kStatefulGruParitySpecs[15];
-  const auto options = MakeStatefulGruAccuracyOptions(spec);
+  const QnnScopedTempDir dump_dir;
+  const auto options = MakeStatefulGruAccuracyOptions(spec, dump_dir);
   RunStatefulGruResetAccuracy(spec, BuildStatefulGruFp32Model(spec), "StatefulGRU_ResetBehavior", options, 21, nullptr);
 }
 }  // namespace onnxruntime::test
