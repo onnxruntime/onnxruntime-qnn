@@ -3,18 +3,21 @@
 # SPDX-License-Identifier: MIT
 
 import argparse
-import hashlib
 import json
 import logging
 import os
 import re
 import subprocess
+import sys
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 from artifactory import QaArtifactory, initialize_logging, valid_artifact_name
 from publish_qa import REPO_ROOT
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "all"))
+from qairt_sdk_identity import sdk_manifest_identity
 
 
 def read_qairt_metadata(results_dir: Path) -> dict:
@@ -29,6 +32,9 @@ def read_qairt_metadata(results_dir: Path) -> dict:
         except OSError:
             logging.warning("Could not read the configured QAIRT SDK manifest.")
             return unavailable
+        if not content:
+            logging.warning("The configured QAIRT SDK manifest is empty.")
+            return unavailable
         try:
             version = re.search(r"(?mi)^[ \t]*version[ \t]*:[ \t]*([^\r\n]*)", content.decode("utf-8-sig"))
         except UnicodeDecodeError:
@@ -36,13 +42,9 @@ def read_qairt_metadata(results_dir: Path) -> dict:
         value = version[1].strip().strip("\"'") if version else ""
         if not value:
             logging.warning("The configured QAIRT SDK manifest has no readable version.")
-            return unavailable
         return {
-            "qairt_version": value,
-            "qairt_sdk_identity": {
-                "schema": "qairt-sdk-manifest-v1",
-                "sha256": hashlib.sha256(content).hexdigest(),
-            },
+            "qairt_version": value or None,
+            "qairt_sdk_identity": sdk_manifest_identity(content),
         }
     logging.warning("No configured QAIRT SDK manifest is available; publishing results without SDK metadata.")
     return unavailable
