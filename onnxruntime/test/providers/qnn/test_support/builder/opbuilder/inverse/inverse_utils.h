@@ -330,10 +330,9 @@ inline TestInputDef<float> MakeInverseInput(const InverseSpec& spec) {
   return TestInputDef<float>(spec.shape, false, generator.Uniform<float>(spec.shape, spec.min, spec.max));
 }
 
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
-
 // Shared QDQ model construction preserves contrib dtype/domain and
 // CPU-derived output parameters; observation adds no reference inference.
+// Match the session callers' compile scope; backend eligibility is checked at runtime.
 template <typename QuantType>
 GetTestQDQModelFn<QuantType> BuildQDQInverseTestCase(const std::vector<TestInputDef<float>>& input_defs,
                                                      const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
@@ -375,8 +374,6 @@ GetTestQDQModelFn<QuantType> BuildQDQInverseTestCase(const std::vector<TestInput
                                                      use_contrib_qdq);
   };
 }
-
-#endif
 
 #endif  // Full ORT session support
 
