@@ -7,16 +7,12 @@
 #include "test/providers/qnn/test_support/builder/opbuilder/scatternd/scatternd_specs.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
-#if QNN_EP_INTERNAL_SYMBOL_ACCESS
-#include "test/providers/qnn/infra/mock_node_unit.h"
-#endif
-
 namespace onnxruntime::test {
 
-inline GetTestModelFn BuildScatterNDModel(const ScatterNDSpec& spec) {
+inline GetTestModelFn BuildScatterNDModel(const char* reduction) {
   std::vector<ONNX_NAMESPACE::AttributeProto> attributes;
-  if (spec.reduction) {
-    attributes.push_back(MakeAttribute("reduction", std::string(spec.reduction)));
+  if (reduction) {
+    attributes.push_back(MakeAttribute("reduction", std::string(reduction)));
   }
   return BuildOpTestCase<int64_t>("ScatterND_node", "ScatterND",
                                   {TestInputDef<int64_t>({4}, false, {0, 1, 2, 3}),
@@ -24,24 +20,6 @@ inline GetTestModelFn BuildScatterNDModel(const ScatterNDSpec& spec) {
                                    TestInputDef<int64_t>({1}, false, {10})},
                                   {}, attributes);
 }
-
-#if QNN_EP_INTERNAL_SYMBOL_ACCESS
-namespace {
-inline MockNodeUnit MakeScatterNDNode(const ScatterNDSpec& spec) {
-  std::vector<FakeOpAttr> attributes;
-  if (spec.reduction) {
-    attributes.push_back(FakeOpAttr::MakeString("reduction", spec.reduction));
-  }
-  constexpr auto type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
-  return MakeMockNodeUnit("ScatterND",
-                          {MakeMockIODef("input_defs_1_0", type, std::vector<int64_t>{4}),
-                           MakeMockIODef("input_defs_1_1", type, std::vector<int64_t>{1, 1}),
-                           MakeMockIODef("input_defs_1_2", type, std::vector<int64_t>{1})},
-                          {MakeMockIODef("Y", type, std::vector<int64_t>{4})},
-                          "ScatterND_node", "", kScatterNDOpset, 0, std::move(attributes));
-}
-}  // namespace
-#endif
 
 inline void AssertScatterNDGraph(const nlohmann::json& json, const ScatterNDSpec& spec) {
   const auto& graph = json.at("graph");

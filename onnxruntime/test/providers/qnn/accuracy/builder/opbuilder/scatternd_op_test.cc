@@ -22,7 +22,7 @@ void AssertScatterNDAccuracy(const ScatterNDSpec& spec) {
   options["dump_json_qnn_graph"] = "1";
   options["json_qnn_graph_dir"] = directory.string();
 
-  RunQnnModelTest(BuildScatterNDModel(spec), options, kScatterNDOpset,
+  RunQnnModelTest(BuildScatterNDModel(spec.reduction), options, kScatterNDOpset,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-5f)});
 
   if (::testing::Test::HasFailure()) return;

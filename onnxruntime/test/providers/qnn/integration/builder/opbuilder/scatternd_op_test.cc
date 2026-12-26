@@ -3,20 +3,12 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && (defined(__linux__) || defined(_WIN32))
 
-#include "test/providers/qnn/qnn_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/scatternd/scatternd_utils.h"
 
 namespace onnxruntime::test {
 
 namespace {
-GetTestModelFn BuildScatterNDFallbackModel(const std::string& reduction) {
-  return BuildOpTestCase<int64_t>("ScatterND_node", "ScatterND",
-                                  {TestInputDef<int64_t>({4}, false, {0, 1, 2, 3}),
-                                   TestInputDef<int64_t>({1, 1}, false, {1}),
-                                   TestInputDef<int64_t>({1}, false, {10})},
-                                  {}, {MakeAttribute("reduction", reduction)});
-}
-
-void AssertScatterNDFallback(const std::string& reduction) {
+void AssertScatterNDFallback(const char* reduction) {
   ProviderOptions options{{"backend_type", "htp"}};
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
@@ -25,7 +17,7 @@ void AssertScatterNDFallback(const std::string& reduction) {
   TryEnableQNNSaver(options);
   std::unique_ptr<ModelAndBuilder> model;
   // ONNX first specifies max/min at opset 18; pinned legacy parity holds when only the import changes.
-  CreateModelInMemory(model, BuildScatterNDFallbackModel(reduction), 18);
+  CreateModelInMemory(model, BuildScatterNDModel(reduction), 18);
   auto& environment = QNNTestEnvironment::GetInstance();
   if (environment.dump_onnx()) {
     const auto path = environment.CreateTestcaseDirs() / "dumped_f32_model.onnx";
