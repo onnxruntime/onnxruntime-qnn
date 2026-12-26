@@ -5,6 +5,7 @@
 #include <filesystem>
 #include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/quickgelu/swish_utils.h"
 
