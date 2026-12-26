@@ -1,8 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS && \
-    (defined(__linux__) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 #include <filesystem>
 #include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
@@ -124,4 +123,4 @@ TEST_F(QnnSnapshot_Swish_OpBuilder_G04Test, UnaryOp_Swish_QnnGraph) {
   RunSwishQDQU8Snapshot(GetSwishSpec("UnaryOp_Swish_QnnGraph"));
 }
 }  // namespace onnxruntime::test
-#endif
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
