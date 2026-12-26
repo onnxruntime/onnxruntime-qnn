@@ -1,7 +1,6 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
-#if defined(__linux__) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
 
 #include <string>
 #include "gtest/gtest.h"
@@ -31,7 +30,6 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace test
 }  // namespace onnxruntime
-#endif
 #endif  // Accuracy tier
 
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
@@ -39,7 +37,11 @@ INSTANTIATE_TEST_SUITE_P(
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
+#include <filesystem>
+#include <functional>
+
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/hardswish_utils.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 namespace onnxruntime::test {
 class QnnAcc_SimpleOp_Accuracy_G04Test : public QnnHTPBackendTests {};
 }  // namespace onnxruntime::test
@@ -47,29 +49,17 @@ class QnnAcc_SimpleOp_Accuracy_G04Test : public QnnHTPBackendTests {};
 namespace onnxruntime::test {
 namespace {
 
-inline void AssertHardSwishDumpGraph(const std::filesystem::path& directory, const HardSwishSpec& spec) {
-  size_t count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() != ".json" || entry.path().filename().string().find("_tensor_log") != std::string::npos) continue;
-    std::ifstream stream(entry.path());
-    AssertHardSwishGraph(nlohmann::json::parse(stream), spec);
-    ++count;
-  }
-  ASSERT_EQ(count, 1u) << "Exactly one real QNN graph must be emitted";
-}
 void RunHardSwishFp32Accuracy(const HardSwishSpec& spec) {
   auto options = MakeHardSwishProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
   QNN_SKIP_TEST_ON_ARM64("Fails on ARM64/AARCH64");
   RunQnnModelTest(BuildHardSwishFp32Model(spec), options, spec.opset,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.004f)});
   if (::testing::Test::IsSkipped() || ::testing::Test::HasFatalFailure()) return;
-  AssertHardSwishDumpGraph(directory, spec);
+  dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertHardSwishGraph(graph, spec); });
 }
 }  // namespace
 TEST_F(QnnAcc_SimpleOp_Accuracy_G04Test, UnaryOp_HardSwish_FP32) {
@@ -77,8 +67,6 @@ TEST_F(QnnAcc_SimpleOp_Accuracy_G04Test, UnaryOp_HardSwish_FP32) {
 }
 }  // namespace onnxruntime::test
 
-#if defined(__linux__) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
-#include <filesystem>
 #include <cstring>
 #include "gtest/gtest.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/relu_utils.h"
@@ -216,108 +204,24 @@ inline GetTestQDQModelFn<uint8_t> BuildPReluQDQU8Model(const PReluSpec& spec) {
     AssertPReluModelSlopePayload(builder, spec);
   };
 }
-inline void AssertPReluDumpGraph(const std::filesystem::path& directory, const PReluSpec& spec) {
-  size_t count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() != ".json" || entry.path().filename().string().find("_tensor_log") != std::string::npos) continue;
-    std::ifstream stream(entry.path());
-    AssertPReluGraph(nlohmann::json::parse(stream), spec);
-    ++count;
-  }
-  ASSERT_EQ(count, 1u) << "Exactly one real QNN graph must be emitted";
-}
-inline void AssertGeluDumpGraph(const std::filesystem::path& directory, const GeluSpec& spec) {
-  size_t count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() != ".json" || entry.path().filename().string().find("_tensor_log") != std::string::npos) continue;
-    std::ifstream stream(entry.path());
-    AssertGeluGraph(nlohmann::json::parse(stream), spec);
-    ++count;
-  }
-  ASSERT_EQ(count, 1u) << "Exactly one real QNN graph must be emitted";
-}
-inline void AssertHardSigmoidDumpGraph(const std::filesystem::path& directory, const HardSigmoidSpec& spec) {
-  size_t count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() != ".json" || entry.path().filename().string().find("_tensor_log") != std::string::npos) continue;
-    std::ifstream stream(entry.path());
-    AssertHardSigmoidGraph(nlohmann::json::parse(stream), spec);
-    ++count;
-  }
-  ASSERT_EQ(count, 1u) << "Exactly one real QNN graph must be emitted";
-}
 
-inline void AssertSoftplusDumpGraph(const std::filesystem::path& directory, const SoftplusSpec& spec) {
-  size_t count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() != ".json" || entry.path().filename().string().find("_tensor_log") != std::string::npos) continue;
-    std::ifstream stream(entry.path());
-    AssertSoftplusGraph(nlohmann::json::parse(stream), spec);
-    ++count;
-  }
-  ASSERT_EQ(count, 1u) << "Exactly one real QNN graph must be emitted";
-}
-inline void AssertEluDumpGraph(const std::filesystem::path& directory, const EluSpec& spec) {
-  size_t count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() != ".json" || entry.path().filename().string().find("_tensor_log") != std::string::npos) continue;
-    std::ifstream stream(entry.path());
-    AssertEluGraph(nlohmann::json::parse(stream), spec);
-    ++count;
-  }
-  ASSERT_EQ(count, 1u) << "Exactly one real QNN graph must be emitted";
-}
-inline void AssertTanhDumpGraph(const std::filesystem::path& directory, const TanhSpec& spec) {
-  size_t count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() != ".json" || entry.path().filename().string().find("_tensor_log") != std::string::npos) continue;
-    std::ifstream stream(entry.path());
-    AssertTanhGraph(nlohmann::json::parse(stream), spec);
-    ++count;
-  }
-  ASSERT_EQ(count, 1u) << "Exactly one real QNN graph must be emitted";
-}
-inline void AssertSigmoidDumpGraph(const std::filesystem::path& directory, const SigmoidSpec& spec) {
-  size_t count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() != ".json" || entry.path().filename().string().find("_tensor_log") != std::string::npos) continue;
-    std::ifstream stream(entry.path());
-    AssertSigmoidGraph(nlohmann::json::parse(stream), spec);
-    ++count;
-  }
-  ASSERT_EQ(count, 1u) << "Exactly one real QNN graph must be emitted";
-}
-inline void AssertReluDumpGraph(const std::filesystem::path& directory, const ReluSpec& spec) {
-  size_t count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() != ".json" || entry.path().filename().string().find("_tensor_log") != std::string::npos) continue;
-    std::ifstream stream(entry.path());
-    AssertReluGraph(nlohmann::json::parse(stream), spec);
-    ++count;
-  }
-  ASSERT_EQ(count, 1u) << "Exactly one real QNN graph must be emitted";
-}
 void RunReluQDQU8Accuracy(const ReluSpec& spec) {
   auto options = MakeReluProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertReluDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertReluGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildReluFp32Model(spec), BuildReluQDQU8Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunSigmoidQDQU16Accuracy(const SigmoidSpec& spec) {
   auto options = MakeSigmoidProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertSigmoidDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertSigmoidGraph(graph, spec); }); };
   if (std::string(spec.name) == "Sigmoid_U16In_U8Out_Mixed") {
     TestQDQModelAccuracy(BuildSigmoidFp32Model(spec), BuildSigmoidQDQU16Model<uint8_t>(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                          QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
@@ -328,199 +232,167 @@ void RunSigmoidQDQU16Accuracy(const SigmoidSpec& spec) {
 }
 void RunSigmoidQDQU8Accuracy(const SigmoidSpec& spec) {
   auto options = MakeSigmoidProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertSigmoidDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertSigmoidGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildSigmoidFp32Model(spec), BuildSigmoidQDQU8Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunTanhQDQU16Accuracy(const TanhSpec& spec) {
   auto options = MakeTanhProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertTanhDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertTanhGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildTanhFp32Model(spec), BuildTanhQDQU16Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunTanhQDQU8Accuracy(const TanhSpec& spec) {
   auto options = MakeTanhProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertTanhDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertTanhGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildTanhFp32Model(spec), BuildTanhQDQU8Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunEluQDQU16Accuracy(const EluSpec& spec) {
   auto options = MakeEluProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertEluDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertEluGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildEluFp32Model(spec), BuildEluQDQU16Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunEluQDQU8Accuracy(const EluSpec& spec) {
   auto options = MakeEluProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertEluDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertEluGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildEluFp32Model(spec), BuildEluQDQU8Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunSoftplusQDQU16Accuracy(const SoftplusSpec& spec) {
   auto options = MakeSoftplusProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertSoftplusDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertSoftplusGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildSoftplusFp32Model(spec), BuildSoftplusQDQU16Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunSoftplusQDQU8Accuracy(const SoftplusSpec& spec) {
   auto options = MakeSoftplusProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertSoftplusDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertSoftplusGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildSoftplusFp32Model(spec), BuildSoftplusQDQU8Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 
 void RunHardSwishQDQU16Accuracy(const HardSwishSpec& spec) {
   auto options = MakeHardSwishProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertHardSwishDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertHardSwishGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildHardSwishFp32Model(spec), BuildHardSwishQDQU16Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunHardSwishQDQU8Accuracy(const HardSwishSpec& spec) {
   auto options = MakeHardSwishProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertHardSwishDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertHardSwishGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildHardSwishFp32Model(spec), BuildHardSwishQDQU8Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunHardSigmoidFp16Accuracy(const HardSigmoidSpec& spec) {
   auto options = MakeHardSigmoidProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
   TestFp16ModelAccuracy(BuildHardSigmoidFp32Model(spec), BuildHardSigmoidFp16Model(spec), options, spec.opset,
                         ExpectedEPNodeAssignment::All, 0.004f);
   if (::testing::Test::IsSkipped() || ::testing::Test::HasFatalFailure()) return;
-  AssertHardSigmoidDumpGraph(directory, spec);
+  dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertHardSigmoidGraph(graph, spec); });
 }
 void RunHardSigmoidFp32Accuracy(const HardSigmoidSpec& spec) {
   auto options = MakeHardSigmoidProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
 #if defined(_WIN32)
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
   RunQnnModelTest(BuildHardSigmoidFp32Model(spec), options, spec.opset,
                   EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(0.004f)});
   if (::testing::Test::IsSkipped() || ::testing::Test::HasFatalFailure()) return;
-  AssertHardSigmoidDumpGraph(directory, spec);
+  dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertHardSigmoidGraph(graph, spec); });
 }
 void RunHardSigmoidQDQU16Accuracy(const HardSigmoidSpec& spec) {
   auto options = MakeHardSigmoidProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertHardSigmoidDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertHardSigmoidGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildHardSigmoidFp32Model(spec), BuildHardSigmoidQDQU16Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunHardSigmoidQDQU8Accuracy(const HardSigmoidSpec& spec) {
   auto options = MakeHardSigmoidProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertHardSigmoidDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertHardSigmoidGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildHardSigmoidFp32Model(spec), BuildHardSigmoidQDQU8Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunGeluQDQU16Accuracy(const GeluSpec& spec) {
   auto options = MakeGeluProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertGeluDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertGeluGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildGeluFp32Model(spec), BuildGeluQDQU16Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunGeluQDQU8Accuracy(const GeluSpec& spec) {
   auto options = MakeGeluProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertGeluDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertGeluGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildGeluFp32Model(spec), BuildGeluQDQU8Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
 void RunPReluQDQU8Accuracy(const PReluSpec& spec) {
   auto options = MakePReluProviderOptions(spec);
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_accuracy_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { AssertPReluDumpGraph(directory, spec); };
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto diagnostics = environment.dump_json() ? environment.CreateTestcaseDirs() : std::filesystem::path{};
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_accuracy_", diagnostics));
+  std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) { dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertPReluGraph(graph, spec); }); };
   TestQDQModelAccuracy(BuildPReluFp32Model(spec), BuildPReluQDQU8Model(spec), options, spec.opset, ExpectedEPNodeAssignment::All,
                        QDQTolerance(), OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check_graph);
 }
@@ -614,39 +486,24 @@ TEST_F(QnnAcc_SimpleOp_Accuracy_G04Test, BinaryOp_PRelu_StaticSlopes) {
   RunPReluQDQU8Accuracy(GetPReluSpec("BinaryOp_PRelu_StaticSlopes"));
 }
 }  // namespace onnxruntime::test
-#endif  // supported HTP platforms
 #endif
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS && (defined(__linux__) || (defined(_WIN32) && (defined(_M_ARM64) || defined(_M_ARM64EC))))
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 #include <cmath>
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/gelu_utils.h"
 namespace onnxruntime::test {
 namespace {
-inline void AssertGeluRank3DumpGraph(const std::filesystem::path& directory, const GeluRank3Spec& spec) {
-  size_t count = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() != ".json" || entry.path().filename().string().find("_tensor_log") != std::string::npos) continue;
-    std::ifstream stream(entry.path());
-    AssertGeluRank3Graph(nlohmann::json::parse(stream), spec);
-    ++count;
-  }
-  ASSERT_EQ(count, 1u);
-}
 void RunGeluRank3Accuracy(const GeluRank3Spec& spec) {
   std::unique_ptr<ModelAndBuilder> model;
   CreateModelInMemory(model, BuildGeluRank3Model(spec), 21);
   std::vector<Ort::Value> reference, actual;
   ASSERT_NO_FATAL_FAILURE(InferenceModelCPU(model->model_data, "gelu_rank3_reference", model->builder.feeds_, reference));
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_g04_ir_" + std::string(spec.name));
-  std::filesystem::remove_all(directory);
-  ASSERT_TRUE(std::filesystem::create_directories(directory));
-  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
   auto options = MakeGeluRank3ProviderOptions();
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
-  std::function<void(const Ort::Session&)> check_session = [&spec, &directory](const Ort::Session& session) {
+  ScopedQnnGraphDump dump;
+  ASSERT_NO_FATAL_FAILURE(dump.InitializeGraphDump(options, "qnn_g04_ir_"));
+  std::function<void(const Ort::Session&)> check_session = [&spec, &dump](const Ort::Session& session) {
     AssertGeluSessionOutputs(session, spec);
-    AssertGeluRank3DumpGraph(directory, spec);
+    dump.AssertCurrentGraph([&](const nlohmann::json& graph) { AssertGeluRank3Graph(graph, spec); });
   };
   ASSERT_NO_FATAL_FAILURE(InferenceModel(model->model_data, "gelu_rank3_qnn", options, ExpectedEPNodeAssignment::All,
                                          model->builder.feeds_, actual, OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,

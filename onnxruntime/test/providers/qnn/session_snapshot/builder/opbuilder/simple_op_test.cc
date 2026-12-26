@@ -158,7 +158,7 @@ TEST_F(QnnSnapshot_SimpleOp_Session_G04Test, UnaryOp_HardSigmoid_FP32_as_FP16_Ra
 }  // namespace onnxruntime::test
 #endif
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS && (defined(__linux__) || (defined(_WIN32) && (defined(_M_ARM64) || defined(_M_ARM64EC))))
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 #include <cmath>
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/gelu_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
