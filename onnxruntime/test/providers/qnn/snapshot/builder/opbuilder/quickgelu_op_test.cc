@@ -13,9 +13,7 @@ namespace onnxruntime::test {
 namespace {
 template <typename QType>
 inline QuantParams<QType> MakeSwishOutputQuantParams(const SwishSpec& spec) {
-#if QNN_EP_INTERNAL_SYMBOL_ACCESS
   OrtGlobalApiOverride real_api{OrtGetApiBase()->GetApi(ORT_API_VERSION)};
-#endif
   std::unique_ptr<ModelAndBuilder> model;
   CreateModelInMemory(model, BuildSwishFp32Model(spec), spec.opset);
   std::vector<Ort::Value> outputs;

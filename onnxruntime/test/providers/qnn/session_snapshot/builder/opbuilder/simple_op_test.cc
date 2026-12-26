@@ -1,14 +1,21 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <cmath>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
+
 #include "gtest/gtest.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/gelu_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/hardsigmoid_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/softplus_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
@@ -277,17 +284,6 @@ TEST_F(QnnSnapshot_DepthToSpace_SessionTest, ConvQuantizedInputCrdU8) {
 
 }  // namespace test
 }  // namespace onnxruntime
-#endif
-
-// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
-// SPDX-License-Identifier: MIT
-
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
-#include <filesystem>
-#include "gtest/gtest.h"
-#include "test/providers/qnn/session_snapshot/session_snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/softplus_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/hardsigmoid_utils.h"
 
 namespace onnxruntime::test {
 namespace {
@@ -338,12 +334,7 @@ TEST_F(QnnSnapshot_SimpleOp_Session_G04Test, UnaryOp_HardSigmoid_FP32_as_FP16_Ra
   RunHardSigmoidFp32SessionSnapshot(GetHardSigmoidSpec("UnaryOp_HardSigmoid_FP32_as_FP16_Rank4CustomAttrs"));
 }
 }  // namespace onnxruntime::test
-#endif
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
-#include <cmath>
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/gelu_utils.h"
-#include "test/providers/qnn/session_snapshot/session_snapshot.h"
 namespace onnxruntime::test {
 namespace {
 void RunGeluRank3SessionSnapshot(const GeluRank3Spec& spec) {
@@ -354,4 +345,4 @@ class QnnSnapshot_SimpleOp_Session_G04IrGeluTest : public QnnIrGeluHtpBackendTes
 TEST_F(QnnSnapshot_SimpleOp_Session_G04IrGeluTest, Rank3GeluWithTransposeConsumerIsFlattened) { RunGeluRank3SessionSnapshot(kGeluRank3WithTransposeSpec); }
 TEST_F(QnnSnapshot_SimpleOp_Session_G04IrGeluTest, Rank3GeluWithoutTransposeConsumerIsNotFlattened) { RunGeluRank3SessionSnapshot(kGeluRank3WithoutTransposeSpec); }
 }  // namespace onnxruntime::test
-#endif
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
