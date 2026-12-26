@@ -8,6 +8,7 @@
 #include "gtest/gtest.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/lpnormalization_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -95,14 +96,6 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace test
 }  // namespace onnxruntime
-#endif
-
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
-
-#include <memory>
-#include <vector>
-#include "test/providers/qnn/session_snapshot/session_snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/lpnormalization_utils.h"
 
 namespace onnxruntime::test {
 
