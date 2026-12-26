@@ -611,7 +611,6 @@ class QnnSnapshot_SimpleOp_OpBuilder_G04Test : public QnnHTPBackendTests {};
 TEST_F(QnnSnapshot_SimpleOp_OpBuilder_G04Test, UnaryOp_HardSwish_FP32) {
   RunHardSwishFp32Snapshot(GetHardSwishSpec("UnaryOp_HardSwish_FP32"));
 }
-#if defined(__linux__) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
 TEST_F(QnnSnapshot_SimpleOp_OpBuilder_G04Test, UnaryOp_Relu) {
   RunReluQDQU8Snapshot(GetReluSpec("UnaryOp_Relu"));
 }
@@ -689,6 +688,5 @@ TEST_F(QnnSnapshot_SimpleOp_OpBuilder_G04Test, BinaryOp_PRelu_StaticSlopes) {
   RunPReluQDQU8Snapshot(GetPReluSpec("BinaryOp_PRelu_StaticSlopes"));
 }
 
-#endif  // legacy HTP platforms
 }  // namespace onnxruntime::test
-#endif
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
