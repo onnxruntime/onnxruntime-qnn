@@ -1,10 +1,26 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <functional>
 #include <string>
+
 #include "gtest/gtest.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/elu_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/gelu_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/hardsigmoid_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/hardswish_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/prelu_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/relu_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sigmoid_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/softplus_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/tanh_utils.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
@@ -30,18 +46,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace test
 }  // namespace onnxruntime
-#endif  // Accuracy tier
 
-// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
-// SPDX-License-Identifier: MIT
-
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
-
-#include <filesystem>
-#include <functional>
-
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/hardswish_utils.h"
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 namespace onnxruntime::test {
 class QnnAcc_SimpleOp_Accuracy_G04Test : public QnnHTPBackendTests {};
 }  // namespace onnxruntime::test
@@ -66,18 +71,6 @@ TEST_F(QnnAcc_SimpleOp_Accuracy_G04Test, UnaryOp_HardSwish_FP32) {
   RunHardSwishFp32Accuracy(GetHardSwishSpec("UnaryOp_HardSwish_FP32"));
 }
 }  // namespace onnxruntime::test
-
-#include <cstring>
-#include "gtest/gtest.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/relu_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sigmoid_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/tanh_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/elu_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/softplus_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/hardswish_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/hardsigmoid_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/gelu_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/prelu_utils.h"
 
 namespace onnxruntime::test {
 namespace {
@@ -486,11 +479,7 @@ TEST_F(QnnAcc_SimpleOp_Accuracy_G04Test, BinaryOp_PRelu_StaticSlopes) {
   RunPReluQDQU8Accuracy(GetPReluSpec("BinaryOp_PRelu_StaticSlopes"));
 }
 }  // namespace onnxruntime::test
-#endif
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
-#include <cmath>
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/gelu_utils.h"
 namespace onnxruntime::test {
 namespace {
 void RunGeluRank3Accuracy(const GeluRank3Spec& spec) {
@@ -529,4 +518,4 @@ class QnnAcc_SimpleOp_Accuracy_G04IrGeluTest : public QnnIrGeluHtpBackendTests {
 TEST_F(QnnAcc_SimpleOp_Accuracy_G04IrGeluTest, Rank3GeluWithTransposeConsumerIsFlattened) { RunGeluRank3Accuracy(kGeluRank3WithTransposeSpec); }
 TEST_F(QnnAcc_SimpleOp_Accuracy_G04IrGeluTest, Rank3GeluWithoutTransposeConsumerIsNotFlattened) { RunGeluRank3Accuracy(kGeluRank3WithoutTransposeSpec); }
 }  // namespace onnxruntime::test
-#endif
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
