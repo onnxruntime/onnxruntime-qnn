@@ -14,6 +14,7 @@
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/max_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/min_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_specs.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
@@ -400,10 +401,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace test
 }  // namespace onnxruntime
-#endif
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 namespace onnxruntime::test {
 namespace {
 void AssertSoftplusDefaultTranslation(const nlohmann::json& json) {
@@ -486,4 +484,4 @@ void RunHardSwishDefaultTranslation() {
 TEST(QnnUnit_SimpleOp_G04Test, SoftplusDefaultTranslation) { RunSoftplusDefaultTranslation(); }
 TEST(QnnUnit_SimpleOp_G04Test, HardSwishDefaultTranslation) { RunHardSwishDefaultTranslation(); }
 }  // namespace onnxruntime::test
-#endif
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
