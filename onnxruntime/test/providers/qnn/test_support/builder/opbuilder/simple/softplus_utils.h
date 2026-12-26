@@ -14,9 +14,7 @@
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/softplus_specs.h"
-#if QNN_EP_INTERNAL_SYMBOL_ACCESS
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#endif
 
 namespace onnxruntime::test {
 inline const SoftplusSpec& GetSoftplusSpec(const std::string& name) {
