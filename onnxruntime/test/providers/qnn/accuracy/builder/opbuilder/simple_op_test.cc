@@ -1,10 +1,13 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS && \
-    (defined(__linux__) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
+#include <filesystem>
+#include <fstream>
+#include <optional>
 #include <string>
 #include "gtest/gtest.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/lpnormalization_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 
 namespace onnxruntime {
@@ -31,14 +34,6 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace test
 }  // namespace onnxruntime
-#endif
-
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
-
-#include <filesystem>
-#include <fstream>
-#include <optional>
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/lpnormalization_utils.h"
 
 namespace onnxruntime::test {
 
