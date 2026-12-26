@@ -142,7 +142,7 @@ static_assert(offsetof(FakeOrtValue, shape) == offsetof(FakeValueInfo, shape),
 // Acts as OrtOpAttr* in tests that exercise Node_GetAttributeByName /
 // OpAttr_GetType / ReadOpAttr stubs (e.g., OrtNodeAttrHelper::Get(...)).
 //
-// Holds a name + type + value. Supports string, int, and int-array attributes.
+// Holds a name + type + value. Supports string, float, int, and int-array attributes.
 // ---------------------------------------------------------------------------
 struct FakeOpAttr {
   // For debugging only. Node_GetAttributeByName looks up attrs by the map key in
@@ -150,6 +150,7 @@ struct FakeOpAttr {
   std::string name;
   OrtOpAttrType type = OrtOpAttrType::ORT_OP_ATTR_STRING;
   std::string string_value;
+  float float_value = 0.0f;
   int64_t int64_value = 0;
   std::vector<int64_t> int64_values;
 
@@ -161,6 +162,13 @@ struct FakeOpAttr {
     a.type = OrtOpAttrType::ORT_OP_ATTR_STRING;
     a.string_value = std::move(val);
     return a;
+  }
+  static FakeOpAttr MakeFloat(std::string name, float value) {
+    FakeOpAttr attr;
+    attr.name = std::move(name);
+    attr.type = OrtOpAttrType::ORT_OP_ATTR_FLOAT;
+    attr.float_value = value;
+    return attr;
   }
   static FakeOpAttr MakeInt64(std::string name, int64_t val) {
     FakeOpAttr a;
@@ -510,7 +518,7 @@ inline void InstallFakeGraphApiStubs(OrtApi& api) {
   //   First call: buf=nullptr, buf_size=0 → write required size into *out_size.
   //   Second call: buf!=nullptr → copy at most buf_size bytes into buf, write
   //   actual size into *out_size.
-  // Handles string, scalar int, and int-array payloads.
+  // Handles string, scalar float/int, and int-array payloads.
   api.ReadOpAttr = [](const OrtOpAttr* attr, OrtOpAttrType expected_type,
                       void* buf, size_t buf_size, size_t* out_size) noexcept -> OrtStatus* {
     auto* fa = reinterpret_cast<const FakeOpAttr*>(attr);
@@ -532,6 +540,11 @@ inline void InstallFakeGraphApiStubs(OrtApi& api) {
       *out_size = fa->string_value.size();
       if (buf != nullptr && buf_size >= fa->string_value.size()) {
         std::memcpy(buf, fa->string_value.data(), fa->string_value.size());
+      }
+    } else if (expected_type == OrtOpAttrType::ORT_OP_ATTR_FLOAT) {
+      *out_size = sizeof(float);
+      if (buf != nullptr && buf_size >= sizeof(float)) {
+        std::memcpy(buf, &fa->float_value, sizeof(float));
       }
     } else if (expected_type == OrtOpAttrType::ORT_OP_ATTR_INT) {
       *out_size = sizeof(int64_t);

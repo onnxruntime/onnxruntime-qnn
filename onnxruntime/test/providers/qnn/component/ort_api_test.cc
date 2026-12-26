@@ -338,6 +338,24 @@ TEST(QnnUnit_OrtApiTest, OrtNodeAttrHelper_Get_KeyNotFound_ReturnsDefault) {
   Ort::GetApi().ReleaseNode(node);
 }
 
+// A fake inference graph supplies attributes to the actual production helper.
+TEST(QnnUnit_OrtApiTest, OrtNodeAttrHelper_Get_PresentFloat_ReturnsValue) {
+  OrtApi api = Ort::GetApi();
+  InstallFakeGraphApiStubs(api);
+  OrtGlobalApiOverride guard{&api};
+  FakeNode node;
+  auto alpha = FakeOpAttr::MakeFloat("alpha", 0.1f);
+  auto beta = FakeOpAttr::MakeFloat("beta", 0.4f);
+  node.attrs = {{"alpha", &alpha}, {"beta", &beta}};
+  OrtNodeAttrHelper helper(*node.AsNode());
+  EXPECT_FLOAT_EQ(helper.Get("alpha", 0.2f), 0.1f);
+  EXPECT_FLOAT_EQ(helper.Get("beta", 0.5f), 0.4f);
+  ASSERT_TRUE(helper.GetFloat("alpha").has_value());
+  EXPECT_FLOAT_EQ(*helper.GetFloat("alpha"), 0.1f);
+  ASSERT_TRUE(helper.GetFloat("beta").has_value());
+  EXPECT_FLOAT_EQ(*helper.GetFloat("beta"), 0.4f);
+}
+
 // NOTE: OrtNodeAttrHelper "found" (key present → return value) paths require a real
 // inference-graph OrtNode* from the OrtEpApi compilation path.
 // OrtModelEditorApi::CreateNode produces an editor node whose attribute store is

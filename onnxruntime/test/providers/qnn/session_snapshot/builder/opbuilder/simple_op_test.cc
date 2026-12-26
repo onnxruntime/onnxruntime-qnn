@@ -1,22 +1,29 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <cmath>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
+
 #include "gtest/gtest.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/gelu_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/hardsigmoid_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/softplus_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 
 namespace onnxruntime {
 namespace test {
 namespace {
 
 template <typename QType>
-inline GetTestModelFn BuildSimpleSumSessionModel(const SimpleSumSpec& spec) {
-  auto f32 = BuildSimpleSumF32(spec);
-  auto qdq = BuildSimpleSumQDQ<QType>(spec);
+inline GetTestModelFn BuildSumQDQSessionModel(const SimpleSumSpec& spec) {
+  auto f32 = BuildSumFp32Model(spec);
+  auto qdq = BuildSumQDQModel<QType>(spec);
   return [f32, qdq, opset = spec.opset](ModelTestBuilder& builder) {
     std::unique_ptr<ModelAndBuilder> model;
     CreateModelInMemory(model, f32, opset);
@@ -31,7 +38,7 @@ inline GetTestModelFn BuildSimpleSumSessionModel(const SimpleSumSpec& spec) {
   };
 }
 
-void CheckSumGraph(const nlohmann::json& graph, const SimpleSumSpec& spec) {
+void AssertSumGraph(const nlohmann::json& graph, const SimpleSumSpec& spec) {
   const auto& tensors = graph.at("graph").at("tensors");
   std::vector<const nlohmann::json*> adds;
   for (const auto& node : graph.at("graph").at("nodes")) {
@@ -80,13 +87,13 @@ class QnnSnapshot_SimpleOp_Session_SumTest : public QnnHTPBackendTests,
 
 TEST_P(QnnSnapshot_SimpleOp_Session_SumTest, Case) {
   const auto& spec = GetParam();
-  auto options = SimpleSumProviderOptions();
+  auto options = MakeSumProviderOptions();
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   options["num_graph_prepare_threads"] = "1";
 #endif
-  const auto model = spec.uint16 ? BuildSimpleSumSessionModel<uint16_t>(spec)
-                                 : BuildSimpleSumSessionModel<uint8_t>(spec);
-  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { CheckSumGraph(graph, spec); }, __FILE__);
+  const auto model = spec.uint16 ? BuildSumQDQSessionModel<uint16_t>(spec)
+                                 : BuildSumQDQSessionModel<uint8_t>(spec);
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { AssertSumGraph(graph, spec); }, __FILE__);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -95,4 +102,65 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace test
 }  // namespace onnxruntime
+
+namespace onnxruntime::test {
+namespace {
+inline GetTestModelFn BuildHardSigmoidQDQU16SessionModel(const HardSigmoidSpec& spec) {
+  return [spec](ModelTestBuilder& builder) {
+    std::vector<QuantParams<uint16_t>> params{MakeHardSigmoidOutputQuantParams<uint16_t>(spec)};
+    BuildHardSigmoidQDQU16Model(spec)(builder, params);
+  };
+}
+inline GetTestModelFn BuildSoftplusQDQU8SessionModel(const SoftplusSpec& spec) {
+  return [spec](ModelTestBuilder& builder) {
+    std::vector<QuantParams<uint8_t>> params{MakeSoftplusOutputQuantParams<uint8_t>(spec)};
+    BuildSoftplusQDQU8Model(spec)(builder, params);
+  };
+}
+void RunSoftplusQDQU8SessionSnapshot(const SoftplusSpec& spec) {
+  auto options = MakeSoftplusProviderOptions(spec);
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  const auto model = BuildSoftplusQDQU8SessionModel(spec);
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { AssertSoftplusGraph(graph, spec); }, __FILE__);
+}
+void RunHardSigmoidFp32SessionSnapshot(const HardSigmoidSpec& spec) {
+  auto options = MakeHardSigmoidProviderOptions(spec);
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
 #endif
+  const auto model = BuildHardSigmoidFp32Model(spec);
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { AssertHardSigmoidGraph(graph, spec); }, __FILE__);
+}
+void RunHardSigmoidQDQU16SessionSnapshot(const HardSigmoidSpec& spec) {
+  auto options = MakeHardSigmoidProviderOptions(spec);
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  const auto model = BuildHardSigmoidQDQU16SessionModel(spec);
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { AssertHardSigmoidGraph(graph, spec); }, __FILE__);
+}
+}  // namespace
+class QnnSnapshot_SimpleOp_Session_G04Test : public QnnHTPBackendTests {};
+TEST_F(QnnSnapshot_SimpleOp_Session_G04Test, NeuronOpType_Softplus) {
+  RunSoftplusQDQU8SessionSnapshot(GetSoftplusSpec("NeuronOpType_Softplus"));
+}
+TEST_F(QnnSnapshot_SimpleOp_Session_G04Test, HardSigmoidMul_QU16_ScaleOverride) {
+  RunHardSigmoidQDQU16SessionSnapshot(GetHardSigmoidSpec("HardSigmoidMul_QU16_ScaleOverride"));
+}
+TEST_F(QnnSnapshot_SimpleOp_Session_G04Test, UnaryOp_HardSigmoid_FP32_as_FP16_Rank3Defaults) {
+  RunHardSigmoidFp32SessionSnapshot(GetHardSigmoidSpec("UnaryOp_HardSigmoid_FP32_as_FP16_Rank3Defaults"));
+}
+TEST_F(QnnSnapshot_SimpleOp_Session_G04Test, UnaryOp_HardSigmoid_FP32_as_FP16_Rank4CustomAttrs) {
+  RunHardSigmoidFp32SessionSnapshot(GetHardSigmoidSpec("UnaryOp_HardSigmoid_FP32_as_FP16_Rank4CustomAttrs"));
+}
+}  // namespace onnxruntime::test
+
+namespace onnxruntime::test {
+namespace {
+void RunGeluRank3SessionSnapshot(const GeluRank3Spec& spec) {
+  AssertSessionSnapshotJson(BuildGeluRank3Model(spec), MakeGeluRank3ProviderOptions(), 21, spec.name, "", [&spec](const nlohmann::json& graph) { AssertGeluRank3Graph(graph, spec); }, __FILE__, {{"session.disable_cpu_ep_fallback", "1"}}, [&spec](const Ort::Session& session) { AssertGeluSessionOutputs(session, spec); });
+}
+}  // namespace
+class QnnSnapshot_SimpleOp_Session_G04IrGeluTest : public QnnIrGeluHtpBackendTests {};
+TEST_F(QnnSnapshot_SimpleOp_Session_G04IrGeluTest, Rank3GeluWithTransposeConsumerIsFlattened) { RunGeluRank3SessionSnapshot(kGeluRank3WithTransposeSpec); }
+TEST_F(QnnSnapshot_SimpleOp_Session_G04IrGeluTest, Rank3GeluWithoutTransposeConsumerIsNotFlattened) { RunGeluRank3SessionSnapshot(kGeluRank3WithoutTransposeSpec); }
+}  // namespace onnxruntime::test
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
