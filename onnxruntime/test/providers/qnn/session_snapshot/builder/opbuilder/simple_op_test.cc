@@ -8,6 +8,7 @@
 #include "gtest/gtest.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/lpnormalization_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -95,4 +96,49 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace test
 }  // namespace onnxruntime
+
+namespace onnxruntime::test {
+
+namespace {
+template <typename QType>
+void AssertLpNormalizationSessionSnapshot(const char* name) {
+  ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
+
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  std::unique_ptr<ModelAndBuilder> fp32;
+  CreateModelInMemory(fp32, BuildLpNormalizationModel(), kLpNormalizationOpset);
+  std::vector<Ort::Value> outputs;
+  InferenceModelCPU(fp32->model_data, "g08_snapshot_f32", fp32->builder.feeds_, outputs);
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+  ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+  const auto output = GetDataQuantParams<QType>(
+      gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()));
+  const auto qdq = BuildLpNormalizationQDQModel<QType>();
+  GetTestModelFn build = [qdq, output](ModelTestBuilder& model) {
+    std::vector<QuantParams<QType>> params{output};
+    qdq(model, params);
+  };
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(model, build, kLpNormalizationOpset);
+  ASSERT_NO_FATAL_FAILURE(VerifyQnnEpModelAssignment(model->model_data, "g08_session_snapshot", options,
+                                                     ExpectedEPNodeAssignment::All));
+  AssertSessionSnapshotJson(build, options, kLpNormalizationOpset, name, "", [&](const nlohmann::json& graph) { AssertLpNormalizationGraph(graph, output); }, __FILE__);
+}
+}  // namespace
+
+class QnnSnapshot_SimpleOp_Session_G08Test : public QnnHTPBackendTests {};
+
+TEST_F(QnnSnapshot_SimpleOp_Session_G08Test, LpNormalizationU8Rank4) {
+  AssertLpNormalizationSessionSnapshot<uint8_t>("LpNormalizationU8Rank4");
+}
+
+TEST_F(QnnSnapshot_SimpleOp_Session_G08Test, LpNormalizationU16Rank4) {
+  AssertLpNormalizationSessionSnapshot<uint16_t>("LpNormalizationU16Rank4");
+}
+
+}  // namespace onnxruntime::test
+
 #endif
