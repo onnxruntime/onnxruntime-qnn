@@ -144,7 +144,6 @@ inline void AssertGeluGraph(const nlohmann::json& json, const GeluSpec& spec) {
   }
 }
 
-#if defined(__linux__) || (defined(_WIN32) && (defined(_M_ARM64) || defined(_M_ARM64EC)))
 class QnnIrGeluHtpBackendTests : public QnnHTPBackendTests {
  protected:
   void SetUp() override {
@@ -153,7 +152,9 @@ class QnnIrGeluHtpBackendTests : public QnnHTPBackendTests {
     const auto support = IsIRBackendSupported();
     if (support == BackendSupport::UNSUPPORTED) GTEST_SKIP() << "QNN IR backend unavailable";
     ASSERT_EQ(support, BackendSupport::SUPPORTED) << "Failed to resolve QNN IR support";
-#if (defined(__linux__) && defined(__aarch64__)) || (defined(_WIN32) && (defined(_M_ARM64) || defined(_M_ARM64EC)))
+// Linux x86_64 sets an explicit FP16 simulator SoC in MakeGeluRank3ProviderOptions.
+// On other supported host/device profiles, use the observed HTP architecture.
+#if defined(_WIN32) || (defined(__linux__) && defined(__aarch64__))
     const auto status = EnsurePlatformAttributes(Ort::Logger());
     ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
     ASSERT_TRUE(HasPlatformAttributes());
@@ -302,5 +303,4 @@ inline void AssertGeluRank3Graph(const nlohmann::json& json, const GeluRank3Spec
   AssertQnnGraphNode(*dense_output_reshape, "Reshape", {dense_output}, {"output"});
 }
 
-#endif
 }  // namespace onnxruntime::test
