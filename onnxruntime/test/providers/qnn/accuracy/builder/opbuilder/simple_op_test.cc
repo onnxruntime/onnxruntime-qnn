@@ -15,8 +15,8 @@
 #include "QnnOpDef.h"
 
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/and_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/and_or_xor_not_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/not_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/or_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/xor_specs.h"
@@ -41,24 +41,6 @@ namespace test {
 namespace {
 
 template <typename Spec>
-void CheckBooleanGraph(const nlohmann::json& graph, const Spec& spec, const std::string& qnn_op) {
-  const auto& nodes = graph.at("nodes");
-  ASSERT_EQ(nodes.size(), 1u);
-  std::vector<std::string> inputs;
-  for (size_t i = 0; i < spec.input_shapes.size(); ++i) inputs.push_back("input_defs_1_" + std::to_string(i));
-  AssertQnnGraphNode(nodes.begin().value(), qnn_op, inputs, {"Y"});
-  const auto& tensors = graph.at("tensors");
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    const auto& tensor = tensors.at(inputs[i]);
-    AssertQnnGraphTensor(tensor, spec.input_shapes[i], static_cast<uint32_t>(QNN_DATATYPE_BOOL_8));
-    EXPECT_EQ(tensor.at("type"), static_cast<uint32_t>(QNN_TENSOR_TYPE_APP_WRITE));
-  }
-  const auto& output = tensors.at("Y");
-  AssertQnnGraphTensor(output, spec.output_shape, static_cast<uint32_t>(QNN_DATATYPE_BOOL_8));
-  EXPECT_EQ(output.at("type"), static_cast<uint32_t>(QNN_TENSOR_TYPE_APP_READ));
-}
-
-template <typename Spec>
 void RunBooleanAccuracy(const Spec& spec, const std::string& op, const std::string& qnn_op) {
   std::vector<TestInputDef<bool>> inputs;
   for (size_t i = 0; i < spec.input_shapes.size(); ++i) {
@@ -81,7 +63,7 @@ void RunBooleanAccuracy(const Spec& spec, const std::string& op, const std::stri
     ASSERT_EQ(files.size(), 1u) << dump_dir;
     std::ifstream stream(files.front());
     const auto graph = nlohmann::json::parse(stream);
-    CheckBooleanGraph(graph.at("graph"), spec, qnn_op);
+    AssertBooleanGraph(graph.at("graph"), spec, qnn_op);
   };
   // BOOL output verification uses exact equality; the legacy configured 1e-5
   // absolute tolerance is preserved and is unused by the Boolean verifier.

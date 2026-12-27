@@ -13,8 +13,8 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/and_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/and_or_xor_not_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/not_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/or_specs.h"
@@ -22,24 +22,6 @@
 
 namespace onnxruntime::test {
 namespace {
-
-template <typename Spec>
-void CheckBooleanGraph(const nlohmann::json& graph, const Spec& spec, const std::string& qnn_op) {
-  const auto& nodes = graph.at("nodes");
-  ASSERT_EQ(nodes.size(), 1u);
-  std::vector<std::string> inputs;
-  for (size_t i = 0; i < spec.input_shapes.size(); ++i) inputs.push_back("input_defs_1_" + std::to_string(i));
-  AssertQnnGraphNode(nodes.begin().value(), qnn_op, inputs, {"Y"});
-  const auto& tensors = graph.at("tensors");
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    const auto& tensor = tensors.at(inputs[i]);
-    AssertQnnGraphTensor(tensor, spec.input_shapes[i], static_cast<uint32_t>(QNN_DATATYPE_BOOL_8));
-    EXPECT_EQ(tensor.at("type"), static_cast<uint32_t>(QNN_TENSOR_TYPE_APP_WRITE));
-  }
-  const auto& output = tensors.at("Y");
-  AssertQnnGraphTensor(output, spec.output_shape, static_cast<uint32_t>(QNN_DATATYPE_BOOL_8));
-  EXPECT_EQ(output.at("type"), static_cast<uint32_t>(QNN_TENSOR_TYPE_APP_READ));
-}
 
 template <typename Spec>
 void RunBooleanSnapshot(const Spec& spec, const std::string& op, const std::string& qnn_op) {
@@ -65,7 +47,7 @@ void RunBooleanSnapshot(const Spec& spec, const std::string& op, const std::stri
   const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
-  CheckBooleanGraph(wrapper->GetQnnJSONGraph().at("graph"), spec, qnn_op);
+  AssertBooleanGraph(wrapper->GetQnnJSONGraph().at("graph"), spec, qnn_op);
   for (const auto& name : input_names) EXPECT_FALSE(wrapper->GetQnnTensorWrapper(name).GetQnnQuantParams().IsQuantized());
   EXPECT_FALSE(wrapper->GetQnnTensorWrapper("Y").GetQnnQuantParams().IsQuantized());
   AssertSnapshotJson(*wrapper, op + "_" + spec.name);
