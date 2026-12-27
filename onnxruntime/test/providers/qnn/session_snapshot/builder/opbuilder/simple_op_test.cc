@@ -127,7 +127,7 @@ TEST_F(QnnSnapshot_Abs_SessionTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   const auto model = BuildQDQSessionModel<uint8_t>(BuildAbsFp32Model(spec),
                                                    BuildAbsQDQModel<uint8_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeAbsProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertAbsQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeAbsProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertAbsQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 TEST_F(QnnSnapshot_Abs_SessionTest, QDQU16_Legacy) {
@@ -135,7 +135,7 @@ TEST_F(QnnSnapshot_Abs_SessionTest, QDQU16_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
   const auto model = BuildQDQSessionModel<uint16_t>(BuildAbsFp32Model(spec),
                                                     BuildAbsQDQModel<uint16_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeAbsProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertAbsQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeAbsProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertAbsQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 TEST_F(QnnSnapshot_Abs_SessionTest, QDQU8_ZeroAndSignedValues) {
@@ -143,7 +143,7 @@ TEST_F(QnnSnapshot_Abs_SessionTest, QDQU8_ZeroAndSignedValues) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   const auto model = BuildQDQSessionModel<uint8_t>(BuildAbsFp32Model(spec),
                                                    BuildAbsQDQModel<uint8_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeAbsProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertAbsQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeAbsProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertAbsQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 class QnnSnapshot_Neg_SessionTest : public QnnHTPBackendTests {};
@@ -153,7 +153,7 @@ TEST_F(QnnSnapshot_Neg_SessionTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   const auto model = BuildQDQSessionModel<uint8_t>(BuildNegFp32Model(spec),
                                                    BuildNegQDQModel<uint8_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeNegProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertNegQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeNegProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertNegQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 class QnnSnapshot_Sign_SessionTest : public QnnHTPBackendTests {};
@@ -163,7 +163,7 @@ TEST_F(QnnSnapshot_Sign_SessionTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   const auto model = BuildQDQSessionModel<uint8_t>(BuildSignFp32Model(spec),
                                                    BuildSignQDQModel<uint8_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeSignProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertSignQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeSignProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertSignQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 TEST_F(QnnSnapshot_Sign_SessionTest, QDQU16_Legacy) {
@@ -171,7 +171,7 @@ TEST_F(QnnSnapshot_Sign_SessionTest, QDQU16_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
   const auto model = BuildQDQSessionModel<uint16_t>(BuildSignFp32Model(spec),
                                                     BuildSignQDQModel<uint16_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeSignProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertSignQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeSignProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertSignQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 class QnnSnapshot_Round_SessionTest : public QnnHTPBackendTests {};
@@ -181,7 +181,7 @@ TEST_F(QnnSnapshot_Round_SessionTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   const auto model = BuildQDQSessionModel<uint8_t>(BuildRoundFp32Model(spec),
                                                    BuildRoundQDQModel<uint8_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeRoundProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertRoundQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeRoundProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertRoundQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 class QnnSnapshot_Ceil_SessionTest : public QnnHTPBackendTests {};
@@ -191,7 +191,7 @@ TEST_F(QnnSnapshot_Ceil_SessionTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   const auto model = BuildQDQSessionModel<uint8_t>(BuildCeilFp32Model(spec),
                                                    BuildCeilQDQModel<uint8_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeCeilProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertCeilQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeCeilProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertCeilQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 TEST_F(QnnSnapshot_Ceil_SessionTest, QDQU16_Legacy) {
@@ -199,7 +199,7 @@ TEST_F(QnnSnapshot_Ceil_SessionTest, QDQU16_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
   const auto model = BuildQDQSessionModel<uint16_t>(BuildCeilFp32Model(spec),
                                                     BuildCeilQDQModel<uint16_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeCeilProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertCeilQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeCeilProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertCeilQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 class QnnSnapshot_Floor_SessionTest : public QnnHTPBackendTests {};
@@ -209,7 +209,7 @@ TEST_F(QnnSnapshot_Floor_SessionTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   const auto model = BuildQDQSessionModel<uint8_t>(BuildFloorFp32Model(spec),
                                                    BuildFloorQDQModel<uint8_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeFloorProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertFloorQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeFloorProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertFloorQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 class QnnSnapshot_Exp_SessionTest : public QnnHTPBackendTests {};
@@ -219,7 +219,7 @@ TEST_F(QnnSnapshot_Exp_SessionTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   const auto model = BuildQDQSessionModel<uint8_t>(BuildExpFp32Model(spec),
                                                    BuildExpQDQModel<uint8_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeExpProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertExpQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeExpProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertExpQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 class QnnSnapshot_Log_SessionTest : public QnnHTPBackendTests {};
@@ -229,7 +229,7 @@ TEST_F(QnnSnapshot_Log_SessionTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   const auto model = BuildQDQSessionModel<uint8_t>(BuildLogFp32Model(spec),
                                                    BuildLogQDQModel<uint8_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeLogProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertLogQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeLogProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertLogQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 TEST_F(QnnSnapshot_Log_SessionTest, QDQU16_Legacy) {
@@ -237,7 +237,7 @@ TEST_F(QnnSnapshot_Log_SessionTest, QDQU16_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
   const auto model = BuildQDQSessionModel<uint16_t>(BuildLogFp32Model(spec),
                                                     BuildLogQDQModel<uint16_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeLogProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertLogQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeLogProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertLogQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 class QnnSnapshot_Sqrt_SessionTest : public QnnHTPBackendTests {};
@@ -247,7 +247,7 @@ TEST_F(QnnSnapshot_Sqrt_SessionTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   const auto model = BuildQDQSessionModel<uint8_t>(BuildSqrtFp32Model(spec),
                                                    BuildSqrtQDQModel<uint8_t>(spec, output_params), spec.opset);
-  AssertSessionSnapshotJson(model, MakeSqrtProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&spec, &output_params](const nlohmann::json& graph) { AssertSqrtQDQGraph(graph, spec, *output_params); }, __FILE__);
+  AssertSessionSnapshotJson(model, MakeSqrtProviderOptions(), spec.opset, spec.golden_basename, "session_snapshot/builder/opbuilder/simple_op", [&output_params](const nlohmann::json& graph) { AssertSqrtQDQGraph(graph, spec, *output_params); }, __FILE__);
 }
 
 }  // namespace test

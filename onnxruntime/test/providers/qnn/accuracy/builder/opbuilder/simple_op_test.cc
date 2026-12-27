@@ -186,7 +186,7 @@ TEST_F(QnnAcc_Abs_AccuracyTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   RunUnaryQDQAccuracy<uint8_t>(BuildAbsFp32Model(spec), BuildAbsQDQModel<uint8_t>(spec, output_params),
                                MakeAbsProviderOptions(), spec.opset, QDQTolerance(),
-                               [&spec, &output_params](const nlohmann::json& graph) {
+                               [&output_params](const nlohmann::json& graph) {
                                  AssertAbsQDQGraph(graph, spec, *output_params);
                                });
 }
@@ -196,7 +196,7 @@ TEST_F(QnnAcc_Abs_AccuracyTest, QDQU16_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
   RunUnaryQDQAccuracy<uint16_t>(BuildAbsFp32Model(spec), BuildAbsQDQModel<uint16_t>(spec, output_params),
                                 MakeAbsProviderOptions(), spec.opset, QDQTolerance(),
-                                [&spec, &output_params](const nlohmann::json& graph) {
+                                [&output_params](const nlohmann::json& graph) {
                                   AssertAbsQDQGraph(graph, spec, *output_params);
                                 });
 }
@@ -206,7 +206,7 @@ TEST_F(QnnAcc_Abs_AccuracyTest, QDQU8_ZeroAndSignedValues) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   RunUnaryQDQAccuracy<uint8_t>(BuildAbsFp32Model(spec), BuildAbsQDQModel<uint8_t>(spec, output_params),
                                MakeAbsProviderOptions(), spec.opset, QDQTolerance(),
-                               [&spec, &output_params](const nlohmann::json& graph) {
+                               [&output_params](const nlohmann::json& graph) {
                                  AssertAbsQDQGraph(graph, spec, *output_params);
                                });
   if (::testing::Test::IsSkipped() || ::testing::Test::HasFatalFailure()) return;
@@ -220,7 +220,7 @@ TEST_F(QnnAcc_Neg_AccuracyTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   RunUnaryQDQAccuracy<uint8_t>(BuildNegFp32Model(spec), BuildNegQDQModel<uint8_t>(spec, output_params),
                                MakeNegProviderOptions(), spec.opset, QDQTolerance(),
-                               [&spec, &output_params](const nlohmann::json& graph) {
+                               [&output_params](const nlohmann::json& graph) {
                                  AssertNegQDQGraph(graph, spec, *output_params);
                                });
 }
@@ -232,7 +232,7 @@ TEST_F(QnnAcc_Sign_AccuracyTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   RunUnaryQDQAccuracy<uint8_t>(BuildSignFp32Model(spec), BuildSignQDQModel<uint8_t>(spec, output_params),
                                MakeSignProviderOptions(), spec.opset, QDQTolerance(),
-                               [&spec, &output_params](const nlohmann::json& graph) {
+                               [&output_params](const nlohmann::json& graph) {
                                  AssertSignQDQGraph(graph, spec, *output_params);
                                });
 }
@@ -242,7 +242,7 @@ TEST_F(QnnAcc_Sign_AccuracyTest, QDQU16_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
   RunUnaryQDQAccuracy<uint16_t>(BuildSignFp32Model(spec), BuildSignQDQModel<uint16_t>(spec, output_params),
                                 MakeSignProviderOptions(), spec.opset, QDQTolerance(),
-                                [&spec, &output_params](const nlohmann::json& graph) {
+                                [&output_params](const nlohmann::json& graph) {
                                   AssertSignQDQGraph(graph, spec, *output_params);
                                 });
 }
@@ -254,7 +254,7 @@ TEST_F(QnnAcc_Round_AccuracyTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   RunUnaryQDQAccuracy<uint8_t>(BuildRoundFp32Model(spec), BuildRoundQDQModel<uint8_t>(spec, output_params),
                                MakeRoundProviderOptions(), spec.opset, QDQTolerance(),
-                               [&spec, &output_params](const nlohmann::json& graph) {
+                               [&output_params](const nlohmann::json& graph) {
                                  AssertRoundQDQGraph(graph, spec, *output_params);
                                });
 }
@@ -266,7 +266,7 @@ TEST_F(QnnAcc_Ceil_AccuracyTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   RunUnaryQDQAccuracy<uint8_t>(BuildCeilFp32Model(spec), BuildCeilQDQModel<uint8_t>(spec, output_params),
                                MakeCeilProviderOptions(), spec.opset, GetV79OrLaterTieRoundingTolerance(11),
-                               [&spec, &output_params](const nlohmann::json& graph) {
+                               [&output_params](const nlohmann::json& graph) {
                                  AssertCeilQDQGraph(graph, spec, *output_params);
                                });
 }
@@ -276,7 +276,7 @@ TEST_F(QnnAcc_Ceil_AccuracyTest, QDQU16_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
   RunUnaryQDQAccuracy<uint16_t>(BuildCeilFp32Model(spec), BuildCeilQDQModel<uint16_t>(spec, output_params),
                                 MakeCeilProviderOptions(), spec.opset, QDQTolerance(),
-                                [&spec, &output_params](const nlohmann::json& graph) {
+                                [&output_params](const nlohmann::json& graph) {
                                   AssertCeilQDQGraph(graph, spec, *output_params);
                                 });
 }
@@ -288,7 +288,7 @@ TEST_F(QnnAcc_Floor_AccuracyTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   RunUnaryQDQAccuracy<uint8_t>(BuildFloorFp32Model(spec), BuildFloorQDQModel<uint8_t>(spec, output_params),
                                MakeFloorProviderOptions(), spec.opset, QDQTolerance(),
-                               [&spec, &output_params](const nlohmann::json& graph) {
+                               [&output_params](const nlohmann::json& graph) {
                                  AssertFloorQDQGraph(graph, spec, *output_params);
                                });
 }
@@ -300,7 +300,7 @@ TEST_F(QnnAcc_Exp_AccuracyTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   RunUnaryQDQAccuracy<uint8_t>(BuildExpFp32Model(spec), BuildExpQDQModel<uint8_t>(spec, output_params),
                                MakeExpProviderOptions(), spec.opset, QDQTolerance(),
-                               [&spec, &output_params](const nlohmann::json& graph) {
+                               [&output_params](const nlohmann::json& graph) {
                                  AssertExpQDQGraph(graph, spec, *output_params);
                                });
 }
@@ -312,7 +312,7 @@ TEST_F(QnnAcc_Log_AccuracyTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   RunUnaryQDQAccuracy<uint8_t>(BuildLogFp32Model(spec), BuildLogQDQModel<uint8_t>(spec, output_params),
                                MakeLogProviderOptions(), spec.opset, QDQTolerance(),
-                               [&spec, &output_params](const nlohmann::json& graph) {
+                               [&output_params](const nlohmann::json& graph) {
                                  AssertLogQDQGraph(graph, spec, *output_params);
                                });
 }
@@ -322,7 +322,7 @@ TEST_F(QnnAcc_Log_AccuracyTest, QDQU16_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint16_t>>>();
   RunUnaryQDQAccuracy<uint16_t>(BuildLogFp32Model(spec), BuildLogQDQModel<uint16_t>(spec, output_params),
                                 MakeLogProviderOptions(), spec.opset, QDQTolerance(),
-                                [&spec, &output_params](const nlohmann::json& graph) {
+                                [&output_params](const nlohmann::json& graph) {
                                   AssertLogQDQGraph(graph, spec, *output_params);
                                 });
 }
@@ -334,7 +334,7 @@ TEST_F(QnnAcc_Sqrt_AccuracyTest, QDQU8_Legacy) {
   auto output_params = std::make_shared<std::vector<QuantParams<uint8_t>>>();
   RunUnaryQDQAccuracy<uint8_t>(BuildSqrtFp32Model(spec), BuildSqrtQDQModel<uint8_t>(spec, output_params),
                                MakeSqrtProviderOptions(), spec.opset, QDQTolerance(),
-                               [&spec, &output_params](const nlohmann::json& graph) {
+                               [&output_params](const nlohmann::json& graph) {
                                  AssertSqrtQDQGraph(graph, spec, *output_params);
                                });
 }
