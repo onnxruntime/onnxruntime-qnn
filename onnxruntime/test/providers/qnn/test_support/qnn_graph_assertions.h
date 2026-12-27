@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -118,7 +119,8 @@ class ScopedQnnGraphDump {
 
   std::filesystem::path directory_;
   std::filesystem::path temporary_;
-  std::unordered_map<std::filesystem::path, FileIdentity> before_;
+  // Some supported toolchains do not provide std::hash<std::filesystem::path>.
+  std::map<std::filesystem::path, FileIdentity> before_;
 };
 
 }  // namespace test
