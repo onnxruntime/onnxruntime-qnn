@@ -754,6 +754,7 @@ Limitations:
 |ai.onnx:ConvInteger|Supported exclusively via DynamicQuantizeLinear → ConvInteger fusion pattern|
 |ai.onnx:ConvTranspose|3d supported since 1.18.0|
 |ai.onnx:Cos||
+|ai.onnx:Cosh|HTP backend only. FP32/FP16 are decomposed to `exp(abs(x)-ln(2)) * (1 + exp(-2*abs(x)))`, which overflows only where cosh does. 8-bit (uint8/int8) QDQ uses a static lookup table (Cast + Gather). 16-bit QDQ, rank > 4, per-channel or dynamic quantization encodings, and other data types fall back to CPU. The float path runs at FP16-class precision (requires `enable_htp_fp16_precision`); relative error is up to about 1%. abs(x) above about 11.78 is not supported: cosh(x) exceeds the FP16 maximum (65504).|
 |ai.onnx:CumSum||
 |ai.onnx:DepthToSpace||
 |ai.onnx:DequantizeLinear||
