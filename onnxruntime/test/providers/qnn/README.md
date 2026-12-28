@@ -170,8 +170,10 @@ require these assets.
 ## Running the Tests
 The Linux x86_64 and Windows test runners accept `QNN_UT_RUN_ACCURACY=1` to include
 all registered `QnnAcc_*` cases in the provider-test run. Linux x86_64 and Windows
-ARM64 nightly production tests enable this through the reusable workflow's
-`run_qnn_accuracy` input. The default remains off for other production callers.
+ARM64 scheduled production tests enable this through `run_nightly_validation`.
+This option defaults to `false` for direct release and build-artifact runs; set it
+to `true` to opt in. The `nightly_build` wheel naming option does not select
+Accuracy tests or Linux cleanup.
 Linux internal-symbol two-pass routing and explicit Snapshot exclusions still
 apply, and individual tests keep their existing runtime skip conditions.
 
@@ -216,7 +218,9 @@ before any builds or tests start. Nightly test reports are published by default
 in the release workflow, even if `skip_publish_qa: true` skips the QA build
 artifacts. Set `publish_test_results: false` to turn off report publication.
 If you run the build-artifacts workflow directly, set `publish_test_results: true`
-and provide a destination `qa_tag`.
+and provide a destination `qa_tag` to publish reports for a nightly build. While
+nightly reporting is enabled, a failed matrix entry still fails the workflow,
+but other entries can finish and save their own test results.
 
 Linux x86_64 and manylinux ARM64 nightly jobs clean their local build or extracted
 test outputs after the upload steps, including when tests fail. Uploaded test

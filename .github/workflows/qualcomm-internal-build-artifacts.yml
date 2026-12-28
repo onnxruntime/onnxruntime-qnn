@@ -14,6 +14,10 @@ on:
         description: "If true, include a verbose version string in wheel file names."
         type: boolean
         default: true
+      run_nightly_validation:
+        description: "Enable nightly production Accuracy tests and clean local Linux outputs after upload steps."
+        type: boolean
+        default: false
       version_suffix:
         description: "Version suffix for released package. If set, the specified suffix will be appended to the version string."
         type: string
@@ -104,6 +108,8 @@ jobs:
     if: ${{ inputs.publish_mode != 'maven' && toJSON(fromJSON(inputs.linux_target_py_vsns)) != '[]' }}
     needs: [archive-testdata]
     strategy:
+      # A sibling's failure must not cancel another job before it saves its test results.
+      fail-fast: &fail_fast_without_nightly_reports ${{ !(inputs.nightly_build && inputs.publish_test_results) }}
       matrix:
         target_py_vsn: ${{ fromJSON(inputs.linux_target_py_vsns) }}
     uses: ./.github/workflows/qualcomm-internal-build-and-test-single-os.yml
@@ -117,7 +123,7 @@ jobs:
       target_py_vsn: ${{ matrix.target_py_vsn }}
       # Validate once on a native ARM64 runner using the first Python-version archive.
       run_tests: ${{ matrix.target_py_vsn == fromJSON(inputs.linux_target_py_vsns)[0] }}
-      clean_nightly_outputs: ${{ inputs.nightly_build }}
+      clean_nightly_outputs: ${{ inputs.run_nightly_validation }}
       publish_test_results: ${{ inputs.publish_test_results }}
       qa_tag: ${{ inputs.qa_tag }}
       build_test_same_runner: false
@@ -157,6 +163,7 @@ jobs:
     if: ${{ inputs.publish_mode != 'maven' && toJSON(fromJSON(inputs.linux_target_py_vsns)) != '[]' }}
     needs: [archive-testdata]
     strategy:
+      fail-fast: *fail_fast_without_nightly_reports
       matrix:
         target_py_vsn: ${{ fromJSON(inputs.linux_target_py_vsns) }}
     uses: ./.github/workflows/qualcomm-internal-build-and-test-single-os.yml
@@ -170,8 +177,8 @@ jobs:
       target_py_vsn: ${{ matrix.target_py_vsn }}
       # Validate once on the X64 build runner using the first Python-version build.
       run_tests: ${{ matrix.target_py_vsn == fromJSON(inputs.linux_target_py_vsns)[0] }}
-      clean_nightly_outputs: ${{ inputs.nightly_build }}
-      run_qnn_accuracy: ${{ inputs.nightly_build }}
+      clean_nightly_outputs: ${{ inputs.run_nightly_validation }}
+      run_qnn_accuracy: ${{ inputs.run_nightly_validation }}
       publish_test_results: ${{ inputs.publish_test_results }}
       qa_tag: ${{ inputs.qa_tag }}
       build_test_same_runner: true
@@ -185,6 +192,7 @@ jobs:
     if: ${{ inputs.publish_mode != 'maven' && toJSON(fromJSON(inputs.windows_target_archs)) != '[]' && toJSON(fromJSON(inputs.windows_target_py_vsns)) != '[]' }}
     needs: [archive-testdata]
     strategy:
+      fail-fast: *fail_fast_without_nightly_reports
       matrix:
         target_arch: ${{ fromJSON(inputs.windows_target_archs) }}
         target_py_vsn: ${{ fromJSON(inputs.windows_target_py_vsns) }}
@@ -204,7 +212,7 @@ jobs:
       # Windows x86_64 validates locally once; ARM64 retains its cross-runner tests.
       run_tests: ${{ (matrix.target_arch == 'arm64' || matrix.target_arch == 'x86_64') && matrix.target_py_vsn == fromJSON(inputs.windows_target_py_vsns)[0] }}
       # Nightly production ARM64 tests run the focused numerical checks as well.
-      run_qnn_accuracy: ${{ inputs.nightly_build && matrix.target_arch == 'arm64' }}
+      run_qnn_accuracy: ${{ inputs.run_nightly_validation && matrix.target_arch == 'arm64' }}
       publish_test_results: ${{ inputs.publish_test_results }}
       qa_tag: ${{ inputs.qa_tag }}
       build_test_same_runner: ${{ matrix.target_arch == 'x86_64' }}

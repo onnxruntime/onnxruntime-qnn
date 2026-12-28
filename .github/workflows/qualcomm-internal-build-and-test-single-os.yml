@@ -379,7 +379,7 @@ jobs:
       # Both runners clean only their local copy, after all artifact uploads.
       - &clean_linux_nightly_outputs
         name: Clean Linux nightly production outputs
-        if: ${{ always() && inputs.clean_nightly_outputs && inputs.nightly_build && inputs.has_code_changes && !inputs.qnn_internal_test_symbols && inputs.target_os == 'linux' && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') }}
+        if: ${{ always() && inputs.clean_nightly_outputs && inputs.has_code_changes && !inputs.qnn_internal_test_symbols && inputs.target_os == 'linux' && (inputs.target_arch == 'x86_64_ubuntu_22_04' || inputs.target_arch == 'aarch64_manylinux_2_34') }}
         continue-on-error: true
         run: |
           case "${BUILD_DIR_ARCH}" in

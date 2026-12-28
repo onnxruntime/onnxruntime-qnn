@@ -15,6 +15,10 @@ on:
         description: "If true, include a verbose version string in wheel file names."
         type: boolean
         default: true
+      run_nightly_validation:
+        description: "Enable nightly production Accuracy tests and clean local Linux outputs after upload steps."
+        type: boolean
+        default: false
       skip_publish_qa:
         description: "Skip publishing build artifacts to QA Artifactory. Test reports are controlled separately."
         type: boolean
@@ -66,6 +70,7 @@ jobs:
     secrets: inherit
     with:
       nightly_build: ${{ inputs.nightly_build }}
+      run_nightly_validation: ${{ inputs.run_nightly_validation }}
       publish_test_results: ${{ inputs.publish_test_results }}
       qa_tag: ${{ needs.setup.outputs.qa_tag }}
       build_android_aarch64: true

@@ -344,21 +344,47 @@ def test_nightly_cleanup_follows_uploads_and_runs_on_failure(nightly_workflow):
         cleanup = next(step for step in steps if step.get("name") == "Clean Linux nightly production outputs")
         assert cleanup["if"].startswith("${{ always() &&")
         assert "inputs.clean_nightly_outputs" in cleanup["if"]
+        assert "inputs.nightly_build" not in cleanup["if"]
         assert "!inputs.qnn_internal_test_symbols" in cleanup["if"]
         assert cleanup["continue-on-error"] is True
         for index, step in enumerate(steps):
             if step.get("uses", "").startswith(("actions/upload-artifact@", "./.github/actions/upload-ci-artifact")):
                 assert index < steps.index(cleanup)
 
-    callers = yaml.safe_load((REPO / ".github/workflows/qualcomm-internal-build-artifacts.yml").read_text())
+
+def test_scheduled_nightly_validation_is_independent_of_wheel_naming_and_reporting():
+    workflows = REPO / ".github/workflows"
+    scheduled = yaml.safe_load((workflows / "qualcomm-internal-release-nightly.yml").read_text())
+    release = yaml.safe_load((workflows / "qualcomm-internal-release.yml").read_text())
+    artifacts = yaml.safe_load((workflows / "qualcomm-internal-build-artifacts.yml").read_text())
+
+    for workflow in (release, artifacts):
+        for trigger in ("workflow_call", "workflow_dispatch"):
+            inputs = workflow[True][trigger]["inputs"]
+            assert inputs["nightly_build"]["default"] is True
+            assert inputs["run_nightly_validation"]["default"] is False
+
+    assert scheduled["jobs"]["publish-artifacts"]["with"]["run_nightly_validation"] is True
+    assert (
+        release["jobs"]["build-artifacts"]["with"]["run_nightly_validation"] == "${{ inputs.run_nightly_validation }}"
+    )
     enabled = {
         name: job["with"]["clean_nightly_outputs"]
-        for name, job in callers["jobs"].items()
+        for name, job in artifacts["jobs"].items()
         if "clean_nightly_outputs" in job.get("with", {})
     }
     assert enabled == {
-        "build-linux-aarch64-manylinux_2_34": "${{ inputs.nightly_build }}",
-        "build-linux-x86_64-ubuntu-22-04": "${{ inputs.nightly_build }}",
+        "build-linux-aarch64-manylinux_2_34": "${{ inputs.run_nightly_validation }}",
+        "build-linux-x86_64-ubuntu-22-04": "${{ inputs.run_nightly_validation }}",
+    }
+    accuracy = {
+        name: job["with"]["run_qnn_accuracy"]
+        for name, job in artifacts["jobs"].items()
+        if "run_qnn_accuracy" in job.get("with", {})
+    }
+    assert accuracy == {
+        "build-linux-x86_64-ubuntu-22-04": "${{ inputs.run_nightly_validation }}",
+        "build-windows": "${{ inputs.run_nightly_validation && matrix.target_arch == 'arm64' }}",
     }
 
 
@@ -454,5 +480,15 @@ def test_release_controls_nightly_reports_independently_from_qa_build_artifacts(
     )
     assert qa_upload["if"] == "${{ !inputs.skip_publish_qa }}"
     assert release_jobs["build-artifacts"]["with"]["publish_test_results"] == "${{ inputs.publish_test_results }}"
-    for name in ("build-linux-aarch64-manylinux_2_34", "build-linux-x86_64-ubuntu-22-04", "build-windows"):
-        assert artifacts["jobs"][name]["with"]["publish_test_results"] == "${{ inputs.publish_test_results }}"
+    report_matrices = {
+        name: job for name, job in artifacts["jobs"].items() if "publish_test_results" in job.get("with", {})
+    }
+    assert set(report_matrices) == {
+        "build-linux-aarch64-manylinux_2_34",
+        "build-linux-x86_64-ubuntu-22-04",
+        "build-windows",
+    }
+    for job in report_matrices.values():
+        assert job["with"]["publish_test_results"] == "${{ inputs.publish_test_results }}"
+        assert job["strategy"]["fail-fast"] == "${{ !(inputs.nightly_build && inputs.publish_test_results) }}"
+        assert job.get("continue-on-error", False) is False
