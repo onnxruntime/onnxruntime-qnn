@@ -72,6 +72,45 @@ def test_source_build_archive_omits_prebuilt_version(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "platform", ["linux-x86_64", "linux-x86_64_ubuntu_22_04", "windows-arm64", "windows-multi", "android-aarch64"]
+)
+def test_portable_source_identity_does_not_expand_other_archives(tmp_path, platform):
+    target = "windows-arm64" if platform == "windows-multi" else platform
+    configured = tmp_path / "build" / target / "Release"
+    binaries = configured / "Release" if platform == "windows-multi" else configured
+    _touch(binaries / "onnxruntime.dll", "runtime")
+    _touch(configured / "qairt-sdk.yaml", "version: 2.53.0\n")
+    _touch(configured / "CMakeCache.txt", "onnxruntime_QNN_HOME:PATH=/producer/sdk\n")
+    _touch(configured / "_deps/ort_core-src/VERSION_NUMBER", "1.30.0\n")
+    if platform.startswith("windows"):
+        archive_windows(target, repo_root=tmp_path)
+    elif platform.startswith("android"):
+        archive_android(target, "Release", tmp_path / "qairt", repo_root=tmp_path)
+    else:
+        archive_linux(target, repo_root=tmp_path)
+    suffix = "tar.bz2" if platform.startswith("linux") else "zip"
+    path = tmp_path / "build" / f"onnxruntime-tests-{target}.{suffix}"
+    if suffix == "zip":
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+    else:
+        with tarfile.open(path) as archive:
+            names = archive.getnames()
+    assert not any(
+        name.endswith(
+            (
+                "qairt-sdk.yaml",
+                "CMakeCache.txt",
+                "_deps/ort_core-src/VERSION_NUMBER",
+                RUNTIME_VERSION_FILE,
+                "ort-source-version.txt",
+            )
+        )
+        for name in names
+    )
+
+
+@pytest.mark.parametrize(
     "target_platform",
     [
         "linux-x86_64_ubuntu_22_04-internal-symbols",
