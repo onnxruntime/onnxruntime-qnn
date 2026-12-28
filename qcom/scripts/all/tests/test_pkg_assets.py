@@ -143,6 +143,3 @@ def test_legacy_build_and_explicit_override(source, tmp_path, monkeypatch):
         "onnxruntime-qnn-2.10.0.dev20261217-extra-Debug-linux-x64.tgz"
     )
     assert pkg_assets._resolve_archive_target_arch(tmp_path, "Debug", "arm64") == "arm64"
-    assert pkg_assets._compute_archive_name(source, "", None, ".tgz", "arm64") == (
-        "onnxruntime-qnn-2.10.0-linux-aarch64.tgz"
-    )

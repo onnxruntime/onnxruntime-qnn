@@ -127,8 +127,6 @@ def _compute_archive_name(
     platform_name = "win" if sys_name == "windows" else sys_name
     arch = (target_arch or platform.machine()).lower()
     arch = {"amd64": "x64", "x86_64": "x64"}.get(arch, arch)
-    if sys_name == "linux" and arch == "arm64":
-        arch = "aarch64"
 
     version = parse_version_number(source_dir)
 
