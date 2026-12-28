@@ -1955,11 +1955,12 @@ ORT QNN EP Custom Op examples and tests target the HTP backend. The `:CPU` op-pa
 #### Package roles and registration
 
 An ONNX domain, a QNN package name, and a library path serve different purposes.
-For MyAdd, the ONNX model uses `example::MyAdd`, while the QNN package name is
-`MyAddOpPackage`. The first `op_packages` field is the op type, `MyAdd`,
-not the package name. `ORT_QNN_CUSTOM_OP_DOMAINS="example:MyAdd"` registers the ONNX schema;
-`op_packages` supplies the QNN implementation. Set the environment variable
-before loading the QNN plugin. It does not provide a CPU implementation: the
+The QNN package name is `MyAddOpPackage`, and the first `op_packages` field
+is the op type, `MyAdd`. Set `ORT_QNN_CUSTOM_OP_DOMAINS` to the source model's
+domain and op type before loading the QNN plugin. The standalone sample uses
+`example:MyAdd`; the packaged test fixture registers `udo_domain:MyAdd` itself.
+The environment variable registers the ONNX schema, while `op_packages`
+supplies the QNN implementation. Schema registration alone provides no CPU kernel: the
 registered placeholder returns an error if the custom node is not compiled by
 QNN. Register a real ORT CPU EP kernel separately if CPU execution is needed.
 
@@ -1971,13 +1972,15 @@ The MyAdd HTP package has two libraries with the same filename and package name:
 | `custom_op/op_packages/htp/hexagon-v<arch>/libQnnMyAddOpPackage.so` | DSP execution library built for the selected HTP architecture | `HTP` |
 
 Use the preparation library for JIT and context generation. Android also
-registers the DSP library for execution. Loading a pure EPContext uses the DSP
-library without the preparation library or custom ONNX domain registration:
+registers the DSP library for execution. For pure EPContext loading, the Linux x86_64 simulator
+uses the host library, while device workflows use the DSP library. Neither
+needs custom ONNX domain registration for MyAdd inside EPContext:
 
 | Session | Model | Domain registration | MyAdd package registration |
 | --- | --- | --- | --- |
-| Linux x86_64 JIT or AOT generation | Original ONNX graph | `example:MyAdd` | Preparation library with `:CPU` |
-| Android JIT or AOT generation | Original ONNX graph | `example:MyAdd` | Android preparation library with `:CPU` and matching DSP library with `:HTP` |
+| Linux x86_64 JIT or AOT generation | Original ONNX graph | Source model’s domain and op type | Preparation library with `:CPU` |
+| Android JIT or AOT generation | Original ONNX graph | Source model’s domain and op type | Android preparation library with `:CPU` and matching DSP library with `:HTP` |
+| Pure AOT loading on the Linux x86_64 simulator | EPContext model and its external binary | Not needed for MyAdd inside EPContext | Host library with `:CPU` |
 | Pure AOT loading on Android, Linux ARM64 or Windows ARM64 | EPContext model and its external binary | Not needed for MyAdd inside EPContext | Matching DSP library with `:HTP` |
 
 For example, the DSP-only registration is
