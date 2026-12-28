@@ -128,7 +128,7 @@ inline void AssertInverseGraph(const nlohmann::json& graph,
     ASSERT_EQ(slice->at("output_names").size(), 1u);
     const auto& ranges = slice->at("tensor_params").at(QNN_OP_STRIDED_SLICE_PARAM_RANGES);
     ASSERT_EQ(ranges.size(), 1u);
-    const auto& range = ranges.begin().value();
+    const auto range = ranges.begin().value();
     EXPECT_EQ(range.at("dims"), (Json{2, 3}));
     const auto& data = range.at("data");
     ASSERT_EQ(data.size(), 2u);
@@ -330,10 +330,9 @@ inline TestInputDef<float> MakeInverseInput(const InverseSpec& spec) {
   return TestInputDef<float>(spec.shape, false, generator.Uniform<float>(spec.shape, spec.min, spec.max));
 }
 
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
-
 // Shared QDQ model construction preserves contrib dtype/domain and
 // CPU-derived output parameters; observation adds no reference inference.
+// Match the session callers' compile scope; backend eligibility is checked at runtime.
 template <typename QuantType>
 GetTestQDQModelFn<QuantType> BuildQDQInverseTestCase(const std::vector<TestInputDef<float>>& input_defs,
                                                      const std::vector<ONNX_NAMESPACE::AttributeProto>& attrs,
@@ -375,8 +374,6 @@ GetTestQDQModelFn<QuantType> BuildQDQInverseTestCase(const std::vector<TestInput
                                                      use_contrib_qdq);
   };
 }
-
-#endif
 
 #endif  // Full ORT session support
 

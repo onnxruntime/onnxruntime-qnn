@@ -578,6 +578,95 @@ TEST_F(QnnHTPBackendTests, LSTM_QDQ_sanity_bidirectional_Y_c_only) {
                                ExpectedEPNodeAssignment::All);
 }
 
+// Builds an LSTM whose bias B is a constant int32 initializer behind a standalone DequantizeLinear
+// (int32 B + per-tensor scale/zero-point). X, W, R, initial_h and initial_c go through uint8 Q->DQ pairs.
+// There is no QDQ selector for LSTM, so every DQ stays standalone. HTP's Dequantize has no SFIXED_POINT_32 input,
+// so the int32 bias DQ must be folded to a static float tensor by QNN EP rather than emitted as a Dequantize op.
+static GetTestModelFn BuildLSTMWithConstInt32BiasDQTestCase(const std::string& direction,
+                                                            uint32_t seq_len,
+                                                            uint32_t batch_size,
+                                                            uint32_t input_size,
+                                                            uint32_t hidden_size,
+                                                            float bias_scale,
+                                                            int32_t bias_zero_point) {
+  return [direction, seq_len, batch_size, input_size, hidden_size, bias_scale,
+          bias_zero_point](ModelTestBuilder& builder) {
+    const uint32_t num_direction = direction == "bidirectional" ? 2 : 1;
+
+    auto add_qdq_input = [&builder](const char* name, const TestInputDef<float>& def) -> std::string {
+      MakeTestInput(builder, name, def);
+      QuantParams<uint8_t> qparams = GetTestInputQuantParams<uint8_t>(def);
+      return AddQDQNodePair<uint8_t>(builder, std::string("qdq_") + name, name, qparams.scale, qparams.zero_point);
+    };
+
+    const std::string x_name = add_qdq_input("X", TestInputDef<float>({seq_len, batch_size, input_size},
+                                                                      false, -1.0f, 1.0f));
+    const std::string w_name = add_qdq_input("W", TestInputDef<float>({num_direction, 4 * hidden_size, input_size},
+                                                                      false, -1.0f, 1.0f));
+    const std::string r_name = add_qdq_input("R", TestInputDef<float>({num_direction, 4 * hidden_size, hidden_size},
+                                                                      false, -1.0f, 1.0f));
+    const std::string h_name = add_qdq_input("initial_h", TestInputDef<float>({num_direction, batch_size, hidden_size},
+                                                                              false, -1.0f, 1.0f));
+    const std::string c_name = add_qdq_input("initial_c", TestInputDef<float>({num_direction, batch_size, hidden_size},
+                                                                              false, -1.0f, 1.0f));
+
+    // B: constant int32 initializer -> DequantizeLinear. A ramp keeps values in a modest float range.
+    const size_t num_bias_elems = static_cast<size_t>(num_direction) * 8 * hidden_size;
+    std::vector<int32_t> bias_q(num_bias_elems);
+    for (size_t i = 0; i < num_bias_elems; ++i) {
+      bias_q[i] = (static_cast<int32_t>(i) - static_cast<int32_t>(num_bias_elems / 2)) * 20;
+    }
+    builder.MakeInitializer<int32_t>("B_q", {static_cast<int64_t>(num_direction), static_cast<int64_t>(8 * hidden_size)},
+                                     bias_q);
+    builder.AddDequantizeLinearNode<int32_t>("B_dq", "B_q", bias_scale, bias_zero_point, "B_f32");
+
+    builder.MakeOutput("Y");
+    builder.MakeOutput("Y_h");
+    builder.MakeOutput("Y_c");
+
+    std::vector<ONNX_NAMESPACE::AttributeProto> attrs;
+    attrs.push_back(builder.MakeStringAttribute("direction", direction));
+    attrs.push_back(builder.MakeScalarAttribute("hidden_size", static_cast<int64_t>(hidden_size)));
+    attrs.push_back(builder.MakeScalarAttribute("layout", static_cast<int64_t>(0)));
+
+    // Inputs: X, W, R, B, sequence_lens (omitted), initial_h, initial_c, P (omitted).
+    builder.AddNode("lstm", "LSTM", {x_name, w_name, r_name, "B_f32", "", h_name, c_name, ""},
+                    {"Y", "Y_h", "Y_c"}, "", attrs);
+  };
+}
+
+// Runs the int32-bias-DQ LSTM on HTP and compares the outputs against CPU EP. The whole model must be assigned to QNN EP.
+static void RunHtpLSTMWithConstInt32BiasDQTest(const std::string& direction,
+                                               int32_t bias_zero_point,
+                                               float tolerance = 0.01f) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+  RunQnnModelTest(BuildLSTMWithConstInt32BiasDQTestCase(direction,
+                                                        /*seq_len*/ 6, /*batch_size*/ 3, /*input_size*/ 5,
+                                                        /*hidden_size*/ 4, /*bias_scale*/ 1e-3f, bias_zero_point),
+                  provider_options,
+                  /*opset_version*/ 22,
+                  EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(tolerance)});
+}
+
+// Constant int32 B behind a DQ (the pattern in sequencer_2d): bidirectional.
+TEST_F(QnnHTPBackendTests, LSTM_QDQ_const_int32_bias_dq_bidirectional) {
+  RunHtpLSTMWithConstInt32BiasDQTest("bidirectional", /*bias_zero_point*/ 0);
+}
+
+// Same, single direction.
+TEST_F(QnnHTPBackendTests, LSTM_QDQ_const_int32_bias_dq_forward) {
+  RunHtpLSTMWithConstInt32BiasDQTest("forward", /*bias_zero_point*/ 0);
+}
+
+// Non-zero bias zero-point: catches a sign error in the fold's zero-point/offset handling.
+TEST_F(QnnHTPBackendTests, LSTM_QDQ_const_int32_bias_dq_nonzero_zero_point) {
+  RunHtpLSTMWithConstInt32BiasDQTest("bidirectional", /*bias_zero_point*/ 25);
+  RunHtpLSTMWithConstInt32BiasDQTest("forward", /*bias_zero_point*/ -25);
+}
+
 // HTP Fp16
 TEST_F(QnnHTPBackendTests, LSTM_Fp16_sanity_forward) {
   std::string direction = "forward";

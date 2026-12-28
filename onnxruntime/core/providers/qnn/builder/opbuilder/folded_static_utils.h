@@ -49,5 +49,32 @@ inline Ort::Status GetConstantOrFoldedBytes(QnnModelWrapper& qnn_model_wrapper,
   return Ort::Status();
 }
 
+// Returns true if `node_unit` is a single-node DequantizeLinear/QuantizeLinear whose input 0 is a constant
+// initializer or a previously folded STATIC tensor, i.e. it is a candidate for compile-time folding.
+// This only checks the structural preconditions; the Fold* functions below may still fail (e.g. size cap).
+bool CanFoldConstantQdq(const QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit);
+
+// Folds a DequantizeLinear over a constant (or folded static) input at compile time.
+//
+// Computes `(q + offset) * scale` per element (QNN convention: offset = -zero_point), supporting per-tensor and
+// per-channel quantization and 8/16/32-bit fixed-point inputs. On success, registers a STATIC FLOAT_32 tensor under
+// the DQ output name, so consumers read a constant float tensor and no runtime Dequantize op is emitted.
+//
+// Returns an error (and adds nothing to the model wrapper) if the input has no quantization params, the output is
+// not FLOAT_32, the folded output exceeds kFoldedStaticMaxBytes, or the input data is inconsistent with its shape.
+// Callers that can fall back to normal lowering should treat an error as "do not fold".
+// Callers should check CanFoldConstantQdq() first.
+Ort::Status FoldConstantDequantizeLinear(QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit);
+
+// Folds a QuantizeLinear over a constant (or folded static) FLOAT_32 input at compile time.
+//
+// Quantizes the data with the Q output's scale/zero-point (per-tensor or per-channel) and registers a STATIC tensor
+// with the quantized dtype and quantization params under the Q output name.
+//
+// Returns an error (and adds nothing to the model wrapper) if the output has no quantization params, the input is
+// not FLOAT_32, the quantized output exceeds kFoldedStaticMaxBytes, or the input data is inconsistent with its shape.
+// Callers should check CanFoldConstantQdq() first.
+Ort::Status FoldConstantQuantizeLinear(QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit);
+
 }  // namespace qnn
 }  // namespace onnxruntime
