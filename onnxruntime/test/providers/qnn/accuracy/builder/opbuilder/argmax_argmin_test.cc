@@ -3,7 +3,7 @@
 //
 // Focused HTP QDQ accuracy and fallback-routing coverage for ArgMax and ArgMin.
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+#if !defined(ORT_MINIMAL_BUILD)
 
 #include <string>
 #include <vector>
@@ -94,4 +94,4 @@ TEST_F(QnnAcc_ArgMaxMin_AccuracyTest, RankGreaterThanFour_FallsBack) {
 }  // namespace test
 }  // namespace onnxruntime
 
-#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+#endif  // !defined(ORT_MINIMAL_BUILD)

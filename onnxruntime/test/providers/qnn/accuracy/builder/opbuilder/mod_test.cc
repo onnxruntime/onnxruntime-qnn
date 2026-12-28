@@ -1,7 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+#if !defined(ORT_MINIMAL_BUILD)
 
 #include <string>
 #include <vector>
@@ -50,4 +50,4 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace onnxruntime::test
 
-#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+#endif  // !defined(ORT_MINIMAL_BUILD)
