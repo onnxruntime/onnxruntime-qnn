@@ -109,6 +109,18 @@ inline void PopulateHtpGraphConfigs(
     graph_predication_config->customConfig = htp_graph_predication_config;
   }
 #endif
+
+#ifdef QNN_HTP_GRAPH_FLASH_ATTENTION_CONFIG_INIT
+  if (configs.htp_flash_attention_chunk_size != 0) {
+    gsl::not_null<QnnHtpGraph_CustomConfig_t*> flash_attention_config = configs_builder.PushCustomConfig();
+    flash_attention_config->option = QNN_HTP_GRAPH_CONFIG_OPTION_FLASH_ATTN_CONFIG;
+    flash_attention_config->flashAttentionConfig = {true, configs.htp_flash_attention_chunk_size};
+
+    gsl::not_null<QnnGraph_Config_t*> graph_config = configs_builder.PushConfig();
+    graph_config->option = QNN_GRAPH_CONFIG_OPTION_CUSTOM;
+    graph_config->customConfig = flash_attention_config;
+  }
+#endif
 }
 
 }  // namespace qnn

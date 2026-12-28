@@ -1742,6 +1742,18 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocWithShareEpContexts_Succeeds)
   }
 }
 
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_FlashAttentionChunkSize_RejectsInvalidValues) {
+  for (const char* value : {"-1", "257", "2147483648", "2048x"}) {
+    SCOPED_TRACE(value);
+    EpStubContext ctx;
+    ctx.log_severity = ORT_LOGGING_LEVEL_VERBOSE;
+    ctx.session_config[EPKey("htp_flash_attention_chunk_size")] = value;
+    auto factory = MakeFactory(ctx);
+    EXPECT_THROW({ auto ep = MakeEp(*factory, ctx); }, std::runtime_error);
+    ExpectLogged(ctx, ORT_LOGGING_LEVEL_ERROR, "htp_flash_attention_chunk_size must be 0 or a positive multiple of 256");
+  }
+}
+
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFieldsAndPerSocVtcm) {
 #if QNN_ARCH_ARM64 && !defined(QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE)
   GTEST_SKIP() << "Multi-SoC context generation requires cross-device prepare on ARM64.";
@@ -1758,6 +1770,9 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFie
   ctx.session_config[EPKey("enable_htp_matmul_lut")] = "0";
   ctx.session_config[EPKey("htp_num_cores")] = "3";
   ctx.session_config[EPKey("enable_htp_predication")] = "1";
+#ifdef QNN_HTP_GRAPH_FLASH_ATTENTION_CONFIG_INIT
+  ctx.session_config[EPKey("htp_flash_attention_chunk_size")] = "4096";
+#endif
 #ifdef QNN_HTP_CROSS_DEVICE_PREPARE_AVAILABLE
   ctx.session_config[EPKey("enable_htp_cross_device_prepare")] = "1";
 #endif
@@ -1777,6 +1792,9 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_MultiSocHtpConfigs_PreservesCommonFie
     EXPECT_TRUE(configs[i].enable_htp_fp16_clamp_overflow);
     EXPECT_FALSE(configs[i].enable_htp_matmul_lut);
     EXPECT_EQ(configs[i].htp_num_cores, 3u);
+#ifdef QNN_HTP_GRAPH_FLASH_ATTENTION_CONFIG_INIT
+    EXPECT_EQ(configs[i].htp_flash_attention_chunk_size, 4096u);
+#endif
 #ifdef QNN_HTP_PREDICATION_AVAILABLE
     EXPECT_TRUE(configs[i].enable_htp_predication);
 #else
@@ -2150,12 +2168,32 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, PredicationUnavailable_NotPushed) {
 }
 #endif
 
+#ifdef QNN_HTP_GRAPH_FLASH_ATTENTION_CONFIG_INIT
+TEST(QnnUnit_PopulateHtpGraphConfigsTest, FlashAttentionOnlyEmittedForPositiveChunkSizeOnHtp) {
+  qnn::HtpGraphConfigs_t configs{};
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> defaults(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, defaults);
+  EXPECT_EQ(FindHtpGraphOption(defaults, QNN_HTP_GRAPH_CONFIG_OPTION_FLASH_ATTN_CONFIG), nullptr);
+
+  configs.htp_flash_attention_chunk_size = 4096;
+  qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> enabled(
+      QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
+  qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::HTP, configs, enabled);
+  auto* flash_attention = FindHtpGraphOption(enabled, QNN_HTP_GRAPH_CONFIG_OPTION_FLASH_ATTN_CONFIG);
+  ASSERT_NE(flash_attention, nullptr);
+  EXPECT_TRUE(flash_attention->flashAttentionConfig.enable);
+  EXPECT_EQ(flash_attention->flashAttentionConfig.chunkSize, 4096u);
+}
+#endif
+
 TEST(QnnUnit_PopulateHtpGraphConfigsTest, NonHtpBackend_SkipsAll) {
   qnn::HtpGraphConfigs_t configs{};
   configs.htp_num_cores = 4;
   configs.vtcm_size_in_mb = 8;
   configs.enable_htp_fp16_precision = true;
   configs.enable_htp_predication = true;
+  configs.htp_flash_attention_chunk_size = 4096;
   qnn::QnnConfigsBuilder<QnnGraph_Config_t, QnnHtpGraph_CustomConfig_t> builder(
       QNN_GRAPH_CONFIG_INIT, QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT);
   qnn::PopulateHtpGraphConfigs(qnn::QnnBackendType::CPU, configs, builder);
@@ -2208,8 +2246,8 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, MultipleConfigs_AllPushed) {
 TEST(QnnUnit_PopulateHtpGraphConfigsTest, StructLayout_SizeGuard) {
   qnn::HtpGraphConfigs_t full_init{0,
                                    qnn::HtpGraphFinalizationOptimizationMode::kDefault,
-                                   false, false, false, false,
-                                   0u, false};
+                                   false, false, false, false, false,
+                                   0u, 0u};
   (void)full_init;
   static_assert(sizeof(qnn::HtpGraphConfigs_t) <= 20,
                 "HtpGraphConfigs_t exceeded size bound - review aggregate init sites and this test");
