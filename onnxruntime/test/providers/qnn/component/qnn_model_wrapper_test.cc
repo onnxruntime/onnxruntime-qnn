@@ -131,6 +131,70 @@ std::unique_ptr<qnn::QnnModelWrapper> MakeWrapperWithOverrides(
 }
 }  // namespace
 
+namespace {
+size_t tensor_name_graph_reads = 0;
+
+std::unique_ptr<qnn::QnnModelWrapper> CreateTensorNameTestWrapper(
+    QnnModelWrapperTestContext& ctx, const FakeGraph& graph) {
+  return std::make_unique<qnn::QnnModelWrapper>(
+      *graph.AsGraph(), ctx.MakeApiPtrs(), ctx.null_logger_, *ctx.backend_manager.Get(),
+      ctx.input_info, ctx.output_info, qnn::ModelSettings{});
+}
+}  // namespace
+
+TEST(QnnUnit_ModelWrapperTest, TensorNames_CachedAcrossManyQueries) {
+  QnnModelWrapperTestContext ctx;
+  InstallFakeGraphApiStubs(ctx.stub_ort_api);
+  tensor_name_graph_reads = 0;
+  ctx.stub_ort_api.Graph_GetNodes = [](const OrtGraph* graph, const OrtNode** nodes,
+                                       size_t count) noexcept -> OrtStatus* {
+    ++tensor_name_graph_reads;
+    const auto& fake_graph = *reinterpret_cast<const FakeGraph*>(graph);
+    for (size_t i = 0; i < count; ++i) {
+      nodes[i] = fake_graph.nodes[i].AsNode();
+    }
+    return nullptr;
+  };
+  OrtGlobalApiOverride api_guard(&ctx.stub_ort_api);
+  FakeValueInfo input{"future_input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2, 3}};
+  FakeValueInfo output{"future_output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2, 3}};
+  FakeValueInfo initializer{"unused_initializer", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1}};
+  FakeGraph graph{{FakeNode{"node", "Trilu", "", 14, {&input, nullptr}, {&output}}},
+                  {&input},
+                  {&output},
+                  {&initializer}};
+  auto wrapper = CreateTensorNameTestWrapper(ctx, graph);
+  EXPECT_TRUE(wrapper->IsTensorNameInUse(input.name));
+  EXPECT_TRUE(wrapper->IsTensorNameInUse(output.name));
+  EXPECT_TRUE(wrapper->IsTensorNameInUse(initializer.name));
+  for (size_t i = 0; i < 1000; ++i) {
+    EXPECT_FALSE(wrapper->IsTensorNameInUse("generated_" + std::to_string(i)));
+  }
+  EXPECT_EQ(tensor_name_graph_reads, 1u);
+
+  qnn::QnnTensorWrapper tensor("generated_0", QNN_TENSOR_TYPE_NATIVE, QNN_DATATYPE_FLOAT_32,
+                               qnn::QnnQuantParamsWrapper(), std::vector<uint32_t>{1});
+  ASSERT_TRUE(wrapper->AddTensorWrapper(std::move(tensor)));
+  EXPECT_TRUE(wrapper->IsTensorNameInUse("generated_0"));
+  EXPECT_EQ(tensor_name_graph_reads, 1u);
+}
+
+TEST(QnnUnit_ModelWrapperTest, TensorNames_SeparateGraphCaches) {
+  QnnModelWrapperTestContext ctx;
+  InstallFakeGraphApiStubs(ctx.stub_ort_api);
+  OrtGlobalApiOverride api_guard(&ctx.stub_ort_api);
+  FakeValueInfo first_initializer{"first", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1}};
+  FakeValueInfo second_initializer{"second", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1}};
+  FakeGraph first_graph{{}, {}, {}, {&first_initializer}};
+  FakeGraph second_graph{{}, {}, {}, {&second_initializer}};
+  auto first = CreateTensorNameTestWrapper(ctx, first_graph);
+  auto second = CreateTensorNameTestWrapper(ctx, second_graph);
+  EXPECT_TRUE(first->IsTensorNameInUse("first"));
+  EXPECT_FALSE(first->IsTensorNameInUse("second"));
+  EXPECT_TRUE(second->IsTensorNameInUse("second"));
+  EXPECT_FALSE(second->IsTensorNameInUse("first"));
+}
+
 // Verifies IsQnnTensorWrapperExist returns false before adding and true after.
 TEST(QnnUnit_ModelWrapperTest, IsQnnTensorWrapperExist_TrueAfterAdd_FalseBeforeAdd) {
   QnnModelWrapperTestContext ctx;

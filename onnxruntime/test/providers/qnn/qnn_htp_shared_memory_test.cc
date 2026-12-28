@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -71,6 +72,19 @@ ProviderOptions MakeHtpOptions(bool enable_shared_memory = true) {
   if (enable_shared_memory) {
     options["enable_htp_shared_memory_allocator"] = "1";
   }
+  return options;
+}
+
+ProviderOptions MakePartitionedHtpOptions(const QnnScopedTempDir& temp, bool enable_shared_memory = true) {
+  auto options = MakeHtpOptions(enable_shared_memory);
+  options["enable_htp_fp16_precision"] = "1";
+  // Keep the CPU boundary even when the HTP backend can run Trilu.
+  const auto affinity_path = temp.path() / "op_affinity.json";
+  std::ofstream config(affinity_path);
+  config << R"({"op_type":{"Trilu":"cpu"}})";
+  config.close();
+  EXPECT_TRUE(config.good());
+  options["op_affinity"] = affinity_path.string();
   return options;
 }
 
@@ -724,8 +738,8 @@ TEST_F(QnnHTPBackendTests, untracked_host_accessible_memory_falls_back_to_client
 // htp_shared_memory_output_uses_memhandle_branch.
 TEST_F(QnnHTPBackendTests, htp_shared_memory_partition_automatic_allocations_use_cpu) {
   SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
-  ProviderOptions options = MakeHtpOptions();
-  options["enable_htp_fp16_precision"] = "1";
+  QnnScopedTempDir temp;
+  const auto options = MakePartitionedHtpOptions(temp);
 
   const std::vector<int64_t> shape = {1, 3, 3};
   std::vector<float> input_values = {1, 2, 3, 4, 5, 6, 7, 8, 9};
@@ -2142,8 +2156,8 @@ TEST_F(QnnHTPBackendTests, host_allocation_import_consumed_by_cpu_ep) {
 // and bind as clientBuf (htp_shared_memory_partition_automatic_allocations_use_cpu), with or without the shared-memory
 // allocator option.
 void RunPartitionedModelOnImportedHostMemory(bool enable_shared_memory_allocator) {
-  ProviderOptions options = MakeHtpOptions(enable_shared_memory_allocator);
-  options["enable_htp_fp16_precision"] = "1";
+  QnnScopedTempDir temp;
+  const auto options = MakePartitionedHtpOptions(temp, enable_shared_memory_allocator);
 
   const std::array<int64_t, 2> shape = {3, 3};
   std::unique_ptr<ModelAndBuilder> model;

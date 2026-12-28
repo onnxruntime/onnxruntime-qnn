@@ -321,10 +321,9 @@ GetTestModelFn BuildIfQDQTestCase(const std::vector<int64_t>& shape,
   };
 }
 
-// Like BuildIfTestCase, but the upstream producer of `x` is Trilu (not in the QNN
-// op factory) instead of Sigmoid. ORT places Trilu on the CPU EP, so the implicit
-// input `x` consumed by both branches must cross a CPU -> QNN partition boundary.
-// Exercises ProcessInputs's manual implicit-input registration on the cross-partition path.
+// Like BuildIfTestCase, but the upstream producer of `x` is Trilu with a
+// runtime diagonal. QNN only supports constant diagonals, so Trilu stays on
+// the CPU EP and the If branches' implicit input has no QNN producer.
 GetTestModelFn BuildIfCrossPartitionImplicitInputTestCase(const std::vector<int64_t>& shape,
                                                           const std::string& if_output_name,
                                                           const std::string& then_output_name,
@@ -336,7 +335,8 @@ GetTestModelFn BuildIfCrossPartitionImplicitInputTestCase(const std::vector<int6
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<float>(i + 1);
 
     builder.MakeInput<float>("x_in", shape, data);
-    builder.AddNode("x_trilu", "Trilu", {"x_in"}, {"x"});
+    builder.MakeInput<int64_t>("k", {}, {0});
+    builder.AddNode("x_trilu", "Trilu", {"x_in", "k"}, {"x"});
     builder.MakeInputBool("cond", {1});
     builder.MakeOutput<float>(if_output_name, shape);
 
