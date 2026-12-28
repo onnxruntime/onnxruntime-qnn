@@ -30,6 +30,20 @@ binary, without resetting counters between stages; coverage collection follows
 all test phases. The baseline scopes differ intentionally, while both use the
 same tier exclusions and the same selector.
 
+The Linux archive-backed internal-symbol test job sets
+`QNN_TEST_INPUTS_FROM_ARCHIVE=1` for golden preparation and routing. Version
+resolution reads only the extracted `qairt-sdk.yaml` and producer ORT version.
+Prebuilt inputs use the existing `ort-runtime-version.txt` stamp. Source inputs
+use `ort-source-version.txt`, which does not enable prebuilt testdata validation.
+The configured QAIRT manifest and source-built ORT version stamp are added only
+to the Ubuntu x86_64 and manylinux ARM64 internal-symbol handoff archives; other
+archives keep their existing prebuilt ORT stamp behavior. The full producer
+CMake cache is not packed.
+Missing version metadata disables golden gating and keeps Accuracy execution;
+the consumer never follows the producer's absolute SDK or ORT paths. Native
+builds and other platforms retain their existing version lookup. CustomOp SDK
+identity validation remains separate and unchanged.
+
 `export_accuracy_routing.py` builds evidence and `select_accuracy_from_routing.py`
 validates the current invocation's verdict, full registered Accuracy inventory,
 versions, source SHA, and required Snapshot pairs before emitting a filter.
@@ -181,3 +195,29 @@ Coverage still collects its report before returning failure.
 The Accuracy inventory accepts all `QnnAcc_*` suites. Cases without an exact
 Snapshot pair are unmapped and always run; accepting independent suites does
 not broaden the exact pairing or trusted-match conditions required for skips.
+
+## Archive-backed Linux validation
+
+Ubuntu x86_64 and manylinux ARM64 internal-symbol builds publish their
+per-architecture archive through the shared `internal-symbol-test-inputs` action
+after Artifactory uploads. A separate test job downloads and extracts that archive
+plus shared testdata. Ubuntu prepares aligned goldens and runs the same baseline
+and testcase routing flow; ARM64 retains its existing validation. Failed test jobs
+can be rerun using retained Actions inputs without rebuilding.
+
+Set `build_test_same_runner: false` when running internal-symbol tests for either
+target. The CI callers already set this value; use it for manual runs as well.
+
+See [Shared Linux CI and coverage flow](#shared-linux-ci-and-coverage-flow) for
+the version metadata included in the archive. Native Linux `x86_64` retains its
+existing same-runner build/test path; it has no internal-symbol archive/extraction
+handoff.
+
+Producer outputs are cleaned on the build runner after publication. Extracted
+test outputs and goldens are cleaned on the test runner after result uploads.
+Windows uploads use the archive already created by the build task; the shared
+action does not repack it. Windows validation and production artifact settings
+are preserved.
+
+Routing evidence now records `producer.job = test` for Ubuntu Linux. Cross-platform
+consumers must validate that actual job identity when adopting this workflow.
