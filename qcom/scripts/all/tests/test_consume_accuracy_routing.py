@@ -5,7 +5,6 @@
 
 import ast
 import copy
-import hashlib
 import importlib.util
 import json
 import os
@@ -16,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from export_accuracy_routing import routing_payload_sha256
 
 SCRIPT = Path(__file__).resolve().parents[1] / "consume_accuracy_routing.py"
 SPEC = importlib.util.spec_from_file_location("routing_consumer", SCRIPT)
@@ -34,17 +34,14 @@ IDENTITY = {
 
 
 def sign(artifact):
-    payload = {key: value for key, value in artifact.items() if key != "payload_sha256"}
-    artifact["payload_sha256"] = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    artifact["payload_sha256"] = routing_payload_sha256(artifact)
 
 
 @pytest.fixture
 def inputs():
     artifact = {
         "evidence_granularity": "testcase",
-        "decision_granularity": "operator_group",
+        "decision_granularity": "testcase",
         "producer": {
             **IDENTITY,
             "job": "build",
@@ -98,6 +95,23 @@ def test_match_proposes_skip_without_changing_execution(inputs):
     assert result["would_skip"] == 1
     assert not result["target_execution_changed"]
     assert result["false_skip_candidates"] == 0
+
+
+@pytest.mark.parametrize(
+    ("granularity", "reason"),
+    [("operator_group", "invalid_artifact_contract"), ("none", "no_routing_decision")],
+)
+def test_non_testcase_decisions_do_not_authorize_skips(inputs, granularity, reason):
+    artifact, target, policy = inputs
+    artifact["decision_granularity"] = granularity
+    sign(artifact)
+
+    result = CONSUMER.select_shadow(artifact, target, policy, IDENTITY)
+
+    assert reason in result["fallback_reasons"]
+    assert result["would_skip"] == 0
+    assert result["would_run"] == 1
+    assert result["cases"][0]["actual_outcome"] == "passed"
 
 
 def test_provider_observation_never_authorizes_skip(inputs):
@@ -278,7 +292,6 @@ def test_shadow_windows_artifact_name_matches_producer(runner_arch, python_versi
         "force",
         "incomplete",
         "producer_failure",
-        "target_identity",
         "build_identity",
         "target_arch",
         "drift",
@@ -310,8 +323,6 @@ def test_uncertainty_proposes_run(inputs, change):
         artifact["selection_complete"] = False
     elif change == "producer_failure":
         artifact["runner_exit_code"] = 1
-    elif change == "target_identity":
-        target["identity"] = {**IDENTITY, "run_id": "other"}
     elif change == "build_identity":
         target["build"]["identity"] = {**IDENTITY, "source_commit_sha": "other"}
     elif change == "target_arch":
@@ -331,11 +342,55 @@ def test_uncertainty_proposes_run(inputs, change):
     if change != "integrity":
         sign(artifact)
     else:
-        artifact["producer"]["qairt_version"] = "altered"
+        artifact["note"] = "Added after the producer calculated the digest"
     result = CONSUMER.select_shadow(artifact, target, policy, IDENTITY)
+    if change == "integrity":
+        assert "artifact_integrity_failure" in result["fallback_reasons"]
     assert result["would_skip"] == 0
     assert result["would_run"] == 1
     assert not result["target_execution_changed"]
+
+
+@pytest.mark.parametrize("field", ["run_attempt", "run_id", "source_commit_sha"])
+def test_stale_target_outcomes_are_not_reported(inputs, field):
+    artifact, target, policy = inputs
+    target["identity"] = {**IDENTITY, field: "previous"}
+
+    result = CONSUMER.select_shadow(artifact, target, policy, IDENTITY)
+
+    assert "target_identity_mismatch" in result["fallback_reasons"]
+    assert not result["target_evidence_complete"]
+    assert result["cases"] == []
+    assert all(result[key] is None for key in ("would_skip", "would_run", "false_skip_candidates"))
+    assert not result["target_execution_changed"]
+
+
+@pytest.mark.parametrize(
+    ("source_change", "reason"),
+    [
+        (None, "invalid_artifact_contract"),
+        ({"snapshots": None}, "invalid_artifact_contract"),
+        ({"producer": None}, "invalid_artifact_contract"),
+        ({"accuracy_decisions": [None]}, "invalid_artifact_contract"),
+        ({"versions_match": False}, "untrusted_golden_manifest"),
+    ],
+)
+def test_current_target_outcomes_survive_unusable_linux_evidence(inputs, source_change, reason):
+    artifact, target, policy = inputs
+    artifact = {} if source_change is None else artifact | source_change
+    sign(artifact)
+    target["accuracy_outcomes"][CASE] = "not_passed"
+
+    result = CONSUMER.select_shadow(artifact, target, policy, IDENTITY)
+
+    assert reason in result["fallback_reasons"]
+    assert result["target_evidence_complete"]
+    assert result["cases"][0]["accuracy_test_id"] == CASE
+    assert result["cases"][0]["actual_outcome"] == "not_passed"
+    assert result["cases"][0]["proposed_action"] == "run"
+    assert result["would_run"] == 1
+    assert result["would_skip"] == 0
+    assert result["false_skip_candidates"] == 0
 
 
 def test_failed_target_outcome_is_a_false_skip_candidate(inputs):

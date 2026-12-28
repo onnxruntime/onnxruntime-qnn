@@ -6,36 +6,44 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
+
+from export_accuracy_routing import routing_payload_sha256
 
 IDENTITY_FIELDS = ("source_commit_sha", "workflow_sha", "repository", "workflow_ref", "run_id", "run_attempt")
 
 
 def validate_inputs(artifact: dict, target: dict, policy: dict, expected: dict) -> list[str]:
     reasons = []
+    producer = artifact.get("producer", {})
+    manifest = artifact.get("golden_manifest", {})
     # Producer and consumer come from the same checkout/run. Validate fields,
     # rather than requiring the schema_version removed by the Linux producer.
     if (
         artifact.get("evidence_granularity") != "testcase"
-        or artifact.get("decision_granularity") not in ("none", "operator_group", "testcase")
+        or artifact.get("decision_granularity") not in ("none", "testcase")
         or not isinstance(artifact.get("snapshots"), list)
         or not isinstance(artifact.get("accuracy_decisions"), list)
+        or not isinstance(producer, dict)
+        or not isinstance(manifest, dict)
     ):
         reasons.append("invalid_artifact_contract")
-    payload = {key: value for key, value in artifact.items() if key != "payload_sha256"}
-    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    if artifact.get("payload_sha256") != digest:
+    if not isinstance(producer, dict):
+        producer = {}
+    if not isinstance(manifest, dict):
+        manifest = {}
+    if artifact.get("payload_sha256") != routing_payload_sha256(artifact):
         reasons.append("artifact_integrity_failure")
-    producer = artifact.get("producer", {})
     for label, value in (
         ("producer", producer),
         ("target", target.get("identity", {})),
         ("target_build", target.get("build", {}).get("identity", {})),
     ):
-        if any(not expected.get(key) or value.get(key) != expected[key] for key in IDENTITY_FIELDS):
+        if not isinstance(value, dict) or any(
+            not expected.get(key) or value.get(key) != expected[key] for key in IDENTITY_FIELDS
+        ):
             reasons.append(f"{label}_identity_mismatch")
     if producer.get("job") != "build":
         reasons.append("unexpected_producer_job")
@@ -63,7 +71,6 @@ def validate_inputs(artifact: dict, target: dict, policy: dict, expected: dict) 
         reasons.append("target_profile_mismatch")
     if producer.get("target_htp_arch") != 73 or producer.get("golden_profile") != policy.get("producer_golden_profile"):
         reasons.append("producer_profile_mismatch")
-    manifest = artifact.get("golden_manifest", {})
     for key in ("qairt_version", "ort_version"):
         value = producer.get(key)
         if not value or value != manifest.get(key) or value != target.get("build", {}).get(key):
@@ -75,20 +82,33 @@ def validate_inputs(artifact: dict, target: dict, policy: dict, expected: dict) 
 
 def select_shadow(artifact: dict, target: dict, policy: dict, expected: dict) -> dict:
     reasons = validate_inputs(artifact, target, policy, expected)
+    # Only the current Windows test attempt can supply observed outcomes. An
+    # older build or unusable Linux evidence prevents skips, but does not erase them.
+    target_is_current = "target_identity_mismatch" not in reasons
+    outcomes = target.get("accuracy_outcomes", {}) if target_is_current else {}
     decisions = {}
     snapshots = {}
-    for record in artifact.get("snapshots", []):
-        name = record["test_id"]
-        if name in snapshots:
-            raise ValueError("Duplicate Snapshot identity")
-        snapshots[name] = record["status"]
-    for decision in artifact.get("accuracy_decisions", []):
-        name = decision["accuracy_test_id"]
-        if name in decisions:
-            raise ValueError("Duplicate Accuracy decision")
-        decisions[name] = decision
+    if "invalid_artifact_contract" not in reasons and "no_routing_decision" not in reasons:
+        try:
+            for record in artifact["snapshots"]:
+                name = record["test_id"]
+                if name in snapshots:
+                    raise ValueError("Duplicate Snapshot identity")
+                snapshots[name] = record["status"]
+            for decision in artifact["accuracy_decisions"]:
+                name = decision["accuracy_test_id"]
+                if name in decisions:
+                    raise ValueError("Duplicate Accuracy decision")
+                snapshot_ids = decision.get("snapshot_test_ids", [])
+                if not isinstance(snapshot_ids, list) or not all(isinstance(value, str) for value in snapshot_ids):
+                    raise ValueError("Invalid Snapshot identity list")
+                decisions[name] = decision
+        except (KeyError, TypeError, ValueError):
+            reasons.append("invalid_artifact_contract")
+            decisions.clear()
+            snapshots.clear()
     results = []
-    for name, outcome in sorted(target.get("accuracy_outcomes", {}).items()):
+    for name, outcome in sorted(outcomes.items()):
         case_policy = policy.get("cases", {}).get(name, {})
         classification = case_policy.get("responsibility", "unresolved")
         decision = decisions.get(name, {})
@@ -118,7 +138,7 @@ def select_shadow(artifact: dict, target: dict, policy: dict, expected: dict) ->
                 "reasons": sorted(set(case_reasons)),
             }
         )
-    complete = "target_evidence_incomplete" not in reasons and bool(target.get("accuracy_outcomes"))
+    complete = "target_evidence_incomplete" not in reasons and bool(outcomes)
     return {
         "schema_version": 1,
         "mode": "shadow",
@@ -126,7 +146,7 @@ def select_shadow(artifact: dict, target: dict, policy: dict, expected: dict) ->
         "fallback_reasons": reasons,
         "cases": results,
         "target_evidence_complete": complete,
-        "target_evidence_errors": target.get("errors", []),
+        "target_evidence_errors": target.get("errors", []) if target_is_current else [],
         "would_skip": sum(case["proposed_action"] == "skip" for case in results) if complete else None,
         "would_run": sum(case["proposed_action"] == "run" for case in results) if complete else None,
         "false_skip_candidates": sum(case["false_skip_candidate"] for case in results) if complete else None,
@@ -176,7 +196,7 @@ def main() -> None:
         }
     result["fallback_reasons"].extend(read_errors)
     result["expected_identity"] = expected
-    if not inputs[1].get("accuracy_outcomes"):
+    if not result["cases"]:
         result["fallback_reasons"].append("target_accuracy_universe_unavailable")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
