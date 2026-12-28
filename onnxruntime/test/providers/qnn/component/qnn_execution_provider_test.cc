@@ -265,7 +265,7 @@ static std::unique_ptr<QnnEp> MakeEp(QnnEpFactory& factory, EpStubContext& ctx) 
   auto* fake_session_opts = reinterpret_cast<OrtSessionOptions*>(kFakeToken);
   auto* fake_logger = reinterpret_cast<OrtLogger*>(kFakeToken);
   return std::make_unique<QnnEp>(factory, "QNNExecutionProvider",
-                                 *fake_session_opts, fake_logger);
+                                 *fake_session_opts, std::vector<const OrtHardwareDevice*>{}, fake_logger);
 }
 
 // Asserts that ctx.log_records contains at least one entry at the given

@@ -515,9 +515,9 @@ Ort::Status QnnBackendManager::SetGlobalConfig() {
     // QNN forbids setting global config after backend creation. A retained HOST
     // backend for this same loaded library already applied the only HTP global
     // setting; each compilation still creates its own device and context.
-    if (host_backend_anchor_ && host_backend_anchor_->backend_initialized_ &&
-        host_backend_anchor_->configure_host_mode_ &&
-        host_backend_anchor_->backend_lib_handle_ == backend_lib_handle_) {
+    if (htp_compiler_backend_anchor_ && htp_compiler_backend_anchor_->backend_initialized_ &&
+        htp_compiler_backend_anchor_->configure_host_mode_ &&
+        htp_compiler_backend_anchor_->backend_lib_handle_ == backend_lib_handle_) {
       return Ort::Status();
     }
     machine_type_config.option = QNN_GLOBAL_CONFIG_OPTION_MACHINE_TYPE;
@@ -525,6 +525,26 @@ Ort::Status QnnBackendManager::SetGlobalConfig() {
     configs.push_back(&machine_type_config);
   }
 #endif
+
+  QnnGlobalConfig_t soc_model_config = QNN_GLOBAL_CONFIG_INIT;
+  if (IsGpuBackend(GetQnnBackendType())) {
+    const auto* device = GetActiveOrtDevice();
+    RETURN_IF(device == nullptr, "No GPU hardware device was provided to QNN EP.");
+    const auto* metadata = api_ptrs_.ort_api.HardwareDevice_Metadata(device);
+    const char* is_virtual = metadata ? api_ptrs_.ort_api.GetKeyValue(metadata, kOrtHardwareDevice_MetadataKey_IsVirtual)
+                                      : nullptr;
+    if (is_virtual != nullptr && std::strcmp(is_virtual, "1") == 0) {
+      if (gpu_compiler_backend_anchor_ && gpu_compiler_backend_anchor_->backend_initialized_ &&
+          IsGpuBackend(gpu_compiler_backend_anchor_->GetQnnBackendType()) &&
+          gpu_compiler_backend_anchor_->backend_lib_handle_ == backend_lib_handle_ &&
+          gpu_compiler_backend_anchor_->soc_model_ == soc_model_) {
+        return Ort::Status();
+      }
+      soc_model_config.option = QNN_GLOBAL_CONFIG_OPTION_SOC_MODEL;
+      soc_model_config.socModel = static_cast<Qnn_SocModel_t>(soc_model_);
+      configs.push_back(&soc_model_config);
+    }
+  }
 
   if (!configs.empty()) {
     RETURN_IF(qnn_interface_.globalConfigSet == nullptr,
@@ -715,7 +735,7 @@ Ort::Status QnnBackendManager::InitializeBackendCommon(const QNN_INTERFACE_VER_T
                                                        bool& initialized_flag,
                                                        const std::string& backend_label) {
   Qnn_ErrorHandle_t result = qnn_interface.backendCreate(log_handle,
-                                                         (const QnnBackend_Config_t**)backend_config_,
+                                                         backend_config_,
                                                          &backend_handle);
   RETURN_IF(QNN_BACKEND_NO_ERROR != result,
             ("Failed to initialize backend (" + backend_label + "). Error: " +
@@ -2843,7 +2863,18 @@ void QnnBackendManager::ReleaseResources() {
     validator_backend_lib_handle_ = nullptr;
   }
 
+  if (system_lib_handle_) {
+    result = UnloadLib(system_lib_handle_);
+    if (!result.IsOK()) {
+      ORT_CXX_LOG_PTR(logger_ptr_,
+                      ORT_LOGGING_LEVEL_ERROR,
+                      ("Failed to unload system library: " + result.GetErrorMessage()).c_str());
+    }
+    system_lib_handle_ = nullptr;
+  }
+
   backend_lib_loaded_ = false;
+  system_lib_loaded_ = false;
   backend_partial_setup_completed_ = false;
   backend_setup_completed_ = false;
 }
@@ -2922,6 +2953,24 @@ void* QnnBackendManager::LoadLib(const char* file_name, int flags, std::string& 
   }
   if (!mod) {
     error_msg = "load library failed";
+
+    DWORD dw = GetLastError();
+    if (dw != 0) {
+      char* message_buffer = nullptr;
+
+      size_t size = FormatMessageA(
+          FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+          NULL,
+          dw,
+          MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+          (LPSTR)&message_buffer,
+          0,
+          NULL);
+
+      error_msg = std::string(message_buffer, size);
+      LocalFree(message_buffer);
+    }
+
     return nullptr;
   }
 
@@ -3531,6 +3580,30 @@ void QnnBackendManager::DeallocateMappedDmaBuffers() {
   // If the failures occur on destruction, then there will be a memory leak
   // and will indicate a more fundamental issue in EP or QNN.
   mapped_fastrpc_buffers_ = std::move(failed_deregisters);
+}
+
+const OrtHardwareDevice* QnnBackendManager::GetActiveOrtDevice() const {
+  OrtHardwareDeviceType device_type;
+  if (IsNpuBackend(qnn_backend_type_)) {
+    device_type = OrtHardwareDeviceType_NPU;
+  } else if (IsGpuBackend(qnn_backend_type_)) {
+    device_type = OrtHardwareDeviceType_GPU;
+  } else if (IsCpuBackend(qnn_backend_type_)) {
+    device_type = OrtHardwareDeviceType_CPU;
+  } else {
+    return nullptr;
+  }
+
+  const auto is_device_type_matching = [this, device_type](const OrtHardwareDevice* device) {
+    return api_ptrs_.ort_api.HardwareDevice_Type(device) == device_type;
+  };
+
+  auto device_it = std::find_if(devices_.begin(), devices_.end(), is_device_type_matching);
+  if (device_it != devices_.end()) {
+    return *device_it;
+  } else {
+    return nullptr;
+  }
 }
 
 }  // namespace qnn

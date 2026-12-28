@@ -20,8 +20,10 @@ class QnnEpFactory : public OrtEpFactory, public ApiPtrs {
   QnnEpFactory(const char* ep_name, ApiPtrs ort_api_in);
   ~QnnEpFactory();
 
-  void RetainCompilerBackend(const std::shared_ptr<qnn::QnnBackendManager>& manager) const;
-  std::shared_ptr<qnn::QnnBackendManager> GetCompilerBackend() const;
+  void RetainHtpCompilerBackend(const std::shared_ptr<qnn::QnnBackendManager>& manager) const;
+  std::shared_ptr<qnn::QnnBackendManager> GetHtpCompilerBackend() const;
+  void RetainGpuCompilerBackend(const std::shared_ptr<qnn::QnnBackendManager>& manager) const;
+  std::shared_ptr<qnn::QnnBackendManager> GetGpuCompilerBackend() const;
 
   const OrtMemoryInfo* GetHostAccessibleMemoryInfo() const {
     return host_accessible_memory_info_.get();
@@ -89,7 +91,9 @@ class QnnEpFactory : public OrtEpFactory, public ApiPtrs {
   std::vector<OrtEpDevice*> ep_devices_;
   mutable std::mutex compiler_backend_mutex_;
   // Keep one warmed-up HTP backend alive across compiler sessions.
-  mutable std::shared_ptr<qnn::QnnBackendManager> compiler_backend_;
+  mutable std::shared_ptr<qnn::QnnBackendManager> htp_compiler_backend_;
+  // Keep one warmed-up GPU backend alive across compiler sessions.
+  mutable std::shared_ptr<qnn::QnnBackendManager> gpu_compiler_backend_;
 
   using HardwareDeviceUniquePtr = std::unique_ptr<OrtHardwareDevice, FuncDeleter<OrtHardwareDevice>>;
   // Retain synthesized hardware devices for every successful discovery call.

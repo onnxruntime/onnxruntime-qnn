@@ -125,6 +125,7 @@ class QnnSerializerConfig {
 
 // configuration values for QnnBackendManager creation
 struct QnnBackendManagerConfig {
+  gsl::span<const OrtHardwareDevice* const> devices;
   std::string backend_path;
   ProfilingLevel profiling_level_etw;
   ProfilingLevel profiling_level;
@@ -172,7 +173,8 @@ class QnnBackendManager : public IBackendManager,
                     const ApiPtrs& api_ptrs,
                     const Ort::Logger& logger,
                     PrivateConstructorTag)
-      : backend_path_(config.backend_path),
+      : devices_(config.devices.begin(), config.devices.end()),
+        backend_path_(config.backend_path),
         reused_io_limit_mb_(config.reused_io_limit_mb),
         htp_context_init_acceleration_(config.htp_context_init_acceleration),
         context_priority_(config.context_priority),
@@ -436,8 +438,12 @@ class QnnBackendManager : public IBackendManager,
   // Note that whether in host mode is meaningless if not on device.
   bool IsBackendHostMode() const { return configure_host_mode_; }
 
-  void SetHostBackendAnchor(const std::shared_ptr<QnnBackendManager>& manager) {
-    host_backend_anchor_ = manager;
+  void SetHtpCompilerBackendAnchor(const std::shared_ptr<QnnBackendManager>& manager) {
+    htp_compiler_backend_anchor_ = manager;
+  }
+
+  void SetGpuCompilerBackendAnchor(const std::shared_ptr<QnnBackendManager>& manager) {
+    gpu_compiler_backend_anchor_ = manager;
   }
 
 #ifdef QNN_FILE_MAPPED_WEIGHTS_AVAILABLE
@@ -690,6 +696,9 @@ class QnnBackendManager : public IBackendManager,
            (act_ver.major == min_ver.major && act_ver.minor == min_ver.minor && act_ver.patch >= min_ver.patch);
   }
 
+  const OrtHardwareDevice* GetActiveOrtDevice() const;
+
+  const std::vector<const OrtHardwareDevice*> devices_;
   const std::string backend_path_;
   std::recursive_mutex logger_recursive_mutex_;
   QNN_INTERFACE_VER_TYPE qnn_interface_ = QNN_INTERFACE_VER_TYPE_INIT;
@@ -704,11 +713,11 @@ class QnnBackendManager : public IBackendManager,
   void* system_lib_handle_ = nullptr;
   Qnn_BackendHandle_t backend_handle_ = nullptr;
   Qnn_BackendHandle_t validator_backend_handle_ = nullptr;
-  QnnBackend_Config_t** backend_config_ = nullptr;
+  const QnnBackend_Config_t** backend_config_ = nullptr;
   // GPU backend weight sharing config (valid only when GPU backend is active, lifetime: owned by this class)
   QnnGpuBackend_CustomConfig_t gpu_backend_custom_config_{};
   QnnBackend_Config_t backend_config_wrapper_{};
-  QnnBackend_Config_t* backend_configs_ptr_[2]{nullptr, nullptr};
+  const QnnBackend_Config_t* backend_configs_ptr_[2]{nullptr, nullptr};
   Qnn_LogHandle_t log_handle_ = nullptr;
   Qnn_LogHandle_t validator_log_handle_ = nullptr;
   Qnn_DeviceHandle_t device_handle_ = nullptr;
@@ -782,7 +791,9 @@ class QnnBackendManager : public IBackendManager,
   bool skip_backend_op_validation_ = false;
   bool configure_host_mode_ = false;
   // Keeps the initialized HOST backend alive while later managers use its global config.
-  std::shared_ptr<QnnBackendManager> host_backend_anchor_;
+  std::shared_ptr<QnnBackendManager> htp_compiler_backend_anchor_;
+  // Keeps the initialized virtual-GPU backend alive while later managers use its global config.
+  std::shared_ptr<QnnBackendManager> gpu_compiler_backend_anchor_;
 
   power::HtpPowerConfigManager htp_power_config_manager_;
 
