@@ -265,7 +265,7 @@ Warning: Enabling HTP Monolithic LSTM may improve session creation time, but thi
 
 |`"htp_flash_attention_chunk_size"`|Description|
 |---|---|
-|`"0"`|Default. Leave Flash Attention at the QNN backend default.|
+|`"0"`|Default. Do not enable Flash Attention on the HTP backend.|
 |Positive multiple of 256, up to `INT32_MAX`|Enable Flash Attention during graph compilation with this chunk size (for example, `"2048"`). Requires HTP v81 or later and a QAIRT SDK with HTP Flash Attention support. Has no effect when loading an existing context binary.|
 
 |`"enable_htp_spill_fill_buffer"`|Description|
