@@ -1093,6 +1093,14 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   }
 #endif
 
+  // HTP advacned activation fusion graph finalize config.
+  htp_graph_configs_.disable_htp_advanced_activation_fusion = ParseBoolOption(
+      ort_api,
+      session_options_,
+      FormatEPConfigKey("disable_htp_advanced_activation_fusion"),
+      false,
+      logger_);
+
   // Option to enable cross device prepare. Requires QAIRT >= 2.51.
   static constexpr const char* ENABLE_HTP_CROSS_DEVICE_PREPARE = "enable_htp_cross_device_prepare";
   auto enable_htp_cross_device_prepare = ParseBoolOption(ort_api,
@@ -3999,7 +4007,10 @@ OrtStatus* ORT_API_CALL QnnEp::SetDynamicOptionsImpl(_In_ OrtEp* this_ptr,
     } else if (key == kOrtEpDynamicOptionsQnnHtpPerformanceMode) {
       auto backend_type = ep->qnn_backend_manager_->GetQnnBackendType();
       if (qnn::QnnBackendType::HTP != backend_type && qnn::QnnBackendType::DSP != backend_type) {
-        return nullptr;
+        // Not applicable to this backend; skip only this option so later options are still processed.
+        ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_VERBOSE,
+                    ("EP dynamic option \"" + key + "\" only applies to the HTP/DSP backend; ignoring.").c_str());
+        continue;
       }
       qnn::HtpPerformanceMode htp_performance_mode = qnn::HtpPerformanceMode::kHtpDefault;
       ParseHtpPerformanceMode(value, htp_performance_mode, ep->logger_);

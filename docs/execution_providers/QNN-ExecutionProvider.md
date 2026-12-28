@@ -246,6 +246,11 @@ Refer to the [QAIRT SDK documentation](https://docs.qualcomm.com/doc/80-63442-10
 
 > **Note:** Starting with QAIRT 2.35, HTP floating-point operations use FP16 math on SoCs with floating-point model support, regardless of this setting. `htp_bf16_enable` configures BF16 separately on supported SoCs.
 
+|`"disable_htp_advanced_activation_fusion"`|Description|
+|---|---|
+|`"0"`|Default. Keep the QNN HTP backend's default behavior, which enables Conv + advanced activation fusions.|
+|`"1"`|Disable advanced activation fusions. This may improve numerical accuracy but may impact inference performance.|
+
 |`"enable_htp_monolithic_lstm"`|Description|
 |---|---|
 |'0'|Default. LSTM is expanded into per-timestep cells at the ORT layer.|
@@ -510,8 +515,8 @@ accuracy loss in MatMul operations. Compare accuracy and inference latency for y
 
 |`"force_symmetric_uint16_on_matmul"`|Description|
 |---|---|
-|`"0"`|Default. For supported MatMul nodes with two dynamic uint16 inputs, convert an asymmetric right-hand input to uint8, which can reduce accuracy.|
-|`"1"`|Convert the dynamic asymmetric right-hand input to symmetric uint16. This can improve accuracy but may increase inference latency. Older or unresolved HTP architectures ignore the option and use uint8.|
+|`"0"`|Default. For supported MatMul nodes with two dynamic uint16 inputs, use the estimated uint8 rounding error to choose the conversion of an asymmetric right-hand input. Use symmetric uint16 on HTP v73 or newer when the estimate exceeds `0.15` in tensor value units; otherwise use uint8.|
+|`"1"`|Override the heuristic and convert the dynamic asymmetric right-hand input to symmetric uint16 on HTP v73 or newer. This can improve accuracy but may increase inference latency. Older or unresolved HTP architectures ignore the option.|
 
 Only `"0"` and `"1"` are accepted; any other explicit value logs a warning and falls back to `"0"`.
 
