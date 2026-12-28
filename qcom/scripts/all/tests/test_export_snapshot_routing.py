@@ -13,17 +13,15 @@ from pathlib import Path
 import pytest
 import yaml
 
-SCRIPT = Path(__file__).resolve().parents[1] / "export_accuracy_routing.py"
-RUNNER = SCRIPT.with_name("run_snapshot_accuracy.sh")
+SCRIPT = Path(__file__).resolve().parents[1] / "export_snapshot_routing.py"
+RUNNER = SCRIPT.with_name("run_snapshot_routing.sh")
 SNAPSHOT = "QnnSnapshot_Clip_OpBuilderTest"
 ACCURACY = "QnnAcc_Clip_AccuracyTest"
 
 
-def export(tmp_path, snapshot, manifest, extra=(), snapshot_list=None, accuracy_list=None):
+def export(tmp_path, snapshot, manifest, extra=(), snapshot_list=None, target_list=None):
     (tmp_path / "snapshots.txt").write_text(snapshot_list or f"{SNAPSHOT}.\n  Case\n")
-    (tmp_path / "accuracy.txt").write_text(
-        accuracy_list or f"{ACCURACY}.\n  Case\nQnnAcc_Other_AccuracyTest.\n  Other\n"
-    )
+    (tmp_path / "accuracy.txt").write_text(target_list or f"{ACCURACY}.\n  Case\nQnnAcc_Other_AccuracyTest.\n  Other\n")
     (tmp_path / "snapshot.json").write_text(json.dumps(snapshot))
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))
     result = subprocess.run(
@@ -32,7 +30,7 @@ def export(tmp_path, snapshot, manifest, extra=(), snapshot_list=None, accuracy_
             str(SCRIPT),
             f"--snapshot-json={tmp_path / 'snapshot.json'}",
             f"--snapshot-list={tmp_path / 'snapshots.txt'}",
-            f"--accuracy-list={tmp_path / 'accuracy.txt'}",
+            f"--target-list={tmp_path / 'accuracy.txt'}",
             f"--manifest={tmp_path / 'manifest.json'}",
             f"--output={tmp_path / 'result.json'}",
             "--source-commit=" + "a" * 40,
@@ -199,7 +197,7 @@ def test_pairing_excludes_other_cases_and_variants(tmp_path):
         (None, "untrusted"),
     ],
 )
-def test_pairing_requires_both_snapshot_tiers_for_match(tmp_path, session_case, expected):
+def test_competing_snapshot_tiers_never_authorize_match(tmp_path, session_case, expected):
     session = "QnnSnapshot_Clip_SessionTest"
     data = snapshot(PASS)
     data["testsuites"].append(
@@ -212,8 +210,9 @@ def test_pairing_requires_both_snapshot_tiers_for_match(tmp_path, session_case, 
         ("--selection-complete",),
         snapshot_list=f"{SNAPSHOT}.\n  Case\n{session}.\n  Case\n",
     )
-    assert result["accuracy_decisions"][0]["snapshot_test_ids"] == [SNAPSHOT + ".Case", session + ".Case"]
-    assert result["accuracy_decisions"][0]["status"] == expected
+    assert result["accuracy_decisions"][0]["snapshot_test_ids"] == []
+    assert result["accuracy_decisions"][0]["status"] == "unmapped"
+    assert result["accuracy_decisions"][0]["runner_action"] == "run"
 
 
 def test_partial_group_drift_preserves_independent_testcase_evidence(tmp_path):
@@ -225,7 +224,7 @@ def test_partial_group_drift_preserves_independent_testcase_evidence(tmp_path):
         MANIFEST,
         ("--selection-complete",),
         snapshot_list=f"{SNAPSHOT}.\n  Case\n  Other\n",
-        accuracy_list=f"{ACCURACY}.\n  Case\n  Other\n  Unpaired\n",
+        target_list=f"{ACCURACY}.\n  Case\n  Other\n  Unpaired\n",
     )
     decisions = {case["accuracy_test_id"]: case for case in result["accuracy_decisions"]}
     assert decisions[ACCURACY + ".Case"]["status"] == "match"
@@ -283,14 +282,14 @@ def test_selected_filter_contains_drift_and_unmapped_but_not_match(tmp_path):
         MANIFEST,
         ("--selection-complete",),
         snapshot_list=f"{SNAPSHOT}.\n  Case\n  Other\n",
-        accuracy_list=f"{ACCURACY}.\n  Case\n  Other\n  Unpaired\n",
+        target_list=f"{ACCURACY}.\n  Case\n  Other\n  Unpaired\n",
     )
     subprocess.run(
         [
             sys.executable,
-            str(SCRIPT.with_name("select_accuracy_from_routing.py")),
+            str(SCRIPT.with_name("select_tests_from_routing.py")),
             f"--verdict={tmp_path / 'result.json'}",
-            f"--accuracy-list={tmp_path / 'accuracy.txt'}",
+            f"--target-list={tmp_path / 'accuracy.txt'}",
             f"--output={filter_file}",
             "--source-commit=" + "a" * 40,
             "--qairt-version=2.52",
@@ -302,8 +301,8 @@ def test_selected_filter_contains_drift_and_unmapped_but_not_match(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX fake executable fixture")
-@pytest.mark.parametrize("drift, accuracy_exit", [(False, 0), (True, 0), (True, 1)])
-def test_runner_exports_observed_selection_and_preserves_exit(tmp_path, drift, accuracy_exit):
+@pytest.mark.parametrize("drift, target_exit", [(False, 0), (True, 0), (True, 1)])
+def test_runner_exports_observed_selection_and_preserves_exit(tmp_path, drift, target_exit):
     binary_dir = tmp_path / "build" / "Release"
     binary_dir.mkdir(parents=True)
     provider = binary_dir / "onnxruntime_provider_test"
@@ -328,7 +327,7 @@ suite = {{'name': '{SNAPSHOT}' if is_snapshot else '{ACCURACY}',
           'failures': int(is_snapshot and {drift!r}), 'errors': 0, 'testsuite': [case]}}
 output = next(arg.removeprefix('--gtest_output=json:') for arg in args if arg.startswith('--gtest_output=json:'))
 Path(output).write_text(json.dumps({{'testsuites': [suite]}}))
-raise SystemExit(int({drift!r}) if is_snapshot else {accuracy_exit})
+raise SystemExit(int({drift!r}) if is_snapshot else {target_exit})
 """
     )
     provider.chmod(0o755)
@@ -359,11 +358,11 @@ raise SystemExit(int({drift!r}) if is_snapshot else {accuracy_exit})
     actual = subprocess.run(
         [*command, f"--emit-routing-result={output}"], env=env, capture_output=True, text=True, check=False
     )
-    assert baseline.returncode == actual.returncode == accuracy_exit
+    assert baseline.returncode == actual.returncode == target_exit
     result = json.loads(output.read_text())
     assert result["selection_complete"]
     assert result["accuracy_decisions"][0]["runner_action"] == ("run" if drift else "skip")
-    assert result["runner_exit_code"] == accuracy_exit
+    assert result["runner_exit_code"] == target_exit
     assert execution_log.read_text() == baseline_execution
 
     def published_outputs():
@@ -385,7 +384,7 @@ raise SystemExit(int({drift!r}) if is_snapshot else {accuracy_exit})
         text=True,
         check=False,
     )
-    assert failed_export.returncode == accuracy_exit
+    assert failed_export.returncode == target_exit
     assert "Routing artifact export failed" in failed_export.stderr
     assert execution_log.read_text() == baseline_execution
     assert "routing_result_path" not in published_outputs()
@@ -404,7 +403,7 @@ raise SystemExit(int({drift!r}) if is_snapshot else {accuracy_exit})
             text=True,
             check=False,
         )
-        assert preparation_failure.returncode == accuracy_exit
+        assert preparation_failure.returncode == target_exit
         assert execution_log.read_text() == baseline_execution
         assert "Routing artifact preparation failed" in preparation_failure.stderr
         assert "routing_result_path" not in published_outputs()
@@ -428,7 +427,7 @@ raise SystemExit(int({drift!r}) if is_snapshot else {accuracy_exit})
             text=True,
             check=False,
         )
-        assert preparation_failure.returncode == accuracy_exit
+        assert preparation_failure.returncode == target_exit
         assert execution_log.read_text() == baseline_execution
         assert output.read_text() == "stale result"
         assert "routing_result_path" not in published_outputs()

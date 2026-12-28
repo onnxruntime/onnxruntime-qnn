@@ -8,14 +8,18 @@ import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from export_accuracy_routing import read_snapshot_report
+from export_snapshot_routing import read_gtest_report
 
 
-def convert_report(source: Path, output: Path, routing: Path | None = None) -> None:
+def convert_report(
+    source: Path, output: Path, routing: Path | None = None, additional_input: Path | None = None
+) -> None:
     output.unlink(missing_ok=True)
     suites: dict[str, dict[str, dict]] = {}
-    if source.exists():
-        for suite in read_snapshot_report(source)["testsuites"]:
+    for input_path in (source, additional_input):
+        if input_path is None or not input_path.exists():
+            continue
+        for suite in read_gtest_report(input_path)["testsuites"]:
             name = suite["name"]
             cases = suites.setdefault(name, {})
             for case in suite.get("testsuite", []):
@@ -25,17 +29,19 @@ def convert_report(source: Path, output: Path, routing: Path | None = None) -> N
     if routing is not None and routing.exists():
         result = json.loads(routing.read_text(encoding="utf-8"))
         if result.get("selection_complete") is True:
-            for decision in result["accuracy_decisions"]:
+            decisions = [(case, "accuracy_test_id") for case in result["accuracy_decisions"]]
+            decisions += [(case, "integration_test_id") for case in result.get("integration_decisions", [])]
+            for decision, field in decisions:
                 if decision.get("runner_action") != "skip":
                     continue
-                suite, name = decision["accuracy_test_id"].split(".", 1)
+                suite, name = decision[field].split(".", 1)
                 suites.setdefault(suite, {}).setdefault(
                     name,
                     {
                         "name": name,
                         "status": "NOTRUN",
                         "result": "SKIPPED",
-                        "skip_reason": "Accuracy execution skipped by trusted matching Snapshot evidence.",
+                        "skip_reason": "Target execution skipped by trusted matching Snapshot evidence.",
                     },
                 )
     if not any(suites.values()):
@@ -88,8 +94,9 @@ def main() -> None:
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--routing", type=Path)
+    parser.add_argument("--additional-input", type=Path)
     args = parser.parse_args()
-    convert_report(args.input, args.output, args.routing)
+    convert_report(args.input, args.output, args.routing, args.additional_input)
 
 
 if __name__ == "__main__":

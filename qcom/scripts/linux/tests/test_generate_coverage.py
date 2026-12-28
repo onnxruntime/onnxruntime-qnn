@@ -49,9 +49,11 @@ def test_failed_snapshot_uses_accuracy_fallback_or_fails_when_accuracy_skipped(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         'case " $* " in\n'
-        '  *" --gtest_list_tests "*) printf "QnnAcc_Clip_AccuracyTest.\\n  Case/Clip_f32\\n" ;;\n'
-        '  *" --gtest_filter=QnnSnapshot_* "*) exit 1 ;;\n'
-        '  *" --gtest_filter=QnnAcc_* "*) echo "$*" >> "${FAKE_FILTER_LOG}" ;;\n'
+        '  *" --gtest_list_tests "*)\n'
+        '    case " $* " in *"--gtest_filter=QnnSnapshot_"*) tier="QnnSnapshot_Clip_OpBuilderTest" ;; *) tier="QnnAcc_Clip_AccuracyTest" ;; esac\n'
+        '    printf "%s.\\n  Case/Clip_f32\\n" "$tier" ;;\n'
+        '  *" --gtest_filter=QnnSnapshot_"*) exit 1 ;;\n'
+        '  *" --gtest_filter=QnnAcc_Clip_AccuracyTest.Case/Clip_f32"*) echo "$*" >> "${FAKE_FILTER_LOG}" ;;\n'
         "esac\n",
     )
     _write_executable(
@@ -112,4 +114,4 @@ def test_failed_snapshot_uses_accuracy_fallback_or_fails_when_accuracy_skipped(
         assert (config_dir / "coverage/coverage.xml").is_file()
         assert not filter_log.exists()
     else:
-        assert "--gtest_filter=QnnAcc_*" in filter_log.read_text()
+        assert "--gtest_filter=QnnAcc_Clip_AccuracyTest.Case/Clip_f32" in filter_log.read_text()

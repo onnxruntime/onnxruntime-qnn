@@ -4,10 +4,10 @@
 #
 # Publish QNN EP unit-test golden files to Artifactory.
 #
-# Thin orchestrator over run_snapshot_accuracy.sh:
+# Thin orchestrator over run_snapshot_routing.sh:
 #   1. Regenerate goldens into the golden store (--generate-goldens writes them,
-#      then runs the accuracy tier to verify numerical correctness).
-#   2. Read the accuracy JSON report to find which op GROUPS actually PASSED.
+#      then runs Accuracy and paired Integration to verify their contracts).
+#   2. Read the routed target JSON report to find which groups actually PASSED.
 #   3. Package ONLY the passing groups' goldens + a version-stamped manifest.json.
 #   4. Upload to Artifactory: a uniquely identified archive, then mutable
 #      latest/ pointers for both the package and its version manifest.
@@ -28,7 +28,7 @@
 #   bash publish_goldens.sh --build-dir=<path> [options]
 #
 #   --build-dir=<path>    Required. Build root (passed through to
-#                         run_snapshot_accuracy.sh).
+#                         run_snapshot_routing.sh).
 #   --golden-dir=<path>   Golden store root. Default: $QNN_UT_SNAPSHOT_GOLDEN_DIR.
 #                         Die if neither is set.
 #   --filter=<g1,g2,...>  Scope regen to these op groups (passed through).
@@ -79,10 +79,10 @@ for arg in "$@"; do
             cat <<EOF
 Usage: $(basename "${BASH_SOURCE[0]}") --build-dir=<path> [options]
 
-Regenerate QNN EP unit-test goldens, keep only accuracy-PASSING groups, and
+Regenerate QNN EP unit-test goldens, keep only target-verified passing groups, and
 publish them (+ a version-stamped manifest.json) to Artifactory.
 
-  --build-dir=<path>    Required. Build root (passthrough to run_snapshot_accuracy.sh).
+  --build-dir=<path>    Required. Build root (passthrough to run_snapshot_routing.sh).
   --golden-dir=<path>   Golden store root. Default: \$QNN_UT_SNAPSHOT_GOLDEN_DIR.
   --filter=<g1,g2,...>  Scope regen to these op groups (passthrough).
   --repo-subpath=<p>    Artifactory path prefix. Default: ci/qnn-ep-test-store/snapshot-goldens.
@@ -158,16 +158,16 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Regenerate goldens + verify accuracy
+# Regenerate goldens + verify targets
 # ---------------------------------------------------------------------------
-runner="${REPO_ROOT}/qcom/scripts/all/run_snapshot_accuracy.sh"
+runner="${REPO_ROOT}/qcom/scripts/all/run_snapshot_routing.sh"
 
 if [ "${skip_regen}" = true ]; then
     log_info "--- Skipping regen (--skip-regen); reusing existing goldens + results ---"
     [ -d "${golden_dir}" ] || die "--skip-regen but golden dir does not exist: ${golden_dir}"
 else
-    log_info "--- Regenerating goldens + verifying accuracy ---"
-    [ -x "${runner}" ] || die "run_snapshot_accuracy.sh not found or not executable: ${runner}"
+    log_info "--- Regenerating goldens + verifying targets ---"
+    [ -x "${runner}" ] || die "run_snapshot_routing.sh not found or not executable: ${runner}"
 
     regen_exit=0
     regen_args=(--build-dir="${build_dir}" --generate-goldens)
@@ -179,20 +179,20 @@ else
 
     case "${regen_exit}" in
         0)
-            log_info "Regen OK: goldens written and accuracy verified."
+            log_info "Regen OK: goldens written and targets verified."
             ;;
         1)
-            log_warn "Regen reported an accuracy regression (exit 1)."
-            log_warn "Some groups FAILED accuracy. Continuing to publish ONLY the passing subset."
+            log_warn "Regen reported a target regression (exit 1)."
+            log_warn "Some groups FAILED target validation. Continuing to publish ONLY the passing subset."
             ;;
         *)
-            die "run_snapshot_accuracy.sh setup error (exit ${regen_exit}). Aborting; nothing published."
+            die "run_snapshot_routing.sh setup error (exit ${regen_exit}). Aborting; nothing published."
             ;;
     esac
 fi
 
 # ---------------------------------------------------------------------------
-# Locate the accuracy JSON report (replicate run_snapshot_accuracy.sh bin_dir search).
+# Locate the routed target JSON report (replicate run_snapshot_routing.sh bin_dir search).
 # ---------------------------------------------------------------------------
 build_dir_abs="$(realpath "${build_dir}")"
 bin_dir=""
@@ -214,20 +214,20 @@ if [ -z "${bin_dir}" ]; then
 fi
 [ -n "${bin_dir}" ] || die "onnxruntime_provider_test not found under ${build_dir_abs}."
 
-accuracy_json="${bin_dir}/snapshot_accuracy_results/accuracy_results.json"
-if [ ! -f "${accuracy_json}" ]; then
-    die "Accuracy report not found: ${accuracy_json}. The accuracy tier must run to \
-prove which groups pass (is QNN_EP_ENABLE_ACCURACY_TESTS enabled?). Refusing to publish \
+target_json="${bin_dir}/snapshot_accuracy_results/accuracy_results.json"
+if [ ! -f "${target_json}" ]; then
+    die "Routed target report not found: ${target_json}. Accuracy or paired Integration must run to \
+prove which groups pass. Refusing to publish \
 goldens with no pass evidence."
 fi
-log_info "Accuracy report: ${accuracy_json}"
+log_info "Target report: ${target_json}"
 
 # ---------------------------------------------------------------------------
-# Select PASSING groups from the accuracy report.
+# Select PASSING groups from the target report.
 # ---------------------------------------------------------------------------
-filter_script="${REPO_ROOT}/qcom/scripts/linux/filter_accuracy_pass_groups.py"
+filter_script="${REPO_ROOT}/qcom/scripts/linux/filter_passing_routing_groups.py"
 filter_output=""
-if filter_output="$("${python_bin}" "${filter_script}" "${accuracy_json}")"; then
+if filter_output="$("${python_bin}" "${filter_script}" "${target_json}")"; then
     :
 else
     filter_exit=$?
@@ -236,10 +236,10 @@ else
             # The filter found no passing groups. Keep the existing error below.
             ;;
         2)
-            die "Failed to read or parse accuracy report ${accuracy_json}."
+            die "Failed to read or parse target report ${target_json}."
             ;;
         *)
-            die "Failed to filter passing groups from ${accuracy_json} (exit ${filter_exit})."
+            die "Failed to filter passing groups from ${target_json} (exit ${filter_exit})."
             ;;
     esac
 fi
@@ -250,7 +250,7 @@ if [ -n "${filter_output}" ]; then
 fi
 
 if [ "${#pass_groups[@]}" -eq 0 ]; then
-    die "No group passed accuracy. Nothing to publish."
+    die "No group passed target validation. Nothing to publish."
 fi
 log_info "Passing groups: ${pass_groups[*]}"
 

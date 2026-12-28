@@ -245,11 +245,11 @@ jobs:
           --config ${{ inputs.build_config }}
           test_ort_${{inputs.target_os}}_${{inputs.target_arch}}${{ inputs.qnn_internal_test_symbols && '_internal_symbols' || '' }} --only
         env:
-          # The dedicated runner below owns both Snapshot and Accuracy tiers.
-          QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY: ${{ inputs.target_os == 'linux' && inputs.target_arch == 'x86_64_ubuntu_22_04' && inputs.qnn_internal_test_symbols && '1' || '' }}
+          # The dedicated runner owns Snapshot, Accuracy and Integration tiers.
+          QNN_UT_SNAPSHOT_ROUTING: ${{ inputs.target_os == 'linux' && inputs.target_arch == 'x86_64_ubuntu_22_04' && inputs.qnn_internal_test_symbols && '1' || '' }}
           QNN_PROVIDER_TIMEOUT_SECONDS: ${{ inputs.target_os == 'linux' && inputs.target_arch == 'x86_64_ubuntu_22_04' && inputs.qnn_internal_test_symbols && '10800' || '' }}
 
-      - name: Run Linux Snapshot and testcase-routed Accuracy
+      - name: Run Linux Snapshot and testcase-routed Accuracy or Integration
         id: linux_snapshot_routing
         if: ${{ !cancelled() && inputs.has_code_changes && inputs.target_os == 'linux' && inputs.target_arch == 'x86_64_ubuntu_22_04' && inputs.qnn_internal_test_symbols && inputs.run_tests && inputs.build_test_same_runner && (steps.platform_validation.outcome == 'success' || steps.platform_validation.outcome == 'failure') }}
         env:
@@ -263,7 +263,7 @@ jobs:
           if [ "${QNN_ROUTING_OUTPUT_READY}" = true ]; then
             routing_args+=(--emit-routing-result="${QNN_ROUTING_OUTPUT_DIR}/accuracy_routing.json")
           fi
-          bash qcom/scripts/all/run_snapshot_accuracy.sh \
+          bash qcom/scripts/all/run_snapshot_routing.sh \
             --build-dir="${GITHUB_WORKSPACE}/build/linux-${BUILD_DIR_ARCH}/${BUILD_CONFIG_DIR}" \
             "${routing_args[@]}"
 
@@ -295,7 +295,7 @@ jobs:
           verbose_summary:  false
           report_paths: |
             ${{ github.workspace }}/build/${{inputs.target_os}}-${{env.BUILD_DIR_ARCH}}/${{ env.BUILD_CONFIG_DIR }}/*.results.xml
-            ${{ steps.linux_snapshot_routing.outputs.accuracy_junit_path }}
+            ${{ steps.linux_snapshot_routing.outputs.target_junit_path }}
 
       - name: Publish Snapshot Test Report (non-gating)
         uses: mikepenz/action-junit-report@v6
@@ -318,7 +318,7 @@ jobs:
             ${{ github.workspace }}/build/${{inputs.target_os}}-${{env.BUILD_DIR_ARCH}}/${{ env.BUILD_CONFIG_DIR }}/*.results.xml
             ${{ github.workspace }}/build/${{inputs.target_os}}-${{env.BUILD_DIR_ARCH}}/${{ env.BUILD_CONFIG_DIR }}/snapshot_accuracy_results/*.json
             ${{ steps.linux_snapshot_routing.outputs.snapshot_junit_path }}
-            ${{ steps.linux_snapshot_routing.outputs.accuracy_junit_path }}
+            ${{ steps.linux_snapshot_routing.outputs.target_junit_path }}
 
       - name: Upload Test Archive to Artifactory
         if: ${{ inputs.has_code_changes && inputs.upload_test_archive && env.BUILD_ARTIFACTORY_REPO != '' }}

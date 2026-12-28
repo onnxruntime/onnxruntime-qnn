@@ -546,10 +546,21 @@ def test_arm64_package_dependency_respects_fixture_selection(packages, external,
         ("x86_64", "", "OFF", False, False),
     ],
 )
-def test_ordinary_runner_requires_arm64_cohort(build_repo, arch, required, policy, fixture, executes):
+@pytest.mark.parametrize("routing_env", ["none", "canonical", "legacy"])
+def test_ordinary_runner_requires_arm64_cohort(build_repo, arch, required, policy, fixture, executes, routing_env):
     build = build_repo / "build/Release"
     build.mkdir(parents=True)
     shutil.copy2(SCRIPT.parent / "run_tests.sh", build / "run_tests.sh")
+    shutil.copy2(SCRIPT.parent / "qnn_test_stages.sh", build_repo / "qcom/scripts/linux/qnn_test_stages.sh")
+    provider = build / "onnxruntime_provider_test"
+    provider.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\nfrom pathlib import Path\n"
+        "Path('provider-call.json').write_text(json.dumps(sys.argv[1:]))\n"
+        "report = next(arg.split('xml:', 1)[1] for arg in sys.argv if arg.startswith('--gtest_output='))\n"
+        "Path(report).write_text('<testsuites/>')\n"
+    )
+    provider.chmod(0o755)
     (build / "custom_op_policy.txt").write_text(policy + "\n")
     (build / "CTestTestfile.cmake").write_text(
         "# Build directory: /previous/build\nadd_test(onnxruntime_provider_test --gtest_filter=-QnnAcc_*)\n"
@@ -575,8 +586,12 @@ def test_ordinary_runner_requires_arm64_cohort(build_repo, arch, required, polic
         "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
         "ORT_QNN_UDO_REQUIRED_HTP_ARCH": required,
         "QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY": "",
+        "QNN_UT_SNAPSHOT_ROUTING": "",
         "ORT_BUILD_XTRACE": "",
     }
+    if routing_env != "none":
+        key = "QNN_UT_SNAPSHOT_ROUTING" if routing_env == "canonical" else "QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY"
+        env[key] = "1"
     result = subprocess.run(
         ["bash", str(build / "run_tests.sh")],
         cwd=build_repo,
@@ -588,6 +603,13 @@ def test_ordinary_runner_requires_arm64_cohort(build_repo, arch, required, polic
     # The mocked CustomOp test fails; ordinary ctest/model runners pass. This
     # checks both activation and failure propagation, including missing fixtures.
     assert result.returncode == int(executes), result.stdout + result.stderr
+    calls = build / "provider-call.json"
+    assert calls.exists() == (routing_env != "none")
+    if calls.exists():
+        arguments = json.loads(calls.read_text())
+        selected = next(arg for arg in arguments if arg.startswith("--gtest_filter="))
+        assert selected.startswith("--gtest_filter=-")
+        assert all(tier in selected for tier in ("QnnSnapshot_*", "QnnAcc_*", "QnnInteg_*"))
 
 
 @pytest.mark.parametrize("packages", ["ON", "OFF", "missing-library"])
@@ -641,6 +663,7 @@ def test_fresh_x86_build_schedules_custom_op_aot_without_archiving(build_repo, m
     provider.chmod(0o755)
     monkeypatch.setenv("ORT_QNN_UDO_CONTEXT_DIR", str(build / "custom_op_contexts"))
     monkeypatch.setenv("QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY", "")
+    monkeypatch.setenv("QNN_UT_SNAPSHOT_ROUTING", "")
     result = run_build(build_repo, "normal", task_mode="test", udo_packages=override)
     if packages == "missing-library":
         assert result.returncode != 0
