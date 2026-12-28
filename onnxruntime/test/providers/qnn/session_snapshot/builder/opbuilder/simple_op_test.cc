@@ -6,12 +6,11 @@
 #include <string>
 #include <vector>
 #include "gtest/gtest.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
-
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/atan_asin_sin_cos_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/log_specs.h"
@@ -19,6 +18,7 @@
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/round_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sign_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sqrt_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/unary_qdq_utils.h"
 
 namespace onnxruntime {
@@ -254,38 +254,6 @@ TEST_F(QnnSnapshot_Sqrt_SessionTest, QDQU8_Legacy) {
 
 namespace {
 
-GetTestModelFn BuildDepthToSpaceQDQU8ConvSessionModel(const DepthToSpaceSpec& spec) {
-  return [build = BuildDepthToSpaceQDQU8ConvModel(spec)](ModelTestBuilder& builder) {
-    // Identity Conv and shuffle preserve the legacy input extrema [0, 32].
-    std::vector<QuantParams<uint8_t>> qparams{{32.f / 255.f, 0}};
-    build(builder, qparams);
-  };
-}
-
-}  // namespace
-
-class QnnSnapshot_DepthToSpace_SessionTest : public QnnHTPBackendTests {};
-
-TEST_F(QnnSnapshot_DepthToSpace_SessionTest, ConvQuantizedInputCrdU8) {
-  const auto& spec = kDepthToSpaceConvQuantizedInputCrdU8;
-  ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
-#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
-  options["num_graph_prepare_threads"] = "1";
-#endif
-  AssertSessionSnapshotJson(BuildDepthToSpaceQDQU8ConvSessionModel(spec), options, spec.opset, spec.golden_name, "session_snapshot/builder/opbuilder/simple_g07", [&](const nlohmann::json& graph) { AssertDepthToSpaceQuantizedProducerGraph(graph, spec); }, __FILE__);
-}
-
-}  // namespace test
-}  // namespace onnxruntime
-#endif
-
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
-
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/atan_asin_sin_cos_utils.h"
-
-namespace onnxruntime::test {
-namespace {
-
 template <typename QuantType>
 void RunUnaryQDQSessionSnapshot(const std::string& onnx_op, const char* qnn_op, int opset,
                                 const TestInputDef<float>& input, const char* golden) {
@@ -348,6 +316,29 @@ TEST_F(QnnSnapshot_SimpleOp_Session_G06Test, CosQDQU8InaccurateFixed) {
                                       "CosQDQU8InaccurateFixed");
 }
 
-}  // namespace onnxruntime::test
+namespace {
 
+GetTestModelFn BuildDepthToSpaceQDQU8ConvSessionModel(const DepthToSpaceSpec& spec) {
+  return [build = BuildDepthToSpaceQDQU8ConvModel(spec)](ModelTestBuilder& builder) {
+    // Identity Conv and shuffle preserve the legacy input extrema [0, 32].
+    std::vector<QuantParams<uint8_t>> qparams{{32.f / 255.f, 0}};
+    build(builder, qparams);
+  };
+}
+
+}  // namespace
+
+class QnnSnapshot_DepthToSpace_SessionTest : public QnnHTPBackendTests {};
+
+TEST_F(QnnSnapshot_DepthToSpace_SessionTest, ConvQuantizedInputCrdU8) {
+  const auto& spec = kDepthToSpaceConvQuantizedInputCrdU8;
+  ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  AssertSessionSnapshotJson(BuildDepthToSpaceQDQU8ConvSessionModel(spec), options, spec.opset, spec.golden_name, "session_snapshot/builder/opbuilder/simple_g07", [&](const nlohmann::json& graph) { AssertDepthToSpaceQuantizedProducerGraph(graph, spec); }, __FILE__);
+}
+
+}  // namespace test
+}  // namespace onnxruntime
 #endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
