@@ -15,6 +15,7 @@
 #include "core/providers/qnn/builder/qnn_node_group/cast_lone_q_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/channel_shuffle_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_conv_integer_fusion.h"
+#include "core/providers/qnn/builder/qnn_node_group/dq_layernorm_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_matmul_integer_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dq_q_fusion.h"
 #include "core/providers/qnn/builder/qnn_node_group/dql_dq_fusion.h"
@@ -100,6 +101,25 @@ using FusionFunc = std::function<std::unique_ptr<IQnnNodeGroup>(QnnModelWrapper&
 
 // Maps a starting operator type to the fusion function.
 static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
+    {"DequantizeLinear", {DQQFusion::TryFusion}},
+    {"DynamicQuantizeLinear", {DqlDqFusion::TryFusion}},
+    {"MatMulInteger", {DQMatMulIntegerFusion::TryFusion}},
+    {"ConvInteger", {DQConvIntegerFusion::TryFusion}},
+    {"Gather", {GatherTransposeReshapeFusion::TryFusion}},
+    {"HardSigmoid", {HardSigmoidMulFusion::TryFusion}},
+    {"MatMul", {LowPowerBlockQuantizedMatMulFusion::TryFusion}},
+    {"Gemm", {LowPowerBlockQuantizedGemmFusion::TryFusion, ReshapeGemmFusionGroup::TryFusion4, ReshapeGemmFusionGroup::TryFusion3, ReshapeGemmFusionGroup::TryFusion2}},
+    {"Mul", {ScaleSoftmaxFusion::TryFusion}},
+    {"Cast", {CastLoneQFusion::TryFusion}},
+    {"Erf", {GeluFusion::TryFusion}},
+    {"Tanh", {TanhGeluFusion::TryFusion}},
+    {"ReduceMean", {LayerNormFusion::TryFusion}},
+    {"ReduceL2", {L2NormFusion::TryFusion}},
+    {"LayerNormalization", {DQLayerNormFusion::TryFusion}},
+    {"Einsum", {ReshapeEinsumReshapeNodeGroup::TryFusion}},
+    {"Reshape", {SpaceToDepthFusion::TryFusion, Rank6ToRank5Fusion::TryFusion, ReshapeTransposeFusion::TryFusion, Rank5ToRank4Fusion::TryFusion}},
+    {"Concat", {SliceConcatSpaceToDepthFusion::TryFusion}},
+    {"Transpose", {ChannelShuffleFusion::TryFusion, TransposeReshapeTransposeFusion::TryFusion}}};
     {kOpDequantizeLinear, {DQQFusion::TryFusion}},
     {kOpDynamicQuantizeLinear, {DqlDqFusion::TryFusion}},
     {kOpMatMulInteger, {DQMatMulIntegerFusion::TryFusion}},
@@ -156,6 +176,14 @@ static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
   // For now, all fusions involve standalone node units (i.e., no wrapping DQ/Q nodes) except
   // MatMul/Gemm w/ LPBQ encodings, Erf, Tanh, Reshape, Concat, and a few others.
   if (starting_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode &&
+      starting_node_unit.OpType() != "Gather" &&
+      starting_node_unit.OpType() != "MatMul" &&
+      starting_node_unit.OpType() != "Gemm" &&
+      starting_node_unit.OpType() != "Erf" &&
+      starting_node_unit.OpType() != "Tanh" &&
+      starting_node_unit.OpType() != "Reshape" &&
+      starting_node_unit.OpType() != "LayerNormalization" &&
+      starting_node_unit.OpType() != "Concat") {
       starting_node_unit.OpType() != kOpGather &&
       starting_node_unit.OpType() != kOpMatMul &&
       starting_node_unit.OpType() != kOpGemm &&
