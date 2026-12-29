@@ -1101,6 +1101,21 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
       false,
       logger_);
 
+  static constexpr const char* kHtpFlashAttentionChunkSize = "htp_flash_attention_chunk_size";
+  std::string chunk_size_str;
+  GetSessionConfigEntryOrDefault(ort_api, session_options_, FormatEPConfigKey(kHtpFlashAttentionChunkSize),
+                                 "0", chunk_size_str);
+  auto& chunk_size = htp_graph_configs_.htp_flash_attention_chunk_size;
+  if (!TryParseInteger(chunk_size_str, chunk_size) || chunk_size > INT32_MAX || chunk_size % 256 != 0) {
+    LOG_AND_THROW_ERROR(logger_,
+                        "htp_flash_attention_chunk_size must be 0 or a positive multiple of 256 no greater than INT32_MAX.");
+  }
+#ifndef QNN_HTP_FLASH_ATTENTION_AVAILABLE
+  if (chunk_size != 0) {
+    LOG_AND_THROW_ERROR(logger_, "htp_flash_attention_chunk_size requires QAIRT SDK 2.55 or later (QNN API 2.44+).");
+  }
+#endif
+
   // Option to enable cross device prepare. Requires QAIRT >= 2.51.
   static constexpr const char* ENABLE_HTP_CROSS_DEVICE_PREPARE = "enable_htp_cross_device_prepare";
   auto enable_htp_cross_device_prepare = ParseBoolOption(ort_api,

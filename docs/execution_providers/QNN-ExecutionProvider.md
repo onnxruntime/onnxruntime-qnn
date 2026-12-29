@@ -268,6 +268,11 @@ Warning: Enabling HTP Monolithic LSTM may improve session creation time, but thi
 |`"0"`|Default. Do not enable HTP graph predication.|
 |`"1"`|Enable HTP graph predication during preparation/finalization, allowing eligible operations to be skipped based on runtime conditions. Requires a build with QAIRT SDK 2.49 or later (QNN API 2.38+) and backend support. This is a graph compilation option; setting it when loading an existing context binary has no effect. See the [ONNX example](#htp-graph-predication).|
 
+|`"htp_flash_attention_chunk_size"`|Description|
+|---|---|
+|`"0"`|Default. Do not enable Flash Attention on the HTP backend.|
+|Positive multiple of 256, up to `INT32_MAX`|Enable Flash Attention during graph compilation with this chunk size (for example, `"2048"`). Requires HTP v81 or later and a build with QAIRT SDK 2.55 or later (QNN API 2.44+). Has no effect when loading an existing context binary.|
+
 |`"enable_htp_spill_fill_buffer"`|Description|
 |---|---|
 |'0'|Default. Disabled.|
