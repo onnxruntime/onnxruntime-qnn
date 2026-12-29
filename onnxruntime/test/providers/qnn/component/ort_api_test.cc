@@ -28,14 +28,37 @@
 
 #include <cstdint>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "core/providers/qnn/ort_api.h"
+#include "test/providers/qnn/infra/qnn_module_state_test_utils.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
 namespace onnxruntime {
 namespace test {
+
+TEST(QnnUnit_OrtApiTest, ExceptionGuard_ClassifiesBoundaryFailures) {
+  const auto invoke = [](auto raise) noexcept -> OrtStatus* {
+    QNN_EP_API_IMPL_BEGIN
+    raise();
+    return nullptr;
+    QNN_EP_API_IMPL_END
+  };
+
+  const Ort::Status ort_failure{invoke([] { throw Ort::Exception{"invalid input", ORT_INVALID_ARGUMENT}; })};
+  EXPECT_EQ(ort_failure.GetErrorCode(), ORT_INVALID_ARGUMENT);
+  EXPECT_EQ(ort_failure.GetErrorMessage(), "invalid input");
+
+  const Ort::Status standard_failure{invoke([] { throw std::runtime_error{"provider failure"}; })};
+  EXPECT_EQ(standard_failure.GetErrorCode(), ORT_EP_FAIL);
+  EXPECT_EQ(standard_failure.GetErrorMessage(), "provider failure");
+
+  const Ort::Status unknown_failure{invoke([] { throw 1; })};
+  EXPECT_EQ(unknown_failure.GetErrorCode(), ORT_EP_FAIL);
+  EXPECT_EQ(unknown_failure.GetErrorMessage(), "Unknown exception");
+}
 
 // ============================================================
 // GetProviderOptionPrefix
@@ -513,6 +536,35 @@ OrtApi MakeNodeUnitApi() {
 // ============================================================
 // OrtNodeUnit — SingleNode constructor (covers InitForSingleNode + ParseOrtValueInfo)
 // ============================================================
+
+TEST(QnnUnit_OrtApiTest, ExceptionGuard_PropagatesNodeAccessorErrors) {
+  const OrtApi node_api = MakeNodeUnitApi();
+  const OrtNodeUnit unit(kFakeNode, node_api);
+
+  OrtApi api = Ort::GetApi();
+  api.Node_GetSinceVersion = [](const OrtNode*, int*) noexcept -> OrtStatus* {
+    return Ort::GetApi().CreateStatus(ORT_INVALID_GRAPH, "node version unavailable");
+  };
+  api.Node_GetId = [](const OrtNode*, size_t*) noexcept -> OrtStatus* {
+    return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "node ID unavailable");
+  };
+  const OrtGlobalApiOverride override_api(&api);
+
+  const auto invoke = [&unit](auto accessor) noexcept -> OrtStatus* {
+    QNN_EP_API_IMPL_BEGIN
+    static_cast<void>((unit.*accessor)());
+    return nullptr;
+    QNN_EP_API_IMPL_END
+  };
+
+  const Ort::Status version_status{invoke(&OrtNodeUnit::SinceVersion)};
+  EXPECT_EQ(version_status.GetErrorCode(), ORT_INVALID_GRAPH);
+  EXPECT_EQ(version_status.GetErrorMessage(), "node version unavailable");
+
+  const Ort::Status id_status{invoke(&OrtNodeUnit::Index)};
+  EXPECT_EQ(id_status.GetErrorCode(), ORT_INVALID_ARGUMENT);
+  EXPECT_EQ(id_status.GetErrorMessage(), "node ID unavailable");
+}
 
 TEST(QnnUnit_OrtApiTest, OrtNodeUnit_SingleNode_HasShape_CorrectIODefs) {
   OrtApi api = MakeNodeUnitApi();

@@ -155,6 +155,8 @@ def build_since_map(header_root: pathlib.Path) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 _CALL_RE = re.compile(r"\b(?:ort_api|ep_api|model_editor_api|compile_api)\s*[.>\-]+\s*([A-Z]\w+)\s*\(")
+# Scan Ort::GetApi() calls independently; this direct C API form does not require any wrapper call in its file.
+_ORT_API_CALL_RE = re.compile(r"\bOrt::GetApi\s*\(\s*\)\s*\.\s*([A-Z]\w+)\s*\(")
 
 # Mapping from Ort:: C++ wrapper method names to their backing C API member(s).
 # Verified against onnxruntime_cxx_inline.h. Ambiguous names (e.g. GetName used
@@ -197,7 +199,7 @@ _WRAPPER_METHOD_RE = re.compile(r"\.\s*(" + "|".join(re.escape(k) for k in _WRAP
 # Matches Ort::Const<Type>(x).Method( or variable.Method( where the variable
 # was declared as an Ort:: wrapper type. We use this to detect unknown methods.
 _ORT_WRAPPER_CALL_RE = re.compile(
-    r"Ort::(?:Const)?\w+(?:<[^>]*>)?\s*(?:\([^)]*\)|&?\s*\w+)\s*[.)]\s*\.?\s*([A-Z]\w+)\s*\("
+    r"Ort::(?!GetApi\b)(?:Const)?\w+(?:<[^>]*>)?\s*(?:\([^)]*\)|&?\s*\w+)\s*[.)]\s*\.?\s*([A-Z]\w+)\s*\("
 )
 
 
@@ -210,6 +212,8 @@ def scan_ep_source(ep_root: pathlib.Path) -> set[str]:
             except OSError:
                 continue
             for m in _CALL_RE.finditer(text):
+                names.add(m.group(1))
+            for m in _ORT_API_CALL_RE.finditer(text):
                 names.add(m.group(1))
             if "Ort::Const" in text:
                 for m in _WRAPPER_METHOD_RE.finditer(text):
