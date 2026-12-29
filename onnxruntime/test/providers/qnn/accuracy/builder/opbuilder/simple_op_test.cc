@@ -16,7 +16,7 @@
 
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/and_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/and_or_xor_not_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/boolean_graph_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/not_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/or_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/xor_specs.h"
