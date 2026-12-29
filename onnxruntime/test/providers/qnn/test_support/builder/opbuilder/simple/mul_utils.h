@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
@@ -28,9 +29,8 @@ inline std::vector<TestInputDef<float>> MakeMulInputs(const MulSpec& spec) {
   return inputs;
 }
 
-inline ProviderOptions MakeMulProviderOptions(const MulSpec& spec) {
+inline ProviderOptions MakeMulProviderOptions() {
   ProviderOptions options{{"backend_type", "htp"}};
-  QNN_TEST_UNUSED_PARAMETER(spec);
   options["offload_graph_io_quantization"] = "0";
   return options;
 }
@@ -75,7 +75,14 @@ inline void AssertMulOutputQuantization(const nlohmann::json& graph, const MulSp
   const auto info = outputs[0].GetTensorTypeAndShapeInfo();
   ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
   const auto params = GetDataQuantParams<QType>(gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()));
-  AssertQnnGraphScaleZeroPoint(graph.at("graph").at("tensors").at("qdq_out_q_out"), params.scale, params.zero_point);
+  const auto& tensors = graph.at("graph").at("tensors");
+  AssertQnnGraphScaleZeroPoint(tensors.at("qdq_out_q_out"), params.scale, params.zero_point);
+  if (std::string_view(spec.mode) == "mixed_output") {
+    // Preserve the declared U16 output's encoded interval in 255 U8 steps.
+    // 65535 / 255 is 257; adding 128 before division rounds to the nearest integer.
+    AssertQnnGraphScaleZeroPoint(tensors.at("qdq_out_q_out_native"), params.scale * 257.0f,
+                              (static_cast<int32_t>(params.zero_point) + 128) / 257);
+  }
 }
 
 inline void AssertMulGraph(const nlohmann::json& graph, const MulSpec& spec) {
@@ -136,24 +143,24 @@ inline void AssertMulGraph(const nlohmann::json& graph, const MulSpec& spec) {
   }
   const std::string mode = spec.mode;
   const auto inputs = MakeMulInputs(spec);
-  if (mode == "fp64" || mode == "float32" || mode == "float16") return;
   const auto& tensors = graph.at("graph").at("tensors");
   for (size_t i = 0; i < inputs.size(); ++i) {
-    const std::string name = mode == "convert_u16" ? (i == 0 ? "input0_u8_q_out" : "input1_u16_q_out")
-                                                   : "qdq_in" + std::to_string(i) + "_q_out";
-    if (mode == "u16" || (mode == "mixed_inputs" && i == 1) || (mode == "convert_u16" && i == 1)) {
+    const std::string name = "qdq_in" + std::to_string(i) + "_q_out";
+    if (mode == "u16" || (mode == "mixed_inputs" && i == 1)) {
       const auto params = GetTestInputQuantParams<uint16_t>(inputs[i]);
-      AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
-    } else if (mode == "mixed_signed" && i == 1) {
-      const auto params = GetTestInputQuantParams<int8_t>(inputs[i]);
       AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
     } else {
       const auto params = GetTestInputQuantParams<uint8_t>(inputs[i]);
       AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
     }
   }
-  if (mode == "mixed_signed") return;  // The Add and its output QDQ remain on CPU.
-  if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+  if (mode == "mixed_inputs") {
+    // Widening the first input preserves its encoded interval with 257 U16 steps per U8 step.
+    const auto params = GetTestInputQuantParams<uint8_t>(inputs[0]);
+    AssertQnnGraphScaleZeroPoint(tensors.at("qdq_in0_q_out_convert"), params.scale / 257.0f,
+                              static_cast<int32_t>(params.zero_point) * 257);
+  }
+  if (mode == "u16" || mode == "mixed_inputs" || mode == "mixed_output") {
     AssertMulOutputQuantization<uint16_t>(graph, spec);
   } else {
     AssertMulOutputQuantization<uint8_t>(graph, spec);

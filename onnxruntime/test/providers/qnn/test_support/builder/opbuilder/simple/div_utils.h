@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
@@ -108,26 +109,20 @@ inline void AssertDivGraph(const nlohmann::json& graph, const DivSpec& spec) {
   } else {
     FAIL() << "Unknown Div scenario " << spec.name;
   }
-  const std::string mode = spec.mode;
+  const bool use_u16 = std::string_view(spec.mode) == "u16";
   const auto inputs = MakeDivInputs(spec);
-  if (mode == "fp64" || mode == "float32" || mode == "float16") return;
   const auto& tensors = graph.at("graph").at("tensors");
   for (size_t i = 0; i < inputs.size(); ++i) {
-    const std::string name = mode == "convert_u16" ? (i == 0 ? "input0_u8_q_out" : "input1_u16_q_out")
-                                                   : "qdq_in" + std::to_string(i) + "_q_out";
-    if (mode == "u16" || (mode == "mixed_inputs" && i == 1) || (mode == "convert_u16" && i == 1)) {
-      const auto params = GetTestInputQuantParams<uint16_t>(inputs[i]);
-      AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
-    } else if (mode == "mixed_signed" && i == 1) {
-      const auto params = GetTestInputQuantParams<int8_t>(inputs[i]);
-      AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
+    const auto& tensor = tensors.at("qdq_in" + std::to_string(i) + "_q_out");
+    if (use_u16) {
+      const auto input_params = GetTestInputQuantParams<uint16_t>(inputs[i]);
+      AssertQnnGraphScaleZeroPoint(tensor, input_params.scale, input_params.zero_point);
     } else {
-      const auto params = GetTestInputQuantParams<uint8_t>(inputs[i]);
-      AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
+      const auto input_params = GetTestInputQuantParams<uint8_t>(inputs[i]);
+      AssertQnnGraphScaleZeroPoint(tensor, input_params.scale, input_params.zero_point);
     }
   }
-  if (mode == "mixed_signed") return;  // The Add and its output QDQ remain on CPU.
-  if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+  if (use_u16) {
     AssertDivOutputQuantization<uint16_t>(graph, spec);
   } else {
     AssertDivOutputQuantization<uint8_t>(graph, spec);

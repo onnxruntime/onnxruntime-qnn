@@ -41,12 +41,7 @@ inline GetTestModelFn BuildReciprocalFp32Model(const ReciprocalSpec& spec) {
 template <typename QType>
 inline GetTestQDQModelFn<QType> BuildReciprocalQDQModel(const ReciprocalSpec& spec) {
   return BuildQDQOpTestCase<QType>("Reciprocal_node", "Reciprocal", MakeReciprocalInputs(spec), {}, {},
-                                   kOnnxDomain, std::string(spec.mode) == "u16");
-}
-
-inline GetTestModelFn BuildReciprocalFp16Model(const ReciprocalSpec& spec) {
-  const auto input = MakeReciprocalInputs(spec)[0];
-  return BuildOpTestCase<Ort::Float16_t>("Reciprocal_node", "Reciprocal", {ConvertToFP16InputDef(input)}, {}, {});
+                                   kOnnxDomain);
 }
 
 template <typename QType>
@@ -94,36 +89,14 @@ inline void AssertReciprocalGraph(const nlohmann::json& graph, const ReciprocalS
     AssertQnnGraphNodeByOutput(graph, "Quantize", {"quant_input_defs_0"}, {denominator_name});
     AssertQnnGraphNodeByOutput(graph, "Dequantize", {output_name}, {"qdq_out_dq_out"});
     EXPECT_EQ(nodes.size(), 3u);
+    const auto input = MakeReciprocalInputs(spec);
+    const auto input_params = GetTestInputQuantParams<uint8_t>(input[0]);
+    AssertQnnGraphScaleZeroPoint(denominator, input_params.scale, input_params.zero_point);
+    AssertReciprocalOutputQuantization<uint8_t>(graph, spec);
   } else {
     EXPECT_EQ(denominator_name, "input_defs_1_0");
     EXPECT_EQ(output_name, "Y");
     EXPECT_EQ(nodes.size(), 1u);
-  }
-  {
-    const std::string mode = spec.mode;
-    const auto inputs = MakeReciprocalInputs(spec);
-    if (mode == "fp64" || mode == "float32" || mode == "float16") return;
-    const auto& tensors = graph.at("graph").at("tensors");
-    for (size_t i = 0; i < inputs.size(); ++i) {
-      const std::string name = mode == "convert_u16" ? (i == 0 ? "input0_u8_q_out" : "input1_u16_q_out")
-                                                     : "qdq_in" + std::to_string(i) + "_q_out";
-      if (mode == "u16" || (mode == "mixed_inputs" && i == 1) || (mode == "convert_u16" && i == 1)) {
-        const auto params = GetTestInputQuantParams<uint16_t>(inputs[i]);
-        AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
-      } else if (mode == "mixed_signed" && i == 1) {
-        const auto params = GetTestInputQuantParams<int8_t>(inputs[i]);
-        AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
-      } else {
-        const auto params = GetTestInputQuantParams<uint8_t>(inputs[i]);
-        AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
-      }
-    }
-    if (mode == "mixed_signed") return;  // The Add and its output QDQ remain on CPU.
-    if (mode == "u16" || mode == "convert_u16" || mode == "mixed_inputs" || mode == "mixed_output") {
-      AssertReciprocalOutputQuantization<uint16_t>(graph, spec);
-    } else {
-      AssertReciprocalOutputQuantization<uint8_t>(graph, spec);
-    }
   }
 }
 

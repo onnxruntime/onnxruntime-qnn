@@ -21,6 +21,10 @@
 #include "gtest/gtest.h"
 #include "nlohmann/json.hpp"
 
+#if !defined(ORT_MINIMAL_BUILD)
+#include "test/providers/qnn/qnn_test_utils.h"
+#endif
+
 namespace onnxruntime {
 namespace test {
 
@@ -217,7 +221,7 @@ inline void AssertQnnGraphNodeByOutput(const nlohmann::json& graph, const std::s
 inline void ReadQnnGraphDump(const std::filesystem::path& directory, nlohmann::json& graph) {
   std::vector<std::filesystem::path> files;
   for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    if (entry.path().extension() == ".json" &&
+    if (entry.is_regular_file() && entry.path().extension() == ".json" &&
         entry.path().filename().string().find("_tensor_log.") == std::string::npos) {
       files.push_back(entry.path());
     }
@@ -227,6 +231,23 @@ inline void ReadQnnGraphDump(const std::filesystem::path& directory, nlohmann::j
   ASSERT_TRUE(stream.good());
   graph = nlohmann::json::parse(stream);
 }
+
+#if !defined(ORT_MINIMAL_BUILD)
+// A routed Accuracy run still proves the graph contract when its golden cannot be trusted.
+template <typename Run, typename Check>
+void RunAccuracyWithQnnGraphAssertions(ProviderOptions options, Run run, Check check) {
+  const QnnScopedTempDir temp;
+  options["dump_json_qnn_graph"] = "1";
+  options["json_qnn_graph_dir"] = temp.path().string();
+  auto& environment = QNNTestEnvironment::GetInstance();
+  const auto directory = environment.dump_json() ? environment.CreateTestcaseDirs() : temp.path();
+  ASSERT_NO_FATAL_FAILURE(run(options));
+  if (::testing::Test::IsSkipped() || ::testing::Test::HasFailure()) return;
+  nlohmann::json graph;
+  ASSERT_NO_FATAL_FAILURE(ReadQnnGraphDump(directory, graph));
+  ASSERT_NO_FATAL_FAILURE(check(graph));
+}
+#endif
 
 }  // namespace test
 }  // namespace onnxruntime
