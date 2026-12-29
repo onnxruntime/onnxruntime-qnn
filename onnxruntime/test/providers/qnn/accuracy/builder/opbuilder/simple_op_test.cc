@@ -16,13 +16,13 @@
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/neg_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sign_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/round_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/log_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/neg_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/round_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sign_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sqrt_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/unary_qdq_utils.h"
 
