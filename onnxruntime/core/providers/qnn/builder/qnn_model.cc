@@ -309,7 +309,9 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
   std::vector<std::unique_ptr<OrtNodeUnit>> node_unit_holder;
   std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_unit_map;
   // GetQDQNodeUnits
-  std::tie(node_unit_holder, node_unit_map) = GetAllOrtNodeUnits(api_ptrs_.ort_api, &ort_graph, logger);
+  SharedConstantResolver shared_constants(api_ptrs_.ort_api, ort_graph);
+  std::tie(node_unit_holder, node_unit_map) =
+      GetAllOrtNodeUnits(api_ptrs_.ort_api, &ort_graph, logger, &shared_constants);
 
   // This name must be same with the EPContext node name
   const auto& graph_name = Ort::ConstNode(&fused_node).GetName();
@@ -331,7 +333,8 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
                                                       *context.model_settings,
                                                       context.tensor_name_overrides,
                                                       trace_collector.get(),
-                                                      /*is_post_layout_transform=*/true);
+                                                      /*is_post_layout_transform=*/true,
+                                                      &shared_constants);
 
   for (const auto& unbound : unbound_graph_inputs_) {
     const std::string& unconsumed = unbound.name;

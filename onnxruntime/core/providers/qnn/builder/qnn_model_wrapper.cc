@@ -33,7 +33,8 @@ QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
                                  const ModelSettings& model_settings,
                                  std::unordered_map<std::string, std::string>* tensor_name_overrides,
                                  OpTraceCollector* op_trace_collector,
-                                 bool is_post_layout_transform)
+                                 bool is_post_layout_transform,
+                                 SharedConstantResolver* shared_constants)
     : ort_graph_(ort_graph),
       logger_(logger),
       backend_manager_(&backend_manager),
@@ -44,7 +45,8 @@ QnnModelWrapper::QnnModelWrapper(const OrtGraph& ort_graph,
       api_ptrs_(api_ptrs),
       tensor_name_overrides_(tensor_name_overrides),
       op_trace_collector_(op_trace_collector),
-      is_post_layout_transform_(is_post_layout_transform) {
+      is_post_layout_transform_(is_post_layout_transform),
+      shared_constants_(shared_constants) {
   if (graph_emitter_ == nullptr) {
     owned_graph_emitter_ = backend_manager.CreateGraphEmitter();
     graph_emitter_ = owned_graph_emitter_.get();

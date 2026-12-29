@@ -320,7 +320,13 @@ struct OrtNodeUnitIODef {
   std::optional<std::vector<int64_t>> shape;
   std::optional<QuantParam> quant_param;
 
+  // ONNX name of a renamed input, empty otherwise. Keep last for positional initialization.
+  std::string onnx_name{};
+
   bool Exists() const noexcept { return !name.empty(); }
+
+  // Use this rather than `name` to match against names in the ONNX graph.
+  const std::string& OnnxName() const noexcept { return onnx_name.empty() ? name : onnx_name; }
 };
 
 class OrtNodeUnit {
@@ -339,6 +345,13 @@ class OrtNodeUnit {
 
   const std::vector<OrtNodeUnitIODef>& Inputs() const noexcept { return inputs_; }
   const std::vector<OrtNodeUnitIODef>& Outputs() const noexcept { return outputs_; }
+
+  // Gives an input its own QNN tensor name while remembering the ONNX name.
+  void RenameInput(size_t index, const std::string& tensor_name) {
+    OrtNodeUnitIODef& io_def = inputs_.at(index);
+    io_def.onnx_name = io_def.OnnxName();
+    io_def.name = tensor_name;
+  }
 
   std::string Domain() const noexcept { return Ort::ConstNode(target_node_).GetDomain(); }
   std::string OpType() const noexcept { return Ort::ConstNode(target_node_).GetOperatorType(); }

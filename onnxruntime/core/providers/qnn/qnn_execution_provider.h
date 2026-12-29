@@ -134,13 +134,15 @@ class QnnEp : public OrtEp, public ApiPtrs {
                                const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map,
                                const size_t node_unit_size,
                                std::vector<const OrtNode*>& supported_nodes,
-                               std::vector<qnn::UnsupportedNodeInfo>& unsupported_nodes) const;
+                               std::vector<qnn::UnsupportedNodeInfo>& unsupported_nodes,
+                               qnn::SharedConstantResolver& shared_constants) const;
 
   OrtStatus* GetMultiSocSupportedNodes(const OrtGraph* graph,
                                        const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map,
                                        const size_t node_unit_size,
                                        std::vector<const OrtNode*>& supported_nodes,
-                                       std::vector<qnn::UnsupportedNodeInfo>& unsupported_nodes) const;
+                                       std::vector<qnn::UnsupportedNodeInfo>& unsupported_nodes,
+                                       qnn::SharedConstantResolver& shared_constants) const;
 
   void PartitionCtxModel(const OrtGraph* graph, OrtEpGraphSupportInfo* graph_support_info);
 

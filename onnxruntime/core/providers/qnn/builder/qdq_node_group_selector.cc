@@ -6,6 +6,7 @@
 #include <iostream>
 #include <string>
 
+#include "core/providers/qnn/builder/qnn_shared_constant_resolver.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/common/inlined_containers.h"
 #include "core/providers/qnn/common/qnn_graph_utils.h"
@@ -2209,7 +2210,8 @@ std::vector<OrtNodeGroup> OrtSelectorManager::GetOrtQDQSelections(const OrtGraph
 
 // Implementation of GetQDQNodeUnits for OrtGraph
 std::pair<std::vector<std::unique_ptr<OrtNodeUnit>>, std::unordered_map<const OrtNode*, const OrtNodeUnit*>>
-GetAllOrtNodeUnits(OrtApi ort_api, const OrtGraph* graph, const Ort::Logger& logger) {
+GetAllOrtNodeUnits(OrtApi ort_api, const OrtGraph* graph, const Ort::Logger& logger,
+                   qnn::SharedConstantResolver* shared_constants) {
   std::vector<std::unique_ptr<OrtNodeUnit>> node_unit_holder;
   std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_unit_map;
 
@@ -2251,6 +2253,10 @@ GetAllOrtNodeUnits(OrtApi ort_api, const OrtGraph* graph, const Ort::Logger& log
       add_node_unit_to_map({qdq_selection.output_reshape_node}, qdq_unit.get());
     }
 
+    if (shared_constants != nullptr) {
+      shared_constants->Apply(*qdq_unit);
+    }
+
     node_unit_holder.push_back(std::move(qdq_unit));
   }
 
@@ -2264,6 +2270,11 @@ GetAllOrtNodeUnits(OrtApi ort_api, const OrtGraph* graph, const Ort::Logger& log
 
     auto node_unit = std::make_unique<OrtNodeUnit>(node, ort_api);
     node_unit_map[node] = node_unit.get();
+
+    if (shared_constants != nullptr) {
+      shared_constants->Apply(*node_unit);
+    }
+
     node_unit_holder.push_back(std::move(node_unit));
   }
 

@@ -15,6 +15,7 @@
 
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_quant_params_wrapper.h"
+#include "core/providers/qnn/builder/qnn_shared_constant_resolver.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/op_affinity/qnn_op_affinity_map.h"
 #include "core/providers/qnn/ort_api.h"
@@ -66,7 +67,8 @@ class QnnModelWrapper {
                   const ModelSettings& model_settings,
                   std::unordered_map<std::string, std::string>* tensor_name_overrides = nullptr,
                   OpTraceCollector* op_trace_collector = nullptr,
-                  bool is_post_layout_transform = false);
+                  bool is_post_layout_transform = false,
+                  SharedConstantResolver* shared_constants = nullptr);
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnModelWrapper);
 
   ~QnnModelWrapper();
@@ -156,15 +158,24 @@ class QnnModelWrapper {
   // Find an initializer by name
   Ort::Status FindInitializer(const std::string& tensor_name,
                               const OrtValueInfo** found_value_info = nullptr) const {
+    const std::string& onnx_name = GetOnnxTensorName(tensor_name);
+
     // Walk the branch graph scope stack from innermost to outermost so that initializers
     // defined inside an `If`/`Loop` branch shadow same-named initializers in the parent graph.
     for (auto it = branch_graph_scope_stack_.rbegin(); it != branch_graph_scope_stack_.rend(); ++it) {
-      if (FindInitializerInGraph(*it, tensor_name, found_value_info).IsOK()) {
+      if (FindInitializerInGraph(*it, onnx_name, found_value_info).IsOK()) {
         return Ort::Status();
       }
     }
-    return FindInitializerInGraph(&ort_graph_, tensor_name, found_value_info);
+    return FindInitializerInGraph(&ort_graph_, onnx_name, found_value_info);
   }
+
+  // Returns the ONNX name behind a shared constant alias, or `tensor_name` itself.
+  const std::string& GetOnnxTensorName(const std::string& tensor_name) const {
+    return shared_constants_ != nullptr ? shared_constants_->GetOriginalName(tensor_name) : tensor_name;
+  }
+
+  SharedConstantResolver* GetSharedConstantResolver() const { return shared_constants_; }
 
   // Push the given branch graph onto the scope stack. While pushed, FindInitializer (and
   // therefore IsConstantInput / GetConstantTensor) will also consider this graph's
@@ -624,6 +635,8 @@ class QnnModelWrapper {
 
   // A flag for model wrapper users (e.g., op builders, node group fusions) to know whether pre- or post-layout transform.
   bool is_post_layout_transform_ = false;
+
+  SharedConstantResolver* shared_constants_ = nullptr;  // Not owned.
 
   // Non-owning. Non-null only while a fusion candidate is being evaluated.
   FusionValidationGuard* active_fusion_validation_guard_ = nullptr;

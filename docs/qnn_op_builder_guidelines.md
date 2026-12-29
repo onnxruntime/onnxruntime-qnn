@@ -18,6 +18,9 @@ All file paths are relative to the repo root.
 - The real build is symmetric: in Phase 2 / Compile, `QnnNodeUnitWrapper::AddToModelBuilder` calls your `AddToModelBuilder(..., do_op_validation=false)` ([qnn_node_group.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/qnn_node_group.cc)).
 - Primary accessors: `OpType()`, `Name()`, `Domain()`, `SinceVersion()`, `Index()`, `GetNode()` ([ort_api.h](../onnxruntime/core/providers/qnn/ort_api.h)).
 - `node_unit.Inputs()` / `Outputs()` return `OrtNodeUnitIODef`s whose `quant_param` **already carries scale/zero-point/axis merged from the surrounding DQ/Q nodes** — you normally don't touch raw quant nodes. Reach into them only via `GetDQNodes()` / `GetQNodes()` ([ort_api.h](../onnxruntime/core/providers/qnn/ort_api.h)).
+- **`quant_param` belongs to the IODef (one consumer), but a QNN tensor is shared by name.** [onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc:QnnModelWrapper::AddTensorWrapper](../onnxruntime/core/providers/qnn/builder/qnn_model_wrapper.cc) keeps the first tensor added under a name and ignores later data or qparams. Two encodings of the same data therefore need two names.
+- For constant initializers, [`SharedConstantResolver`](../onnxruntime/core/providers/qnn/builder/qnn_shared_constant_resolver.h) does this before any builder runs: a consumer with different qparams sees an alias in `IODef.name`. Code that creates its own `OrtNodeUnit`s must apply the resolver to them. Non-constant tensors are not covered.
+- **`IODef.name` is the QNN tensor name; `IODef.OnnxName()` is the ONNX graph name.** Use `name` for tensor wrappers and `QnnModelWrapper` lookups (which accept aliases). Use `OnnxName()` when comparing with names read from the ONNX graph.
 
 ## 1. File & Setup
 
@@ -196,6 +199,7 @@ The basic doc covers `AddZeroBiasInput` and output-qparam override. Quantized **
 - For operators that require runtime index errors, assert session initialization succeeds and check placement when CPU fallback is expected; invalid positions must fail during `Run`. Cover valid boundary values, both invalid bounds, INT32/INT64 extremes, computed positions, and overridable initializers. Use distinct deterministic payloads so a wrong selected element fails.
 - Check returned tensor dtype, shape, element count, and value. An ONNX scalar must still return shape `{}` when its QNN tensor uses `[1]`; require the correct dtype before typed data access.
 - For decompositions, assert operation counts together with parameters and intermediate shapes so checks cannot pass on an empty dump. For reductions, check every axes parameter, `keep_dims`, and reduced shape.
+- For quantized constant inputs, test one initializer read by two `DequantizeLinear` nodes with different scales, in both node orders, and confirm the test fails without the handling it covers.
 - Run the matching tests in `onnxruntime_provider_test` (see [cmake/onnxruntime_unittests.cmake](../cmake/onnxruntime_unittests.cmake)); broaden coverage when shared builders change. Use a build with internal-symbol access for direct component tests, confirm the filter executes nonzero tests, and report backend skips separately. See the [test tier guidance](../onnxruntime/test/providers/qnn/README.md).
 
 ## 14. Common Pitfalls
@@ -207,6 +211,8 @@ The basic doc covers `AddZeroBiasInput` and output-qparam override. Quantized **
 - int64 initializer data not downcast when building a **param** tensor (dynamic int64 tensor in/out is cast for you by the base pipeline).
 - Running QNN validation on the NCHW form (must branch on `kMSInternalNHWCDomain`).
 - Forgetting `ReArrangePads` → silently wrong results.
+- Reusing a tensor name for data with different qparams → the first encoding wins, silently wrong results (§0.5).
+- Matching `IODef.name` against ONNX graph names → misses aliased constants; use `OnnxName()` (§0.5).
 - Variadic ONNX vs fixed QNN arity not handled.
 - `Qnn_Scalar_t` `dataType`/union-field mismatch — compiles, corrupts the param.
 - Writing a new builder when an equivalent QNN op already exists (check the map first).
