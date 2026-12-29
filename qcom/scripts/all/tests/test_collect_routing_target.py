@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MIT
 
 import importlib.util
-import json
 import os
 import time
 from pathlib import Path
@@ -16,9 +15,14 @@ SPEC.loader.exec_module(COLLECTOR)
 REPORTS = [f"provider.shard{index}.results.xml" for index in range(2)]
 
 
-def test_fresh_shard_reports_and_architecture_are_collected(tmp_path):
+@pytest.mark.parametrize(
+    ("build_context", "expected_build"),
+    [('{"schema_version": 1}', {"schema_version": 1}), (None, {}), ("null", {}), ("broken", {})],
+)
+def test_fresh_shard_reports_and_architecture_are_collected(tmp_path, build_context, expected_build):
     context = tmp_path / "build.json"
-    context.write_text(json.dumps({"schema_version": 1}))
+    if build_context is not None:
+        context.write_text(build_context)
     started = tmp_path / "started.txt"
     started.write_text(str(time.time() - 5))
     for index in range(2):
@@ -28,6 +32,7 @@ def test_fresh_shard_reports_and_architecture_are_collected(tmp_path):
     (tmp_path / "LastTest.log").write_text("QNN platform attributes: HTP arch: 73, SDK version: 2.52")
     result = COLLECTOR.collect_evidence(context, tmp_path, started, REPORTS)
     assert result["target_htp_arch"] == 73
+    assert result["build"] == expected_build
     assert result["errors"] == []
     assert result["evidence_complete"] is True
     assert len(result["accuracy_outcomes"]) == 2

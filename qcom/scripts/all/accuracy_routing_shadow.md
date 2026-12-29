@@ -5,8 +5,8 @@ active Ubuntu internal-symbol producer and Windows ARM64 internal-symbol test la
 The existing build/test jobs run in parallel. The observer reads artifacts and
 publishes `observation.json`; it never writes test filters or invokes inference.
 
-The Linux dependency is `build-and-test-linux-x86_64-ubuntu-22-04`, which uses
-the testcase routing producer merged in #1156. Its
+The Linux dependency is `build-and-test-linux-x86_64-ubuntu-22-04`, whose
+separate `test` job exports the testcase routing result. Its
 `qnn-routing-linux-x86_64` artifact name includes Release, the caller's Python
 version, and run attempt. The Windows dependency is `build-and-test-windows-arm64`;
 its full Accuracy execution supplies the target evidence. The Windows artifact
@@ -15,8 +15,10 @@ name follows the producer's Python-version naming, including `None` → `none`.
 ## Target Evidence
 
 `collect_routing_target.py` records the actual Windows build QAIRT/ORT versions
-through the shared version resolver, plus checkout and Actions identity. This
-small context travels alongside the temporary internal-symbol test archive.
+through the shared version resolver, plus checkout and Actions identity. The
+observer's optional build-context artifact travels separately from the required
+ZIP. If it is unavailable, fresh Windows outcomes are still collected, but
+the observer cannot propose skips.
 
 The test runner records observation start time before its normal test task.
 Afterward, the collector reads fresh Accuracy JUnit reports across the provider

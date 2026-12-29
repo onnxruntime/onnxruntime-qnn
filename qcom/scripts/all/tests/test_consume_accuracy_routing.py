@@ -44,7 +44,7 @@ def inputs():
         "decision_granularity": "testcase",
         "producer": {
             **IDENTITY,
-            "job": "build",
+            "job": "test",
             "qairt_version": "2.52",
             "ort_version": "1.30",
             "golden_profile": "linux-simulator",
@@ -158,7 +158,7 @@ def test_actual_testcase_routing_contract_is_consumed(inputs, tmp_path):
         "GITHUB_WORKFLOW_REF": expected["workflow_ref"],
         "GITHUB_RUN_ID": expected["run_id"],
         "GITHUB_RUN_ATTEMPT": expected["run_attempt"],
-        "GITHUB_JOB": "build",
+        "GITHUB_JOB": "test",
     }
     output = tmp_path / "routing.json"
     subprocess.run(
@@ -197,6 +197,7 @@ def test_actual_testcase_routing_contract_is_consumed(inputs, tmp_path):
     assert "producer_profile_mismatch" in result["fallback_reasons"]
     assert "artifact_integrity_failure" not in result["fallback_reasons"]
     assert "invalid_artifact_contract" not in result["fallback_reasons"]
+    assert "unexpected_producer_job" not in result["fallback_reasons"]
     assert not any("identity_mismatch" in reason for reason in result["fallback_reasons"])
 
 
@@ -211,7 +212,7 @@ def test_shadow_workflow_uses_existing_jobs_and_active_producer_artifact():
     single_os = yaml.safe_load((repo / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml").read_text())
     producer = next(
         step
-        for step in single_os["jobs"]["build"]["steps"]
+        for step in single_os["jobs"]["test"]["steps"]
         if step.get("name") == "Upload Linux snapshot routing result"
     )
     name = producer["with"]["name"].replace("${{ inputs.target_os }}", "linux")
@@ -222,6 +223,31 @@ def test_shadow_workflow_uses_existing_jobs_and_active_producer_artifact():
     assert windows["qnn_internal_test_symbols"] is True
     assert windows["run_tests"] is True
     assert windows["build_test_same_runner"] is False
+
+
+def test_shadow_preserves_the_manual_dispatch_input_limit_and_required_zip():
+    repo = SCRIPT.parents[3]
+    single_os = yaml.load(
+        (repo / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml").read_text(), Loader=yaml.BaseLoader
+    )
+    assert len(single_os["on"]["workflow_dispatch"]["inputs"]) <= 25
+    jobs = single_os["jobs"]
+    build_steps = jobs["build"]["steps"]
+    test_steps = jobs["test"]["steps"]
+    upload = next(step for step in build_steps if step.get("name") == "Upload Windows ARM64 routing build context")
+    download = next(step for step in test_steps if step.get("name") == "Download Windows ARM64 routing build context")
+    assert upload["with"]["name"] == download["with"]["name"]
+    assert upload["continue-on-error"] == download["continue-on-error"] == "true"
+    assert any(step.get("uses") == "./.github/actions/internal-symbol-test-inputs" for step in build_steps)
+    archive_download = next(
+        step for step in test_steps if step.get("name") == "Download Windows internal-symbol test inputs"
+    )
+    assert archive_download["with"]["name"] != download["with"]["name"]
+    assert "continue-on-error" not in archive_download
+    action = yaml.safe_load((repo / ".github/actions/internal-symbol-test-inputs/action.yml").read_text())
+    archive = next(step for step in action["runs"]["steps"] if step["name"] == "Upload internal-symbol test inputs")
+    assert archive["with"]["if-no-files-found"] == "error"
+    assert len(archive["with"]["path"].splitlines()) == 1
 
 
 def _render_artifact_name(template, inputs):
@@ -292,7 +318,9 @@ def test_shadow_windows_artifact_name_matches_producer(runner_arch, python_versi
         "force",
         "incomplete",
         "producer_failure",
+        "producer_job",
         "build_identity",
+        "missing_build",
         "target_arch",
         "drift",
         "missing_snapshot",
@@ -323,8 +351,12 @@ def test_uncertainty_proposes_run(inputs, change):
         artifact["selection_complete"] = False
     elif change == "producer_failure":
         artifact["runner_exit_code"] = 1
+    elif change == "producer_job":
+        artifact["producer"]["job"] = "build"
     elif change == "build_identity":
         target["build"]["identity"] = {**IDENTITY, "source_commit_sha": "other"}
+    elif change == "missing_build":
+        target["build"] = {}
     elif change == "target_arch":
         target["target_htp_arch"] = 81
     elif change == "drift":
@@ -346,6 +378,11 @@ def test_uncertainty_proposes_run(inputs, change):
     result = CONSUMER.select_shadow(artifact, target, policy, IDENTITY)
     if change == "integrity":
         assert "artifact_integrity_failure" in result["fallback_reasons"]
+    elif change == "producer_job":
+        assert "unexpected_producer_job" in result["fallback_reasons"]
+    elif change == "missing_build":
+        assert "target_build_identity_mismatch" in result["fallback_reasons"]
+        assert result["cases"][0]["actual_outcome"] == "passed"
     assert result["would_skip"] == 0
     assert result["would_run"] == 1
     assert not result["target_execution_changed"]

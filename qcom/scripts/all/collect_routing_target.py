@@ -40,7 +40,12 @@ def collect_build(bin_dir: Path) -> dict:
 
 
 def collect_evidence(build_context: Path, reports_dir: Path, started: Path, expected_reports: list[str]) -> dict:
-    build = json.loads(build_context.read_text(encoding="utf-8"))
+    try:
+        build = json.loads(build_context.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        build = {}
+    if not isinstance(build, dict):
+        build = {}
     start_time = float(started.read_text(encoding="utf-8"))
     cases = {}
     arches = set()

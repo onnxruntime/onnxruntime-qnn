@@ -45,7 +45,7 @@ def validate_inputs(artifact: dict, target: dict, policy: dict, expected: dict) 
             not expected.get(key) or value.get(key) != expected[key] for key in IDENTITY_FIELDS
         ):
             reasons.append(f"{label}_identity_mismatch")
-    if producer.get("job") != "build":
+    if producer.get("job") != "test":
         reasons.append("unexpected_producer_job")
     if artifact.get("mode") != "compare" or artifact.get("selection_complete") is not True:
         reasons.append("incomplete_or_noncompare_selection")
