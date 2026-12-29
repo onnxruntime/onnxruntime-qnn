@@ -42,15 +42,15 @@ The registry is a static map from **starting op type** → an ordered list of fu
 
 ```cpp
 static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
-    {"DequantizeLinear", {DQQFusion::TryFusion}},
-    {"Gemm", {LowPowerBlockQuantizedGemmFusion::TryFusion, ReshapeGemmFusionGroup::TryFusion4,
+    {kOpDequantizeLinear, {DQQFusion::TryFusion}},
+    {kOpGemm, {LowPowerBlockQuantizedGemmFusion::TryFusion, ReshapeGemmFusionGroup::TryFusion4,
               ReshapeGemmFusionGroup::TryFusion3, ReshapeGemmFusionGroup::TryFusion2}},
-    {"Transpose", {ChannelShuffleFusion::TryFusion, TransposeReshapeTransposeFusion::TryFusion}}};
+    {kOpTranspose, {ChannelShuffleFusion::TryFusion, TransposeReshapeTransposeFusion::TryFusion}}};
 ```
 
 **To register a new fusion:**
 - Add the `#include` near the top of [qnn_node_group.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/qnn_node_group.cc).
-- Add an entry `{"StartOp", {MyFusion::TryFusion}}` (or insert into an existing op's vector).
+- Add an entry `{kOpStartOp, {MyFusion::TryFusion}}` (or insert into an existing op's vector), using the centralized constants in [qnn_op_types.h](../onnxruntime/core/providers/qnn/builder/qnn_op_types.h).
 
 **Ordering / priority** — `TryQnnFusions()` tries each factory **in vector order and returns the first non-null result**. For shared starting ops, **the more specific fusion must come first** (e.g. `TryFusion4` before `TryFusion3` before `TryFusion2`).
 

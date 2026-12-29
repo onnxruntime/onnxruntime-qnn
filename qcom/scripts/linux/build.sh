@@ -244,7 +244,7 @@ if [ -n "${target_py_version}" ]; then
     else
       log_info "Neither uv nor python${target_py_version} found; bootstrapping uv into ${build_dir}/_uv_bootstrap."
       uv_bootstrap_dir="${build_dir}/_uv_bootstrap"
-      python3 -m pip install --quiet --target="${uv_bootstrap_dir}" uv
+      python3 -m pip install --quiet --target="${uv_bootstrap_dir}" -r "${REPO_ROOT}/uv-requirements.txt"
       # Prefer the console-script binary; fall back to module form if the wheel didn't ship one.
       if [ -x "${uv_bootstrap_dir}/bin/uv" ]; then
         "${uv_bootstrap_dir}/bin/uv" venv --seed --python "${target_py_version}" "${build_venv}"
@@ -254,7 +254,7 @@ if [ -n "${target_py_version}" ]; then
     fi
   fi
 
-  bash -c ". ${build_venv}/bin/activate && pip install uv"
+  bash -c ". ${build_venv}/bin/activate && pip install -r ${REPO_ROOT}/uv-requirements.txt"
   bash -c ". ${build_venv}/bin/activate && uv pip install -r ${REPO_ROOT}/tools/ci_build/github/linux/python/requirements.txt"
 
   python_for_build="${build_venv}/bin/python"
@@ -425,6 +425,13 @@ if [ -n "${make_test_archive}" ]; then
     python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" \
       --build "${build_dir}/${config}" \
       --qairt-sdk "${qairt_sdk_root}"
+    if [[ "${target_platform}" == "linux" ]]; then
+      # Package Windows target metadata; generate contexts only during testing.
+      python "${REPO_ROOT}/qcom/scripts/all/custom_op/prepare_custom_op.py" \
+        --build "${build_dir}/${config}" --profile windows \
+        --targets "${REPO_ROOT}/qcom/scripts/all/custom_op/custom_op_windows_targets.json" \
+        --qairt-sdk "${qairt_sdk_root}"
+    fi
   fi
   if [[ "${target_platform}" == "linux" && "${target_arch}" == aarch64* &&
         "${ORT_QNN_BUILD_UDO_OP_PACKAGES:-ON}" != "OFF" ]]; then

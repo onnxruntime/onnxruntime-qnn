@@ -1,6 +1,28 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+// Legacy Tile HTP tests have migrated to the focused test infrastructure.
+// Prefer the focused test tiers for new coverage, including GPU scenarios.
+// Add numerical GPU tests to the corresponding accuracy/ test file,
+// using a separate GPU suite and backend options.
+// Maintain existing legacy cases here until migration or retirement.
+// If a new case cannot yet run in the focused infrastructure, document
+// the limitation and migration follow-up for its temporary addition here.
+// See test/providers/qnn/README.md for test placement guidance.
+// Only the existing CPU tests remain here.
+// These CPU tests stay enabled until their separate retirement.
+// Add HTP scenarios to:
+//   test_support/builder/opbuilder/tile/tile_specs.h
+// and extend the focused Tile tests under test/providers/qnn/:
+//   component/builder/opbuilder/tile_test.cc
+//   snapshot/builder/opbuilder/tile_test.cc
+//   accuracy/builder/opbuilder/tile_test.cc
+// For new GPU accuracy coverage, also use:
+//   accuracy/builder/opbuilder/tile_test.cc
+// Add a separate GPU suite/specs and GPU backend options there. The current
+// Tile QDQ suite/specs and Snapshot helpers support HTP only; GPU Snapshot
+// support requires a separate follow-up.
+
 #if !defined(ORT_MINIMAL_BUILD)
 
 #include <string>
@@ -11,15 +33,6 @@
 
 namespace onnxruntime {
 namespace test {
-
-// Legacy Tile HTP tests have migrated to the focused test infrastructure.
-// Do not add new HTP tests to this file; only CPU tests remain here.
-// Add HTP scenarios to:
-//   test_support/builder/opbuilder/tile/tile_specs.h
-// and extend the focused Tile tests under test/providers/qnn/:
-//   component/builder/opbuilder/tile_test.cc
-//   snapshot/builder/opbuilder/tile_test.cc
-//   accuracy/builder/opbuilder/tile_test.cc
 
 // Runs a model with a Tile operator on the QNN CPU backend. Checks the graph node assignment
 // and that inference outputs for QNN EP and CPU EP match.

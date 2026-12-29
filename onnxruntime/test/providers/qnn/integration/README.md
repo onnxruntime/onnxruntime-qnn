@@ -8,49 +8,58 @@ against the CPU EP. While valuable, they are coarse-grained: they exercise entir
 operator pipelines rather than targeting specific internal code paths.
 
 The `integration/` subdirectory introduces a separate tier: **targeted pipeline
-integration tests** that exercise specific internal EP code paths (e.g. `ort_api.cc`,
-`qnn_model_wrapper.cc`) by building minimal models inline via the ORT model editor API
-and running them through a real backend. The tests support Linux and Windows
-non-minimal builds. The QNN SDK and matching HTP execution environment must be
-available; a missing plugin or HTP device is treated as a configuration error
-(hard failure) rather than a skip.
+integration tests** that check interactions or flows between EP components
+(e.g. `ort_api.cc` and `qnn_model_wrapper.cc`) through a real ORT session. They
+build minimal models inline via the ORT model editor API and use a real backend.
+The tests support Linux and Windows non-minimal builds. The QNN SDK and matching
+HTP execution environment must be available; a missing plugin or HTP device is
+treated as a configuration error (hard failure) rather than a skip.
 
 ## How this differs from the other test tiers
 
 | Tier | Directory | Backend required | What it targets |
 |---|---|---|---|
-| Component | `component/` | Optional (`libQnnHtp.so` for op validation only, no session) | Pure function / op-builder logic; no graph execution |
-| Op-builder snapshot | `snapshot/` | Real backend + QNN graph creation, no ORT session execution | QNN JSON graph structure produced by the op builder |
-| Session snapshot | `session_snapshot/` | Real backend + full session (compile only) | QNN JSON graph structure after ORT optimizer + partition transforms |
-| Accuracy | `accuracy/` | Real backend + full session (compile + execute) | Per-op inference accuracy, spec-shared with the `snapshot/` tier — the **new home** for accuracy tests |
-| **Pipeline integration** | **`integration/`** | Real backend + full session (compile + execute) | Specific EP internal code paths triggered during EP compilation |
-| Op-level accuracy | `qnn/` (root) | Real backend + full session | Same accuracy check as the `accuracy/` tier, but **legacy** and not spec-shared — being migrated into `accuracy/` (see below) |
+| Component | `component/` | Optional (`libQnnHtp.so` for op validation only, no ORT session) | Function/component behavior, error handling, and op-builder validation |
+| Op-builder snapshot | `snapshot/` | Real backend + QNN graph creation, no ORT session | QNN JSON graph structure produced by the op builder |
+| Session snapshot | `session_snapshot/` | Real backend + ORT session initialization | QNN JSON graph after session initialization, optimization, and partitioning |
+| Accuracy | `accuracy/` | Real backend + full session (compile + execute) | Numerical results and expected EP node assignment |
+| **Pipeline integration** | **`integration/`** | Real backend + full session | Interactions or flows between EP components during initialization, compilation, or execution |
+| Legacy | `qnn/` (root) or `legacy/` | Existing backend and platform requirements | Remaining legacy coverage; relocation preserves existing test behavior |
 
 ## Migration plan
 
-The long-term goal is for **all** pipeline integration tests to live here. The existing
-op-level tests in `qnn/` (root) will be migrated gradually as bandwidth allows.
+Current migration work prioritizes HTP tests. Each scenario moves to the focused
+tier that matches its validation purpose; op-level accuracy does not move to
+Integration just because it uses a session. GPU migration is a later phase with
+no fixed schedule.
 
-During the transition period, both locations contain tests. This is intentional and
-expected.
+Remaining legacy tests can stay in the root or `legacy/`. Moving a file to
+`legacy/` preserves its suite names, filters, and CPU/GPU execution setup,
+including existing platform guards and enabled/disabled states.
 
 ## Where to add new tests
 
-**During the transition period, use this rule:**
+**Choose by validation purpose:**
 
 | Test type | Where to add |
 |---|---|
-| Targets a specific EP internal code path (e.g. a function in `ort_api.cc`, `qnn_model_wrapper.cc`) — builds a minimal model to trigger the path | **`integration/`** ← here |
-| Tests op-level correctness or inference accuracy (compares QNN EP output vs CPU EP) | `qnn/` (root) until that migration is complete |
-| Pure function / op-builder logic, no session (white-box) | `component/` |
-| QNN graph structure (JSON golden), op-builder or post-session | `snapshot/` or `session_snapshot/` |
+| Interactions or flows between EP components through a real ORT session | **`integration/`** |
+| Numerical results and expected EP node assignment | `accuracy/` |
+| Function/component behavior, error handling, or op-builder validation without an ORT session | `component/` |
+| QNN graph produced directly by an op builder (JSON golden) | `snapshot/` |
+| QNN graph after ORT session initialization, optimization, and partitioning (JSON golden) | `session_snapshot/` |
 
-When in doubt: the dividing line is the **ORT session**, not whether a real
-backend is loaded. If your test creates a full ORT session (compile + execute a
-model through the EP), it belongs in `integration/`. A test that constructs EP
-components directly and calls their methods — even if that loads a real
-`libQnnHtp.so` — is a component test and belongs in `component/` (see the `*HtpTest`
-fixtures there).
+Accuracy, Session Snapshot, and Integration all use ORT sessions. Classify the
+test by its assertions, not by session creation or backend loading alone.
+
+If a legacy file says its HTP tests have migrated, add new HTP scenarios to the
+maintained focused test/spec paths listed in that file. Transition guidance for
+tests still in the root does not override this rule. See the
+[shared migration rules](../README.md#legacy-test-files).
+
+One scenario may need several tiers. Reuse maintained shared specs from
+`test_support/` and avoid repeating the same check in each tier.
+See the [test-tier examples](../README.md#test-tier-examples) for concrete test references.
 
 ## Platform availability
 

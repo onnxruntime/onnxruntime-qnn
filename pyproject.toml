@@ -87,4 +87,5 @@ testpaths = [
     "qcom/scripts/all/tests",
     "qcom/scripts/all/custom_op/tests",
     "qcom/scripts/linux/tests",
+    "onnxruntime/test/python/test_gen_qnn_ctx_onnx_model.py",
 ]
