@@ -39,6 +39,51 @@ def collect_build(bin_dir: Path) -> dict:
     }
 
 
+def read_provider_shard(path: Path) -> dict[str, str]:
+    root = ET.parse(path).getroot()
+    if root.tag != "testsuites" or root.get("name") != "AllTests":
+        raise ValueError("Expected a GoogleTest execution report")
+    declared_tests = int(root.attrib["tests"])
+    if declared_tests <= 0:
+        raise ValueError("Provider shard contains no reported tests")
+
+    outcomes = {}
+    reported_tests = 0
+    for suite in root.findall("testsuite"):
+        suite_name = suite.attrib["name"]
+        declared = int(suite.attrib["tests"])
+        rows = suite.findall("testcase")
+        # GoogleTest emits unnamed ad-hoc failures outside the registered test counts.
+        tests = [
+            case
+            for case in rows
+            if not (case.get("name") == "" and case.get("classname") == "" and case.find("failure") is not None)
+        ]
+        if suite_name == "NonTestSuiteFailure" and declared == 1 and len(rows) == 1 and not tests:
+            continue
+        if not suite_name or not tests or len(tests) != declared:
+            raise ValueError(f"Provider suite {suite_name!r}: declares {declared} tests, found {len(tests)}")
+        reported_tests += len(tests)
+        for case in tests:
+            name = case.attrib["name"]
+            status = (case.get("status"), case.get("result"))
+            if not name or status not in (("run", "completed"), ("run", "skipped"), ("notrun", "suppressed")):
+                raise ValueError(f"Invalid GoogleTest testcase in suite {suite_name!r}: {name!r}")
+            if not suite_name.startswith("QnnAcc_"):
+                continue
+            case_id = f"{suite_name}.{name}"
+            if case_id in outcomes:
+                raise ValueError(f"Duplicate target testcase: {case_id}")
+            passed = status == ("run", "completed") and all(
+                case.find(tag) is None for tag in ("failure", "error", "skipped")
+            )
+            outcomes[case_id] = "passed" if passed else "not_passed"
+
+    if reported_tests != declared_tests:
+        raise ValueError(f"Provider shard declares {declared_tests} tests, found {reported_tests}")
+    return outcomes
+
+
 def collect_evidence(build_context: Path, reports_dir: Path, started: Path, expected_reports: list[str]) -> dict:
     try:
         build = json.loads(build_context.read_text(encoding="utf-8"))
@@ -63,22 +108,11 @@ def collect_evidence(build_context: Path, reports_dir: Path, started: Path, expe
             errors.append(f"Expected provider report is stale: {name}")
             continue
         try:
-            root = ET.parse(path).getroot()
-            for suite in root.iter("testsuite"):
-                if not suite.get("name", "").startswith("QnnAcc_"):
-                    continue
-                for case in suite.findall("testcase"):
-                    case_id = suite.attrib["name"] + "." + case.attrib["name"]
-                    if case_id in cases:
-                        raise ValueError(f"Duplicate target testcase: {case_id}")
-                    passed = (
-                        case.get("status") == "run"
-                        and case.get("result") == "completed"
-                        and case.find("failure") is None
-                        and case.find("error") is None
-                        and case.find("skipped") is None
-                    )
-                    cases[case_id] = "passed" if passed else "not_passed"
+            shard = read_provider_shard(path)
+            duplicates = cases.keys() & shard.keys()
+            if duplicates:
+                raise ValueError(f"Duplicate target testcase: {min(duplicates)}")
+            cases.update(shard)
         except (OSError, ET.ParseError, KeyError, ValueError) as error:
             errors.append(f"Invalid provider report {name}: {error}")
     for path in reports_dir.rglob("LastTest.log"):

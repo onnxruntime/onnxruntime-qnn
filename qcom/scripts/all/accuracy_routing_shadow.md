@@ -24,6 +24,7 @@ The test runner records observation start time before its normal test task.
 Afterward, the collector reads fresh Accuracy JUnit reports across the provider
 shards and the actual HTP architecture printed in `LastTest.log`. The workflow
 declares both expected provider shard reports for the selected build configuration.
+Each shard must contain a GoogleTest execution report with consistent testcase counts.
 A missing, stale, malformed, or ambiguous shard report makes the evidence incomplete,
 as do missing or ambiguous architecture and duplicate testcase identities.
 No architecture is inferred from runner labels.
@@ -85,7 +86,8 @@ When target evidence is incomplete or unavailable, all three aggregate counts
 as `unknown` in the log. Observed testcase rows are retained and propose run/fallback;
 they do not establish a complete result for the target run.
 
-The report is uploaded as
+The observer uses a fresh temporary directory for each run attempt. If it writes
+a report, including a fallback report, it is uploaded as
 `qnn-routing-windows-arm64-v73-shadow-<run-attempt>`. Download or collection errors
 remain visible in this non-required observation lane and retain the existing
 full target test execution. Enforced skipping and Clip legacy disposition are
