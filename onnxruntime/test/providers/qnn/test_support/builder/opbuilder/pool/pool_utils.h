@@ -6,10 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <filesystem>
-#include <fstream>
 #include <functional>
-#include <map>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -325,46 +322,6 @@ inline void AssertPoolGraph(const nlohmann::json& json, const PoolGraphContract&
   }
 }
 
-// The numerical helpers can redirect dumps to the diagnostics directory.
-// Read only the current session's graph, leaving existing diagnostics intact.
-class PoolAccuracyGraph {
- public:
-  explicit PoolAccuracyGraph(ProviderOptions& options) {
-    directory_ = QNNTestEnvironment::GetInstance().dump_json() ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs() : staging_.path();
-    for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
-      if (IsGraphDump(entry)) before_.emplace(entry.path(), entry.last_write_time());
-    }
-    options["dump_json_qnn_graph"] = "1";
-    options["json_qnn_graph_dir"] = directory_.string();
-  }
-
-  void AssertGraph(const PoolGraphContract& expected, const std::optional<PoolQuantization>& input = {},
-                   const std::optional<PoolQuantization>& output = {}) const {
-    std::vector<std::filesystem::path> dumps;
-    for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
-      if (!IsGraphDump(entry)) continue;
-      const auto previous = before_.find(entry.path());
-      if (previous == before_.end() || previous->second != entry.last_write_time()) dumps.push_back(entry.path());
-    }
-    ASSERT_EQ(dumps.size(), 1u) << directory_;
-    std::ifstream stream(dumps.front());
-    ASSERT_TRUE(stream.is_open()) << dumps.front();
-    const auto graph = nlohmann::json::parse(stream, nullptr, false);
-    ASSERT_FALSE(graph.is_discarded()) << dumps.front();
-    AssertPoolGraph(graph, expected, input, output);
-  }
-
- private:
-  static bool IsGraphDump(const std::filesystem::directory_entry& entry) {
-    return entry.is_regular_file() && entry.path().extension() == ".json" &&
-           entry.path().filename().string().find("_tensor_log.") == std::string::npos;
-  }
-
-  QnnScopedTempDir staging_;
-  std::filesystem::path directory_;
-  std::map<std::filesystem::path, std::filesystem::file_time_type> before_;
-};
-
 inline void AssertPoolSingleQnnSubgraph(const Ort::Session& session) {
   size_t count = 0;
   for (const auto& subgraph : session.GetEpGraphAssignmentInfo()) {
@@ -375,29 +332,28 @@ inline void AssertPoolSingleQnnSubgraph(const Ort::Session& session) {
 
 inline void RunPoolFp32Accuracy(const GetTestModelFn& build, const PoolGraphContract& expected,
                                 bool expect_single_qnn_subgraph) {
-  auto options = MakePoolProviderOptions();
-  const PoolAccuracyGraph graph(options);
-  std::function<void(const Ort::Session&)> check = [&](const Ort::Session& session) {
-    if (expect_single_qnn_subgraph) AssertPoolSingleQnnSubgraph(session);
-    graph.AssertGraph(expected);
+  const std::function<void(const Ort::Session&)> check_assignment = AssertPoolSingleQnnSubgraph;
+  const QnnGraphJsonVerifier check_graph = [&](const nlohmann::json& graph) {
+    AssertPoolGraph(graph, expected);
   };
   EPVerificationParams verification{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-5f)};
-  verification.graph_verifier = &check;
-  RunQnnModelTest(build, options, 18, verification);
+  if (expect_single_qnn_subgraph) verification.graph_verifier = &check_assignment;
+  RunQnnModelTest(build, MakePoolProviderOptions(), 18, verification, ORT_LOGGING_LEVEL_ERROR,
+                  /*verify_outputs=*/true, /*custom_op_domain=*/nullptr, &check_graph);
 }
 
 template <typename QuantType>
 void RunPoolQDQAccuracy(const GetTestModelFn& build_fp32, const GetTestQDQModelFn<QuantType>& build_qdq,
                         const PoolGraphContract& expected, const PoolQuantization& input,
                         const std::optional<PoolQuantization>& output, QDQTolerance tolerance = {}) {
-  auto options = MakePoolProviderOptions();
-  const PoolAccuracyGraph graph(options);
-  std::function<void(const Ort::Session&)> check = [&](const Ort::Session&) {
+  const QnnGraphJsonVerifier check_graph = [&](const nlohmann::json& graph) {
     ASSERT_TRUE(output.has_value());
-    graph.AssertGraph(expected, input, output);
+    AssertPoolGraph(graph, expected, input, output);
   };
-  TestQDQModelAccuracy(build_fp32, build_qdq, options, 18, ExpectedEPNodeAssignment::All,
-                       tolerance, ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt, &check);
+  TestQDQModelAccuracy(build_fp32, build_qdq, MakePoolProviderOptions(), 18, ExpectedEPNodeAssignment::All,
+                       tolerance, ORT_LOGGING_LEVEL_ERROR, "", {}, std::nullopt,
+                       /*qnn_ep_graph_checker=*/nullptr, /*custom_op_domain=*/nullptr, /*skip_v68_qdq=*/true,
+                       &check_graph);
 }
 
 }  // namespace onnxruntime::test

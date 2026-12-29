@@ -25,6 +25,7 @@
 #include "test/util/include/test/test_environment.h"
 
 #include "gtest/gtest.h"
+#include "nlohmann/json_fwd.hpp"
 
 // QNN SDK headers for platform attribute queries.
 #include "HTP/QnnHtpDevice.h"
@@ -121,6 +122,25 @@ inline gsl::span<const int64_t> AsSpan(std::initializer_list<int64_t> list) {
 // Signature for function that builds a float32 model.
 using GetTestModelFn = std::function<void(ModelTestBuilder& builder)>;
 using ProviderOptions = std::unordered_map<std::string, std::string>;
+using QnnGraphJsonVerifier = std::function<void(const nlohmann::json&)>;
+
+// Owns a fresh graph dump directory for one session. A nonempty diagnostics_dir
+// retains the files in a separate child directory for that invocation.
+class QnnAccuracyGraphCapture {
+ public:
+  explicit QnnAccuracyGraphCapture(const std::filesystem::path& diagnostics_dir);
+  ~QnnAccuracyGraphCapture();
+
+  QnnAccuracyGraphCapture(const QnnAccuracyGraphCapture&) = delete;
+  QnnAccuracyGraphCapture& operator=(const QnnAccuracyGraphCapture&) = delete;
+
+  void Enable(ProviderOptions& options) const;
+  void Verify(const QnnGraphJsonVerifier& verifier) const;
+
+ private:
+  std::filesystem::path directory_;
+  bool keep_diagnostics_;
+};
 
 // Holds a serialized model and the builder used to construct it.
 struct ModelAndBuilder {
@@ -1240,6 +1260,7 @@ void VerifyQDQOutput(const std::vector<Ort::Value>& cpu_qdq_outputs,
  * \param log_severity The logger's severity setting.
  * \param ep_graph_checker Function called on the Session after EP assignment. Used to check node
  *                         EP assignment via public API.
+ * \param graph_json_verifier Optional verifier for the graph dumped by this QNN session.
  */
 
 // Helper macro to check if QuantType is a supported QDQ type
@@ -1279,10 +1300,13 @@ inline void TestQDQModelAccuracy(const GetTestModelFn& f32_model_fn,
                                  std::optional<GraphOptimizationLevel> graph_optimization_level = std::nullopt,
                                  std::function<void(const Ort::Session&)>* qnn_ep_graph_checker = nullptr,
                                  Ort::CustomOpDomain* custom_op_domain = nullptr,
-                                 bool skip_v68_qdq = true) {
+                                 bool skip_v68_qdq = true,
+                                 const QnnGraphJsonVerifier* graph_json_verifier = nullptr) {
   if (skip_v68_qdq) {
     CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(qnn_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", QuantType);
   }
+  ASSERT_TRUE(!graph_json_verifier || qnn_ctx_model_path.empty())
+      << "Graph verification requires compiling the QDQ model in this session.";
   std::filesystem::path output_dir;
   if (QNNTestEnvironment::GetInstance().dump_onnx() ||
       QNNTestEnvironment::GetInstance().dump_dlc() ||
@@ -1379,6 +1403,11 @@ inline void TestQDQModelAccuracy(const GetTestModelFn& f32_model_fn,
     qnn_options["dump_json_qnn_graph"] = "1";
     qnn_options["json_qnn_graph_dir"] = output_dir.string();
   }
+  std::optional<QnnAccuracyGraphCapture> graph_capture;
+  if (graph_json_verifier) {
+    graph_capture.emplace(QNNTestEnvironment::GetInstance().dump_json() ? output_dir : std::filesystem::path{});
+    graph_capture->Enable(qnn_options);
+  }
 
   TryEnableQNNSaver(qnn_options);
 
@@ -1421,6 +1450,9 @@ inline void TestQDQModelAccuracy(const GetTestModelFn& f32_model_fn,
                    custom_op_domain);
   }
 
+  if (graph_capture && (::testing::Test::IsSkipped() || ::testing::Test::HasFatalFailure())) {
+    return;
+  }
   if (expected_ep_assignment != ExpectedEPNodeAssignment::None) {
     VerifyQDQOutput(cpu_qdq_outputs,
                     qnn_qdq_outputs,
@@ -1430,6 +1462,7 @@ inline void TestQDQModelAccuracy(const GetTestModelFn& f32_model_fn,
                     output_types,
                     tolerance);
   }
+  if (graph_capture) graph_capture->Verify(*graph_json_verifier);
 }
 
 inline void VerifyFp16Output(const std::vector<Ort::Value>& cpu_f16_outputs,
@@ -2006,14 +2039,14 @@ inline GetTestQDQModelFn<QuantType> BuildQDQOpTestCase(
  * \param verification_params Describes node assignment, output verification, and graph verification.
  * \param log_severity The logger's minimum severity level.
  * \param verify_outputs True to verify that the outputs match (within tolerance).
- * \param ep_graph_checker Function called on the Session after EP assignment. Used to check node
- *                         EP assignment via public API.
+ * \param graph_json_verifier Optional verifier for the graph dumped by this QNN session.
  */
 void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions provider_options,
                      int opset_version, const EPVerificationParams& verification_params,
                      OrtLoggingLevel log_severity = OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
                      bool verify_outputs = true,
-                     Ort::CustomOpDomain* custom_op_domain = nullptr);
+                     Ort::CustomOpDomain* custom_op_domain = nullptr,
+                     const QnnGraphJsonVerifier* graph_json_verifier = nullptr);
 
 enum class BackendSupport {
   SUPPORT_UNKNOWN,

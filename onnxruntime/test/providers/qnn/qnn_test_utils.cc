@@ -9,9 +9,11 @@
 
 #include "test/providers/qnn/qnn_test_utils.h"
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include "nlohmann/json.hpp"
 #include "test/util/include/api_asserts.h"
 #include "test/util/include/asserts.h"
 #include "test/util/include/test/test_environment.h"
@@ -275,10 +277,65 @@ void RegisterQnnEpLibrary(RegisteredEpDeviceUniquePtr& registered_ep_device,
   session_options.AppendExecutionProvider_V2(*ort_env, {Ort::ConstEpDevice(registered_ep_device.get())}, ep_options);
 }
 
+QnnAccuracyGraphCapture::QnnAccuracyGraphCapture(const std::filesystem::path& diagnostics_dir)
+    : keep_diagnostics_(!diagnostics_dir.empty()) {
+  const auto root = keep_diagnostics_ ? diagnostics_dir : std::filesystem::temp_directory_path();
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto prefix = "qnn_accuracy_graph_" + std::to_string(stamp) + "_";
+  for (size_t i = 0; i < 100; ++i) {
+    auto directory = root / (prefix + std::to_string(i));
+    // Only use the directory if this invocation created it. Another process
+    // may already own this name, even if the clock value is the same.
+    if (std::filesystem::create_directory(directory)) {
+      directory_ = std::move(directory);
+      return;
+    }
+  }
+  throw std::runtime_error("Could not create a private QNN Accuracy graph directory under " + root.string());
+}
+
+QnnAccuracyGraphCapture::~QnnAccuracyGraphCapture() {
+  if (!keep_diagnostics_) {
+    std::error_code ignored;
+    std::filesystem::remove_all(directory_, ignored);
+  }
+}
+
+void QnnAccuracyGraphCapture::Enable(ProviderOptions& options) const {
+  options["dump_json_qnn_graph"] = "1";
+  options["json_qnn_graph_dir"] = directory_.string();
+}
+
+void QnnAccuracyGraphCapture::Verify(const QnnGraphJsonVerifier& verifier) const {
+  std::filesystem::path graph_path;
+  for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
+    const auto& path = entry.path();
+    if (!entry.is_regular_file() || path.extension() != ".json") {
+      continue;
+    }
+    constexpr std::string_view kTensorLogSuffix = "_tensor_log.json";
+    const auto filename = path.filename().string();
+    if (filename.size() >= kTensorLogSuffix.size() &&
+        filename.compare(filename.size() - kTensorLogSuffix.size(), kTensorLogSuffix.size(), kTensorLogSuffix) == 0) {
+      continue;
+    }
+    ASSERT_TRUE(graph_path.empty()) << "Found multiple QNN graph dumps in " << directory_;
+    graph_path = path;
+  }
+  ASSERT_FALSE(graph_path.empty()) << "No QNN graph dump in " << directory_;
+  std::ifstream stream(graph_path);
+  ASSERT_TRUE(stream.is_open()) << graph_path;
+  const auto graph = nlohmann::json::parse(stream, nullptr, false);
+  ASSERT_TRUE(graph.contains("graph") && graph.at("graph").is_object()) << "Invalid QNN graph JSON in " << graph_path;
+  SCOPED_TRACE(graph_path.string());
+  verifier(graph);
+}
+
 void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions provider_options,
                      int opset_version, const EPVerificationParams& verification_params,
                      OrtLoggingLevel log_severity,
-                     bool verify_outputs, Ort::CustomOpDomain* custom_op_domain) {
+                     bool verify_outputs, Ort::CustomOpDomain* custom_op_domain,
+                     const QnnGraphJsonVerifier* graph_json_verifier) {
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
   std::filesystem::path output_dir;
   if (QNNTestEnvironment::GetInstance().dump_onnx() ||
@@ -324,6 +381,11 @@ void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions prov
     provider_options["dump_json_qnn_graph"] = "1";
     provider_options["json_qnn_graph_dir"] = output_dir.string();
   }
+  std::optional<QnnAccuracyGraphCapture> graph_capture;
+  if (graph_json_verifier) {
+    graph_capture.emplace(QNNTestEnvironment::GetInstance().dump_json() ? output_dir : std::filesystem::path{});
+    graph_capture->Enable(provider_options);
+  }
 
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   // By default, 8 is used, which will impact time to run all
@@ -355,6 +417,9 @@ void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions prov
                             verification_params,
                             verify_outputs,
                             custom_op_domain);
+  if (graph_capture && !::testing::Test::IsSkipped() && !::testing::Test::HasFatalFailure()) {
+    graph_capture->Verify(*graph_json_verifier);
+  }
 }
 
 void InferenceModelCPU(const std::string& model_data,
