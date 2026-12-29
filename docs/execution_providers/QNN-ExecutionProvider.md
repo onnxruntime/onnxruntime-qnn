@@ -266,7 +266,9 @@ Warning: Enabling HTP Monolithic LSTM may improve session creation time, but thi
 |`"htp_flash_attention_chunk_size"`|Description|
 |---|---|
 |`"0"`|Default. Do not enable Flash Attention on the HTP backend.|
-|Positive multiple of 256, up to `INT32_MAX`|Enable Flash Attention during graph compilation with this chunk size (for example, `"2048"`). Requires HTP v81 or later and a QAIRT SDK with HTP Flash Attention support. Has no effect when loading an existing context binary.|
+|Positive multiple of 256, up to `INT32_MAX`|Enable Flash Attention with this chunk size (for example, `"2048"`). Requires HTP v81 or later and a QAIRT SDK with HTP Flash Attention support.|
+
+This option applies only when QNN compiles the HTP graph. Set it before creating the ONNX Runtime session that compiles the graph, including when generating a context binary. When loading an existing context binary, you can omit the option; changing it has no effect on the compiled graph. To change the setting for a context binary, regenerate it.
 
 |`"enable_htp_spill_fill_buffer"`|Description|
 |---|---|
