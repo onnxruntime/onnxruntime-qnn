@@ -7,7 +7,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <gsl/gsl>
@@ -50,19 +52,38 @@ void RunBooleanAccuracy(const Spec& spec, const std::string& op, const std::stri
   ProviderOptions options{{"backend_type", "htp"}};
   // Dump options add a structural oracle without changing legacy input, precision,
   // quantization, assignment or the broad Linux ARM64 <=v68 helper skip.
-  QnnScopedTempDir scoped_dump_dir;
-  const auto& dump_dir = scoped_dump_dir.path();
+  auto& test_env = QNNTestEnvironment::GetInstance();
+  std::optional<QnnScopedTempDir> scratch;
+  // RunQnnModelTest redirects JSON dumping to this same path in diagnostic mode.
+  const auto dump_dir = test_env.dump_json() ? test_env.CreateTestcaseDirs() : scratch.emplace().path();
+  const auto is_graph_dump = [](const std::filesystem::directory_entry& entry) {
+    return entry.is_regular_file() && entry.path().extension() == ".json" &&
+           entry.path().stem().string().find("_tensor_log") == std::string::npos;
+  };
+  std::map<std::filesystem::path, std::filesystem::file_time_type> previous_dumps;
+  if (test_env.dump_json()) {
+    for (const auto& entry : std::filesystem::directory_iterator(dump_dir)) {
+      if (is_graph_dump(entry)) {
+        previous_dumps.emplace(entry.path(), entry.last_write_time());
+      }
+    }
+  }
   options["dump_json_qnn_graph"] = "1";
   options["json_qnn_graph_dir"] = dump_dir.string();
   const std::function<void(const Ort::Session&)> check_graph = [&](const Ort::Session&) {
     std::vector<std::filesystem::path> files;
     for (const auto& entry : std::filesystem::directory_iterator(dump_dir)) {
-      if (entry.path().extension() == ".json" &&
-          entry.path().stem().string().find("_tensor_log") == std::string::npos) files.push_back(entry.path());
+      if (!is_graph_dump(entry)) continue;
+      const auto previous = previous_dumps.find(entry.path());
+      if (previous == previous_dumps.end() || previous->second != entry.last_write_time()) {
+        files.push_back(entry.path());
+      }
     }
     ASSERT_EQ(files.size(), 1u) << dump_dir;
     std::ifstream stream(files.front());
-    const auto graph = nlohmann::json::parse(stream);
+    ASSERT_TRUE(stream.is_open()) << files.front();
+    const auto graph = nlohmann::json::parse(stream, nullptr, /*allow_exceptions=*/false);
+    ASSERT_FALSE(graph.is_discarded()) << files.front();
     AssertBooleanGraph(graph.at("graph"), spec, qnn_op);
   };
   // BOOL output verification uses exact equality; the legacy configured 1e-5

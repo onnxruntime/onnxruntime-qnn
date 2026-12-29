@@ -48,8 +48,7 @@ void RunBooleanSnapshot(const Spec& spec, const std::string& op, const std::stri
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
   AssertBooleanGraph(wrapper->GetQnnJSONGraph().at("graph"), spec, qnn_op);
-  for (const auto& name : input_names) EXPECT_FALSE(wrapper->GetQnnTensorWrapper(name).GetQnnQuantParams().IsQuantized());
-  EXPECT_FALSE(wrapper->GetQnnTensorWrapper("Y").GetQnnQuantParams().IsQuantized());
+  if (::testing::Test::HasFailure()) return;
   AssertSnapshotJson(*wrapper, op + "_" + spec.name);
 }
 
