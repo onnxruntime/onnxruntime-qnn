@@ -14,6 +14,7 @@
 
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
+#include "core/providers/qnn/builder/qnn_node_group/reshape_transpose_rank5_to_rank4.h"
 #include "test/providers/qnn/infra/qnn_fake_ort_graph.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
@@ -294,6 +295,199 @@ INSTANTIATE_TEST_SUITE_P(
                       FusionValidationCase{false, true, "AffinityRejected"},
                       FusionValidationCase{false, false, "FailedCandidateThenAccepted", true}),
     [](const ::testing::TestParamInfo<FusionValidationCase>& info) { return info.param.name; });
+
+struct Rank5BoundaryCase {
+  const char* name;
+  size_t boundary;
+  enum class Difference { None,
+                          Scale,
+                          ZeroPoint,
+                          PerAxis,
+                          MissingScale,
+                          SmallScale } difference;
+  ONNXTensorElementDataType type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+};
+
+class QnnUnit_Rank5BoundaryTest : public QnnUnit_NodeGroupTest,
+                                  public ::testing::WithParamInterface<Rank5BoundaryCase> {
+ protected:
+  void SetUp() override {
+    QnnUnit_NodeGroupTest::SetUp();
+    ctx_.stub_ort_api.Graph_GetModelPath = [](const OrtGraph*, const ORTCHAR_T** out) noexcept -> OrtStatus* {
+      static const ORTCHAR_T path[] = ORT_TSTR("");
+      *out = path;
+      return nullptr;
+    };
+    ctx_.stub_ort_api.ValueInfo_GetExternalInitializerInfo =
+        [](const OrtValueInfo*, OrtExternalInitializerInfo** out) noexcept -> OrtStatus* {
+      *out = nullptr;
+      return nullptr;
+    };
+    ctx_.stub_ort_api.GetTensorData = [](const OrtValue* value, const void** out) noexcept -> OrtStatus* {
+      void* data = nullptr;
+      OrtStatus* status = Ort::GetApi().GetTensorMutableData(const_cast<OrtValue*>(value), &data);
+      *out = data;
+      return status;
+    };
+    ctx_.stub_ort_api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo* vi, bool* out) noexcept -> OrtStatus* {
+      const auto* value = reinterpret_cast<const FakeValueInfo*>(vi);
+      *out = value->initializer_value != nullptr || value->name == "shape1" || value->name == "shape2";
+      return nullptr;
+    };
+    ctx_.stub_ort_api.ValueInfo_IsGraphOutput = [](const OrtValueInfo* vi, bool* out) noexcept -> OrtStatus* {
+      *out = reinterpret_cast<const FakeValueInfo*>(vi)->name == "yq";
+      return nullptr;
+    };
+    backend_->BackendType() = qnn::QnnBackendType::HTP;
+    backend_->QnnInterface().backendValidateOpConfig = ValidateFusionOp;
+    fusion_validation_state = {};
+  }
+
+  void Initialize() {
+    const auto& test_case = GetParam();
+    for (auto* value : {&xq_, &r1q_, &tq_, &yq_}) value->elem_type = test_case.type;
+    zero_value_ = FakeOrtValue::MakeInt(test_case.type, test_case.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 ? 0 : 128);
+    zero_.elem_type = test_case.type;
+    dq_zero_.elem_type = test_case.type;
+    dq_zero_value_ = zero_value_;
+    switch (test_case.difference) {
+      case Rank5BoundaryCase::Difference::None:
+        break;
+      case Rank5BoundaryCase::Difference::Scale:
+        dq_scale_value_ = FakeOrtValue::MakeFloat(1.0f / 64.0f);
+        break;
+      case Rank5BoundaryCase::Difference::SmallScale:
+        scale_value_ = FakeOrtValue::MakeFloat(1e-10f);
+        dq_scale_value_ = FakeOrtValue::MakeFloat(2e-10f);
+        break;
+      case Rank5BoundaryCase::Difference::ZeroPoint:
+        dq_zero_value_ = FakeOrtValue::MakeInt(test_case.type, 127);
+        break;
+      case Rank5BoundaryCase::Difference::PerAxis: {
+        const size_t count = test_case.boundary == 0 ? 6 : 4;
+        dq_scale_value_ = FakeOrtValue::MakeFloats(std::vector<float>(count, 1.0f / 128.0f));
+        dq_zero_value_ = FakeOrtValue::MakeUint8s(std::vector<uint8_t>(count, 128));
+        dq_scale_.shape = {static_cast<int64_t>(count)};
+        dq_zero_.shape = {static_cast<int64_t>(count)};
+        break;
+      }
+      case Rank5BoundaryCase::Difference::MissingScale:
+        dq_scale_.initializer_value = nullptr;
+        break;
+    }
+    auto& dq = graph_.nodes[test_case.boundary == 0 ? 3 : 6];
+    dq.inputs[1] = &dq_scale_;
+    dq.inputs[2] = &dq_zero_;
+    if (test_case.difference == Rank5BoundaryCase::Difference::PerAxis) dq.attrs["axis"] = &axis_;
+
+    // Connect the actual Q outputs to the child DQ inputs. Both wrappers belong
+    // to math node units, so the standalone requantization guard does not apply.
+    for (auto& node : graph_.nodes) {
+      if (test_case.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16 &&
+          (node.op_type == "QuantizeLinear" || node.op_type == "DequantizeLinear")) {
+        node.since_version = 21;
+      }
+      for (auto* input : node.inputs) input->consumers.push_back(&node);
+      for (auto* output : node.outputs) output->producer = &node;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+      const size_t target = 3 * i + 1;
+      QDQ::OrtNodeGroup group{{graph_.nodes[target - 1].AsNode()},
+                              {graph_.nodes[target + 1].AsNode()},
+                              graph_.nodes[target].AsNode()};
+      units_.push_back(std::make_unique<OrtNodeUnit>(graph_.AsGraph(), group, ctx_.stub_ort_api));
+      for (const auto* node : units_.back()->GetAllNodesInGroup()) node_map_[node] = units_.back().get();
+      ASSERT_EQ(units_.back()->UnitType(), OrtNodeUnit::Type::QDQGroup);
+      ASSERT_TRUE(units_.back()->Inputs()[0].quant_param.has_value());
+      ASSERT_TRUE(units_.back()->Outputs()[0].quant_param.has_value());
+    }
+    inputs_.names = {"xq"};
+    inputs_.indices = {{"xq", 0}};
+    outputs_.names = {"yq"};
+    outputs_.indices = {{"yq", 0}};
+    wrapper_ = std::make_unique<qnn::QnnModelWrapper>(*graph_.AsGraph(), ctx_.MakeApiPtrs(), logger_,
+                                                      *backend_->Get(), inputs_, outputs_, settings_);
+  }
+
+  FakeOrtValue scale_value_ = FakeOrtValue::MakeFloat(1.0f / 128.0f);
+  FakeOrtValue dq_scale_value_ = FakeOrtValue::MakeFloat(1.0f / 128.0f);
+  FakeOrtValue zero_value_ = FakeOrtValue::MakeInt(ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, 128);
+  FakeOrtValue dq_zero_value_ = FakeOrtValue::MakeInt(ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, 128);
+  FakeValueInfo scale_{"scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}, &scale_value_};
+  FakeValueInfo dq_scale_{"dq_scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}, &dq_scale_value_};
+  FakeValueInfo zero_{"zero", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {}, &zero_value_};
+  FakeValueInfo dq_zero_{"dq_zero", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {}, &dq_zero_value_};
+  FakeValueInfo shape1_{"shape1", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {5}};
+  FakeValueInfo shape2_{"shape2", ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, {4}};
+  FakeValueInfo xq_{"xq", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {1, 6, 5, 16}};
+  FakeValueInfo x_{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 6, 5, 16}};
+  FakeValueInfo r1_{"r1", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 6, 5, 4, 4}};
+  FakeValueInfo r1q_{"r1q", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {1, 6, 5, 4, 4}};
+  FakeValueInfo r1dq_{"r1dq", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 6, 5, 4, 4}};
+  FakeValueInfo t_{"t", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 4, 6, 5, 4}};
+  FakeValueInfo tq_{"tq", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {1, 4, 6, 5, 4}};
+  FakeValueInfo tdq_{"tdq", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {1, 4, 6, 5, 4}};
+  FakeValueInfo y_{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {4, 6, 5, 4}};
+  FakeValueInfo yq_{"yq", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {4, 6, 5, 4}};
+  FakeOpAttr perm_ = FakeOpAttr::MakeInt64s("perm", {0, 3, 1, 2, 4});
+  FakeOpAttr axis_ = FakeOpAttr::MakeInt64("axis", 1);
+  FakeGraph graph_{{
+                       {"dq0", "DequantizeLinear", "", 13, {&xq_, &scale_, &zero_}, {&x_}, {}, 0},
+                       {"reshape1", "Reshape", "", 13, {&x_, &shape1_}, {&r1_}, {}, 1},
+                       {"q1", "QuantizeLinear", "", 13, {&r1_, &scale_, &zero_}, {&r1q_}, {}, 2},
+                       {"dq1", "DequantizeLinear", "", 13, {&r1q_, &scale_, &zero_}, {&r1dq_}, {}, 3},
+                       {"transpose", "Transpose", "", 13, {&r1dq_}, {&t_}, {{"perm", &perm_}}, 4},
+                       {"q2", "QuantizeLinear", "", 13, {&t_, &scale_, &zero_}, {&tq_}, {}, 5},
+                       {"dq2", "DequantizeLinear", "", 13, {&tq_, &scale_, &zero_}, {&tdq_}, {}, 6},
+                       {"reshape2", "Reshape", "", 13, {&tdq_, &shape2_}, {&y_}, {}, 7},
+                       {"q3", "QuantizeLinear", "", 13, {&y_, &scale_, &zero_}, {&yq_}, {}, 8},
+                   },
+                   {&xq_},
+                   {&yq_},
+                   {&scale_, &zero_, &dq_scale_, &dq_zero_, &shape1_, &shape2_}};
+  std::vector<std::unique_ptr<OrtNodeUnit>> units_;
+  std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_map_;
+  qnn::GraphInputOutputInfo inputs_, outputs_;
+  qnn::ModelSettings settings_;
+  std::unique_ptr<qnn::QnnModelWrapper> wrapper_;
+};
+
+TEST_P(QnnUnit_Rank5BoundaryTest, DirectQdqBoundaryPreservesEncoding) {
+  ASSERT_NO_FATAL_FAILURE(Initialize());
+  auto fusion = qnn::Rank5ToRank4Fusion::TryFusion(*wrapper_, *units_[0], node_map_, {}, logger_);
+  if (GetParam().difference == Rank5BoundaryCase::Difference::None) {
+    ASSERT_NE(fusion, nullptr);
+    EXPECT_EQ(fusion->Type(), "Rank5ToRank4Fusion");
+    EXPECT_EQ(fusion->GetNodeUnits().size(), 3u);
+    EXPECT_EQ(fusion_validation_state.op_types,
+              (std::vector<std::string>{QNN_OP_RESHAPE, QNN_OP_TRANSPOSE, QNN_OP_RESHAPE}));
+    EXPECT_EQ(wrapper_->GetQnnTensorWrapper("r1q").GetTensorDims(), (std::vector<uint32_t>{1, 30, 4, 4}));
+    EXPECT_EQ(wrapper_->GetQnnTensorWrapper("tq").GetTensorDims(), (std::vector<uint32_t>{1, 4, 30, 4}));
+    EXPECT_EQ(fusion_validation_state.transpose_perm, (std::vector<uint32_t>{0, 2, 1, 3}));
+  } else {
+    EXPECT_EQ(fusion, nullptr);
+    EXPECT_TRUE(fusion_validation_state.op_types.empty());
+    EXPECT_TRUE(wrapper_->GetModelTensorsMap().empty());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    QnnUnit_DirectQdq, QnnUnit_Rank5BoundaryTest,
+    ::testing::Values(
+        Rank5BoundaryCase{"MatchingU8", 0, Rank5BoundaryCase::Difference::None},
+        Rank5BoundaryCase{"MatchingU16", 1, Rank5BoundaryCase::Difference::None, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16},
+        Rank5BoundaryCase{"MatchingI8", 0, Rank5BoundaryCase::Difference::None, ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8},
+        Rank5BoundaryCase{"ScaleAfterReshape", 0, Rank5BoundaryCase::Difference::Scale},
+        Rank5BoundaryCase{"ScaleAfterTranspose", 1, Rank5BoundaryCase::Difference::Scale},
+        Rank5BoundaryCase{"ZeroPointAfterReshape", 0, Rank5BoundaryCase::Difference::ZeroPoint},
+        Rank5BoundaryCase{"ZeroPointAfterTranspose", 1, Rank5BoundaryCase::Difference::ZeroPoint},
+        Rank5BoundaryCase{"PerAxisAfterReshape", 0, Rank5BoundaryCase::Difference::PerAxis},
+        Rank5BoundaryCase{"PerAxisAfterTranspose", 1, Rank5BoundaryCase::Difference::PerAxis},
+        Rank5BoundaryCase{"MissingScaleAfterReshape", 0, Rank5BoundaryCase::Difference::MissingScale},
+        Rank5BoundaryCase{"MissingScaleAfterTranspose", 1, Rank5BoundaryCase::Difference::MissingScale},
+        Rank5BoundaryCase{"SmallScaleAfterReshape", 0, Rank5BoundaryCase::Difference::SmallScale},
+        Rank5BoundaryCase{"SmallScaleAfterTranspose", 1, Rank5BoundaryCase::Difference::SmallScale}),
+    [](const ::testing::TestParamInfo<Rank5BoundaryCase>& info) { return info.param.name; });
 
 }  // namespace
 }  // namespace test
