@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <unordered_map>
 
+#include "test/providers/qnn/infra/qnn_accuracy_graph_capture.h"
 #include "test/util/env_var_utils.h"
 
 #include "test/unittest_util/qdq_test_utils.h"
@@ -25,7 +26,6 @@
 #include "test/util/include/test/test_environment.h"
 
 #include "gtest/gtest.h"
-#include "nlohmann/json_fwd.hpp"
 
 // QNN SDK headers for platform attribute queries.
 #include "HTP/QnnHtpDevice.h"
@@ -122,25 +122,6 @@ inline gsl::span<const int64_t> AsSpan(std::initializer_list<int64_t> list) {
 // Signature for function that builds a float32 model.
 using GetTestModelFn = std::function<void(ModelTestBuilder& builder)>;
 using ProviderOptions = std::unordered_map<std::string, std::string>;
-using QnnGraphJsonVerifier = std::function<void(const nlohmann::json&)>;
-
-// Owns a fresh graph dump directory for one session. A nonempty diagnostics_dir
-// retains the files in a separate child directory for that invocation.
-class QnnAccuracyGraphCapture {
- public:
-  explicit QnnAccuracyGraphCapture(const std::filesystem::path& diagnostics_dir);
-  ~QnnAccuracyGraphCapture();
-
-  QnnAccuracyGraphCapture(const QnnAccuracyGraphCapture&) = delete;
-  QnnAccuracyGraphCapture& operator=(const QnnAccuracyGraphCapture&) = delete;
-
-  void Enable(ProviderOptions& options) const;
-  void Verify(const QnnGraphJsonVerifier& verifier) const;
-
- private:
-  std::filesystem::path directory_;
-  bool keep_diagnostics_;
-};
 
 // Holds a serialized model and the builder used to construct it.
 struct ModelAndBuilder {
@@ -1399,14 +1380,13 @@ inline void TestQDQModelAccuracy(const GetTestModelFn& f32_model_fn,
     qnn_options["qnn_ir_backend_path"] = "libQnnIr.so";
 #endif  // defined(_WIN32)
   }
-  if (QNNTestEnvironment::GetInstance().dump_json()) {
-    qnn_options["dump_json_qnn_graph"] = "1";
-    qnn_options["json_qnn_graph_dir"] = output_dir.string();
-  }
+  const bool keep_graph_dump = QNNTestEnvironment::GetInstance().dump_json();
   std::optional<QnnAccuracyGraphCapture> graph_capture;
   if (graph_json_verifier) {
-    graph_capture.emplace(QNNTestEnvironment::GetInstance().dump_json() ? output_dir : std::filesystem::path{});
-    graph_capture->Enable(qnn_options);
+    graph_capture.emplace(keep_graph_dump ? output_dir : std::filesystem::path{});
+    qnn_options["json_qnn_graph_dir"] = graph_capture->Directory().string();
+  } else if (keep_graph_dump) {
+    qnn_options["json_qnn_graph_dir"] = output_dir.string();
   }
 
   TryEnableQNNSaver(qnn_options);
