@@ -46,6 +46,10 @@ Ort::Status GetInputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
 
   for (size_t i = 0; i < num_inputs; ++i) {
     const OrtValueInfo* input_value_info = inputs[i];
+    // An absent optional input has no producer to look up.
+    if (input_value_info == nullptr) {
+      continue;
+    }
 
     // Get the producer of this input
     const OrtNode* input_node = nullptr;
@@ -83,6 +87,10 @@ Ort::Status GetOutputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
 
   for (size_t i = 0; i < num_outputs; ++i) {
     const OrtValueInfo* output_value_info = outputs[i];
+    // An absent optional output has no consumers to look up.
+    if (output_value_info == nullptr) {
+      continue;
+    }
 
     // Get the consumer of this output
     size_t num_consumers;
@@ -106,6 +114,16 @@ Ort::Status GetOutputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
   return Ort::Status();
 }
 
+// Fills an absent optional I/O slot; see the I/O contract on UDOQDQFusion.
+Ort::Status AddNullTensor(QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit,
+                          /*out*/ std::vector<std::string>& names) {
+  std::string name = utils::UniqueNameGenerator().New(node_unit, "_null_tensor");
+  RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(QnnTensorWrapper::MakeNull(name)),
+                ("Failed to add null tensor: " + name).c_str());
+  names.emplace_back(std::move(name));
+  return Ort::Status();
+}
+
 static Ort::Status CreateOrValidateOnQnn(
     const std::string& op_type,
     const std::string& op_package,
@@ -126,6 +144,7 @@ static Ort::Status CreateOrValidateOnQnn(
   for (size_t i = 0; i < inputs.size(); i++) {
     const OrtNodeUnit* input_edge_src_node_unit = (input_node_units.find(i) != input_node_units.end()) ? input_node_units.at(i) : nullptr;
     if (!inputs[i].Exists()) {
+      RETURN_IF_ERROR(AddNullTensor(qnn_model_wrapper, node_unit, input_names));
       continue;
     }
 
@@ -159,6 +178,7 @@ static Ort::Status CreateOrValidateOnQnn(
   for (size_t i = 0; i < outputs.size(); ++i) {
     const OrtNodeUnit* output_edge_dst_node_unit = (output_node_units.find(i) != output_node_units.end()) ? output_node_units.at(i) : nullptr;
     if (!outputs[i].Exists()) {
+      RETURN_IF_ERROR(AddNullTensor(qnn_model_wrapper, node_unit, output_names));
       continue;
     }
     std::string output_name = outputs[i].name;
@@ -299,23 +319,24 @@ std::unique_ptr<IQnnNodeGroup> UDOQDQFusion::TryFusion(
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
+  const std::string candidate = "UDO node '" + udo_node_unit.Name() + "', package '" + op_package + "'";
   // find all input DequantizeLinear nodes
   std::map<size_t, const OrtNodeUnit*> input_node_units;
-  Ort::Status status = GetInputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, node_unit_to_qnn_node_group, input_node_units);
-  if (!status.IsOK()) {
-    return nullptr;
-  }
-
   // find all output QuantizeLinear nodes
   std::map<size_t, const OrtNodeUnit*> output_node_units;
-  status = GetOutputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, output_node_units);
+  Ort::Status status = GetInputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, node_unit_to_qnn_node_group, input_node_units);
+  if (status.IsOK()) {
+    status = GetOutputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, output_node_units);
+  }
   if (!status.IsOK()) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (candidate + " rejected: " + status.GetErrorMessage()).c_str());
     return nullptr;
   }
 
   // Convert UDO node
   status = CreateOrValidateOnQnn(op_type, op_package, qnn_model_wrapper, input_node_units, udo_node_unit, output_node_units, true, logger);
   if (!status.IsOK()) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (candidate + " rejected: " + status.GetErrorMessage()).c_str());
     return nullptr;
   }
 

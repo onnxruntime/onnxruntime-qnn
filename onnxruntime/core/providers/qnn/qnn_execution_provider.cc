@@ -1671,6 +1671,13 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     const auto shared_qnn_backend_manager = SharedContext::GetInstance().GetSharedQnnBackendManager();
     const bool reusing_shared_backend_manager = use_shared_backend_mgr && shared_qnn_backend_manager != nullptr;
     if (reusing_shared_backend_manager) {
+      // The shared backend only loaded the first session's packages; keep routing identical across its sessions.
+      if (op_packages != shared_qnn_backend_manager->GetOpPackages()) {
+        LOG_AND_THROW_ERROR(logger_,
+                            "op_packages must be the same in every session that shares QNN resources "
+                            "(ep.share_ep_contexts with ep.context_enable, or htp_share_resource_optimization). "
+                            "This session's op_packages differs from the first session's.");
+      }
       qnn_backend_manager_ = shared_qnn_backend_manager;
     } else {
       qnn_backend_manager_ = qnn::QnnBackendManager::Create(
@@ -1694,6 +1701,15 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
           static_cast<const ApiPtrs&>(*this), logger_);
     }
     backend_manager_ = qnn_backend_manager_;
+
+    // Per-session UDO routing. Later entries take precedence; host and DSP registrations of one package share a route.
+    for (auto it = op_packages.rbegin(); it != op_packages.rend(); ++it) {
+      auto& names = model_settings_.udo_packages[it->op_type];
+      std::string name = it->PackageName();
+      if (std::find(names.begin(), names.end(), name) == names.end()) {
+        names.push_back(std::move(name));
+      }
+    }
 
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
     retain_compiler_backend_ = prepare_only_ && enable_htp_cross_device_prepare &&
@@ -2540,6 +2556,22 @@ OrtStatus* QnnEp::ValidateCapabilityPreconditions(bool is_qnn_ctx_model) {
     const std::string message = "Op Affinity validation failed: " + rt.GetErrorMessage();
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_ERROR, message.c_str());
     return ort_api.CreateStatus(ORT_EP_FAIL, message.c_str());
+  }
+
+  // A package routed through op_packages is never tried for an op type that op_affinity keeps off this backend,
+  // e.g. GroupQueryAttention on HTP by default. Say so once instead of only in per-node VERBOSE logs.
+  if (!udo_affinity_warning_logged_) {
+    udo_affinity_warning_logged_ = true;
+    for (const auto& route : model_settings_.udo_packages) {
+      const std::string& op_type = route.first;
+      if (!model_settings_.op_affinity.Evaluate(op_type, resolved_backend).IsOK()) {
+        const std::string message = "op_packages routes " + op_type +
+                                    " to an op package, but op_affinity (its default or the op_affinity config) keeps " +
+                                    op_type + " off this QNN backend, so the package is not used. To use the package, pin " +
+                                    op_type + " to this backend with op_affinity.";
+        ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_WARNING, message.c_str());
+      }
+    }
   }
 
   // Report error if QNN CPU backend is loaded while CPU fallback is disabled

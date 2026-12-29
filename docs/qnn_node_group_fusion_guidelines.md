@@ -62,7 +62,7 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
 
 After a successful fusion, **every** member NodeUnit is inserted into the map. Note the first loop visits each NodeUnit only at the NodeUnit's own representative node — distinct from the group's `GetTargetNodeUnit()`, which is used in the *second* loop to decide sort order. Leftover NodeUnits become `QnnNodeUnitWrapper` single-op groups.
 
-**Dynamic registration (UDOs)** — UDOs register at runtime via `registerUDO(node_type, op_package)` in [qnn_node_group.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/qnn_node_group.cc), `std::bind`-ing extra args onto `UDOQDQFusion::TryFusion` into the same map.
+**Op packages (UDOs)** — op packages are not in the shared map. Each session builds `ModelSettings::udo_packages` (op type -> package names) from its `op_packages` option, and `TryQnnFusions()` first calls `TryUdoFusions()` in [qnn_node_group.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/qnn_node_group.cc). For a standalone node with a route, it tries each package through `UDOQDQFusion::TryFusion`; if none accepts, dispatch continues with the native fusions above.
 
 ## 3. The `TryFusion` / Pattern-Matching Convention
 
@@ -215,7 +215,7 @@ If `AddToModelBuilder` returns non-OK during Compile, the error is logged at ERR
 | `Concat` | `SliceConcatSpaceToDepthFusion` | Strided `Slice` tiling (4 tiles) + `Concat(axis=1)` → `PreT + SpaceToDepth(DCR; two unequal-block stages for Focus order) + PostT + [Gather]` |
 | `Transpose` | `ChannelShuffleFusion`, then `TransposeReshapeTransposeFusion` | ChannelShuffle (5-node); `Transpose→Reshape→Transpose` → Reshape |
 | `SequenceConstruct` | `SequenceAtFusion`, `SequenceLengthFusion` | Tensor-only sequence access/length decompositions; inspect each matcher's constant, shape, dtype and fan-out constraints |
-| *(dynamic)* | `UDOQDQFusion` | `DQ→UDO→Q` → QNN custom op, via `registerUDO` |
+| *(per session)* | `UDOQDQFusion` | `[DQ→]UDO[→Q]` → QNN custom op, via `TryUdoFusions` and `ModelSettings::udo_packages` |
 
 ## 8. Common Pitfalls (fusion-specific)
 

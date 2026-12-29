@@ -120,22 +120,59 @@ static std::unordered_map<std::string, std::vector<FusionFunc>> fusions = {
     {kOpSequenceConstruct, {SequenceAtFusion::TryFusion, SequenceLengthFusion::TryFusion}},
     {kOpTranspose, {ChannelShuffleFusion::TryFusion, TransposeReshapeTransposeFusion::TryFusion}}};
 
-void registerUDO(const std::string& node_type, const std::string& op_package) {
-  std::function<std::unique_ptr<IQnnNodeGroup>(QnnModelWrapper & qnn_model_wrapper,
-                                               const OrtNodeUnit& udo_node_unit,
-                                               const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
-                                               const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
-                                               const Ort::Logger& logger)>
-      boundFunction = std::bind(&UDOQDQFusion::TryFusion,
-                                node_type,
-                                op_package,
-                                /*qnn_model_wrapper=*/std::placeholders::_1,
-                                /*udo_node_unit=*/std::placeholders::_2,
-                                /*node_to_node_unit=*/std::placeholders::_3,
-                                /*node_unit_to_qnn_node_group=*/std::placeholders::_4,
-                                /*logger=*/std::placeholders::_5);
-  fusions[node_type] = {boundFunction};
+// Tries this session's op_packages for a standalone node before native fusions. Packages are kept out of the
+// shared native fusion table, so registering an op type neither replaces its native fusions nor affects other
+// sessions. If no package accepts the node, it continues through native fusions and op builders as usual. A node
+// already grouped into a QDQ node unit is left to the native path.
+static std::unique_ptr<IQnnNodeGroup> TryUdoFusions(
+    QnnModelWrapper& qnn_model_wrapper,
+    const OrtNodeUnit& node_unit,
+    const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
+    const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
+    const Ort::Logger& logger) {
+  if (node_unit.UnitType() != OrtNodeUnit::Type::SingleNode) {
+    return nullptr;
+  }
+  const ModelSettings& settings = qnn_model_wrapper.GetModelSettings();
+  const auto packages = settings.udo_packages.find(node_unit.OpType());
+  if (packages == settings.udo_packages.end()) {
+    return nullptr;
+  }
+
+  for (const std::string& package : packages->second) {
+    QnnModelWrapper::FusionValidationGuard validation_guard(qnn_model_wrapper);
+    std::unique_ptr<IQnnNodeGroup> candidate = UDOQDQFusion::TryFusion(
+        node_unit.OpType(), package, qnn_model_wrapper, node_unit, node_to_node_unit, node_unit_to_qnn_node_group,
+        logger);
+    if (!candidate) {
+      continue;
+    }
+
+    // Check affinity after building the candidate, as native fusions do. Every package would absorb the same
+    // DQ/Q nodes, so an affinity rejection ends the search.
+    for (const OrtNodeUnit* member : candidate->GetNodeUnits()) {
+      const Ort::Status affinity = settings.op_affinity.Evaluate(member->OpType(), qnn_model_wrapper.GetQnnBackendType());
+      if (!affinity.IsOK()) {
+        ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+                    ("UDO node '" + node_unit.Name() + "', package '" + package + "' rejected by op affinity for '" +
+                     member->Name() + "': " + affinity.GetErrorMessage())
+                        .c_str());
+        return nullptr;
+      }
+    }
+
+    validation_guard.Commit();
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_INFO,
+                ("UDO node '" + node_unit.Name() + "' uses package '" + package + "'.").c_str());
+    return candidate;
+  }
+
+  ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE,
+              ("No op package accepted UDO node '" + node_unit.Name() + "'; continuing with native support checks.")
+                  .c_str());
+  return nullptr;
 }
+
 /// <summary>
 /// Given a starting NodeUnit, this function tries all possible fusions that start with that NodeUnit.
 /// If successful, returns a IQnnNodeGroup object that represents the fusion of various NodeUnits.
@@ -153,6 +190,11 @@ static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
+  if (auto udo = TryUdoFusions(qnn_model_wrapper, starting_node_unit, node_to_node_unit,
+                               node_unit_to_qnn_node_group, logger)) {
+    return udo;
+  }
+
   // For now, all fusions involve standalone node units (i.e., no wrapping DQ/Q nodes) except
   // MatMul/Gemm w/ LPBQ encodings, Erf, Tanh, Reshape, Concat, and a few others.
   if (starting_node_unit.UnitType() != OrtNodeUnit::Type::SingleNode &&
