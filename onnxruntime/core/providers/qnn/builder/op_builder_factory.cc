@@ -21,6 +21,7 @@ OpBuilderRegistrations::OpBuilderRegistrations() {
   CreateBufferOpBuilder("Buffer", *this);
   CreateCastOpBuilder("Cast", *this);
   CreateCastOpBuilder("CastLike", *this);
+  CreateCeluOpBuilder("Celu", *this);
   CreateClipOpBuilder("Clip", *this);
   CreateConcatOpBuilder("Concat", *this);
   CreateConvOpBuilder("Conv", *this);

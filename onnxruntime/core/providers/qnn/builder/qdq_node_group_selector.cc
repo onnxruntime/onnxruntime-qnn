@@ -1963,6 +1963,7 @@ void OrtSelectorManager::CreateSelectors() {
       {"AveragePool", {}},
       {"Buffer", {}},
       {"Ceil", {}},
+      {"Celu", {}},
       {"Cos", {}},
       {"DepthToSpace", {}},
       {"Elu", {}},
