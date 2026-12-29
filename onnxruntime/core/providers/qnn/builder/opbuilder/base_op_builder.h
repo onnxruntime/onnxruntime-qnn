@@ -129,6 +129,13 @@ class BaseOpBuilder : public IOpBuilder {
                                const Ort::Logger& logger,
                                std::vector<std::string>& input_names) const ORT_MUST_USE_RESULT;
 
+  // Convert Pad/Reshape input codes to the output encoding before moving data.
+  Ort::Status RequantizeDataMovementInputIfNeeded(QnnModelWrapper& model,
+                                                  const OrtNodeUnit& node,
+                                                  std::vector<std::string>& input_names,
+                                                  bool do_op_validation,
+                                                  bool preserve_nearly_equal_scale = false) const ORT_MUST_USE_RESULT;
+
   Ort::Status SetOutputQParamEqualToInputIfNearlyEqual(QnnModelWrapper& qnn_model_wrapper,
                                                        const OrtNodeUnit& node_unit,
                                                        const Ort::Logger& logger,

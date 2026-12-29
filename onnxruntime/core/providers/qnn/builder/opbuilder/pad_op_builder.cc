@@ -5,7 +5,6 @@
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/opbuilder/base_op_builder.h"
-#include "core/providers/qnn/builder/opbuilder/data_movement_quantization.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/common/qnn_graph_utils.h"
@@ -80,7 +79,7 @@ Ort::Status PadOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
 
   RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, inputs[0], logger, input_names));
 
-  return RequantizeDataMovementInput(qnn_model_wrapper, node_unit, input_names, do_op_validation);
+  return RequantizeDataMovementInputIfNeeded(qnn_model_wrapper, node_unit, input_names, do_op_validation);
 }
 
 Ort::Status ProcessConstantValue(QnnModelWrapper& qnn_model_wrapper,
