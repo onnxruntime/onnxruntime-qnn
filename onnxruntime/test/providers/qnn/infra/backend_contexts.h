@@ -77,9 +77,9 @@ struct OpBuilderTestContext {
 
   ApiPtrs api_ptrs{stub_ort_api, stub_ep_api, stub_editor_api};
 
-  // QnnModelWrapper uses the manager's emitter factory. No real backend library
-  // is loaded here — the references below just
-  // let existing call sites keep assigning function pointers directly, e.g.
+  // The stub manager owns the interface used by wrappers and emitters. No real
+  // backend library is loaded here. The references below let tests assign
+  // function pointers directly, e.g.
   // ctx.qnn_interface.graphAddNode = ...
   StubBackendManager backend_manager{api_ptrs, ort_logger};
 

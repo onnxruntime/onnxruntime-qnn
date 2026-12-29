@@ -1,29 +1,39 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #ifdef USE_QAIRT_API
+
 #include <stdexcept>
 #include "core/providers/qnn/runtime/qairt/qairt_backend_manager.h"
-#include "core/providers/qnn/runtime/qairt/qairt_backend_configuration.h"
-#include "core/providers/qnn/runtime/qairt/qairt_graph_emitter.h"
 #include "core/providers/qnn/runtime/qairt/qairt_type_convert.h"
 #include "QairtCpp/QairtApi.hpp"
 #include "QairtCpp/QairtBackend.hpp"
 #include "QairtCpp/QairtContext.hpp"
+#include "QairtCpp/QairtDevice.hpp"
 #include "QairtCpp/QairtLog.hpp"
 
 namespace onnxruntime::qnn {
+
+namespace {
+
+// SDK wrappers borrow their API table (see ApiType in QairtCpp/QairtApi.hpp).
+// Owning a Context wrapper alone does not retain the API or its native backend
+// and device dependencies. This bundle keeps those objects alive for the context.
+// Members are destroyed in reverse order: device/backend before log, and API
+// last so its function table and library remain available during teardown.
+struct QairtContextResources {
+  std::shared_ptr<qairt::Api> api;
+  std::shared_ptr<qairt::Log> log;
+  std::shared_ptr<qairt::Backend> backend;
+  std::shared_ptr<qairt::Device> device;
+  // Persistent-binary contexts borrow these bytes until context teardown completes.
+  std::shared_ptr<std::vector<char>> persistent_binary;
+};
+
+}  // namespace
+
 QairtBackendManager::QairtBackendManager(Config config) : config_(std::move(config)) {}
 QairtBackendManager::~QairtBackendManager() = default;
-
-std::unique_ptr<IGraphEmitter> QairtBackendManager::CreateGraphEmitter() {
-  auto owner = shared_from_this();
-  return std::make_unique<QairtGraphEmitter>(QairtGraphEmitter::Dependencies{
-      GetApi(),
-      [owner] { return owner->GetContext(); },
-      [owner] { return owner->CreateGraphConfiguration(); },
-      [owner](qairt::Graph& graph) { return owner->ConfigureRetrievedGraph(graph); },
-      [owner](const Qnn_OpConfig_t& op) { return owner->ValidateOp(op); }});
-}
 
 Ort::Status QairtBackendManager::Setup(SetupFailure* failure) {
   std::lock_guard<std::mutex> lock(initialization_mutex_);
@@ -34,9 +44,8 @@ Ort::Status QairtBackendManager::Setup(SetupFailure* failure) {
     return Ort::Status();
   }
 
-  std::unique_ptr<qairt::Api> api;
   try {
-    api = std::make_unique<qairt::Api>(config_.backend_lib_path.c_str());
+    qairt_api_ = std::make_shared<qairt::Api>(config_.backend_lib_path.c_str());
   } catch (const std::exception& e) {
     if (failure != nullptr) {
       *failure = SetupFailure::LibraryLoad;
@@ -45,43 +54,69 @@ Ort::Status QairtBackendManager::Setup(SetupFailure* failure) {
   }
 
   try {
-    auto log = api->makeShared<qairt::Log>(static_cast<QairtLog_CallbackFn_t>(nullptr), QAIRT_LOG_LEVEL_WARN);
+    auto log = qairt_api_->makeShared<qairt::Log>(static_cast<QairtLog_CallbackFn_t>(nullptr), QAIRT_LOG_LEVEL_WARN);
+    auto backend_config = CreateBackendConfiguration();
     std::shared_ptr<qairt::Backend> backend;
-    if (config_.configuration && config_.configuration->backend) {
-      auto backend_config = config_.configuration->backend(*api);
-      backend = api->makeShared<qairt::Backend>(*log, backend_config);
+    if (backend_config) {
+      backend = qairt_api_->makeShared<qairt::Backend>(*log, *backend_config);
     } else {
-      backend = api->makeShared<qairt::Backend>(*log);
+      backend = qairt_api_->makeShared<qairt::Backend>(*log);
     }
+    auto device_config = CreateDeviceConfiguration();
     std::shared_ptr<qairt::Device> device;
-    if (config_.configuration && config_.configuration->device) {
-      auto device_config = config_.configuration->device(*api);
-      device = api->makeShared<qairt::Device>(*log, device_config);
+    if (device_config) {
+      device = qairt_api_->makeShared<qairt::Device>(*log, *device_config);
     }
-    qairt_api_ = std::move(api);
     qairt_log_ = std::move(log);
     qairt_backend_ = std::move(backend);
     qairt_device_ = std::move(device);
     return Ort::Status();
   } catch (const std::exception& e) {
+    // Local SDK objects have been destroyed before releasing their API.
+    qairt_api_.reset();
     if (failure != nullptr) {
       *failure = SetupFailure::BackendInitialization;
     }
     return MAKE_EP_FAIL(("Failed to initialize QAIRT backend " + config_.backend_lib_path + ": " + e.what()).c_str());
   }
 }
+
 qairt::Api& QairtBackendManager::GetApi() {
   if (!qairt_api_) {
     throw std::logic_error("QAIRT Setup must complete before API access.");
   }
   return *qairt_api_;
 }
+
 qairt::Backend& QairtBackendManager::GetBackend() {
   if (!qairt_backend_) {
     throw std::logic_error("QAIRT Setup must complete before backend access.");
   }
   return *qairt_backend_;
 }
+
+std::shared_ptr<const qairt::Api> QairtBackendManager::GetSharedApi() {
+  GetApi();  // Preserve the setup precondition for all API accessors.
+  return qairt_api_;
+}
+
+std::shared_ptr<qairt::Context> QairtBackendManager::RetainContextResources(
+    qairt::Context context, std::shared_ptr<std::vector<char>> persistent_binary) {
+  // Emitters and CachedGraph records can retain the context after this manager
+  // is destroyed. Copy SDK ownership into a bundle captured by the context's
+  // deleter, so the context's lifetime remains independent of the manager.
+  auto resources = std::make_shared<QairtContextResources>(QairtContextResources{
+      qairt_api_, qairt_log_, qairt_backend_, qairt_device_, std::move(persistent_binary)});
+
+  // The shared_ptr stores the deleter and its captured SDK dependencies.
+  // When the last context owner releases it, the deleter destroys Context
+  // while the bundle is still alive. This keeps the SDK function table and
+  // any borrowed binary storage valid throughout Context's destructor.
+  return std::shared_ptr<qairt::Context>(
+      new qairt::Context(std::move(context)),
+      [resources = std::move(resources)](qairt::Context* value) { delete value; });
+}
+
 std::shared_ptr<qairt::Context> QairtBackendManager::GetContext() {
   std::lock_guard<std::mutex> lock(initialization_mutex_);
   if (!qairt_backend_) {
@@ -91,27 +126,28 @@ std::shared_ptr<qairt::Context> QairtBackendManager::GetContext() {
     auto config = CreateContextConfiguration();
     const auto device = qairt_device_ ? qairt::ApiTypeRef<const qairt::Device&>(*qairt_device_)
                                       : qairt::ApiTypeRef<const qairt::Device&>{};
-    qairt_context_ = std::make_shared<qairt::Context>(qairt_backend_->createContext(device, config));
+    qairt_context_ = RetainContextResources(qairt_backend_->createContext(device, *config));
   }
   return qairt_context_;
 }
-qairt::ContextConfiguration QairtBackendManager::CreateContextConfiguration() {
-  return config_.configuration && config_.configuration->context
-             ? config_.configuration->context(*qairt_api_)
-             : qairt_api_->make<qairt::ContextConfiguration>();
+
+std::shared_ptr<const qairt::BackendConfiguration> QairtBackendManager::CreateBackendConfiguration() {
+  GetApi();
+  return nullptr;
 }
-qairt::GraphConfiguration QairtBackendManager::CreateGraphConfiguration() {
-  return config_.configuration && config_.configuration->graph
-             ? config_.configuration->graph(*qairt_api_)
-             : qairt_api_->make<qairt::GraphConfiguration>();
+
+std::shared_ptr<const qairt::DeviceConfiguration> QairtBackendManager::CreateDeviceConfiguration() {
+  GetApi();
+  return nullptr;
 }
-Ort::Status QairtBackendManager::ConfigureRetrievedGraph(qairt::Graph& graph) {
-  return config_.configuration && config_.configuration->after_retrieve
-             ? config_.configuration->after_retrieve(graph)
-             : Ort::Status();
+
+std::shared_ptr<const qairt::ContextConfiguration> QairtBackendManager::CreateContextConfiguration() {
+  return GetApi().makeShared<qairt::ContextConfiguration>();
 }
+
 Ort::Status QairtBackendManager::ValidateOp(const Qnn_OpConfig_t& op) {
   try {
+    RETURN_IF(!qairt_api_ || !qairt_backend_, "QAIRT Setup must complete before operation validation.");
     qairt::OpConfig converted;
     RETURN_IF_ERROR(qairt_convert::FromQnnOpConfig(op, *qairt_api_, converted));
     qairt_backend_->validateOpConfig(converted);
@@ -120,6 +156,7 @@ Ort::Status QairtBackendManager::ValidateOp(const Qnn_OpConfig_t& op) {
     return MAKE_EP_FAIL(e.what());
   }
 }
+
 Ort::Status QairtBackendManager::ExportContext(std::vector<unsigned char>& buffer) {
   try {
     RETURN_IF(!qairt_context_, "QAIRT context has not been created.");
@@ -134,4 +171,5 @@ Ort::Status QairtBackendManager::ExportContext(std::vector<unsigned char>& buffe
   }
 }
 }  // namespace onnxruntime::qnn
+
 #endif

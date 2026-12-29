@@ -15,6 +15,7 @@
 #include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
+#include "core/providers/qnn/runtime/qnn/qnn_graph_emitter.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_graph_assertions.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_specs.h"
@@ -140,9 +141,10 @@ TEST_P(QnnUnit_Flatten_OpBuilderTest, EmitsReshapeWithDeclaredFp32Shapes) {
   };
   auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
   // The runtime emitter requires an initialized graph before composing tensors.
-  ctx.graph_emitter = ctx.backend_manager.GetMutable()->CreateGraphEmitter();
+  ctx.graph_emitter = std::make_unique<qnn::QnnGraphEmitter>(ctx.qnn_interface);
   ASSERT_NE(ctx.graph_emitter, nullptr);
-  ASSERT_TRUE(wrapper->CreateQnnGraph(*ctx.graph_emitter, reinterpret_cast<Qnn_ContextHandle_t>(&context_token),
+  ASSERT_TRUE(wrapper->CreateQnnGraph(*ctx.graph_emitter,
+                                      qnn::QnnGraphContext{reinterpret_cast<Qnn_ContextHandle_t>(&context_token)},
                                       "flatten"));
   auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.input_shape);
   auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.output_shape);

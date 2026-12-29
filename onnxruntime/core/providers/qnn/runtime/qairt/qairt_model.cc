@@ -1,6 +1,8 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #ifdef USE_QAIRT_API
+
 #include "core/providers/qnn/builder/qnn_model.h"
 #include "core/providers/qnn/runtime/qairt/qairt_profiling_manager.h"
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
@@ -8,12 +10,15 @@
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #include "core/providers/qnn/qnn_ep_profiler.h"
 #include <fstream>
+
 namespace onnxruntime::qnn {
+
 Ort::Status QnnModel::LoadQairtGraph(QairtBackendManager::CachedGraph&& graph) {
   RETURN_IF_ERROR(QairtGraph().RetrieveGraph(std::move(graph.context), graph.info->Name()));
   graph_info_ = std::move(graph.info);
   return Ort::Status();
 }
+
 Ort::Status QnnModel::FinalizeQairtGraph(const Ort::Logger&) {
   QairtProfilingManager::Scope scope;
   QnnEpProfiler* profiler = nullptr;
@@ -25,6 +30,7 @@ Ort::Status QnnModel::FinalizeQairtGraph(const Ort::Logger&) {
   RETURN_IF_ERROR(graph_emitter_->Finalize(&graph_profile));
   return qairt_profiler_->Complete(scope);
 }
+
 Ort::Status QnnModel::ExecuteQairtGraph(OrtKernelContext* context, const Ort::Logger& logger, QnnEpProfiler* profiler) {
   size_t num_inputs = 0, num_outputs = 0;
   ORT_CXX_RETURN_ON_API_FAIL(api_ptrs_.ort_api.KernelContext_GetInputCount(context, &num_inputs));
@@ -44,4 +50,5 @@ Ort::Status QnnModel::ExecuteQairtGraph(OrtKernelContext* context, const Ort::Lo
   return qairt_profiler_->Complete(scope);
 }
 }  // namespace onnxruntime::qnn
+
 #endif

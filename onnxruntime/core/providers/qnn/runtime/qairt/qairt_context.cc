@@ -1,6 +1,8 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #ifdef USE_QAIRT_API
+
 #include "core/providers/qnn/runtime/qairt/qairt_backend_manager.h"
 #include "QairtCpp/QairtBackend.hpp"
 #include "QairtCpp/QairtContext.hpp"
@@ -74,9 +76,11 @@ std::string QairtBackendManager::GetSystemLibraryPath() const {
 #endif
   return (std::filesystem::path(config_.backend_lib_path).parent_path() / name).string();
 }
+
 std::string QairtBackendManager::GetSdkVersion() {
   return qairt_api_->make<qairt::Info>().getBuildId();
 }
+
 Ort::Status QairtBackendManager::LoadContext(std::vector<char>& buffer, std::vector<CachedGraph>& graphs, qairt::Profile* profile) {
   try {
     RETURN_IF(buffer.empty(), "Empty QAIRT context binary.");
@@ -84,7 +88,7 @@ Ort::Status QairtBackendManager::LoadContext(std::vector<char>& buffer, std::vec
     // Persistent-binary configurations borrow serialized storage for the whole
     // context lifetime. Transfer ownership without copying the binary.
     std::shared_ptr<std::vector<char>> persistent_binary;
-    if (config.getIsPersistentBinary()) {
+    if (config->getIsPersistentBinary()) {
       persistent_binary = std::make_shared<std::vector<char>>(std::move(buffer));
     }
     auto& bytes = persistent_binary ? *persistent_binary : buffer;
@@ -97,10 +101,9 @@ Ort::Status QairtBackendManager::LoadContext(std::vector<char>& buffer, std::vec
     binary.setSize(bytes.size());
     const auto device = qairt_device_ ? qairt::ApiTypeRef<const qairt::Device&>(*qairt_device_)
                                       : qairt::ApiTypeRef<const qairt::Device&>{};
-    auto loaded_context = profile ? qairt_backend_->createContextFromBinary(device, config, binary, {}, *profile)
-                                  : qairt_backend_->createContextFromBinary(device, config, binary);
-    auto context = std::shared_ptr<qairt::Context>(new qairt::Context(std::move(loaded_context)),
-                                                   [persistent_binary](qairt::Context* value) { delete value; });
+    auto loaded_context = profile ? qairt_backend_->createContextFromBinary(device, *config, binary, {}, *profile)
+                                  : qairt_backend_->createContextFromBinary(device, *config, binary);
+    auto context = RetainContextResources(std::move(loaded_context), std::move(persistent_binary));
     std::vector<CachedGraph> loaded;
     for (auto& graph : binary_info.getGraphs()) {
       std::vector<QnnTensorWrapper> inputs, outputs;
@@ -116,4 +119,5 @@ Ort::Status QairtBackendManager::LoadContext(std::vector<char>& buffer, std::vec
   }
 }
 }  // namespace onnxruntime::qnn
+
 #endif

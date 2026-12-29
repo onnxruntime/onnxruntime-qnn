@@ -88,7 +88,7 @@ std::vector<std::string> ResolveGraphInputOutputOrder(
 bool QnnModel::GetGraphInfoFromModel(QnnModelWrapper& model_wrapper, const Ort::Logger& /* logger */) {
   bool rt = true;
 
-  const bool is_qnn_runtime = backend_manager_->GetRuntimeKind() == BackendRuntimeKind::Qnn;
+  const bool is_qnn_runtime = GetBackendManager().GetRuntimeKind() == BackendRuntimeKind::Qnn;
   const auto graph = is_qnn_runtime ? QnnGraph().Graph() : nullptr;
   const auto context = is_qnn_runtime ? QnnGraph().Context() : nullptr;
   graph_info_ = std::make_unique<GraphInfo>(graph,
@@ -325,7 +325,7 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
   QnnModelWrapper qnn_model_wrapper = QnnModelWrapper(ort_graph,
                                                       api_ptrs_,
                                                       logger,
-                                                      *backend_manager_,
+                                                      GetBackendManager(),
                                                       graph_inputs_,
                                                       graph_outputs_,
                                                       *context.model_settings,
@@ -363,7 +363,7 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
 
   qnn::profile::ProfilingInfo profiling_info;
   QnnProfilingScope profiling_scope;
-  Qnn_ContextHandle_t graph_context = nullptr;
+  std::unique_ptr<IGraphContext> graph_context;
 #ifdef USE_QAIRT_API
   QairtProfilingManager::Scope qairt_scope;
   if (qairt_backend_manager_) {
@@ -372,6 +372,11 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
     profiler = QnnEpProfiler::Current();
 #endif
     RETURN_IF_ERROR(qairt_profiler_->Begin(qairt_scope, graph_name, OrtProfilingOperation::COMPOSE, profiler));
+    try {
+      graph_context = std::make_unique<QairtGraphContext>(qairt_backend_manager_->GetContext());
+    } catch (const std::exception& e) {
+      return MAKE_EP_FAIL(e.what());
+    }
   } else
 #endif
   {
@@ -382,9 +387,9 @@ Ort::Status QnnModel::ComposeGraph(const QnnModelContext& context) {
         ProfilingMethodType::COMPOSE_GRAPHS,
         profiling_scope));
 
-    graph_context = qnn_backend_manager_->GetQnnContext();
+    graph_context = std::make_unique<QnnGraphContext>(qnn_backend_manager_->GetQnnContext(), context.graph_configs);
   }
-  const bool rt = qnn_model_wrapper.CreateQnnGraph(*graph_emitter_, graph_context, graph_name, context.graph_configs);
+  const bool rt = qnn_model_wrapper.CreateQnnGraph(*graph_emitter_, *graph_context, graph_name);
 
   RETURN_IF_NOT(rt, "Failed to initialize qnn_model_wrapper.");
 

@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <functional>
 #include <string>
 
 #include "QnnGraph.h"
@@ -11,6 +10,20 @@
 #include "core/providers/qnn/runtime/interfaces/graph_emitter_interface.h"
 
 namespace onnxruntime::qnn {
+
+// Borrows the native configuration array for synchronous graph creation.
+class QnnGraphContext final : public IGraphContext {
+ public:
+  explicit QnnGraphContext(Qnn_ContextHandle_t context, const QnnGraph_Config_t** configs = nullptr)
+      : context_(context), configs_(configs) {}
+  GraphRuntimeKind RuntimeKind() const override { return GraphRuntimeKind::Qnn; }
+  Qnn_ContextHandle_t Context() const { return context_; }
+  const QnnGraph_Config_t** Configs() const { return configs_; }
+
+ private:
+  Qnn_ContextHandle_t context_;
+  const QnnGraph_Config_t** configs_;
+};
 
 class QnnGraphProfile final : public IGraphProfile {
  public:
@@ -27,18 +40,16 @@ class QnnGraphProfile final : public IGraphProfile {
 // QnnBackendManager and QnnModel.
 class QnnGraphEmitter final : public IGraphEmitter {
  public:
-  using OpValidator = std::function<Ort::Status(const Qnn_OpConfig_t&)>;
-  explicit QnnGraphEmitter(const QNN_INTERFACE_VER_TYPE& qnn_interface, OpValidator validator = {});
+  explicit QnnGraphEmitter(const QNN_INTERFACE_VER_TYPE& qnn_interface);
   ~QnnGraphEmitter() override = default;
 
   ORT_DISALLOW_COPY_ASSIGNMENT_AND_MOVE(QnnGraphEmitter);
 
-  Ort::Status CreateGraph(Qnn_ContextHandle_t context, const char* name,
-                          const QnnGraph_Config_t** graph_configs = nullptr) override;
+  Ort::Status CreateGraph(const IGraphContext& context, const char* name) override;
   Ort::Status CreateTensor(Qnn_Tensor_t& tensor) override;
   Ort::Status AddNode(const Qnn_OpConfig_t& op) override;
-  Ort::Status ValidateOp(const Qnn_OpConfig_t& op) override;
 
+  // Runtime graph settings are applied separately through SetConfig.
   Ort::Status RetrieveGraph(Qnn_ContextHandle_t context, const std::string& name);
   Ort::Status Finalize(const IGraphProfile* profile) override;
   Ort::Status Execute(Qnn_Tensor_t* inputs, uint32_t num_inputs,
@@ -58,8 +69,6 @@ class QnnGraphEmitter final : public IGraphEmitter {
   // Keeping the SDK calls here preserves a single graph API boundary.
   static Qnn_ErrorHandle_t CreateTensor(const QNN_INTERFACE_VER_TYPE& qnn_interface,
                                         Qnn_GraphHandle_t graph, Qnn_Tensor_t& tensor);
-  static Qnn_ErrorHandle_t ValidateOp(const QNN_INTERFACE_VER_TYPE& qnn_interface,
-                                      Qnn_BackendHandle_t backend, const Qnn_OpConfig_t& op);
   static Qnn_ErrorHandle_t AddNode(const QNN_INTERFACE_VER_TYPE& qnn_interface,
                                    Qnn_GraphHandle_t graph, const Qnn_OpConfig_t& op);
   static Qnn_ErrorHandle_t RetrieveGraphHandle(const QNN_INTERFACE_VER_TYPE& qnn_interface,
@@ -73,7 +82,6 @@ class QnnGraphEmitter final : public IGraphEmitter {
 
  private:
   const QNN_INTERFACE_VER_TYPE& qnn_interface_;
-  OpValidator validator_;
   Qnn_ContextHandle_t context_ = nullptr;
   Qnn_GraphHandle_t graph_ = nullptr;
   std::string name_;
