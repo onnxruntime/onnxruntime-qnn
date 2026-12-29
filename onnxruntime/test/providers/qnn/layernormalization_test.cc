@@ -471,7 +471,7 @@ TEST_F(QnnHTPBackendTests, LayerNorm_fp_decomposed) {
 
 // ---------------------------------------------------------------------------------------------
 // Scale/bias with leading 1-dims (legal ONNX: unidirectionally broadcastable to X).
-// Repro from GrootDiT: onnx2onnx fuses LN->Mul->Add and leaves scale/bias as [1,1,C].
+// onnx2onnx fuses LN->Mul->Add and leaves scale/bias as [1,1,C].
 // HasNonOneDimBeforeAxis() treats these as "aligned", so they take the kSingle path and QNN
 // rejects the non-1-D tensor (error 3110). These tests expect the EP to claim the node.
 // ---------------------------------------------------------------------------------------------
@@ -486,7 +486,7 @@ TEST_F(QnnHTPBackendTests, LayerNorm_fp_1D_ScaleBias_Control) {
       ExpectedEPNodeAssignment::All);
 }
 
-// The exact GrootDiT shape pattern: scale and bias both [1,1,C].
+// scale and bias both [1,1,C].
 TEST_F(QnnHTPBackendTests, LayerNorm_fp_LeadingOnes_Rank3_ScaleAndBias) {
   RunLayerNormTest(
       TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-1.0f, 1.0f, 6)),
@@ -551,7 +551,7 @@ TEST_F(QnnHTPBackendTests, LayerNorm_fp_Decomposed_ScaleLeadingOnes_BiasMisalign
 // QDQ variants of the leading 1-dim scale/bias tests above.
 // ---------------------------------------------------------------------------------------------
 
-// The GrootDiT pattern: scale and bias both [1,1,C].
+// scale and bias both [1,1,C].
 TEST_F(QnnHTPBackendTests, LayerNorm_QDQ_LeadingOnes_Rank3_ScaleAndBias_AU8_WU8) {
   RunLayerNormQDQTest<uint8_t, uint8_t>(
       TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6)),
