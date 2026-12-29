@@ -217,6 +217,7 @@ typedef struct HtpGraphConfigs {
   bool enable_htp_matmul_lut = ORT_QNN_HTP_MATMUL_LUT_SUPPORTED;
   uint32_t htp_num_cores = 0;
   bool enable_htp_predication = false;
+  bool disable_htp_advanced_activation_fusion = false;
 } HtpGraphConfigs_t;
 
 enum class QnnAllocatorType : uint8_t {
