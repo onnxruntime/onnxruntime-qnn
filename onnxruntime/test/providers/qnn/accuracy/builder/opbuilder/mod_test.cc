@@ -4,11 +4,12 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
 #include <string>
+#include <functional>
 #include <vector>
 
 #include "gtest/gtest.h"
 
-#include "test/providers/qnn/test_support/builder/opbuilder/mod/mod_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/mod/mod_utils.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 
 namespace onnxruntime::test {
@@ -22,7 +23,7 @@ GetTestModelFn BuildModModel(const ModSpec& spec) {
       {}, {});
 }
 
-ProviderOptions ModProviderOptions() {
+ProviderOptions MakeModProviderOptions() {
   ProviderOptions options;
   options["backend_type"] = "htp";
   options["offload_graph_io_quantization"] = "0";
@@ -30,9 +31,22 @@ ProviderOptions ModProviderOptions() {
 }
 
 void RunModAccuracy(const ModSpec& spec) {
+  auto options = MakeModProviderOptions();
+  QnnScopedTempDir staging;
+  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
+                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
+                             : staging.path();
+  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
+  options["dump_json_qnn_graph"] = "1";
+  options["json_qnn_graph_dir"] = directory.string();
+  std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
+    nlohmann::json graph;
+    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    AssertModGraph(graph, spec, "input_defs_1_0", "input_defs_1_1", "Y");
+  };
   RunQnnModelTest(
-      BuildModModel(spec), ModProviderOptions(), 13,
-      EPVerificationParams{ExpectedEPNodeAssignment::All});
+      BuildModModel(spec), options, 13,
+      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier{}, &checker});
 }
 
 }  // namespace

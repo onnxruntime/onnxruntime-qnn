@@ -17,7 +17,7 @@
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_graph_assertions.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -32,9 +32,9 @@ void RegisterShape(const std::vector<int64_t>& values) {
   g_mock_init_reg.Add("shape", std::move(spec));
 }
 
-void CheckAllowZero(const std::vector<int64_t>& input_shape,
-                    const std::vector<int64_t>& output_shape, bool constant_shape,
-                    bool expected_supported, const char* error) {
+void AssertReshapeAllowZeroSupport(const std::vector<int64_t>& input_shape,
+                                   const std::vector<int64_t>& output_shape, bool constant_shape,
+                                   bool expected_supported, const char* error) {
   g_mock_init_reg.clear();
   if (constant_shape) RegisterShape(output_shape);
   OpBuilderTestContext ctx;
@@ -67,8 +67,8 @@ void CheckAllowZero(const std::vector<int64_t>& input_shape,
   }
 }
 
-void CheckOutputQuantization(float output_scale, uint8_t output_zp, bool per_channel,
-                             bool expect_override) {
+void AssertReshapeOutputQuantization(float output_scale, uint8_t output_zp, bool per_channel,
+                                     bool expect_override) {
   constexpr float input_scale = 1.0f / 1024.0f;
   g_mock_init_reg.clear();
   RegisterShape({1, 3});
@@ -161,36 +161,36 @@ TEST_P(QnnUnit_Flatten_OpBuilderTest, EmitsReshapeWithDeclaredFp32Shapes) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    , QnnUnit_Flatten_OpBuilderTest, ::testing::ValuesIn(GetFlattenComponentSpecs()),
+    , QnnUnit_Flatten_OpBuilderTest, ::testing::ValuesIn(MakeFlattenComponentSpecs()),
     [](const ::testing::TestParamInfo<FlattenSpec>& info) { return std::string(info.param.name); });
 
 // Shared Reshape builder enhancements; allowzero is specific to Reshape.
 TEST(QnnUnit_Reshape_OpBuilderTest, AllowZero_ConstantNonzeroShape_Accepted) {
-  CheckAllowZero({1, 3, 4, 4}, {1, 48}, true, true, "");
+  AssertReshapeAllowZeroSupport({1, 3, 4, 4}, {1, 48}, true, true, "");
 }
 
 TEST(QnnUnit_Reshape_OpBuilderTest, AllowZero_ConstantZeroShape_Rejected) {
-  CheckAllowZero({2, 0, 3}, {6, 0}, true, false, "zero dimensions");
+  AssertReshapeAllowZeroSupport({2, 0, 3}, {6, 0}, true, false, "zero dimensions");
 }
 
 TEST(QnnUnit_Reshape_OpBuilderTest, AllowZero_DynamicShape_Rejected) {
-  CheckAllowZero({1, 3, 4, 4}, {1, 48}, false, false, "Initializer not found");
+  AssertReshapeAllowZeroSupport({1, 3, 4, 4}, {1, 48}, false, false, "Initializer not found");
 }
 
 TEST(QnnUnit_Reshape_OpBuilderTest, NearlyEqualScale_SynchronizesOutputParameters) {
-  CheckOutputQuantization(std::nextafter(1.0f / 1024.0f, std::numeric_limits<float>::infinity()), 0, false, true);
+  AssertReshapeOutputQuantization(std::nextafter(1.0f / 1024.0f, std::numeric_limits<float>::infinity()), 0, false, true);
 }
 
 TEST(QnnUnit_Reshape_OpBuilderTest, DifferentScale_PreservesOutputParameters) {
-  CheckOutputQuantization(0.1f, 0, false, false);
+  AssertReshapeOutputQuantization(0.1f, 0, false, false);
 }
 
 TEST(QnnUnit_Reshape_OpBuilderTest, DifferentZeroPoint_PreservesOutputParameters) {
-  CheckOutputQuantization(std::nextafter(1.0f / 1024.0f, std::numeric_limits<float>::infinity()), 1, false, false);
+  AssertReshapeOutputQuantization(std::nextafter(1.0f / 1024.0f, std::numeric_limits<float>::infinity()), 1, false, false);
 }
 
 TEST(QnnUnit_Reshape_OpBuilderTest, PerChannelUnitDimensionReshape_PreservesOutputEncoding) {
-  CheckOutputQuantization(0.1f, 1, true, false);
+  AssertReshapeOutputQuantization(0.1f, 1, true, false);
 }
 
 }  // namespace test

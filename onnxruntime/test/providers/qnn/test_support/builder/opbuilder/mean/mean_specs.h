@@ -35,5 +35,8 @@ inline const std::vector<MeanSpec> kMeanSpecs = {
     {"Mean_TwoInputs_Broadcast_F32", false, true, {{{2, 1}, {-2.0f, 4.0f}}, {{1, 3}, {1.0f, 3.0f, 5.0f}}}, {2, 3}},
 };
 
+inline const std::vector<MeanSpec> kMeanOpBuilderSpecs = {kMeanSpecs[0], kMeanSpecs[1], kMeanSpecs[4]};
+inline const std::vector<MeanSpec> kMeanSessionSpecs = {kMeanSpecs[2], kMeanSpecs[3]};
+
 }  // namespace test
 }  // namespace onnxruntime

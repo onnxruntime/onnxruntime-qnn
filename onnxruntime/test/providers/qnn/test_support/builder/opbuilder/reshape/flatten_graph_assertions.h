@@ -20,11 +20,22 @@ inline void AssertFlattenReshapeGraph(const nlohmann::json& json,
                                       const std::vector<int64_t>& input_shape,
                                       const std::vector<int64_t>& output_shape,
                                       uint32_t dtype,
-                                      bool expect_equal_qparams = true) {
+                                      bool expect_equal_qparams = true,
+                                      bool allow_boundary_nodes = false) {
   const auto& graph = json.at("graph");
   const auto& nodes = graph.at("nodes");
-  ASSERT_EQ(nodes.size(), 1u);
-  AssertQnnGraphNode(nodes.begin().value(), "Reshape", {input_name}, {output_name});
+  if (!allow_boundary_nodes) {
+    ASSERT_EQ(nodes.size(), 1u);
+  }
+  const nlohmann::json* reshape = nullptr;
+  for (const auto& node : nodes) {
+    if (node.at("type") == "Reshape") {
+      ASSERT_EQ(reshape, nullptr);
+      reshape = &node;
+    }
+  }
+  ASSERT_NE(reshape, nullptr);
+  AssertQnnGraphNode(*reshape, "Reshape", {input_name}, {output_name});
   const auto& input = graph.at("tensors").at(input_name);
   const auto& output = graph.at("tensors").at(output_name);
   AssertQnnGraphTensor(input, input_shape, dtype);

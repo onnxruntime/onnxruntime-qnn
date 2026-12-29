@@ -10,7 +10,7 @@
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/mod/mod_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/mod/mod_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/mod/mod_graph_assertions.h"
 
