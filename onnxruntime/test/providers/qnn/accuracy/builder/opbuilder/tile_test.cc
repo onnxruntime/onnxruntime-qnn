@@ -16,6 +16,7 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/test_support/builder/opbuilder/tile/tile_utils.h"
+#include "test/providers/qnn/test_support/qnn_accuracy_graph_capture.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 
 namespace onnxruntime {
@@ -65,16 +66,12 @@ GetTestQDQModelFn<QuantType> BuildTileQDQModel(const TileQDQSpec& spec) {
 
 void RunTileQDQAccuracy(const TileQDQSpec& spec) {
   ProviderOptions po = MakeTileProviderOptions(spec.accuracy_backend);
-  QnnScopedTempDir staging;
-  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
-                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                             : staging.path();
-  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-  po["json_qnn_graph_dir"] = directory.string();
+  QnnAccuracyGraphCapture capture;
+  capture.Configure(po);
   std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
     nlohmann::json graph;
-    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
-    AssertTileGraph(graph, spec);
+    ASSERT_NO_FATAL_FAILURE(capture.AssertGraphDump(graph));
+    AssertTileGraph(graph, spec, QNN_DATATYPE_FLOAT_32);
   };
   switch (spec.qdq_dtype) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:

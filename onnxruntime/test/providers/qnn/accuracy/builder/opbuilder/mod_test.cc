@@ -10,6 +10,7 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/test_support/builder/opbuilder/mod/mod_utils.h"
+#include "test/providers/qnn/test_support/qnn_accuracy_graph_capture.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 
 namespace onnxruntime::test {
@@ -32,16 +33,11 @@ ProviderOptions MakeModProviderOptions() {
 
 void RunModAccuracy(const ModSpec& spec) {
   auto options = MakeModProviderOptions();
-  QnnScopedTempDir staging;
-  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
-                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                             : staging.path();
-  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
+  QnnAccuracyGraphCapture capture;
+  capture.Configure(options);
   std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
     nlohmann::json graph;
-    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    ASSERT_NO_FATAL_FAILURE(capture.AssertGraphDump(graph));
     AssertModGraph(graph, spec, "input_defs_1_0", "input_defs_1_1", "Y");
   };
   RunQnnModelTest(

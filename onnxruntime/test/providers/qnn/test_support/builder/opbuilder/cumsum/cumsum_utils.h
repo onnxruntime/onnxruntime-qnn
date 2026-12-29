@@ -45,8 +45,8 @@ inline GetTestQDQModelFn<uint8_t> BuildCumSumQDQU8Model(
   };
 }
 
-inline void AssertCumSumGraph(const nlohmann::json& json, const CumSumSpec& spec,
-                              const std::optional<QuantParams<uint8_t>>& output_qparams = {}) {
+inline void AssertCumSumGraph(const nlohmann::json& json, const CumSumSpec& spec, Qnn_DataType_t boundary_dtype,
+                              const std::optional<QuantParams<uint8_t>>& output_qparams) {
   const auto& graph = json.at("graph");
   const nlohmann::json* cumulative_sum = nullptr;
   for (const auto& node : graph.at("nodes")) {
@@ -68,7 +68,6 @@ inline void AssertCumSumGraph(const nlohmann::json& json, const CumSumSpec& spec
   const std::vector<int64_t> shape{3, 2};
   const auto& input = graph.at("tensors").at(input_name);
   const auto& output = graph.at("tensors").at(output_name);
-  uint32_t boundary_dtype = QNN_DATATYPE_FLOAT_32;
   if (spec.data_type == CumSumDataType::UInt8) {
     AssertQnnGraphTensor(input, shape, QNN_DATATYPE_UFIXED_POINT_8);
     AssertQnnGraphTensor(output, shape, QNN_DATATYPE_UFIXED_POINT_8);
@@ -76,7 +75,6 @@ inline void AssertCumSumGraph(const nlohmann::json& json, const CumSumSpec& spec
     ASSERT_NO_FATAL_FAILURE(AssertQnnGraphQuantParams(input, input_qparams.scale, -static_cast<int32_t>(input_qparams.zero_point)));
     ASSERT_TRUE(output_qparams.has_value());
     ASSERT_NO_FATAL_FAILURE(AssertQnnGraphQuantParams(output, output_qparams->scale, -static_cast<int32_t>(output_qparams->zero_point)));
-    if (input.at("type") == QNN_TENSOR_TYPE_APP_WRITE) boundary_dtype = QNN_DATATYPE_UFIXED_POINT_8;
   } else {
     const auto dtype = input.at("data_type").get<uint32_t>();
     ASSERT_TRUE(dtype == QNN_DATATYPE_FLOAT_32 || dtype == QNN_DATATYPE_BFLOAT_16);

@@ -91,7 +91,7 @@ void RunSplitSnapshot(const SplitSpec& spec) {
   EXPECT_EQ(qnn_node.at("type"), output_shapes.size() == 1 ? "Reshape" : "Split");
   EXPECT_EQ(qnn_node.at("input_names"), nlohmann::json(std::vector<std::string>{"input"}));
   EXPECT_EQ(qnn_node.at("output_names"), nlohmann::json(output_names));
-  ASSERT_NO_FATAL_FAILURE(AssertSplitGraph(wrapper->GetQnnJSONGraph(), spec));
+  ASSERT_NO_FATAL_FAILURE(AssertSplitGraph(wrapper->GetQnnJSONGraph(), spec, SplitOpDataType(spec)));
   ASSERT_FALSE(::testing::Test::HasFailure());
   AssertSnapshotJson(*wrapper, spec.name);
 }

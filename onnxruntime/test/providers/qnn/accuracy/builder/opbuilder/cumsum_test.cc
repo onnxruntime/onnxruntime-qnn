@@ -14,6 +14,7 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/test_support/builder/opbuilder/cumsum/cumsum_utils.h"
+#include "test/providers/qnn/test_support/qnn_accuracy_graph_capture.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
@@ -36,18 +37,13 @@ ProviderOptions MakeCumSumProviderOptions([[maybe_unused]] const CumSumSpec& spe
 
 void RunCumSumAccuracy(const CumSumSpec& spec) {
   ProviderOptions options = MakeCumSumProviderOptions(spec);
-  QnnScopedTempDir staging;
-  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
-                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                             : staging.path();
-  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
+  QnnAccuracyGraphCapture capture;
+  capture.Configure(options);
   std::optional<QuantParams<uint8_t>> output_qparams;
   std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
     nlohmann::json graph;
-    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
-    AssertCumSumGraph(graph, spec, output_qparams);
+    ASSERT_NO_FATAL_FAILURE(capture.AssertGraphDump(graph));
+    AssertCumSumGraph(graph, spec, QNN_DATATYPE_FLOAT_32, output_qparams);
   };
   if (spec.data_type == CumSumDataType::Float) {
     RunQnnModelTest(BuildCumSumFp32Model(spec), options, /*opset_version=*/17,

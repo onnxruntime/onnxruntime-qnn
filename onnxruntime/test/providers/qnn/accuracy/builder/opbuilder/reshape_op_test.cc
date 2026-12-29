@@ -19,6 +19,7 @@
 #include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_utils.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/reshape/flatten_graph_assertions.h"
+#include "test/providers/qnn/test_support/qnn_accuracy_graph_capture.h"
 
 namespace onnxruntime {
 namespace test {
@@ -29,16 +30,11 @@ void RunFlattenQDQU8GraphIOAccuracy(const FlattenSpec& s) {
   // Preserve the general legacy helper's broad ARM64 V68 skip before staging
   // any files. This is policy parity, not a claimed U8 hardware restriction.
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
-  QnnScopedTempDir staging;
-  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
-                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                             : staging.path();
-  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
+  QnnAccuracyGraphCapture capture;
+  capture.Configure(options);
   std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
     nlohmann::json graph;
-    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    ASSERT_NO_FATAL_FAILURE(capture.AssertGraphDump(graph));
     AssertFlattenGraph(graph, s, "X", "Y");
   };
   auto build = [&s](ModelTestBuilder& builder) { BuildFlattenQDQU8GraphIOModel(builder, s); };
@@ -59,16 +55,11 @@ TEST_P(QnnAcc_Flatten_AccuracyTest, Case) {
   }
   const auto attrs = MakeFlattenAttributes(s);
   ProviderOptions options{{"backend_type", "htp"}};
-  QnnScopedTempDir staging;
-  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
-                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                             : staging.path();
-  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
+  QnnAccuracyGraphCapture capture;
+  capture.Configure(options);
   std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
     nlohmann::json graph;
-    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    ASSERT_NO_FATAL_FAILURE(capture.AssertGraphDump(graph));
     AssertFlattenGraph(graph, s);
   };
   if (s.profile == FlattenProfile::Int32) {

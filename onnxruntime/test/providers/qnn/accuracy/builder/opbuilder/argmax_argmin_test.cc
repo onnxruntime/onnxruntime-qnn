@@ -7,7 +7,6 @@
 
 #include <string>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <vector>
 
@@ -15,6 +14,7 @@
 
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/argmax_argmin/argmax_argmin_utils.h"
+#include "test/providers/qnn/test_support/qnn_accuracy_graph_capture.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
 namespace onnxruntime {
@@ -51,21 +51,15 @@ void RunArgMaxArgMinQDQU8Accuracy(const std::string& op_type, TestInputDef<float
   ProviderOptions provider_options;
   provider_options["backend_type"] = "htp";
   provider_options["offload_graph_io_quantization"] = "0";
-  std::unique_ptr<QnnScopedTempDir> staging;
-  std::filesystem::path directory;
-  std::map<std::filesystem::path, std::filesystem::file_time_type> previous_write_times;
+  std::optional<QnnAccuracyGraphCapture> capture;
   std::function<void(const Ort::Session&)> checker;
   if (spec) {
-    staging = std::make_unique<QnnScopedTempDir>();
-    directory = QNNTestEnvironment::GetInstance().dump_json()
-                    ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                    : staging->path();
-    previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-    provider_options["json_qnn_graph_dir"] = directory.string();
+    capture.emplace();
+    capture->Configure(provider_options);
     checker = [&](const Ort::Session&) {
       nlohmann::json graph;
-      ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
-      AssertArgMaxArgMinGraph(graph, *spec);
+      ASSERT_NO_FATAL_FAILURE(capture->AssertGraphDump(graph));
+      AssertArgMaxArgMinGraph(graph, *spec, QNN_DATATYPE_FLOAT_32);
     };
   }
 

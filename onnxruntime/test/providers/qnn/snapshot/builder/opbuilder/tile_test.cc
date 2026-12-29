@@ -85,7 +85,7 @@ void RunTileQDQSnapshot(const TileQDQSpec& spec) {
   auto status = builder->AddToModelBuilder(*wrapper, node_unit, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(/*build_json_qnn_graph=*/true)) << "ComposeQnnGraph failed";
-  ASSERT_NO_FATAL_FAILURE(AssertTileGraph(wrapper->GetQnnJSONGraph(), spec));
+  ASSERT_NO_FATAL_FAILURE(AssertTileGraph(wrapper->GetQnnJSONGraph(), spec, TileQuantizedDataType(spec)));
   ASSERT_FALSE(::testing::Test::HasFailure());
   AssertSnapshotJson(*wrapper, spec.name);
 }

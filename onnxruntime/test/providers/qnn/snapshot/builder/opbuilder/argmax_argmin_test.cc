@@ -47,7 +47,7 @@ void RunArgMaxArgMinSnapshot(const ArgMaxMinSpec& spec, const char* case_name) {
   const auto status = builder->AddToModelBuilder(*wrapper, node_unit, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(/*build_json_qnn_graph=*/true));
-  ASSERT_NO_FATAL_FAILURE(AssertArgMaxArgMinGraph(wrapper->GetQnnJSONGraph(), spec));
+  ASSERT_NO_FATAL_FAILURE(AssertArgMaxArgMinGraph(wrapper->GetQnnJSONGraph(), spec, QNN_DATATYPE_UFIXED_POINT_8));
   ASSERT_FALSE(::testing::Test::HasFailure());
   AssertSnapshotJson(*wrapper, std::string(spec.op_type) + "_" + case_name);
 }

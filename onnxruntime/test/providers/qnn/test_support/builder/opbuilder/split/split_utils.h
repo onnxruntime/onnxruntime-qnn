@@ -44,7 +44,19 @@ inline std::vector<std::vector<int64_t>> MakeSplitOutputShapes(const SplitSpec& 
   return shapes;
 }
 
-inline void AssertSplitGraph(const nlohmann::json& json, const SplitSpec& spec) {
+inline Qnn_DataType_t SplitOpDataType(const SplitSpec& spec) {
+  switch (spec.quant_type) {
+    case SplitQuantType::None:
+      return QNN_DATATYPE_INT_32;
+    case SplitQuantType::UInt8:
+      return QNN_DATATYPE_UFIXED_POINT_8;
+    case SplitQuantType::UInt16:
+      return QNN_DATATYPE_UFIXED_POINT_16;
+  }
+  return QNN_DATATYPE_UNDEFINED;
+}
+
+inline void AssertSplitGraph(const nlohmann::json& json, const SplitSpec& spec, Qnn_DataType_t boundary_dtype) {
   const auto output_shapes = MakeSplitOutputShapes(spec);
   const std::string type = output_shapes.size() == 1 ? "Reshape" : "Split";
   const auto& graph = json.at("graph");
@@ -59,9 +71,7 @@ inline void AssertSplitGraph(const nlohmann::json& json, const SplitSpec& spec) 
   ASSERT_EQ(split->at("input_names").size(), 1u);
   ASSERT_EQ(split->at("output_names").size(), output_shapes.size());
   const auto input_name = split->at("input_names")[0].get<std::string>();
-  const auto dtype = spec.quant_type == SplitQuantType::None    ? QNN_DATATYPE_INT_32
-                     : spec.quant_type == SplitQuantType::UInt8 ? QNN_DATATYPE_UFIXED_POINT_8
-                                                                : QNN_DATATYPE_UFIXED_POINT_16;
+  const auto dtype = SplitOpDataType(spec);
   const auto& input = graph.at("tensors").at(input_name);
   AssertQnnGraphTensor(input, spec.shape, dtype);
   if (spec.quant_type != SplitQuantType::None) {
@@ -74,7 +84,6 @@ inline void AssertSplitGraph(const nlohmann::json& json, const SplitSpec& spec) 
       ASSERT_NO_FATAL_FAILURE(AssertQnnGraphQuantParams(input, qparams.scale, -static_cast<int32_t>(qparams.zero_point)));
     }
   }
-  const uint32_t boundary_dtype = input.at("type") == QNN_TENSOR_TYPE_APP_WRITE ? dtype : QNN_DATATYPE_FLOAT_32;
   ASSERT_NO_FATAL_FAILURE(AssertQnnGraphBoundary(json, input_name, true, spec.shape, boundary_dtype));
   std::set<std::string> outputs;
   for (size_t i = 0; i < output_shapes.size(); ++i) {

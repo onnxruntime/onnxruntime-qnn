@@ -7,6 +7,7 @@
 #include <optional>
 #include "gtest/gtest.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
+#include "test/providers/qnn/test_support/qnn_accuracy_graph_capture.h"
 
 namespace onnxruntime {
 namespace test {
@@ -17,18 +18,13 @@ class QnnAcc_SimpleOp_Accuracy_SumTest : public QnnHTPBackendTests,
 TEST_P(QnnAcc_SimpleOp_Accuracy_SumTest, Case) {
   const auto& spec = GetParam();
   auto options = MakeSumProviderOptions();
-  QnnScopedTempDir staging;
-  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
-                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                             : staging.path();
-  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
+  QnnAccuracyGraphCapture capture;
+  capture.Configure(options);
   std::optional<QuantParams<uint8_t>> output_u8;
   std::optional<QuantParams<uint16_t>> output_u16;
   std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
     nlohmann::json graph;
-    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    ASSERT_NO_FATAL_FAILURE(capture.AssertGraphDump(graph));
     if (spec.uint16)
       AssertSumGraph(graph, spec, output_u16);
     else

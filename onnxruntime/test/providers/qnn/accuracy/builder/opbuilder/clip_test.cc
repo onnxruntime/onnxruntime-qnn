@@ -41,6 +41,7 @@
 
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/clip/clip_utils.h"
+#include "test/providers/qnn/test_support/qnn_accuracy_graph_capture.h"
 
 namespace onnxruntime {
 namespace test {
@@ -123,16 +124,11 @@ GetTestModelFn BuildClipFp16Model(const ClipSpec& spec) {
 // FP16 helper that runs FP32 reference on ORT-CPU + FP16 actual on QNN).
 void RunClipAccuracy(const ClipSpec& spec) {
   ProviderOptions po = MakeClipProviderOptions(spec.accuracy_backend);
-  QnnScopedTempDir staging;
-  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
-                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                             : staging.path();
-  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-  po["dump_json_qnn_graph"] = "1";
-  po["json_qnn_graph_dir"] = directory.string();
+  QnnAccuracyGraphCapture capture;
+  capture.Configure(po);
   const auto assert_graph = [&] {
     nlohmann::json graph;
-    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    ASSERT_NO_FATAL_FAILURE(capture.AssertGraphDump(graph));
     AssertClipGraph(graph, spec);
   };
   std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) { assert_graph(); };
@@ -181,12 +177,8 @@ void RunClipQDQFloatModelAccuracy(const ClipQDQFloatSpec& spec,
                                   const TestInputDef<float>& input_def,
                                   const std::vector<TestInputDef<float>>& min_max_defs) {
   ProviderOptions po = MakeClipProviderOptions(spec.accuracy_backend);
-  QnnScopedTempDir staging;
-  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
-                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                             : staging.path();
-  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-  po["json_qnn_graph_dir"] = directory.string();
+  QnnAccuracyGraphCapture capture;
+  capture.Configure(po);
   const auto input_qparams = GetTestInputQuantParams<QType>(input_def);
   std::optional<QdqDataSpec> output_qparams;
   auto f32_model_builder = BuildOpTestCase<float, float>(
@@ -201,7 +193,7 @@ void RunClipQDQFloatModelAccuracy(const ClipQDQFloatSpec& spec,
   };
   std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
     nlohmann::json graph;
-    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    ASSERT_NO_FATAL_FAILURE(capture.AssertGraphDump(graph));
     ASSERT_TRUE(output_qparams.has_value());
     AssertClipGraph(graph, spec.shape, spec.qdq_dtype,
                     MakeClipBound(spec.min_val, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, true),
@@ -250,16 +242,11 @@ void RunClipQDQFloatAccuracy(const ClipQDQFloatSpec& spec) {
   // don't support rank 5+ (see integration tier comment line 209-212).
   if (spec.shape.size() > 4) {
     ProviderOptions po = MakeClipProviderOptions(spec.accuracy_backend);
-    QnnScopedTempDir staging;
-    const auto directory = QNNTestEnvironment::GetInstance().dump_json()
-                               ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                               : staging.path();
-    const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-    po["dump_json_qnn_graph"] = "1";
-    po["json_qnn_graph_dir"] = directory.string();
+    QnnAccuracyGraphCapture capture;
+    capture.Configure(po);
     std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
       nlohmann::json graph;
-      ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+      ASSERT_NO_FATAL_FAILURE(capture.AssertGraphDump(graph));
       AssertClipGraph(graph, spec.shape, spec.qdq_dtype,
                       MakeClipBound(spec.min_val, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, true),
                       MakeClipBound(spec.max_val, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, false),
@@ -392,16 +379,11 @@ GetTestModelFn BuildClipQDQQuantModel(const ClipQDQQuantSpec& spec) {
 
 void RunClipQDQQuantAccuracy(const ClipQDQQuantSpec& spec) {
   ProviderOptions po = MakeClipProviderOptions(spec.accuracy_backend);
-  QnnScopedTempDir staging;
-  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
-                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                             : staging.path();
-  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-  po["dump_json_qnn_graph"] = "1";
-  po["json_qnn_graph_dir"] = directory.string();
+  QnnAccuracyGraphCapture capture;
+  capture.Configure(po);
   std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
     nlohmann::json graph;
-    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
+    ASSERT_NO_FATAL_FAILURE(capture.AssertGraphDump(graph));
     AssertClipGraph(graph, spec.shape, spec.qdq_dtype,
                     MakeClipQuantizedBound(spec.min_spec, spec.qdq_dtype, true),
                     MakeClipQuantizedBound(spec.max_spec, spec.qdq_dtype, false), spec.data, spec.data, true);

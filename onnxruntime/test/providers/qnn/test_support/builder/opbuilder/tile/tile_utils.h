@@ -23,9 +23,13 @@ inline std::vector<int64_t> MakeTileOutputShape(const TileQDQSpec& spec) {
   return output_shape;
 }
 
-// Discover the Tile's edges in both direct-builder and actual session graphs;
-// session quantization boundaries need not use the direct mock's IO names.
-inline void AssertTileGraph(const nlohmann::json& json, const TileQDQSpec& spec) {
+inline Qnn_DataType_t TileQuantizedDataType(const TileQDQSpec& spec) {
+  return spec.qdq_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 ? QNN_DATATYPE_UFIXED_POINT_8
+                                                               : QNN_DATATYPE_UFIXED_POINT_16;
+}
+
+// Follow Tile's edges to the graph boundaries, whose types are set by the caller's model.
+inline void AssertTileGraph(const nlohmann::json& json, const TileQDQSpec& spec, Qnn_DataType_t boundary_dtype) {
   const auto& graph = json.at("graph");
   const auto& nodes = graph.at("nodes");
   const nlohmann::json* tile = nullptr;
@@ -54,9 +58,7 @@ inline void AssertTileGraph(const nlohmann::json& json, const TileQDQSpec& spec)
 
   ASSERT_TRUE(spec.qdq_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 ||
               spec.qdq_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16);
-  const auto dtype = spec.qdq_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8
-                         ? QNN_DATATYPE_UFIXED_POINT_8
-                         : QNN_DATATYPE_UFIXED_POINT_16;
+  const auto dtype = TileQuantizedDataType(spec);
   const auto& input = graph.at("tensors").at(input_name);
   const auto& output = graph.at("tensors").at(output_name);
   AssertQnnGraphTensor(input, spec.input_shape, dtype);
@@ -80,7 +82,6 @@ inline void AssertTileGraph(const nlohmann::json& json, const TileQDQSpec& spec)
   EXPECT_FLOAT_EQ(qparams.at("scale_offset").at("scale").get<float>(), scale);
   EXPECT_EQ(qparams.at("scale_offset").at("offset"), offset);
   AssertQnnGraphQuantParamsEqual(input, output);
-  const auto boundary_dtype = input.at("type") == QNN_TENSOR_TYPE_APP_WRITE ? dtype : QNN_DATATYPE_FLOAT_32;
   ASSERT_NO_FATAL_FAILURE(AssertQnnGraphBoundary(json, input_name, true, spec.input_shape, boundary_dtype));
   ASSERT_NO_FATAL_FAILURE(AssertQnnGraphBoundary(json, output_name, false, MakeTileOutputShape(spec), boundary_dtype));
 }

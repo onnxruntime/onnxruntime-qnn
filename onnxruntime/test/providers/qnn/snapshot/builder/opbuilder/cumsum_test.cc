@@ -91,7 +91,9 @@ void RunCumSumSnapshot(const CumSumSpec& spec) {
   }
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(/*build_json_qnn_graph=*/true));
-  ASSERT_NO_FATAL_FAILURE(AssertCumSumGraph(wrapper->GetQnnJSONGraph(), spec, observed_output_qparams));
+  const auto boundary_dtype = spec.data_type == CumSumDataType::Float ? QNN_DATATYPE_FLOAT_32
+                                                                      : QNN_DATATYPE_UFIXED_POINT_8;
+  ASSERT_NO_FATAL_FAILURE(AssertCumSumGraph(wrapper->GetQnnJSONGraph(), spec, boundary_dtype, observed_output_qparams));
   ASSERT_FALSE(::testing::Test::HasFailure());
   AssertSnapshotJson(*wrapper, spec.name);
 }

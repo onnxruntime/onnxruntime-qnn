@@ -10,7 +10,8 @@
 
 namespace onnxruntime::test {
 
-inline void AssertArgMaxArgMinGraph(const nlohmann::json& json, const ArgMaxMinSpec& spec) {
+inline void AssertArgMaxArgMinGraph(const nlohmann::json& json, const ArgMaxMinSpec& spec,
+                                    Qnn_DataType_t input_boundary_dtype) {
   const auto& graph = json.at("graph");
   const std::string type = std::string(spec.op_type) == "ArgMax" ? QNN_OP_ARGMAX : QNN_OP_ARGMIN;
   const nlohmann::json* reduction = nullptr;
@@ -51,10 +52,7 @@ inline void AssertArgMaxArgMinGraph(const nlohmann::json& json, const ArgMaxMinS
   AssertQnnGraphTensor(graph.at("tensors").at(output_name), spec.output_shape, QNN_DATATYPE_INT_64);
   EXPECT_EQ(graph.at("tensors").at(output_name).at("type"), QNN_TENSOR_TYPE_APP_READ);
   EXPECT_EQ(graph.at("tensors").at(output_name).at("quant_params").at("definition"), QNN_DEFINITION_UNDEFINED);
-  const uint32_t input_dtype = input.at("type") == QNN_TENSOR_TYPE_APP_WRITE
-                                   ? QNN_DATATYPE_UFIXED_POINT_8
-                                   : QNN_DATATYPE_FLOAT_32;
-  ASSERT_NO_FATAL_FAILURE(AssertQnnGraphBoundary(json, input_name, true, spec.input_shape, input_dtype));
+  ASSERT_NO_FATAL_FAILURE(AssertQnnGraphBoundary(json, input_name, true, spec.input_shape, input_boundary_dtype));
   ASSERT_NO_FATAL_FAILURE(AssertQnnGraphBoundary(json, output_name, false, spec.output_shape, QNN_DATATYPE_INT_64));
 }
 

@@ -13,6 +13,7 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/test_support/builder/opbuilder/split/split_utils.h"
+#include "test/providers/qnn/test_support/qnn_accuracy_graph_capture.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
@@ -80,17 +81,13 @@ ProviderOptions MakeSplitProviderOptions(const SplitSpec& spec) {
 
 void RunSplitAccuracy(const SplitSpec& spec) {
   auto options = MakeSplitProviderOptions(spec);
-  QnnScopedTempDir staging;
-  const auto directory = QNNTestEnvironment::GetInstance().dump_json()
-                             ? QNNTestEnvironment::GetInstance().CreateTestcaseDirs()
-                             : staging.path();
-  const auto previous_write_times = GetQnnGraphDumpWriteTimes(directory);
-  options["dump_json_qnn_graph"] = "1";
-  options["json_qnn_graph_dir"] = directory.string();
+  QnnAccuracyGraphCapture capture;
+  capture.Configure(options);
+  const auto boundary_dtype = spec.quant_type == SplitQuantType::None ? QNN_DATATYPE_INT_32 : QNN_DATATYPE_FLOAT_32;
   std::function<void(const Ort::Session&)> checker = [&](const Ort::Session&) {
     nlohmann::json graph;
-    ASSERT_NO_FATAL_FAILURE(AssertQnnGraphDump(directory, graph, previous_write_times));
-    AssertSplitGraph(graph, spec);
+    ASSERT_NO_FATAL_FAILURE(capture.AssertGraphDump(graph));
+    AssertSplitGraph(graph, spec, boundary_dtype);
   };
   if (spec.quant_type == SplitQuantType::None) {
     RunQnnModelTest(BuildSplitModel<int32_t>(spec), options, spec.opset,
