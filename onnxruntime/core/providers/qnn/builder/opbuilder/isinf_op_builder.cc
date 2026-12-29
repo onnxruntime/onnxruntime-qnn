@@ -36,15 +36,24 @@ class IsInfOpBuilder : public BaseOpBuilder {
 Ort::Status IsInfOpBuilder::IsOpSupported(QnnModelWrapper& qnn_model_wrapper,
                                           const OrtNodeUnit& node_unit,
                                           const Ort::Logger& logger) const {
-  // IsInf is declined on the NPU/HTP backend. The QnnHtp op-config validator accepts the node
-  // (so it would be claimed during partitioning), but graphFinalize then fails with error 1002
-  // (QNN_COMMON_ERROR_MEM_ALLOC): the only registered HTP IsInf kernel is fp16 crouton-tiled
-  // (IsInf.*@CB.Ce.t*2) with no TCM/flat fallback, so finalize cannot allocate it and the whole
-  // QNN subgraph fails to compile at session creation. Declining here lets ORT fall IsInf back to
-  // the CPU EP instead of failing to load any model that contains it.
-  RETURN_IF(IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()),
-            "QNN EP does not support IsInf on the HTP backend "
-            "(graphFinalize fails with error 1002 / QNN_COMMON_ERROR_MEM_ALLOC).");
+  // HTP limitations. Nodes that hit them are declined so ORT falls back to the CPU EP:
+  // - Only fp16 input is supported. HTP cannot convert an fp32 input to the layout the IsInf kernel
+  //   requires, so graph finalization fails with QNN_COMMON_ERROR_MEM_ALLOC (1002).
+  // - HTP swaps detect_positive and detect_negative when exactly one of them is set, so only the
+  //   configurations with both set or both unset are supported.
+  if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType())) {
+    TensorInfo input_info = {};
+    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(node_unit.Inputs()[0], input_info));
+    Qnn_DataType_t target_tensor_type = input_info.qnn_data_type;
+    RETURN_IF_NOT(target_tensor_type == QNN_DATATYPE_FLOAT_16,
+                  "QNN EP does not support non-fp16 IsInf on the HTP backend "
+                  "(graphFinalize fails with error 1002 / QNN_COMMON_ERROR_MEM_ALLOC).");
+    OrtNodeAttrHelper node_helper(node_unit);
+    const bool detect_positive = node_helper.Get("detect_positive", static_cast<int64_t>(1)) != 0;
+    const bool detect_negative = node_helper.Get("detect_negative", static_cast<int64_t>(1)) != 0;
+    RETURN_IF_NOT(detect_positive == detect_negative,
+                  "HTP has a bug which inverts behavior when one of the detect positive/negative is set");
+  }
   return AddToModelBuilder(qnn_model_wrapper, node_unit, logger, true);
 }
 
