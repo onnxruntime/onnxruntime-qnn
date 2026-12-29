@@ -4,32 +4,34 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "QnnTypes.h"
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime::test {
 
-inline std::vector<TestInputDef<float>> MakeFloorInputs(const FloorSpec& spec) {
+template <typename Spec>
+inline std::vector<TestInputDef<float>> MakeUnaryQDQInputs(const Spec& spec) {
   const auto data = spec.input_values.empty()
                         ? GetFloatDataInRange(spec.input_min, spec.input_max, spec.element_count)
                         : spec.input_values;
   return {TestInputDef<float>(spec.shape, false, data)};
 }
 
-inline GetTestModelFn BuildFloorFp32Model(const FloorSpec& spec) {
-  return BuildOpTestCase<float>("Floor_node", "Floor", MakeFloorInputs(spec), {}, {});
+template <typename Spec>
+inline GetTestModelFn BuildUnaryFp32Model(const std::string& onnx_op_type, const Spec& spec) {
+  return BuildOpTestCase<float>(onnx_op_type + "_node", onnx_op_type, MakeUnaryQDQInputs(spec), {}, {});
 }
 
-template <typename QType>
-inline GetTestQDQModelFn<QType> BuildFloorQDQModel(
-    const FloorSpec& spec,
+template <typename QType, typename Spec>
+inline GetTestQDQModelFn<QType> BuildUnaryQDQModel(
+    const std::string& onnx_op_type, const Spec& spec,
     const std::shared_ptr<std::vector<QuantParams<QType>>>& output_params) {
-  auto model = BuildQDQOpTestCase<QType>("Floor_node", "Floor", MakeFloorInputs(spec), {}, {},
-                                         kOnnxDomain, spec.uint16);
+  auto model = BuildQDQOpTestCase<QType>(onnx_op_type + "_node", onnx_op_type, MakeUnaryQDQInputs(spec),
+                                         {}, {}, kOnnxDomain, spec.uint16);
   // Observe the parameters derived from this target's actual CPU F32 output.
   // Do not substitute Linux baseline constants for Log/Exp or other targets.
   return [model, output_params](ModelTestBuilder& builder, std::vector<QuantParams<QType>>& params) {
@@ -39,7 +41,7 @@ inline GetTestQDQModelFn<QType> BuildFloorQDQModel(
   };
 }
 
-inline ProviderOptions MakeFloorProviderOptions() {
+inline ProviderOptions MakeUnaryQDQProviderOptions() {
   ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   options["num_graph_prepare_threads"] = "1";
@@ -47,11 +49,11 @@ inline ProviderOptions MakeFloorProviderOptions() {
   return options;
 }
 
-template <typename QType>
-inline void AssertFloorQDQGraph(const nlohmann::json& graph, const FloorSpec& spec,
+template <typename QType, typename Spec>
+inline void AssertUnaryQDQGraph(const nlohmann::json& graph, const Spec& spec,
                                 const std::vector<QuantParams<QType>>& output_params) {
   ASSERT_EQ(output_params.size(), 1u);
-  const auto inputs = MakeFloorInputs(spec);
+  const auto inputs = MakeUnaryQDQInputs(spec);
   const auto input_params = GetTestInputQuantParams<QType>(inputs[0]);
   const auto dtype = spec.uint16 ? QNN_DATATYPE_UFIXED_POINT_16 : QNN_DATATYPE_UFIXED_POINT_8;
   AssertQnnUnaryGraph(graph, spec.qnn_op_type, spec.shape, dtype,
