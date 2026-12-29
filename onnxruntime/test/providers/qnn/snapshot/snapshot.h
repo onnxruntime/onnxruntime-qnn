@@ -86,7 +86,9 @@ inline std::unique_ptr<qnn::QnnModelWrapper> MakeSnapshotWrapperHtpJson(
     OpBuilderTestContext& ctx,
     const QnnRealHtpBackendManagerContext& htp,
     std::vector<std::string> input_names,
-    std::vector<std::string> output_names) {
+    std::vector<std::string> output_names,
+    const qnn::ModelSettings& settings = qnn::ModelSettings{},
+    const QnnGraph_Config_t** graph_configs = nullptr) {
   qnn::utils::UniqueNameGenerator().Reset();
 
   ctx.qnn_interface = htp.qnn_interface;
@@ -101,11 +103,10 @@ inline std::unique_ptr<qnn::QnnModelWrapper> MakeSnapshotWrapperHtpJson(
     ctx.output_info.indices[output_names[i]] = i;
   }
 
-  qnn::ModelSettings settings{};
   auto wrapper = ctx.CreateWrapper(settings, qnn::QnnBackendType::HTP);
   ctx.graph_emitter = ctx.backend_manager.Get()->CreateGraphEmitter();
 
-  if (!wrapper->CreateQnnGraph(*ctx.graph_emitter, htp.context_handle, "test_graph", nullptr)) {
+  if (!wrapper->CreateQnnGraph(*ctx.graph_emitter, htp.context_handle, "test_graph", graph_configs)) {
     return nullptr;
   }
   return wrapper;
