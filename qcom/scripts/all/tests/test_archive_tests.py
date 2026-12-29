@@ -72,9 +72,18 @@ def test_source_build_archive_omits_prebuilt_version(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "platform", ["linux-x86_64", "linux-x86_64_ubuntu_22_04", "windows-arm64", "windows-multi", "android-aarch64"]
+    "platform,include_manifest",
+    [
+        ("linux-x86_64", False),
+        ("linux-x86_64_ubuntu_22_04", False),
+        ("linux-aarch64_manylinux_2_34", True),
+        ("windows-arm64", True),
+        ("windows-multi", True),
+        ("windows-x86_64", False),
+        ("android-aarch64", False),
+    ],
 )
-def test_portable_source_identity_does_not_expand_other_archives(tmp_path, platform):
+def test_source_archives_include_only_required_identity_files(tmp_path, platform, include_manifest):
     target = "windows-arm64" if platform == "windows-multi" else platform
     configured = tmp_path / "build" / target / "Release"
     binaries = configured / "Release" if platform == "windows-multi" else configured
@@ -96,10 +105,11 @@ def test_portable_source_identity_does_not_expand_other_archives(tmp_path, platf
     else:
         with tarfile.open(path) as archive:
             names = archive.getnames()
+    manifests = [name for name in names if name.endswith("qairt-sdk.yaml")]
+    assert manifests == ([f"build/{target}/Release/qairt-sdk.yaml"] if include_manifest else [])
     assert not any(
         name.endswith(
             (
-                "qairt-sdk.yaml",
                 "CMakeCache.txt",
                 "_deps/ort_core-src/VERSION_NUMBER",
                 RUNTIME_VERSION_FILE,
