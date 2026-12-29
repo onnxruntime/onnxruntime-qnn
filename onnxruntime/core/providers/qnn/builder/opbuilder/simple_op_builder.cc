@@ -552,6 +552,16 @@ Ort::Status SimpleOpBuilder::ProcessAttributesAndOutputs(QnnModelWrapper& qnn_mo
                                         GetQnnOpType(op_type), do_op_validation);
   }
 
+  // A standalone DequantizeLinear over a constant input (e.g. an int32 LSTM bias) is folded to a static float tensor
+  // at compile time. This avoids emitting a runtime Dequantize, which HTP does not support for SFIXED_POINT_32 input.
+  // If folding is not possible (e.g. output too large), fall through to the normal Dequantize lowering.
+  if (op_type == "DequantizeLinear" &&
+      !qnn_model_wrapper.IsGraphOutput(node_unit.Outputs()[0].name) &&
+      CanFoldConstantQdq(qnn_model_wrapper, node_unit) &&
+      FoldConstantDequantizeLinear(qnn_model_wrapper, node_unit).IsOK()) {
+    return Ort::Status();
+  }
+
   // A Convert-compatible op's declared output precision may differ from what it now natively
   // computes at (e.g. 16-bit in, declared 8-bit out); compute at native precision, then Convert.
   // 1. Only HTP was validated for this Convert; the relaxed selectors are backend-agnostic, so
