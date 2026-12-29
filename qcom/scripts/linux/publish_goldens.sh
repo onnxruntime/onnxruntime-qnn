@@ -246,7 +246,8 @@ fi
 
 pass_groups=()
 if [ -n "${filter_output}" ]; then
-    mapfile -t pass_groups <<< "${filter_output}"
+    # Windows Python can emit CRLF when the filter runs under Git Bash.
+    mapfile -t pass_groups <<< "${filter_output//$'\r'/}"
 fi
 
 if [ "${#pass_groups[@]}" -eq 0 ]; then
@@ -283,6 +284,10 @@ while IFS= read -r -d '' jf_file; do
     rel="${jf_file#"${golden_dir_abs}"/}"
     leaf_dir="$(dirname "${rel}")"
     leaf_name="$(basename "${leaf_dir}")"
+    # Inverse's golden directory comes from inverse_op_test.cc in both tiers.
+    if [ "${leaf_name}" = "inverse_op" ]; then
+        leaf_name="inverse"
+    fi
     if [ -n "${pass_munged[$(_munge "${leaf_name}")]:-}" ]; then
         mkdir -p "${staging}/${leaf_dir}"
         cp "${jf_file}" "${staging}/${rel}"
@@ -302,7 +307,7 @@ fi
 if [ "${golden_count}" -eq 0 ]; then
     die "Passing groups (${pass_groups[*]}) matched no golden files under ${golden_dir_abs}."
 fi
-log_info "Staged ${golden_count} golden file(s) from ${#pass_groups[@]} passing group(s)."
+log_info "Staged ${golden_count} golden file(s); ${#pass_groups[@]} group(s) passed accuracy."
 
 # ---------------------------------------------------------------------------
 # Write manifest.json (version-stamped by resolve_tool_versions.sh). This same
