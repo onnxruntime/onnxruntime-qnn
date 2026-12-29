@@ -6,12 +6,15 @@ import hashlib
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -26,6 +29,8 @@ def publisher(monkeypatch):
     spec = importlib.util.spec_from_file_location("publish_test_results", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # The CLI normally reconfigures the root logger; leave pytest's handlers intact.
+    monkeypatch.setattr(module, "initialize_logging", lambda _name: None)
     return module
 
 
@@ -149,17 +154,10 @@ def test_early_failure_without_reports_does_not_reuse_old_bundle(publisher, tmp_
     ],
 )
 def test_cli_exposes_bundle_even_if_artifactory_upload_fails_or_is_unavailable(
-    tmp_path, attempt, repository, upload_exit, tag_from_env
+    publisher, tmp_path, monkeypatch, capsys, attempt, repository, upload_exit, tag_from_env
 ):
-    # Exercise the real publisher and CI destination with a local JFrog stub.
-    checkout = tmp_path / "checkout"
-    scripts = checkout / "qcom/scripts/artifactory"
-    scripts.mkdir(parents=True)
-    for name in ("publish_test_results.py", "publish_qa.py", "artifactory.py"):
-        (scripts / name).write_bytes((SCRIPT.parent / name).read_bytes())
-    (scripts.parent / "all").mkdir()
-    shutil.copy2(SCRIPT.parent.parent / "all/qairt_sdk_identity.py", scripts.parent / "all")
-    results = checkout / "build/windows-arm64/Release"
+    monkeypatch.setattr(publisher, "REPO_ROOT", tmp_path)
+    results = tmp_path / "build/windows-arm64/Release"
     results.mkdir(parents=True)
     (results / "provider.results.xml").write_text('<testsuites tests="1" failures="1"/>')
     ctest_logs = results / "Testing/Temporary"
@@ -167,37 +165,28 @@ def test_cli_exposes_bundle_even_if_artifactory_upload_fails_or_is_unavailable(
     (ctest_logs / "LastTest.log").write_text("Provider process failed")
     manifest = b"version: 2.52.0\nbuild_id: test-build\n"
     (results / "qairt-sdk.yaml").write_bytes(manifest)
-    commands = tmp_path / "commands.json"
-    jf = tmp_path / "jf"
-    jf.write_text(
-        f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\n"
-        f"Path({str(commands)!r}).write_text(json.dumps(sys.argv[1:]))\n"
-        f"raise SystemExit({upload_exit})\n"
-    )
-    jf.chmod(0o755)
     github_output = tmp_path / "github-output"
     qa_tag = "nightly-2026-12-17-aaaaaaaaaa"
     env = {
-        **os.environ,
-        "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
         "BUILD_ARTIFACTORY_REPO": repository,
         "GITHUB_OUTPUT": str(github_output),
         "GITHUB_SHA": "a" * 40,
         "GITHUB_REF": "refs/heads/main",
-        "GITHUB_ACTOR": "test-user",
         "GITHUB_RUN_ID": "123",
         "GITHUB_RUN_ATTEMPT": attempt,
-        "GITHUB_EVENT_NAME": "schedule",
         "GITHUB_SERVER_URL": "https://github.com",
         "GITHUB_REPOSITORY": "example/repository",
         "QNN_UT_RUN_ACCURACY": "1",
         "QNN_QA_TAG": qa_tag if tag_from_env else "unused-qa-tag",
         "UNRELATED_SECRET": "must-not-be-recorded",
     }
-    result = subprocess.run(
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            str(scripts / SCRIPT.name),
+            str(SCRIPT),
             *([] if tag_from_env else ["--qa-tag", qa_tag]),
             "--results-dir",
             str(results),
@@ -212,26 +201,39 @@ def test_cli_exposes_bundle_even_if_artifactory_upload_fails_or_is_unavailable(
             "--test-outcome",
             "failure",
         ],
-        env=env,
-        check=False,
-        capture_output=True,
-        text=True,
     )
-    assert result.returncode == upload_exit, result.stderr
-    if repository:
-        command = json.loads(commands.read_text())
-        assert command[:2] == ["rt", "upload"]
-        assert f"-test-results-123-attempt{attempt}/" in command[-1]
-        assert f"/qa/{qa_tag}/test-results/" in command[-1]
-    else:
-        assert not commands.exists()
-    if upload_exit or not repository:
-        assert "::warning::" in result.stdout
+    bundle_name = f"windows-arm64-Release-py3.12-test-results-123-attempt{attempt}"
+    output = tmp_path / "build/nightly-test-results" / f"{bundle_name}.zip"
+    expected_outputs = {"bundle_name": bundle_name, "bundle_path": str(output)}
 
-    outputs = dict(line.split("=", 1) for line in github_output.read_text().splitlines())
-    assert outputs["bundle_name"] == f"windows-arm64-Release-py3.12-test-results-123-attempt{attempt}"
-    output = Path(outputs["bundle_path"])
-    assert output == checkout / "build/nightly-test-results" / f"{outputs['bundle_name']}.zip"
+    def run_jf(args, *, cwd, check):
+        assert output.is_file()
+        assert dict(line.split("=", 1) for line in github_output.read_text().splitlines()) == expected_outputs
+        if upload_exit:
+            raise subprocess.CalledProcessError(upload_exit, args)
+
+    # Intercept only the process launch; keep the real publisher and Artifactory URL construction.
+    artifactory = importlib.import_module("artifactory")
+    upload = Mock(side_effect=run_jf)
+    monkeypatch.setattr(artifactory, "subprocess", SimpleNamespace(run=upload))
+    if upload_exit:
+        with pytest.raises(subprocess.CalledProcessError) as exc:
+            publisher.main()
+        assert exc.value.returncode == upload_exit
+    else:
+        publisher.main()
+    if repository:
+        upload.assert_called_once_with(
+            args=["jf", "rt", "upload", output.name, f"{repository}/qa/{qa_tag}/test-results/{bundle_name}/"],
+            cwd=output.parent,
+            check=True,
+        )
+    else:
+        upload.assert_not_called()
+    if upload_exit or not repository:
+        assert "::warning::" in capsys.readouterr().out
+
+    assert dict(line.split("=", 1) for line in github_output.read_text().splitlines()) == expected_outputs
     with zipfile.ZipFile(output) as archive:
         assert archive.read("Testing/Temporary/LastTest.log") == b"Provider process failed"
         metadata_text = archive.read("metadata.json").decode()
@@ -435,11 +437,11 @@ def test_release_validates_qa_tag_before_sharing_with_tests_and_artifacts(tmp_pa
     release = yaml.safe_load((REPO / ".github/workflows/qualcomm-internal-release.yml").read_text())
     jobs = release["jobs"]
     setup = next(step for step in jobs["setup"]["steps"] if step.get("id") == "tag")
+    interpreter, *args = shlex.split(setup["run"])
+    assert interpreter == "python3"
     output = tmp_path / "outputs"
     env = dict(os.environ, REQUESTED_QA_TAG=requested_tag, GITHUB_SHA="a" * 40, GITHUB_OUTPUT=str(output))
-    result = subprocess.run(
-        ["bash", "-c", setup["run"]], cwd=REPO, env=env, capture_output=True, text=True, check=False
-    )
+    result = subprocess.run([sys.executable, *args], cwd=REPO, env=env, capture_output=True, text=True, check=False)
     assert jobs["build-artifacts"]["needs"] == "setup"
     if not valid:
         assert result.returncode == 1
