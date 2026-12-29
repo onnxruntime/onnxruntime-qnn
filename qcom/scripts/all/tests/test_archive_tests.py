@@ -72,6 +72,55 @@ def test_source_build_archive_omits_prebuilt_version(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "platform,include_manifest",
+    [
+        ("linux-x86_64", False),
+        ("linux-x86_64_ubuntu_22_04", False),
+        ("linux-aarch64_manylinux_2_34", True),
+        ("windows-arm64", True),
+        ("windows-multi", True),
+        ("windows-x86_64", False),
+        ("android-aarch64", False),
+    ],
+)
+def test_source_archives_include_only_required_identity_files(tmp_path, platform, include_manifest):
+    target = "windows-arm64" if platform == "windows-multi" else platform
+    configured = tmp_path / "build" / target / "Release"
+    binaries = configured / "Release" if platform == "windows-multi" else configured
+    _touch(binaries / "onnxruntime.dll", "runtime")
+    _touch(configured / "qairt-sdk.yaml", "version: 2.53.0\n")
+    _touch(configured / "CMakeCache.txt", "onnxruntime_QNN_HOME:PATH=/producer/sdk\n")
+    _touch(configured / "_deps/ort_core-src/VERSION_NUMBER", "1.30.0\n")
+    if platform.startswith("windows"):
+        archive_windows(target, repo_root=tmp_path)
+    elif platform.startswith("android"):
+        archive_android(target, "Release", tmp_path / "qairt", repo_root=tmp_path)
+    else:
+        archive_linux(target, repo_root=tmp_path)
+    suffix = "tar.bz2" if platform.startswith("linux") else "zip"
+    path = tmp_path / "build" / f"onnxruntime-tests-{target}.{suffix}"
+    if suffix == "zip":
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+    else:
+        with tarfile.open(path) as archive:
+            names = archive.getnames()
+    manifests = [name for name in names if name.endswith("qairt-sdk.yaml")]
+    assert manifests == ([f"build/{target}/Release/qairt-sdk.yaml"] if include_manifest else [])
+    assert not any(
+        name.endswith(
+            (
+                "CMakeCache.txt",
+                "_deps/ort_core-src/VERSION_NUMBER",
+                RUNTIME_VERSION_FILE,
+                "ort-source-version.txt",
+            )
+        )
+        for name in names
+    )
+
+
+@pytest.mark.parametrize(
     "target_platform",
     [
         "linux-x86_64_ubuntu_22_04-internal-symbols",
