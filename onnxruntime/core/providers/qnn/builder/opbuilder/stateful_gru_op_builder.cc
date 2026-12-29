@@ -39,6 +39,7 @@ class StatefulGruOpBuilder : public GruBaseOpBuilder {
   const char* OpDisplayName() const override { return "StatefulGru"; }
   size_t MaxOnnxInputCount() const override { return 7; }
   const char* FpFallbackInputSuffix() const override { return "_stateful_gru_to_f32"; }
+  std::optional<size_t> OnnxResetInputIndex() const override;
 
   Ort::Status ValidateAdditionalSupport(QnnModelWrapper& qnn_model_wrapper,
                                         const OrtNodeUnit& node_unit,
@@ -80,15 +81,20 @@ Ort::Status StatefulGruOpBuilder::ValidateAdditionalSupport(QnnModelWrapper& qnn
 
   if (node_unit.Inputs().size() > kQtiAiswStatefulGruResetInputIndex &&
       node_unit.Inputs()[kQtiAiswStatefulGruResetInputIndex].Exists()) {
+    const OrtNodeUnitIODef& reset_input = node_unit.Inputs()[kQtiAiswStatefulGruResetInputIndex];
+    RETURN_IF_NOT(reset_input.shape.has_value() && reset_input.shape->empty(),
+                  "QNN EP: StatefulGru reset input must be a scalar (rank 0).");
     TensorInfo reset_info = {};
-    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(node_unit.Inputs()[kQtiAiswStatefulGruResetInputIndex], reset_info));
+    RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(reset_input, reset_info));
     RETURN_IF_NOT(reset_info.qnn_data_type == QNN_DATATYPE_BOOL_8,
                   "QNN EP: StatefulGru reset input must have QNN BOOL_8 data type.");
-    RETURN_IF_NOT(reset_info.shape == std::vector<uint32_t>{1},
-                  "QNN EP: StatefulGru reset input must be a scalar.");
   }
 
   return Ort::Status();
+}
+
+std::optional<size_t> StatefulGruOpBuilder::OnnxResetInputIndex() const {
+  return kQtiAiswStatefulGruResetInputIndex;
 }
 
 rnn_utils::ResetInput StatefulGruOpBuilder::GetResetInput(const OrtNodeUnit& node_unit,

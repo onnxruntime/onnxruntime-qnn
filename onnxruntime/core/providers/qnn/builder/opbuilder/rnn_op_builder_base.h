@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,9 @@ class GruBaseOpBuilder : public BaseOpBuilder {
   virtual const char* OpDisplayName() const = 0;
   virtual size_t MaxOnnxInputCount() const = 0;
   virtual const char* FpFallbackInputSuffix() const = 0;
+  // Standard ONNX GRU has no reset input. StatefulGru overrides this to identify its trailing
+  // qti_aisw reset slot, which must preserve ONNX's rank-0 scalar shape in the QNN graph.
+  virtual std::optional<size_t> OnnxResetInputIndex() const { return std::nullopt; }
   // ONNX GRU historically rejects an explicitly supplied clip, including clip=0. StatefulGru
   // follows the block-op contract, where an explicit zero is equivalent to the default.
   virtual bool AllowsExplicitZeroClip() const { return true; }
@@ -76,6 +80,9 @@ class LstmBaseOpBuilder : public BaseOpBuilder {
 
   virtual const char* OpDisplayName() const = 0;
   virtual size_t MaxOnnxInputCount() const = 0;
+  // Standard ONNX LSTM has no reset input. StatefulLstm overrides this for its trailing scalar
+  // reset input, whose QNN shape must remain rank 0.
+  virtual std::optional<size_t> OnnxResetInputIndex() const { return std::nullopt; }
 
   virtual Ort::Status ValidateInputShapeSupport(QnnModelWrapper& qnn_model_wrapper,
                                                 const OrtNodeUnit& node_unit,
