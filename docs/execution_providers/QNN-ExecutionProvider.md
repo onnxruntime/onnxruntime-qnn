@@ -753,6 +753,7 @@ Limitations:
 |ai.onnx:Cast||
 |ai.onnx:CastLike||
 |ai.onnx:Ceil||
+|ai.onnx:Celu|HTP backend only. FP32/FP16 are decomposed to `Max(x,0) + alpha*Elu(Min(x,0)/alpha)` using the native QNN Elu with `alpha=1`. 8-bit (uint8/int8) QDQ uses a static lookup table (Cast + Gather) with alpha baked in. `alpha` must be positive and finite; for the float path it must also lie in [2^-14, 2^14]. 16-bit QDQ, rank > 4, per-channel or dynamic quantization encodings, and other data types fall back to CPU. The float path runs at FP16-class precision (requires `enable_htp_fp16_precision`).|
 |ai.onnx:Clip|fp16 supported since 1.18.0|
 |ai.onnx:Concat||
 |ai.onnx:Conv|3d supported since 1.18.0|

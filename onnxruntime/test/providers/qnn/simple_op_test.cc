@@ -3115,6 +3115,553 @@ TEST_F(QnnHTPBackendTests, ConstUInt16Dequantize_Folded) {
   RunConstBiasDQAddOnHtp<uint16_t>({8}, bias_q, 1e-4f, static_cast<uint16_t>(32768), 0.01f, /*opset_version=*/21);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Celu tests.
+//
+// Celu has no native QNN op. The EP lowers it two ways:
+//   - FP32/FP16: max(x, 0) + alpha * Elu(min(x, 0) / alpha) with the native Elu at alpha = 1
+//   - 8-bit per-tensor QDQ: Cast + Gather over a 256-entry static lookup table with alpha baked in
+// Everything else (16-bit QDQ, per-channel, dynamic encodings, rank > 4, alpha <= 0) must stay on CPU.
+//
+// Celu is defined on all reals. Positive inputs pass through unchanged and negative inputs approach -alpha, so the
+// float tests assert accuracy over the whole input range, including large positive values with alpha < 1.
+//
+// QDQ and FP16 accuracy helpers (TestQDQModelAccuracy / TestFp16ModelAccuracy) skip Linux ARM64 v68 on their own.
+// Tests below that bypass those helpers call CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64 explicitly.
+// ---------------------------------------------------------------------------------------------------------------
+
+// Float tolerance. The float path is a 6-node chain evaluated at FP16-class precision, so it is looser than the 1e-5
+// default. RunOpTest only supports an absolute bound; RunCeluFloatAgainstCpu applies atol + rtol * |expected|.
+constexpr float kCeluFp32AbsTol = 1e-2f;
+constexpr float kCeluFp32Atol = 5e-3f;
+constexpr float kCeluFp32Rtol = 5e-3f;
+
+static std::vector<ONNX_NAMESPACE::AttributeProto> CeluAttrs(std::optional<float> alpha) {
+  std::vector<ONNX_NAMESPACE::AttributeProto> attrs;
+  if (alpha.has_value()) {
+    attrs.push_back(test::MakeAttribute("alpha", *alpha));
+  }
+  return attrs;
+}
+
+// Float Celu on HTP vs CPU EP. The float chain needs enable_htp_fp16_precision (v68 has no FP32). RunOpTest skips
+// Windows v68 in that case; Linux ARM64 v68 is skipped here.
+static void RunCeluFp32OpTest(const std::vector<TestInputDef<float>>& input_defs,
+                              std::optional<float> alpha,
+                              int opset_version,
+                              ExpectedEPNodeAssignment expected_ep_assignment) {
+  ProviderOptions provider_options;
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  RunOpTest("Celu", input_defs, CeluAttrs(alpha), opset_version, expected_ep_assignment, kOnnxDomain,
+            kCeluFp32AbsTol, /*enable_htp_fp16_precision=*/true);
+}
+
+// Runs a float Celu model on HTP and on CPU EP, then compares element by element with atol + rtol * |expected|.
+static void RunCeluFloatAgainstCpu(const std::vector<float>& input_data,
+                                   const std::vector<int64_t>& shape,
+                                   std::optional<float> alpha,
+                                   float atol,
+                                   float rtol,
+                                   float* out_max_abs_err = nullptr,
+                                   float* out_max_rel_err = nullptr) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+
+  // v68 has no FP32 and does not support enable_htp_fp16_precision; skip as RunCeluFp32OpTest does.
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  EnableHtpFp16Precision(provider_options);
+
+  const auto attrs = CeluAttrs(alpha);
+  std::unique_ptr<ModelAndBuilder> model;
+  CreateModelInMemory(
+      model, [&input_data, &shape, &attrs](ModelTestBuilder& builder) {
+        builder.MakeInput<float>("X", shape, input_data);
+        builder.MakeOutput("Y");
+        builder.AddNode("Celu_node", "Celu", {"X"}, {"Y"}, kOnnxDomain, attrs);
+      },
+      13);
+
+  std::vector<Ort::Value> cpu_outputs;
+  InferenceModelCPU(model->model_data, "celu_cpu_ref", model->builder.feeds_, cpu_outputs);
+  ASSERT_EQ(cpu_outputs.size(), 1u);
+
+  std::vector<Ort::Value> qnn_outputs;
+  ASSERT_NO_FATAL_FAILURE(InferenceModel(model->model_data, "celu_qnn", provider_options,
+                                         ExpectedEPNodeAssignment::All, model->builder.feeds_, qnn_outputs));
+  ASSERT_EQ(qnn_outputs.size(), 1u);
+
+  const size_t num_elems = cpu_outputs[0].GetTensorTypeAndShapeInfo().GetElementCount();
+  ASSERT_EQ(num_elems, qnn_outputs[0].GetTensorTypeAndShapeInfo().GetElementCount());
+  ASSERT_EQ(num_elems, input_data.size());
+
+  const float* expected = cpu_outputs[0].GetTensorData<float>();
+  const float* actual = qnn_outputs[0].GetTensorData<float>();
+
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  for (size_t i = 0; i < num_elems; ++i) {
+    if (!std::isfinite(actual[i])) {
+      ADD_FAILURE() << "Non-finite QNN output " << actual[i] << " for celu(" << input_data[i] << ") at index " << i
+                    << ", expected " << expected[i];
+      continue;
+    }
+
+    const float abs_err = std::abs(expected[i] - actual[i]);
+    max_abs_err = std::max(max_abs_err, abs_err);
+    if (std::abs(expected[i]) > 1e-3f) {
+      max_rel_err = std::max(max_rel_err, abs_err / std::abs(expected[i]));
+    }
+    EXPECT_LE(abs_err, atol + rtol * std::abs(expected[i]))
+        << "celu(" << input_data[i] << ") at index " << i << ": expected " << expected[i] << ", got " << actual[i];
+  }
+
+  std::cout << "[  CELU    ] max abs error = " << max_abs_err << ", max rel error = " << max_rel_err
+            << " over " << num_elems << " elements" << std::endl;
+
+  if (out_max_abs_err != nullptr) {
+    *out_max_abs_err = max_abs_err;
+  }
+  if (out_max_rel_err != nullptr) {
+    *out_max_rel_err = max_rel_err;
+  }
+}
+
+// Builds an input def that sweeps the 256 8-bit codes for a [rmin, rmax] quantization range.
+// Each element is scale * (code - zero_point) for an exact grid code.
+template <typename QType>
+static TestInputDef<float> MakeCeluAllCodesInput(float rmin, float rmax,
+                                                 std::vector<int64_t> shape = {1, 16, 16}) {
+  static_assert(sizeof(QType) == 1, "8-bit codes only");
+  constexpr int kMinCode = static_cast<int>(std::numeric_limits<QType>::min());
+  const QuantParams<QType> qparams = QuantParams<QType>::Compute(rmin, rmax);
+
+  std::vector<float> data(256);
+  for (size_t i = 0; i < data.size(); ++i) {
+    const int code = kMinCode + static_cast<int>(i);
+    data[i] = qparams.scale * (static_cast<float>(code) - static_cast<float>(qparams.zero_point));
+  }
+
+  const std::set<float> distinct_values(data.begin(), data.end());
+  EXPECT_EQ(distinct_values.size(), data.size())
+      << "range [" << rmin << ", " << rmax << "]: sweep must cover every code exactly once";
+
+  TestInputDef<float> input_def(std::move(shape), false, std::move(data));
+  // Force the test's quantization parameters to match the (rmin, rmax) used above.
+  input_def.OverrideValueRange(rmin, rmax);
+  return input_def;
+}
+
+// T1: float Celu on HTP, rank 2, 3, and 4, default alpha.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_Rank2) {
+  RunCeluFp32OpTest({TestInputDef<float>({4, 6}, false, GetFloatDataInRange(-6.0f, 6.0f, 24))},
+                    std::nullopt, 13, ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_Rank3) {
+  RunCeluFp32OpTest({TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-6.0f, 6.0f, 6))},
+                    std::nullopt, 13, ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_Rank4) {
+  RunCeluFp32OpTest({TestInputDef<float>({1, 3, 4, 4}, false, GetFloatDataInRange(-6.0f, 6.0f, 48))},
+                    std::nullopt, 13, ExpectedEPNodeAssignment::All);
+}
+
+// T1: explicit alpha below and above 1.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_Alpha0p5) {
+  RunCeluFp32OpTest({TestInputDef<float>({1, 3, 4, 4}, false, GetFloatDataInRange(-6.0f, 6.0f, 48))},
+                    0.5f, 13, ExpectedEPNodeAssignment::All);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_Alpha2) {
+  RunCeluFp32OpTest({TestInputDef<float>({1, 3, 4, 4}, false, GetFloatDataInRange(-6.0f, 6.0f, 48))},
+                    2.0f, 13, ExpectedEPNodeAssignment::All);
+}
+
+// T1: opset 22 (the default alpha applies); checks float still lowers at a later opset.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_Opset22) {
+  RunCeluFp32OpTest({TestInputDef<float>({1, 2, 3, 4}, false, GetFloatDataInRange(-6.0f, 6.0f, 24))},
+                    1.5f, 22, ExpectedEPNodeAssignment::All);
+}
+
+// T2: FP16 Celu on HTP via TestFp16ModelAccuracy (skips Linux ARM64 v68).
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP16) {
+  RunFP16OpTest("Celu",
+                {TestInputDef<float>({1, 2, 2, 4}, false, GetFloatDataInRange(-6.0f, 6.0f, 16))},
+                CeluAttrs(0.5f), 13, ExpectedEPNodeAssignment::All);
+}
+
+// T3: 8-bit QDQ Celu (LUT lowering). Every one of the 256 input codes, for several (scale, zero_point) pairs and alphas.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U8_AllCodes) {
+  const std::vector<std::pair<float, float>> ranges = {{-3.0f, 3.0f}, {-6.0f, 6.0f}, {-1.0f, 4.0f}};
+  for (std::optional<float> alpha : {std::optional<float>(), std::optional<float>(0.5f), std::optional<float>(2.0f)}) {
+    for (const auto& [rmin, rmax] : ranges) {
+      SCOPED_TRACE(testing::Message() << "alpha " << alpha.value_or(1.0f) << ", input range [" << rmin << ", "
+                                      << rmax << "]");
+      RunQDQOpTest<uint8_t>("Celu", {MakeCeluAllCodesInput<uint8_t>(rmin, rmax)}, CeluAttrs(alpha), 13,
+                            ExpectedEPNodeAssignment::All);
+    }
+  }
+}
+
+// T3: 8-bit QDQ Celu on a rank-4 input.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U8_Rank4) {
+  RunQDQOpTest<uint8_t>("Celu", {MakeCeluAllCodesInput<uint8_t>(-4.0f, 4.0f, {1, 4, 8, 8})}, CeluAttrs(1.5f), 13,
+                        ExpectedEPNodeAssignment::All);
+}
+
+// T3: signed 8-bit QDQ Celu. Checks that every one of the 256 codes (-128..127) lands on the right table entry.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_S8_AllCodes) {
+  const std::vector<std::pair<float, float>> ranges = {{-3.0f, 3.0f}, {-6.0f, 6.0f}, {-1.0f, 4.0f}};
+  for (std::optional<float> alpha : {std::optional<float>(), std::optional<float>(0.5f), std::optional<float>(2.0f)}) {
+    for (const auto& [rmin, rmax] : ranges) {
+      SCOPED_TRACE(testing::Message() << "alpha " << alpha.value_or(1.0f) << ", input range [" << rmin << ", "
+                                      << rmax << "]");
+      RunQDQOpTest<int8_t>("Celu", {MakeCeluAllCodesInput<int8_t>(rmin, rmax)}, CeluAttrs(alpha), 13,
+                           ExpectedEPNodeAssignment::All);
+    }
+  }
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_S8_Rank4) {
+  RunQDQOpTest<int8_t>("Celu", {MakeCeluAllCodesInput<int8_t>(-4.0f, 4.0f, {1, 4, 8, 8})}, CeluAttrs(1.5f), 13,
+                       ExpectedEPNodeAssignment::All);
+}
+
+// T3: the table bakes alpha in, so alpha outside the float path's FP16 range is still accepted for 8-bit QDQ.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U8_LargeAlpha) {
+  RunQDQOpTest<uint8_t>("Celu", {MakeCeluAllCodesInput<uint8_t>(-3.0f, 3.0f)}, CeluAttrs(100000.0f), 13,
+                        ExpectedEPNodeAssignment::All);
+}
+
+// T8: 16-bit QDQ has no Celu lowering; the unit stays on CPU EP and the output is still correct.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U16_FallsBackToCpu) {
+  RunQDQOpTest<uint16_t>("Celu",
+                         {TestInputDef<float>({1, 2, 3}, false, GetFloatDataInRange(-6.0f, 6.0f, 6))},
+                         CeluAttrs(1.5f), 13, ExpectedEPNodeAssignment::None, kOnnxDomain,
+                         true);  // Q/DQ op domain is com.microsoft
+}
+
+// T8: alpha <= 0 is rejected for both float and 8-bit QDQ; Celu stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_NonPositiveAlpha_FallsBackToCpu) {
+  for (float alpha : {0.0f, -1.0f}) {
+    SCOPED_TRACE(testing::Message() << "alpha " << alpha);
+    RunCeluFp32OpTest({TestInputDef<float>({1, 2, 3, 4}, false, GetFloatDataInRange(-6.0f, 6.0f, 24))},
+                      alpha, 13, ExpectedEPNodeAssignment::None);
+  }
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_AlphaOutsideFp16Range_FallsBackToCpu) {
+  RunCeluFp32OpTest({TestInputDef<float>({1, 2, 3, 4}, false, GetFloatDataInRange(-6.0f, 6.0f, 24))},
+                    1.0e-5f, 13, ExpectedEPNodeAssignment::None);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U8_NonPositiveAlpha_FallsBackToCpu) {
+  RunQDQOpTest<uint8_t>("Celu", {MakeCeluAllCodesInput<uint8_t>(-3.0f, 3.0f)}, CeluAttrs(-1.0f), 13,
+                        ExpectedEPNodeAssignment::None);
+}
+
+// T8: rank 5 float input is rejected (shared unary lowerings support rank <= 4). Celu stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_Rank5_FallsBackToCpu) {
+  RunCeluFp32OpTest({TestInputDef<float>({1, 2, 3, 4, 5}, false, GetFloatDataInRange(-6.0f, 6.0f, 120))},
+                    std::nullopt, 13, ExpectedEPNodeAssignment::None);
+}
+
+// T5: float edge values: zero, tiny values of both signs, the unit boundary, and large negatives where the output
+// saturates at -alpha. Default alpha and alpha 2.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_EdgeValues) {
+  const std::vector<float> values = {0.0f, 1.0e-3f, -1.0e-3f, 0.5f, -0.5f, 1.0f, -1.0f, 2.0f, -2.0f, 10.0f, -10.0f,
+                                     -100.0f};
+  RunCeluFloatAgainstCpu(values, {1, 12}, std::nullopt, kCeluFp32Atol, kCeluFp32Rtol);
+  RunCeluFloatAgainstCpu(values, {1, 12}, 2.0f, kCeluFp32Atol, kCeluFp32Rtol);
+}
+
+// T5: large positive inputs with alpha < 1. The positive branch is exact because Elu only sees values <= 0; scaling
+// the input by 1/alpha before the clamp would overflow FP16 here (60000 / 0.5 > 65504).
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_LargePositiveSmallAlpha) {
+  RunCeluFloatAgainstCpu({1000.0f, 30000.0f, 60000.0f, 100.0f, -1000.0f, -30000.0f},
+                         {1, 6}, 0.5f, kCeluFp32Atol, kCeluFp32Rtol);
+  RunCeluFloatAgainstCpu({1000.0f, 30000.0f, 60000.0f, 100.0f, -1000.0f, -30000.0f},
+                         {1, 6}, 0.01f, kCeluFp32Atol, kCeluFp32Rtol);
+}
+
+// T5: dense sweep of [-20, 20] (4096 points) for several alphas. Reports max abs/rel error.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_FullRangeSweep) {
+  for (float alpha : {0.5f, 1.0f, 2.0f}) {
+    float max_abs_err = 0.0f;
+    float max_rel_err = 0.0f;
+    RunCeluFloatAgainstCpu(GetFloatDataInRange(-20.0f, 20.0f, 4096), {1, 4, 32, 32}, alpha, kCeluFp32Atol,
+                           kCeluFp32Rtol, &max_abs_err, &max_rel_err);
+    RecordProperty("celu_fp32_sweep_max_abs_err_alpha_" + std::to_string(alpha), std::to_string(max_abs_err));
+    RecordProperty("celu_fp32_sweep_max_rel_err_alpha_" + std::to_string(alpha), std::to_string(max_rel_err));
+  }
+}
+
+// T5: dense sweep of [-0.1, 0.1], where exp(z) - 1 cancels and covers zero.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_NearZeroSweep) {
+  float max_abs_err = 0.0f;
+  float max_rel_err = 0.0f;
+  RunCeluFloatAgainstCpu(GetFloatDataInRange(-0.1f, 0.1f, 2048), {1, 2, 32, 32}, std::nullopt, kCeluFp32Atol,
+                         kCeluFp32Rtol, &max_abs_err, &max_rel_err);
+  RecordProperty("celu_fp32_near_zero_max_abs_err", std::to_string(max_abs_err));
+  RecordProperty("celu_fp32_near_zero_max_rel_err", std::to_string(max_rel_err));
+}
+
+enum class CeluDynamicEncoding {
+  InputScale,
+  InputZeroPoint,
+  OutputScale,
+  OutputZeroPoint,
+};
+
+// DQ -> Celu -> Q where one of the unit's encodings is a graph input instead of an initializer.
+static GetTestModelFn BuildCeluDynamicEncodingModel(CeluDynamicEncoding dynamic) {
+  return [dynamic](ModelTestBuilder& builder) {
+    constexpr float kInScale = 12.0f / 255.0f;
+    constexpr uint8_t kInZp = 128;
+    constexpr float kOutScale = 8.0f / 255.0f;
+    constexpr uint8_t kOutZp = 32;
+
+    builder.MakeInput<float>("X", {1, 2, 3}, GetFloatDataInRange(-6.0f, 6.0f, 6));
+    builder.AddQuantizeLinearNode<uint8_t>("q_in", "X", kInScale, kInZp, "q_in_out");
+
+    std::string dq_scale = "dq_in_scale";
+    std::string dq_zp = "dq_in_zp";
+    if (dynamic == CeluDynamicEncoding::InputScale) {
+      builder.MakeInput<float>(dq_scale, std::vector<int64_t>{}, std::vector<float>{kInScale});
+    } else {
+      builder.MakeScalarInitializer<float>(dq_scale, kInScale);
+    }
+    if (dynamic == CeluDynamicEncoding::InputZeroPoint) {
+      builder.MakeInput<uint8_t>(dq_zp, std::vector<int64_t>{}, std::vector<uint8_t>{kInZp});
+    } else {
+      builder.MakeScalarInitializer<uint8_t>(dq_zp, kInZp);
+    }
+    builder.AddNode("dq_in", "DequantizeLinear", {"q_in_out", dq_scale, dq_zp}, {"dq_in_out"});
+
+    builder.AddNode("Celu_node", "Celu", {"dq_in_out"}, {"celu_out"});
+
+    std::string q_scale = "q_out_scale";
+    std::string q_zp = "q_out_zp";
+    if (dynamic == CeluDynamicEncoding::OutputScale) {
+      builder.MakeInput<float>(q_scale, std::vector<int64_t>{}, std::vector<float>{kOutScale});
+    } else {
+      builder.MakeScalarInitializer<float>(q_scale, kOutScale);
+    }
+    if (dynamic == CeluDynamicEncoding::OutputZeroPoint) {
+      builder.MakeInput<uint8_t>(q_zp, std::vector<int64_t>{}, std::vector<uint8_t>{kOutZp});
+    } else {
+      builder.MakeScalarInitializer<uint8_t>(q_zp, kOutZp);
+    }
+    builder.AddNode("q_out", "QuantizeLinear", {"celu_out", q_scale, q_zp}, {"q_out_out"});
+
+    builder.AddDequantizeLinearNode<uint8_t>("dq_out", "q_out_out", kOutScale, kOutZp, "Y");
+    builder.MakeOutput("Y");
+  };
+}
+
+static void RunCeluDynamicEncodingNegativeTest(CeluDynamicEncoding dynamic) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  // The CPU EP runs the whole model, so the output matches the CPU reference exactly.
+  RunQnnModelTest(BuildCeluDynamicEncodingModel(dynamic),
+                  provider_options,
+                  13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
+}
+
+// T8: dynamic (non-initializer) encodings on the input DQ or output Q are rejected; the unit stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U8_DynamicInputScale_FallsBackToCpu) {
+  RunCeluDynamicEncodingNegativeTest(CeluDynamicEncoding::InputScale);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U8_DynamicInputZeroPoint_FallsBackToCpu) {
+  RunCeluDynamicEncodingNegativeTest(CeluDynamicEncoding::InputZeroPoint);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U8_DynamicOutputScale_FallsBackToCpu) {
+  RunCeluDynamicEncodingNegativeTest(CeluDynamicEncoding::OutputScale);
+}
+
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U8_DynamicOutputZeroPoint_FallsBackToCpu) {
+  RunCeluDynamicEncodingNegativeTest(CeluDynamicEncoding::OutputZeroPoint);
+}
+
+// T8: per-channel quantization on the input and output (axis 1) is rejected; the unit stays on CPU EP.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U8_PerChannel_FallsBackToCpu) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 3, 2, 2}, GetFloatDataInRange(-6.0f, 6.0f, 12));
+
+    const std::vector<ONNX_NAMESPACE::AttributeProto> axis_attrs = {
+        builder.MakeScalarAttribute("axis", static_cast<int64_t>(1))};
+
+    const std::string dq_in = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X",
+                                                      std::vector<float>{0.047f, 0.046f, 0.048f},
+                                                      std::vector<uint8_t>{128, 128, 128},
+                                                      axis_attrs, axis_attrs);
+
+    builder.AddNode("Celu_node", "Celu", {dq_in}, {"celu_out"});
+
+    const std::string dq_out = AddQDQNodePair<uint8_t>(builder, "qdq_out", "celu_out",
+                                                       std::vector<float>{0.031f, 0.030f, 0.032f},
+                                                       std::vector<uint8_t>{32, 32, 32},
+                                                       axis_attrs, axis_attrs);
+    builder.MakeOutput(dq_out);
+  };
+
+  RunQnnModelTest(build_model,
+                  provider_options,
+                  13,
+                  EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-5f)});
+}
+
+// Asserts that the QNN EP owns exactly one compiled subgraph.
+static void CheckSingleQnnSubgraphForCelu(const Ort::Session& session) {
+  size_t num_qnn_subgraphs = 0;
+  for (const auto& subgraph : session.GetEpGraphAssignmentInfo()) {
+    if (subgraph.GetEpName() == kQnnExecutionProvider) {
+      ++num_qnn_subgraphs;
+    }
+  }
+  EXPECT_EQ(num_qnn_subgraphs, 1u) << "Celu should not split the QNN partition.";
+}
+
+// T11: Celu -> Sigmoid. Celu sits next to a supported op, so the whole graph is a single QNN partition instead of
+// being split by a CPU fallback. Sigmoid keeps the following op well conditioned for any Celu output.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_FP32_CeluSigmoid_SinglePartition) {
+  auto build_model = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(-6.0f, 6.0f, 24));
+    builder.AddNode("Celu_node", "Celu", {"X"}, {"celu_out"}, kOnnxDomain, CeluAttrs(2.0f));
+    builder.MakeOutput("Y");
+    builder.AddNode("Sigmoid_node", "Sigmoid", {"celu_out"}, {"Y"});
+  };
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+
+  // Float HTP graph: needs enable_htp_fp16_precision and is skipped on v68 (see RunCeluFp32OpTest).
+#if defined(_WIN32)
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+#endif
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  EnableHtpFp16Precision(provider_options);
+
+  std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForCelu;
+  EPVerificationParams verification{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(kCeluFp32AbsTol)};
+  verification.graph_verifier = &check;
+  RunQnnModelTest(build_model, provider_options, 13, verification);
+}
+
+// T11: Same partition check for a QDQ unit: Q/DQ(x) -> Celu -> Q/DQ -> Sigmoid -> Q/DQ, all in one QNN partition.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U8_Between_Ops_SinglePartition) {
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+
+  auto build_f32 = [](ModelTestBuilder& builder) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(-3.0f, 3.0f, 24));
+    builder.AddNode("Celu_node", "Celu", {"X"}, {"celu_out"});
+    builder.MakeOutput("Y");
+    builder.AddNode("Sigmoid_node", "Sigmoid", {"celu_out"}, {"Y"});
+  };
+
+  auto build_qdq = [](ModelTestBuilder& builder, std::vector<QuantParams<uint8_t>>& output_qparams) {
+    builder.MakeInput<float>("X", {1, 2, 3, 4}, GetFloatDataInRange(-3.0f, 3.0f, 24));
+
+    const QuantParams<uint8_t> in_qparams = QuantParams<uint8_t>::Compute(-3.0f, 3.0f);
+    const std::string dq_in = AddQDQNodePair<uint8_t>(builder, "qdq_in", "X", in_qparams.scale, in_qparams.zero_point);
+
+    builder.AddNode("Celu_node", "Celu", {dq_in}, {"celu_out"});
+
+    // celu([-3, 3]) with alpha 1 lies in [-0.95, 3].
+    const QuantParams<uint8_t> celu_qparams = QuantParams<uint8_t>::Compute(-1.0f, 3.0f);
+    const std::string dq_celu = AddQDQNodePair<uint8_t>(builder, "qdq_celu", "celu_out",
+                                                        celu_qparams.scale, celu_qparams.zero_point);
+
+    builder.AddNode("Sigmoid_node", "Sigmoid", {dq_celu}, {"sigmoid_out"});
+    AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "qdq_out", "sigmoid_out",
+                                                   output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+
+  std::function<void(const Ort::Session&)> check = CheckSingleQnnSubgraphForCelu;
+  TestQDQModelAccuracy<uint8_t>(build_f32,
+                                build_qdq,
+                                provider_options,
+                                13,
+                                ExpectedEPNodeAssignment::All,
+                                QDQTolerance(),
+                                OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                                "",
+                                {},
+                                std::nullopt,
+                                &check);
+}
+
+// T12: EPContext generate and reload for an 8-bit QDQ Celu (the LUT's static table must survive the context binary).
+// 1st run generates the context model, 2nd run loads and runs it. Modeled on QnnContextBinaryCacheEmbedModeTest.
+TEST_F(QnnHTPBackendTests, UnaryOp_Celu_U8_EpContext_GenerateAndReload) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  // Avoid thread creation/destruction overhead; see QnnContextBinaryCacheEmbedModeTest.
+  provider_options["num_graph_prepare_threads"] = "1";
+#endif
+
+  const std::string context_model_file = "./qnn_context_binary_celu_test.onnx";
+  std::filesystem::remove(context_model_file);
+
+  std::unordered_map<std::string, std::string> session_option_pairs;
+  session_option_pairs.emplace(kOrtSessionOptionEpContextEnable, "1");
+  session_option_pairs.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+
+  const TestInputDef<float> input_def = MakeCeluAllCodesInput<uint8_t>(-4.0f, 4.0f);
+  const std::string op_type = "Celu";
+  const auto attrs = CeluAttrs(1.5f);
+
+  // 1st run: generates the context model.
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, attrs),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def}, {}, attrs),
+                       provider_options,
+                       13,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       "",  // context model file path, not required for this inference
+                       session_option_pairs);
+
+  ASSERT_TRUE(std::filesystem::exists(context_model_file));
+
+  // 2nd run: loads and runs from the context model.
+  std::unordered_map<std::string, std::string> session_option_pairs2;
+  session_option_pairs2.emplace(kOrtSessionOptionEpContextFilePath, context_model_file);
+  TestQDQModelAccuracy(BuildOpTestCase<float>(op_type + "_node", op_type, {input_def}, {}, attrs),
+                       BuildQDQOpTestCase<uint8_t>(op_type + "_node", op_type, {input_def}, {}, attrs),
+                       provider_options,
+                       13,
+                       ExpectedEPNodeAssignment::All,
+                       QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
+                       context_model_file,
+                       session_option_pairs2);
+
+  std::filesystem::remove(context_model_file);
+}
+
 #endif  // defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__)
 
 }  // namespace test
