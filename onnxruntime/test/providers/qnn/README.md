@@ -255,8 +255,9 @@ tests remain available. The packaged acceptance runners reject failed, skipped,
 missing or zero-executed tests. An OFF archive supports ordinary tests but does
 not constitute a CustomOp acceptance package.
 
-QA receives the test executable, ORT/QNN runtime dependencies and complete
-`custom_op/` tree. Linux ARM64 additionally needs validated producer contexts;
+To run the packaged tests, you need the test executable, ORT/QNN runtime
+dependencies and complete `custom_op/` tree. Linux ARM64 additionally needs
+validated producer contexts;
 Windows needs the final staged package plus separately supplied signing
 catalogs/descriptors. Preserve the archive layout and metadata, and run from the
 binary directory. Keep reports, logs and input provenance for each tested

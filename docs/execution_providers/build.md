@@ -367,10 +367,12 @@ ORT_QNN_BUILD_UDO_OP_PACKAGES=OFF python qcom/build_and_test.py archive_ort_linu
 ```
 
 Use `archive_ort_linux_x86_64` for the Linux simulator test archive. Linux ARM64
-archive tasks on an x86_64 host obtain their DSP libraries from the dedicated
-`build_custom_op_packages` dependency. Its output is
-`build/custom-op-packages/<config>/custom_op/`; it builds package libraries
-without a full Linux ORT build. Full Linux x86_64 ORT tests are still required
+archive tasks on a Linux x86_64 host run `build_custom_op_packages` when
+CustomOp packaging is enabled and `ORT_QNN_UDO_HOST_BUILD` is unset or empty.
+The task writes package libraries to `build/custom-op-packages/<config>/custom_op/`
+without a full Linux ORT build. Set `ORT_QNN_UDO_HOST_BUILD` to the directory
+containing a matching prebuilt `custom_op/` package to skip the package builder.
+Full Linux x86_64 ORT tests are still required
 when producing AOT contexts for Linux ARM64 or Windows ARM64.
 
 Archives preserve the CustomOp libraries, target metadata, SDK identity and

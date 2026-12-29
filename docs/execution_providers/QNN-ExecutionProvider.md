@@ -2033,8 +2033,8 @@ Native Windows ARM64 hybrid AOT requires externally prepared DSP package
 signing artifacts. The repository does not provide or invoke a signing tool.
 HTP V81 was manually validated; the current V73 profile and Linux ARM64 device
 execution still require validation. Windows JIT, graph preparation, x64,
-ARM64EC, and ARM64X are outside the packaged workflow. Windows device testing
-remains a manual QA acceptance step; automatic CI artifact handoff is deferred.
+ARM64EC, and ARM64X are outside the packaged workflow. Windows device validation
+is manual; CI does not transfer the Linux producer artifacts to Windows.
 See the [Windows ARM64 hybrid AOT workflow](../../qcom/scripts/all/custom_op/README.md#windows-arm64-hybrid-aot)
 for target profiles, staging, signing prerequisites and acceptance criteria.
 
