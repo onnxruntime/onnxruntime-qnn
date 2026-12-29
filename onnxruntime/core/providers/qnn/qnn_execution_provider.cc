@@ -1705,9 +1705,9 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     // Per-session UDO routing. Later entries take precedence; host and DSP registrations of one package share a route.
     for (auto it = op_packages.rbegin(); it != op_packages.rend(); ++it) {
       auto& names = model_settings_.udo_packages[it->op_type];
-      std::string name = it->PackageName();
-      if (std::find(names.begin(), names.end(), name) == names.end()) {
-        names.push_back(std::move(name));
+      std::string package_name = it->PackageName();
+      if (std::find(names.begin(), names.end(), package_name) == names.end()) {
+        names.push_back(std::move(package_name));
       }
     }
 

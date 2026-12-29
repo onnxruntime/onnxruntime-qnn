@@ -2141,6 +2141,96 @@ TEST_F(QnnUnit_ExecutionProviderHtpTest, GetHardwareDeviceIncompatibilityDetails
   EXPECT_EQ(ctx_.last_incompatibility_reason, OrtDeviceEpIncompatibility_NONE);
 }
 
+// ===========================================================================
+// UDO op_packages routing is per session
+// ===========================================================================
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_OpPackagesBuildPerSessionRoutes) {
+  EpStubContext ctx;
+  ctx.session_config[EPKey("op_packages")] =
+      "MyOp:libFirstHost.so:FirstInterfaceProvider:CPU,"
+      "MyOp:libFirst.so:FirstInterfaceProvider:HTP,"
+      "MyOp:libSecond.so:SecondInterfaceProvider:HTP";
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  const auto& routes = GetModelSettingsForTest(*ep).udo_packages;
+  ASSERT_EQ(routes.count("MyOp"), 1u);
+  // The last entry is tried first; host and DSP registrations of one package share a route.
+  EXPECT_EQ(routes.at("MyOp"), (std::vector<std::string>{"Second", "First"}));
+
+  // Another session in the same process routes only its own op_packages.
+  EpStubContext other_ctx;
+  auto other_factory = MakeFactory(other_ctx);
+  auto other_ep = MakeEp(*other_factory, other_ctx);
+  EXPECT_TRUE(GetModelSettingsForTest(*other_ep).udo_packages.empty());
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_SharedBackendRequiresIdenticalOpPackages) {
+  constexpr const char* packages =
+      "MyOp:libFirst.so:FirstInterfaceProvider:HTP,MyOp:libSecond.so:SecondInterfaceProvider:HTP";
+  EpStubContext owner_ctx;
+  owner_ctx.session_config[EPKey("htp_share_resource_optimization")] = "1";
+  owner_ctx.session_config[EPKey("op_packages")] = packages;
+  auto owner_factory = MakeFactory(owner_ctx);
+  auto owner_ep = MakeEp(*owner_factory, owner_ctx);
+
+  for (const char* different : {
+           "",
+           "MyOp:libFirst.so:FirstInterfaceProvider:HTP",
+           "MyOp:libSecond.so:SecondInterfaceProvider:HTP,MyOp:libFirst.so:FirstInterfaceProvider:HTP",
+           "MyOp:libFirst.so:FirstInterfaceProvider:HTP,MyOp:libSecond.so:SecondInterfaceProvider:HTP,"
+           "Other:libThird.so:ThirdInterfaceProvider:HTP",
+       }) {
+    SCOPED_TRACE(different);
+    EpStubContext ctx;
+    ctx.session_config[EPKey("htp_share_resource_optimization")] = "1";
+    ctx.session_config[EPKey("op_packages")] = different;
+    auto factory = MakeFactory(ctx);
+    try {
+      auto ep = MakeEp(*factory, ctx);
+      FAIL() << "Expected different op_packages on a shared backend to be rejected.";
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string{e.what()}.find("op_packages must be the same in every session"), std::string::npos);
+    }
+  }
+
+  EpStubContext ctx;
+  ctx.session_config[EPKey("htp_share_resource_optimization")] = "1";
+  ctx.session_config[EPKey("op_packages")] = packages;
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  EXPECT_EQ(GetModelSettingsForTest(*ep).udo_packages.at("MyOp"), (std::vector<std::string>{"Second", "First"}));
+}
+
+TEST_F(QnnUnit_ExecutionProviderTest, GetCapability_WarnsOnceWhenAffinityExcludesOpPackageRoute) {
+  EpStubContext ctx;
+  ctx.log_severity = ORT_LOGGING_LEVEL_WARNING;
+  ctx.session_config[EPKey("backend_type")] = "htp";
+  ctx.session_config[EPKey("op_packages")] =
+      "GroupQueryAttention:libGqa.so:GqaInterfaceProvider:HTP,MyOp:libMyOp.so:MyOpInterfaceProvider:HTP";
+  auto factory = MakeFactory(ctx);
+  auto ep = MakeEp(*factory, ctx);
+  SetQnnBackendTypeForTest(*ep, QNN_BACKEND_ID_HTP);
+
+  // GetCapability runs twice; HTP keeps GroupQueryAttention on CPU by default, while MyOp has no affinity.
+  {
+    UseGlobalEpStubs use(ctx);  // route the EP's logs to ctx.log_records
+    for (int pass = 0; pass < 2; ++pass) {
+      OrtStatus* status = ValidateCapabilityPreconditionsForTest(*ep);
+      ASSERT_EQ(status, nullptr);
+    }
+  }
+
+  size_t warnings = 0;
+  for (const auto& rec : ctx.log_records) {
+    if (rec.severity == ORT_LOGGING_LEVEL_WARNING && rec.message.find("op_packages routes") != std::string::npos) {
+      EXPECT_NE(rec.message.find("GroupQueryAttention"), std::string::npos) << rec.message;
+      ++warnings;
+    }
+  }
+  EXPECT_EQ(warnings, 1u);
+}
+
 }  // namespace test
 }  // namespace onnxruntime
 
@@ -2350,96 +2440,6 @@ TEST(QnnUnit_PopulateHtpGraphConfigsTest, FullRoundTrip_AllValues) {
   auto* lstm = FindHtpGraphOption(builder, QNN_HTP_GRAPH_CONFIG_OPTION_MONOLITHIC_LSTM);
   ASSERT_NE(lstm, nullptr);
   EXPECT_EQ(lstm->monolithicLstm, true);
-}
-
-// ===========================================================================
-// UDO op_packages routing is per session
-// ===========================================================================
-
-TEST_F(QnnUnit_ExecutionProviderTest, Ctor_OpPackagesBuildPerSessionRoutes) {
-  EpStubContext ctx;
-  ctx.session_config[EPKey("op_packages")] =
-      "MyOp:libFirstHost.so:FirstInterfaceProvider:CPU,"
-      "MyOp:libFirst.so:FirstInterfaceProvider:HTP,"
-      "MyOp:libSecond.so:SecondInterfaceProvider:HTP";
-  auto factory = MakeFactory(ctx);
-  auto ep = MakeEp(*factory, ctx);
-  const auto& routes = GetModelSettingsForTest(*ep).udo_packages;
-  ASSERT_EQ(routes.count("MyOp"), 1u);
-  // The last entry is tried first; host and DSP registrations of one package share a route.
-  EXPECT_EQ(routes.at("MyOp"), (std::vector<std::string>{"Second", "First"}));
-
-  // Another session in the same process routes only its own op_packages.
-  EpStubContext other_ctx;
-  auto other_factory = MakeFactory(other_ctx);
-  auto other_ep = MakeEp(*other_factory, other_ctx);
-  EXPECT_TRUE(GetModelSettingsForTest(*other_ep).udo_packages.empty());
-}
-
-TEST_F(QnnUnit_ExecutionProviderTest, Ctor_SharedBackendRequiresIdenticalOpPackages) {
-  constexpr const char* packages =
-      "MyOp:libFirst.so:FirstInterfaceProvider:HTP,MyOp:libSecond.so:SecondInterfaceProvider:HTP";
-  EpStubContext owner_ctx;
-  owner_ctx.session_config[EPKey("htp_share_resource_optimization")] = "1";
-  owner_ctx.session_config[EPKey("op_packages")] = packages;
-  auto owner_factory = MakeFactory(owner_ctx);
-  auto owner_ep = MakeEp(*owner_factory, owner_ctx);
-
-  for (const char* different : {
-           "",
-           "MyOp:libFirst.so:FirstInterfaceProvider:HTP",
-           "MyOp:libSecond.so:SecondInterfaceProvider:HTP,MyOp:libFirst.so:FirstInterfaceProvider:HTP",
-           "MyOp:libFirst.so:FirstInterfaceProvider:HTP,MyOp:libSecond.so:SecondInterfaceProvider:HTP,"
-           "Other:libThird.so:ThirdInterfaceProvider:HTP",
-       }) {
-    SCOPED_TRACE(different);
-    EpStubContext ctx;
-    ctx.session_config[EPKey("htp_share_resource_optimization")] = "1";
-    ctx.session_config[EPKey("op_packages")] = different;
-    auto factory = MakeFactory(ctx);
-    try {
-      auto ep = MakeEp(*factory, ctx);
-      FAIL() << "Expected different op_packages on a shared backend to be rejected.";
-    } catch (const std::runtime_error& e) {
-      EXPECT_NE(std::string{e.what()}.find("op_packages must be the same in every session"), std::string::npos);
-    }
-  }
-
-  EpStubContext ctx;
-  ctx.session_config[EPKey("htp_share_resource_optimization")] = "1";
-  ctx.session_config[EPKey("op_packages")] = packages;
-  auto factory = MakeFactory(ctx);
-  auto ep = MakeEp(*factory, ctx);
-  EXPECT_EQ(GetModelSettingsForTest(*ep).udo_packages.at("MyOp"), (std::vector<std::string>{"Second", "First"}));
-}
-
-TEST_F(QnnUnit_ExecutionProviderTest, GetCapability_WarnsOnceWhenAffinityExcludesOpPackageRoute) {
-  EpStubContext ctx;
-  ctx.log_severity = ORT_LOGGING_LEVEL_WARNING;
-  ctx.session_config[EPKey("backend_type")] = "htp";
-  ctx.session_config[EPKey("op_packages")] =
-      "GroupQueryAttention:libGqa.so:GqaInterfaceProvider:HTP,MyOp:libMyOp.so:MyOpInterfaceProvider:HTP";
-  auto factory = MakeFactory(ctx);
-  auto ep = MakeEp(*factory, ctx);
-  SetQnnBackendTypeForTest(*ep, QNN_BACKEND_ID_HTP);
-
-  // GetCapability runs twice; HTP keeps GroupQueryAttention on CPU by default, while MyOp has no affinity.
-  {
-    UseGlobalEpStubs use(ctx);  // route the EP's logs to ctx.log_records
-    for (int pass = 0; pass < 2; ++pass) {
-      OrtStatus* status = ValidateCapabilityPreconditionsForTest(*ep);
-      ASSERT_EQ(status, nullptr);
-    }
-  }
-
-  size_t warnings = 0;
-  for (const auto& rec : ctx.log_records) {
-    if (rec.severity == ORT_LOGGING_LEVEL_WARNING && rec.message.find("op_packages routes") != std::string::npos) {
-      EXPECT_NE(rec.message.find("GroupQueryAttention"), std::string::npos) << rec.message;
-      ++warnings;
-    }
-  }
-  EXPECT_EQ(warnings, 1u);
 }
 
 }  // namespace test
