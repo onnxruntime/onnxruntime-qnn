@@ -25,8 +25,6 @@ bool IsFixedPoint8(Qnn_DataType_t dtype) {
   return dtype == QNN_DATATYPE_SFIXED_POINT_8 || dtype == QNN_DATATYPE_UFIXED_POINT_8;
 }
 
-// Check if scale/bias has non-1 dims before the normalization axis.
-// If so, defer to default op-builder which handles LN+Mul+Add decomposition.
 bool HasNonOneDimBeforeLastAxis(const std::vector<uint32_t>& shape) {
   for (size_t i = 0; i + 1 < shape.size(); ++i) {
     if (shape[i] != 1) {
@@ -37,20 +35,11 @@ bool HasNonOneDimBeforeLastAxis(const std::vector<uint32_t>& shape) {
 }
 
 #if QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 17 && QNN_API_VERSION_MINOR <= 20
-// Mirrors LayerNormalizationOpBuilder's predicate for the QNN SDK 2.24-2.27 (API 2.17-2.20)
-// implicit-bias validation bug: an NPU-targeted LN without an explicit bias intermittently fails
-// graph finalize. The op-builder works around it by synthesizing a zero int32 bias
-// (BaseOpBuilder::AddZeroBiasInput), which isn't reachable from this IQnnNodeGroup, so TryFusion
-// defers to the default op-builder path instead of reproducing the bug.
 bool RequiresNpuImplicitBiasWorkaround(const TensorInfo& x_info, const TensorInfo& scale_info) {
   return x_info.quant_param.IsPerTensor(/*include_bw*/ true) && scale_info.quant_param.IsQuantized();
 }
 #endif
 
-// Thin QnnModelWrapper/TensorInfo-aware wrapper around utils::FlipFixedPoint8Sign (qnn_utils.h),
-// which does the actual byte-level, exact zero-point-shift conversion and is unit-tested directly
-// in qnn_utils_test.cc. This wrapper only adds the static-initializer/per-tensor preconditions that
-// are specific to resigning a LayerNorm scale/bias operand.
 Ort::Status FlipFixedPoint8Sign(const QnnModelWrapper& qmw, const TensorInfo& info,
                                 std::vector<uint8_t>& out_bytes, int32_t& out_offset, float& out_scale) {
   RETURN_IF_NOT(info.is_initializer && info.initializer_tensor != nullptr,
@@ -74,9 +63,6 @@ Ort::Status FlipFixedPoint8Sign(const QnnModelWrapper& qmw, const TensorInfo& in
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// TryFusion
-// ---------------------------------------------------------------------------
 std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
     QnnModelWrapper& qnn_model_wrapper,
     const OrtNodeUnit& layer_norm_node_unit,
@@ -92,8 +78,6 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
     return nullptr;
   };
 
-  // Only intercept QDQ LayerNormalization groups; a standalone float LayerNorm never has this
-  // dtype mismatch to begin with.
   if (layer_norm_node_unit.OpType() != kOpLayerNormalization ||
       layer_norm_node_unit.UnitType() != OrtNodeUnit::Type::QDQGroup) {
     return reject("not a QDQ LayerNormalization group");
@@ -120,10 +104,6 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
   }
   const size_t input_rank = x_shape.size();
 
-  // QNN LayerNorm on HTP only supports normalization along the last axis.
-  // LayerNormalizationOpBuilder::IsOpSupported enforces this for NPU backends, but since this
-  // fusion claims the whole NodeUnit before that op-builder's IsOpSupported ever runs, it must
-  // re-check the restriction itself.
   {
     OrtNodeAttrHelper attrs(layer_norm_node_unit);
     int64_t axis = attrs.Get("axis", static_cast<int64_t>(-1));
@@ -148,8 +128,6 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
     return reject("failed to get TensorInfo for scale");
   }
 
-  // Check if scale needs resigning (unsigned/signed 8-bit mismatch with X). Non-8-bit scale
-  // (e.g. float/int32) or scale already matching X's family needs no fixup here, same as bias.
   const bool scale_needs_resign = IsFixedPoint8(scale_info.qnn_data_type) &&
                                   scale_info.qnn_data_type != x_info.qnn_data_type;
   if (scale_needs_resign) {
@@ -161,8 +139,6 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
     }
   }
 
-  // Defer rank/shape combinations that require LayerNormalizationOpBuilder's own handling (see
-  // HasNonOneDimBeforeLastAxis above) instead of silently skipping it.
   if (scale_info.shape.size() > input_rank || HasNonOneDimBeforeLastAxis(scale_info.shape)) {
     return reject("scale shape requires the default op-builder's rank/decomposition handling");
   }
@@ -177,8 +153,6 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
     if (bias_info.shape.size() > input_rank || HasNonOneDimBeforeLastAxis(bias_info.shape)) {
       return reject("bias shape requires the default op-builder's rank/decomposition handling");
     }
-    // Bias is usually SFIXED_POINT_32, which QNN's LayerNorm already accepts regardless of X's
-    // sign and this fusion leaves untouched. Only a mismatched 8-bit bias needs resigning too.
     if (IsFixedPoint8(bias_info.qnn_data_type) && bias_info.qnn_data_type != x_info.qnn_data_type) {
       bias_needs_resign = true;
       if (!bias_info.is_initializer || bias_info.initializer_tensor == nullptr) {
@@ -190,7 +164,6 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
     }
   }
 
-  // Activate fusion if either scale or bias needs resigning, not just scale.
   if (!scale_needs_resign && !bias_needs_resign) {
     return reject("neither scale nor bias needs resigning");
   }
@@ -201,7 +174,6 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
   }
 #endif
 
-  // Validate the resigned path before committing to the fusion.
   auto fused = std::unique_ptr<DQLayerNormFusion>(new DQLayerNormFusion(layer_norm_node_unit));
   if (Ort::Status status = fused->CreateOrValidateOnQnn(qnn_model_wrapper, /*validate=*/true);
       !status.IsOK()) {
@@ -213,9 +185,6 @@ std::unique_ptr<IQnnNodeGroup> DQLayerNormFusion::TryFusion(
   return fused;
 }
 
-// ---------------------------------------------------------------------------
-// Constructor / IQnnNodeGroup plumbing
-// ---------------------------------------------------------------------------
 DQLayerNormFusion::DQLayerNormFusion(const OrtNodeUnit& node_unit)
     : node_units_{&node_unit}, node_unit_(&node_unit) {
 }
@@ -234,9 +203,6 @@ gsl::span<const OrtNodeUnit* const> DQLayerNormFusion::GetNodeUnits() const {
   return gsl::make_span(node_units_);
 }
 
-// ---------------------------------------------------------------------------
-// Emission
-// ---------------------------------------------------------------------------
 Ort::Status DQLayerNormFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, bool validate) const {
   const OrtNodeUnit& node_unit = *node_unit_;
   const auto& inputs = node_unit.Inputs();
@@ -260,7 +226,6 @@ Ort::Status DQLayerNormFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, bool 
   QnnTensorWrapper x_tensor;
   RETURN_IF_ERROR(qmw.MakeTensorWrapper(x_input, x_tensor));
 
-  // Scale gets resigned if it's 8-bit and mismatched with X; otherwise use the original scale.
   TensorInfo scale_info{};
   RETURN_IF_ERROR(qmw.GetTensorInfo(scale_input, scale_info));
 
@@ -282,8 +247,6 @@ Ort::Status DQLayerNormFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, bool 
     RETURN_IF_ERROR(qmw.MakeTensorWrapper(scale_input, scale_tensor));
   }
 
-  // Bias: pass through unchanged unless it's also 8-bit and mismatched with X, in which case
-  // resign it the same way.
   std::string bias_name;
   QnnTensorWrapper bias_tensor;
   bool bias_is_new_tensor = false;
@@ -312,13 +275,12 @@ Ort::Status DQLayerNormFusion::CreateOrValidateOnQnn(QnnModelWrapper& qmw, bool 
   RETURN_IF_ERROR(qmw.MakeTensorWrapper(final_output, output_tensor));
 
   OrtNodeAttrHelper node_helper(node_unit);
-  const float epsilon = node_helper.Get("epsilon", 1e-05f);  // Default is 1e-05 per ONNX spec.
+  const float epsilon = node_helper.Get("epsilon", 1e-05f);
   Qnn_Scalar_t epsilon_scalar = QNN_SCALAR_INIT;
   epsilon_scalar.dataType = QNN_DATATYPE_FLOAT_32;
   epsilon_scalar.floatValue = epsilon;
   QnnParamWrapper epsilon_param(node_unit.Index(), node_name, QNN_OP_LAYER_NORM_PARAM_EPSILON, epsilon_scalar);
 
-  // TryFusion already enforced axis == input_rank - 1 (last axis only).
   std::vector<uint32_t> axes_vec = {static_cast<uint32_t>(input_rank - 1)};
   std::vector<uint32_t> axes_shape{1u};
   QnnParamWrapper axes_param(node_unit.Index(), node_name, QNN_OP_LAYER_NORM_PARAM_AXES,
