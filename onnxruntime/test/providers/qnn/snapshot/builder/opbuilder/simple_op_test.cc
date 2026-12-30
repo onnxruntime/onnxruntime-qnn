@@ -3,14 +3,76 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
+#include <cstdint>
+#include <string>
+#include <vector>
+
 #include "gtest/gtest.h"
+#include "QnnOpDef.h"
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/and_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/boolean_graph_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/not_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/or_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/xor_specs.h"
 
-namespace onnxruntime {
-namespace test {
+namespace onnxruntime::test {
+namespace {
+
+template <typename Spec>
+void RunBooleanSnapshot(const Spec& spec, const std::string& op, const std::string& qnn_op) {
+  const qnn::IOpBuilder* builder = qnn::GetOpBuilder(op);
+  ASSERT_NE(builder, nullptr);
+  g_mock_init_reg.clear();
+  OpBuilderTestContext ctx;
+  SetupMockInitRegistryStubs(ctx);
+  QnnRealHtpBackendManagerContext htp;
+  if (!htp.IsValid()) GTEST_SKIP() << QnnHtpBackendLibraryName() << " not available";
+
+  std::vector<std::string> input_names;
+  std::vector<OrtNodeUnitIODef> inputs;
+  for (size_t i = 0; i < spec.input_shapes.size(); ++i) {
+    input_names.push_back("input_defs_1_" + std::to_string(i));
+    inputs.push_back(MakeMockIODef(input_names.back(), ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+                                   spec.input_shapes[i]));
+  }
+  auto wrapper = MakeSnapshotWrapperHtpJson(ctx, htp, input_names, {"Y"});
+  ASSERT_NE(wrapper, nullptr);
+  const auto output = MakeMockIODef("Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, spec.output_shape);
+  auto node = MakeMockNodeUnit(op, inputs, {output}, op + "_node", "", spec.opset);
+  const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  AssertBooleanGraph(wrapper->GetQnnJSONGraph().at("graph"), spec, qnn_op);
+  if (::testing::Test::HasFailure()) return;
+  AssertSnapshotJson(*wrapper, op + "_" + spec.name);
+}
+
+}  // namespace
+
+class QnnSnapshot_Not_OpBuilderTest : public ::testing::TestWithParam<NotSpec> {};
+TEST_P(QnnSnapshot_Not_OpBuilderTest, Case) { RunBooleanSnapshot(GetParam(), "Not", QNN_OP_ELEMENT_WISE_NOT); }
+INSTANTIATE_TEST_SUITE_P(, QnnSnapshot_Not_OpBuilderTest, ::testing::ValuesIn(kNotSpecs),
+                         [](const ::testing::TestParamInfo<NotSpec>& info) { return std::string(info.param.name); });
+
+class QnnSnapshot_And_OpBuilderTest : public ::testing::TestWithParam<AndSpec> {};
+TEST_P(QnnSnapshot_And_OpBuilderTest, Case) { RunBooleanSnapshot(GetParam(), "And", QNN_OP_ELEMENT_WISE_AND); }
+INSTANTIATE_TEST_SUITE_P(, QnnSnapshot_And_OpBuilderTest, ::testing::ValuesIn(kAndSpecs),
+                         [](const ::testing::TestParamInfo<AndSpec>& info) { return std::string(info.param.name); });
+
+class QnnSnapshot_Xor_OpBuilderTest : public ::testing::TestWithParam<XorSpec> {};
+TEST_P(QnnSnapshot_Xor_OpBuilderTest, Case) { RunBooleanSnapshot(GetParam(), "Xor", QNN_OP_ELEMENT_WISE_XOR); }
+INSTANTIATE_TEST_SUITE_P(, QnnSnapshot_Xor_OpBuilderTest, ::testing::ValuesIn(kXorSpecs),
+                         [](const ::testing::TestParamInfo<XorSpec>& info) { return std::string(info.param.name); });
+
+class QnnSnapshot_Or_OpBuilderTest : public ::testing::TestWithParam<OrSpec> {};
+TEST_P(QnnSnapshot_Or_OpBuilderTest, Case) { RunBooleanSnapshot(GetParam(), "Or", QNN_OP_ELEMENT_WISE_OR); }
+INSTANTIATE_TEST_SUITE_P(, QnnSnapshot_Or_OpBuilderTest, ::testing::ValuesIn(kOrSpecs),
+                         [](const ::testing::TestParamInfo<OrSpec>& info) { return std::string(info.param.name); });
 
 class QnnSnapshot_LeakyRelu_OpBuilderTest : public ::testing::TestWithParam<LeakyReluSpec> {};
 
@@ -38,7 +100,6 @@ INSTANTIATE_TEST_SUITE_P(
     , QnnSnapshot_LeakyRelu_OpBuilderTest, ::testing::ValuesIn(kLeakyReluSpecs),
     [](const ::testing::TestParamInfo<LeakyReluSpec>& info) { return std::string(info.param.name); });
 
-}  // namespace test
-}  // namespace onnxruntime
+}  // namespace onnxruntime::test
 
-#endif
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
