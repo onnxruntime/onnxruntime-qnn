@@ -25,6 +25,7 @@ ONNX Runtime QNN EP can be used on Windows devices with Qualcomm Snapdragon SOC'
 - [Running an LLM model with QNN EP's Genie backend](#running-an-llm-model-with-qnn-eps-genie-backend)
 - [QNN context binary cache feature](#qnn-context-binary-cache-feature)
 - [Compiled Model Encryption (ORT API v28+)](#compiled-model-encryption-ort-api-v28)
+- [HTP graph predication](#htp-graph-predication)
 - [QNN EP Framework Op Tracing](#qnn-ep-framework-op-tracing)
 - [QNN EP Input Graph Dump](#qnn-ep-input-graph-dump)
 - [QNN EP Profiling](#qnn-ep-profiling)
@@ -245,6 +246,11 @@ Refer to the [QAIRT SDK documentation](https://docs.qualcomm.com/doc/80-63442-10
 
 > **Note:** Starting with QAIRT 2.35, HTP floating-point operations use FP16 math on SoCs with floating-point model support, regardless of this setting. `htp_bf16_enable` configures BF16 separately on supported SoCs.
 
+|`"disable_htp_advanced_activation_fusion"`|Description|
+|---|---|
+|`"0"`|Default. Keep the QNN HTP backend's default behavior, which enables Conv + advanced activation fusions.|
+|`"1"`|Disable advanced activation fusions. This may improve numerical accuracy but may impact inference performance.|
+
 |`"enable_htp_monolithic_lstm"`|Description|
 |---|---|
 |'0'|Default. LSTM is expanded into per-timestep cells at the ORT layer.|
@@ -256,6 +262,11 @@ Warning: Enabling HTP Monolithic LSTM may improve session creation time, but thi
 |---|---|
 |`"0"`|Disable the HTP MatMul LUT kernel optimization.|
 |`"1"`|Default. Enable the HTP MatMul LUT kernel optimization. Available on Windows and Linux x86_64 with QAIRT 2.51 or later.|
+
+|`"enable_htp_predication"`|Description|
+|---|---|
+|`"0"`|Default. Do not enable HTP graph predication.|
+|`"1"`|Enable HTP graph predication during preparation/finalization, allowing eligible operations to be skipped based on runtime conditions. Requires a build with QAIRT SDK 2.49 or later (QNN API 2.38+) and backend support. This is a graph compilation option; setting it when loading an existing context binary has no effect. See the [ONNX example](#htp-graph-predication).|
 
 |`"enable_htp_spill_fill_buffer"`|Description|
 |---|---|
@@ -504,8 +515,8 @@ accuracy loss in MatMul operations. Compare accuracy and inference latency for y
 
 |`"force_symmetric_uint16_on_matmul"`|Description|
 |---|---|
-|`"0"`|Default. For supported MatMul nodes with two dynamic uint16 inputs, convert an asymmetric right-hand input to uint8, which can reduce accuracy.|
-|`"1"`|Convert the dynamic asymmetric right-hand input to symmetric uint16. This can improve accuracy but may increase inference latency. Older or unresolved HTP architectures ignore the option and use uint8.|
+|`"0"`|Default. For supported MatMul nodes with two dynamic uint16 inputs, use the estimated uint8 rounding error to choose the conversion of an asymmetric right-hand input. Use symmetric uint16 on HTP v73 or newer when the estimate exceeds `0.15` in tensor value units; otherwise use uint8.|
+|`"1"`|Override the heuristic and convert the dynamic asymmetric right-hand input to symmetric uint16 on HTP v73 or newer. This can improve accuracy but may increase inference latency. Older or unresolved HTP architectures ignore the option.|
 
 Only `"0"` and `"1"` are accepted; any other explicit value logs a warning and falls back to `"0"`.
 
@@ -728,6 +739,7 @@ Limitations:
 |Operator|Notes|
 |---|---|
 |ai.onnx:Abs||
+|ai.onnx:Acos|HTP backend only. FP32/FP16 are decomposed to `2*Atan(Sqrt((1-x)/(1+x)))`. 8-bit (uint8/int8) QDQ uses a static lookup table (Cast + Gather). 16-bit (uint16) QDQ is lowered to `pi/2 - Asin(x)`. Rank > 4, per-channel or dynamic quantization encodings, and other data types fall back to CPU. Float inputs outside [-1, 1] (including NaN and Inf) return finite values rather than NaN as on the CPU EP. The float path runs at FP16-class precision (requires `enable_htp_fp16_precision`); absolute error is up to about 6e-3 in general (largest near x = -1), and up to about 2e-2 for |x| within about 2.4e-4 of 1, where the FP16 input rounds to +/-1.|
 |ai.onnx:Add||
 |ai.onnx:And||
 |ai.onnx:ArgMax||
@@ -824,6 +836,7 @@ Limitations:
 |ai.onnx:ReduceMin||
 |ai.onnx:ReduceProd||
 |ai.onnx:ReduceSum||
+|ai.onnx:ReduceSumSquare|Static axes only; per-channel quantization is not supported.|
 |ai.onnx:Relu||
 |ai.onnx:RMSNormalization||
 |ai.onnx:Reshape||
@@ -917,8 +930,8 @@ QNN EP recognizes the following multi-op patterns and fuses them into a single Q
 | `ReduceMean → Sub → Pow(2) → ReduceMean → Add(ε) → Sqrt → Div → Mul(γ) → Add(β)` | `QNN_OP_LAYER_NORM` | Matches the manual LayerNorm decomposition. Gamma and beta must be constants. |
 | `Mul(scalar constant) → Softmax` | `QNN_OP_SOFTMAX` | The scalar multiplier is folded into the beta parameter of QNN's Softmax. |
 | `ReduceL2 → Add(ε) → Div(x, .)` | `QNN_OP_L2_NORM` | Avoids fp16 overflow in the ReduceL2→Sqrt decomposition by using HTP's native L2Norm kernel. Epsilon must be a constant scalar. |
-| `SequenceConstruct(t₀..tₙ₋₁) → SequenceAt(seq, pos)` | `QNN_OP_RESHAPE × N + QNN_OP_CONCAT + QNN_OP_GATHER` | Requires homogeneous element shapes. String/complex element types fall back to CPU EP. Negative `position` values are normalized at compile time (static) or via `QNN_OP_ELEMENT_WISE_ADD + QNN_OP_ELEMENT_WISE_SELECT` (dynamic). |
-| `SequenceConstruct(t₀..tₙ₋₁) → SequenceLength(seq)` | `QNN_OP_REDUCE_SUM × N + QNN_OP_ELEMENT_WISE_ADD × (N-1) + QNN_OP_RESHAPE + QNN_OP_ELEMENT_WISE_MULTIPLY + QNN_OP_CAST + QNN_OP_ELEMENT_WISE_ADD` | N is known at compile time. Each element is consumed by a `ReduceSum` (→ `{1,...,1}`) to ensure the HTP's graph connectivity requirement. FP32 and FP16 only; other dtypes, heterogeneous shapes, scalar elements, and symbolic dimensions fall back to CPU EP. |
+| `SequenceConstruct(t0..tN-1) -> SequenceAt(seq, pos)` | `QNN_OP_RESHAPE x (N+1) + QNN_OP_CONCAT (N > 1) + QNN_OP_GATHER` | Requires homogeneous static element shapes and FP32/FP16 elements. Position must be a constant scalar INT32/INT64 initializer in `[-N, N-1]`; negative values are normalized at compile time. Dynamic, computed, and overridable positions require CPU fallback for runtime bounds checking. Sessions with CPU fallback disabled may reject these models. Regenerate existing cached contexts to apply this support restriction. |
+| `SequenceConstruct(t₀..tₙ₋₁) → SequenceLength(seq)` | `QNN_OP_REDUCE_SUM × N + QNN_OP_ELEMENT_WISE_ADD × (N-1) + QNN_OP_RESHAPE + QNN_OP_ELEMENT_WISE_MULTIPLY + QNN_OP_CAST + QNN_OP_ELEMENT_WISE_ADD`, plus `QNN_OP_CAST` for a graph output | N is known at compile time and must be in `[1, INT32_MAX]`. Each element is consumed by a `ReduceSum` (→ `{1,...,1}`) to ensure the HTP's graph connectivity requirement. The cast zero, count constant and integer Add use INT32; a graph output is cast to INT64 to preserve the ONNX scalar output type. FP32 and FP16 elements only; other dtypes, heterogeneous shapes, scalar elements, and symbolic dimensions fall back to CPU EP. **Runtime-value limit:** the count is computed as `Cast(ReduceSum(elements) * 0) + N`, so NaN/Inf inputs or a reduction that overflows (for example, FP16 sums above 65504) produce a non-finite product, and the length is then backend-defined rather than guaranteed to be N. This is not detectable at compile time and does not trigger CPU fallback. |
 | `Reshape(ND→2D) → Gemm` | `QNN_OP_FULLY_CONNECTED` | Input Reshape must not be shared; Gemm: transA=0, transB=0, alpha=1, beta=1; weight must be a constant; input rank ≤ 4. CPU and HTP backends only. |
 | `Reshape(ND→2D) → Gemm → Reshape(2D→MD)` | `QNN_OP_FULLY_CONNECTED` + `QNN_OP_RESHAPE` | 3-node variant; quantized weights supported. |
 | `Reshape(ND→2D) → Gemm → Reshape(2D→MD) → Reshape(MD→PD)` | `QNN_OP_FULLY_CONNECTED` + `QNN_OP_RESHAPE` | 4-node variant; two consecutive output Reshapes. |
@@ -1510,6 +1523,22 @@ context loading. Usage and buffer lifetime are explained in the source comments.
 - The cipher itself is entirely the application's responsibility — ORT and the QNN EP only provide
   the callback plumbing.
 
+## HTP graph predication
+
+Example ONNX graph (`QuantizeLinear`/`DequantizeLinear` nodes omitted):
+
+```text
+Conv(X, W) --> A --+
+                  +--> Where(condition, A, B) --> output
+Mul(Y, Z) ---> B --+
+```
+
+`Conv`, `Mul`, and `Where` are ONNX operators. `condition` is a runtime boolean input with shape `[1, 1, 1, 1]`: `true` selects `A` (Conv output), and `false` selects `B` (Mul output).
+
+For a concrete example, use `X` with shape `[1, 1, 66, 66]`, constant Conv weights `W` with shape `[1, 1, 3, 3]`, and runtime inputs `Y` and `Z` with shape `[1, 1, 64, 64]`. With Conv's default stride and no padding, both branches produce shape `[1, 1, 64, 64]`.
+
+Set `enable_htp_predication` to `"1"` when compiling the graph. For eligible graphs, the backend can skip work in the unselected branch. Use `detailed` profiling to compare branch cycles with predication disabled and enabled.
+
 ## Parallel Graph Preparation
 For general context, please read the [QNN context binary cache feature](#qnn-context-binary-cache-feature) section above.
 
@@ -1778,7 +1807,23 @@ Refers to the [EPContext design doc](https://onnxruntime.ai/docs/execution-provi
 
 Note: QNN EP requires **Linux x86_64** or **Windows x86_64** platform.
 
-Additionally, if user creates the QNN context binary (`qnn_ctx.bin`) with weight sharing using the QNN toolchain (`qnn-context-binary-generator`), they can use a script to generate the wrapper Onnx model from the context:  [gen_qnn_ctx_onnx_model.py](https://github.com/microsoft/onnxruntime/blob/main/onnxruntime/python/tools/qnn/gen_qnn_ctx_onnx_model.py). The script creates multiple `model_x_ctx.onnx` files, each containing an `EPContext` node that references the shared `qnn_ctx.bin` file. Each `EPContext` node specifies a unique node name, referring to different Qnn graph from the QNN context.
+Additionally, a user can use [gen_qnn_ctx_onnx_model.py](../../onnxruntime/python/tools/qnn/gen_qnn_ctx_onnx_model.py) to generate wrapper ONNX models from an existing QNN context binary (`qnn_ctx.bin`). The required tools are:
+
+* A Python 3 executable with the `onnx` package installed.
+* The QAIRT host executable `qnn-context-binary-utility` (`qnn-context-binary-utility.exe` on Windows), which the script uses to extract graph metadata.
+* `qnn-context-binary-generator` only when the context binary has not been created yet. It is not required to wrap an existing `.bin` file.
+
+With the QAIRT host tools directory on `PATH`, run the script as follows:
+
+```bash
+python onnxruntime/python/tools/qnn/gen_qnn_ctx_onnx_model.py --qnn_bin qnn_ctx.bin
+```
+
+Use `--qnn_context_binary_utility /path/to/qnn-context-binary-utility` when the utility is not on `PATH`. On Windows, use the `.exe` from the QAIRT `bin/x86_64-windows-msvc` directory; on Linux, use the executable from `bin/x86_64-linux-clang`. The existing `--qnn_json` option remains available for pre-generated converter or context-binary metadata. The script creates multiple `model_x_ctx.onnx` files, each containing an `EPContext` node for a different QNN graph in the shared context binary.
+
+Context metadata creates one `<graph>_qnn_ctx_fp32_io.onnx` model per graph in the current directory, or `<graph>_qnn_ctx.onnx` with `--quantized_IO`. Converter JSON creates `<json-stem>_qnn_ctx.onnx` beside the JSON file. The wrappers preserve the QNN tensor layout; no layout conversion is performed. Float I/O supports scalar scale-offset quantization for 8-bit and 16-bit fixed-point tensors. Use `--quantized_IO` to retain native tensor types for other quantization encodings.
+
+The default embeds the binary in each wrapper. With `--disable_embed_mode`, the wrapper references a path relative to its own directory. If the binary is outside that directory, the script copies it beside the wrapper and refuses to overwrite an existing binary with different contents. Keep the referenced binary with the wrappers when deploying them.
 
 
 ## Usage
@@ -1914,7 +1959,13 @@ ORT QNN EP Custom Op examples and tests target the HTP backend. The `:CPU` op-pa
 
 #### Limitations
 
-Op-package generation and the Hexagon toolchain require a Linux x86_64 build host and a Python 3.10 or 3.12 generator interpreter. The generator interpreter is selected independently of the wheel's target Python version. Linux x86_64 simulator tests and Android aarch64 JIT/context execution on HTP V81 with QAIRT 2.52 were manually validated. Windows HTP Custom Op support is not claimed by these examples or tests: Windows package builds and HTP Custom Op execution remain unvalidated. Windows ARM64 AOT execution, including signed DSP skel EPContext loading, is deferred. Linux ARM64 device execution also remains unvalidated. The `onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` CMake option defaults to ON for Linux x86_64 and OFF for Android. With the wrapper, set `ORT_QNN_BUILD_UDO_OP_PACKAGES=ON` to enable Android packages or `OFF` to skip package generation and its tool downloads. An enabled Android fixture checks the built DSP architecture against the device before JIT tests. The graph-preparation fixture supports Linux x86_64 and Android aarch64; other targets skip those tests. Parsing tests reside in `component/qnn_custom_op_test.cc`. Build archives include CustomOp libraries, target metadata and test scripts without executing tests or generating contexts. The packaged `custom_op/run_custom_op_tests.sh` runs JIT and context-generation/loading unit tests in separate processes on Linux x86_64 and Android aarch64. Contexts are test outputs under `custom_op_contexts/`, outside the packaged assets. Android generates its context on-device without a Linux ORT producer dependency. Linux ARM64 AOT tests consume SDK-matched contexts produced by the Linux x86_64 test stage; their build archives contain DSP packages and runtime libraries only. Android CI enables the op-package build and runs the filtered test script. No build toolchain is required on test hosts. Windows hybrid AOT and signing are outside this milestone. Target settings and archive commands are in the sample README.
+Op-package generation and the Hexagon toolchain require a Linux x86_64 build host and a Python 3.10 or 3.12 generator interpreter. The generator interpreter is selected independently of the wheel's target Python version. Linux x86_64 simulator tests and Android aarch64 JIT/context execution on HTP V81 with QAIRT 2.52 were manually validated. Linux ARM64 device execution remains unvalidated.
+
+Native Windows ARM64 hybrid AOT supports consuming Linux-generated Custom Op EPContexts and requires externally prepared DSP package signing artifacts. HTP V81 was manually validated; the V73 profile still requires on-device validation. Windows JIT, graph preparation, x64, ARM64EC, and ARM64X are outside this workflow. The repository does not provide or invoke a signing tool. See the [Windows ARM64 hybrid AOT workflow](../../qcom/scripts/all/custom_op/README.md#windows-arm64-hybrid-aot) for target profiles, staging and signing requirements, execution commands, and validation results. Windows device testing remains a manual QA acceptance step; automatic CI artifact handoff is deferred.
+
+The `onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` CMake option defaults to ON for Linux x86_64 and OFF for Android. With the wrapper, set `ORT_QNN_BUILD_UDO_OP_PACKAGES=ON` to enable Android packages or `OFF` to skip package generation and its tool downloads. An enabled Android fixture checks the built DSP architecture against the device before JIT tests. The graph-preparation fixture supports Linux x86_64 and Android aarch64; other targets skip those tests. Parsing tests reside in `component/qnn_custom_op_test.cc`.
+
+Build archives include CustomOp libraries, target metadata and test scripts without executing tests or generating contexts. The packaged `custom_op/run_custom_op_tests.sh` runs JIT and context-generation/loading unit tests in separate processes on Linux x86_64 and Android aarch64. Contexts are test outputs under `custom_op_contexts/`, outside the packaged assets. Android generates its context on-device without a Linux ORT producer dependency. Linux ARM64 AOT tests consume SDK-matched contexts produced by the Linux x86_64 test stage; their build archives contain DSP packages and runtime libraries only. Android CI enables the op-package build and runs the filtered test script. No build toolchain is required on test hosts. Target settings and archive commands are in the sample README.
 
 ### UDO Workflow
 
@@ -2105,7 +2156,7 @@ Use the QAIRT SDK to build the base model and adapter binary sections. The exact
 * A main QNN context binary (e.g. `<graph>_quantized.serialized.bin`).
 * One adapter binary section per use case (`<graph>_<adapter>.bin`), plus a `<graph>_default_adapter.bin` for the no-adapter (base) state.
 
-Wrap the main context binary in an EPContext ONNX model so QNN EP can load it, using the reference script [gen_qnn_ctx_onnx_model.py](https://github.com/microsoft/onnxruntime/blob/main/onnxruntime/python/tools/qnn/gen_qnn_ctx_onnx_model.py). The script needs the graph's input/output metadata, extracted from the context binary with the QAIRT `qnn-context-binary-utility` tool (`--qnn_json`). The generated wrapper ONNX names its EPContext node after the QNN graph; that name is the graph name used in `qnn.lora_config` at runtime.
+Wrap the main context binary in an EPContext ONNX model so QNN EP can load it, using the reference script [gen_qnn_ctx_onnx_model.py](../../onnxruntime/python/tools/qnn/gen_qnn_ctx_onnx_model.py). The script automatically extracts the graph's input/output metadata with the QAIRT `qnn-context-binary-utility` tool when `--qnn_json` is omitted. The generated wrapper ONNX names its EPContext node after the QNN graph; that name is the graph name used in `qnn.lora_config` at runtime.
 
 ### Runtime usage
 

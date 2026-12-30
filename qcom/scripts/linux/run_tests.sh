@@ -124,7 +124,8 @@ onnx_models_root="$(get_onnx_models_dir)"
 orig_build_dir=$(sed -n "s@# Build directory: @@p" CTestTestfile.cmake)
 sed --in-place=".bak" "s@${orig_build_dir}@${build_dir}@g" CTestTestfile.cmake
 
-if [ "$(uname -m)" == "aarch64" ]; then
+host_arch="$(uname -m)"
+if [ "${host_arch}" == "aarch64" ]; then
     # Linux ARM64 has no snapshot golden producer or accuracy routing yet.
     sed --in-place=".bak" \
         '/onnxruntime_provider_test/s@--gtest_filter=-QnnAcc_\*@--gtest_filter=-QnnSnapshot_*@g' \
@@ -132,9 +133,25 @@ if [ "$(uname -m)" == "aarch64" ]; then
 
     grep -q -- '--gtest_filter=-QnnSnapshot_\*' CTestTestfile.cmake ||
         { echo "ERROR: failed to apply Linux ARM64 provider-test filter"; exit 1; }
+elif [ "${host_arch}" = "x86_64" ] &&
+     [ -z "${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}" ]; then
+    # Normalize either filter left by a previous invocation of this runner.
+    provider_filter='-QnnAcc_*'
+    if [ "${QNN_UT_RUN_ACCURACY:-0}" = "1" ]; then
+        provider_filter='*'
+    fi
+    provider_test_entry='^[[:space:]]*add_test\((onnxruntime_provider_test|\[=*\[onnxruntime_provider_test\]=*\])[[:space:]]'
+    sed -E --in-place=".bak" \
+        "/${provider_test_entry}/s@\"--gtest_filter=(-QnnAcc_\\*|\\*)\"@\"--gtest_filter=${provider_filter}\"@g" \
+        CTestTestfile.cmake
+
+    if [ "${provider_filter}" = "*" ]; then
+        grep -Eq "${provider_test_entry}.*\"--gtest_filter=\\*\"" CTestTestfile.cmake ||
+            { echo "ERROR: failed to include QNN Accuracy in provider tests"; exit 1; }
+        log_info "Including QnnAcc_* in provider tests."
+    fi
 fi
 
-log_info "-=-=-=- Running ctests -=-=-=-"
 if [[ "$(uname -m)" == "aarch64" ]]; then
     if [[ -n "${ORT_QNN_UDO_REQUIRED_HTP_ARCH:-}" ]]; then
         count_errors sh "${build_dir}/custom_op/run_custom_op_tests.sh"
@@ -144,19 +161,19 @@ elif [[ -f "${build_dir}/custom_op/run_custom_op_tests.sh" &&
           "$(cat "${build_dir}/custom_op_policy.txt")" != OFF ) ]]; then
     count_errors sh "${build_dir}/custom_op/run_custom_op_tests.sh"
 fi
-exclude_args=()
 if [ -n "${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}" ]; then
-    # Snapshot drift is a routing signal, not a failure: the CI workflow runs
-    # the two-pass runner after this baseline suite to verify only the paired
-    # accuracy cases. Keep the ordinary provider tests in this step, but leave
-    # both snapshot and accuracy tiers to that runner.
-    count_errors ./ctest --verbose --timeout 10800 --stop-on-failure \
-        --exclude-regex '^onnxruntime_provider_test$' "${exclude_args[@]}"
-    count_errors ./onnxruntime_provider_test \
-        --gtest_filter='-QnnSnapshot_*:QnnAcc_*' \
-        --gtest_output="xml:${build_dir}/onnxruntime_provider_test.results.xml"
+    source "${REPO_ROOT}/qcom/scripts/linux/qnn_test_stages.sh"
+    log_info "-=-=-=- Running provider baseline -=-=-=-"
+    # This build registers only the provider test with CTest. Run its baseline
+    # directly, leaving Snapshot and Accuracy to the dedicated two-pass runner.
+    provider_report="${build_dir}/onnxruntime_provider_test.${BUILD_CONFIG_DIR:-$(basename "${build_dir}")}.results.xml"
+    rm -f -- "${build_dir}/onnxruntime_provider_test.results.xml" "${provider_report}"
+    count_errors qnn_run_provider "${build_dir}/onnxruntime_provider_test" "${build_dir}" \
+        --gtest_filter="-${QNN_NON_ROUTED_EXCLUSIONS}" \
+        --gtest_output="xml:${provider_report}"
 else
-    count_errors ./ctest --verbose --timeout 10800 --stop-on-failure "${exclude_args[@]}"
+    log_info "-=-=-=- Running ctests -=-=-=-"
+    count_errors ./ctest --verbose --timeout "${QNN_PROVIDER_TIMEOUT_SECONDS:-10800}" --stop-on-failure
 fi
 
 # TODO: We will support python wheel in linux

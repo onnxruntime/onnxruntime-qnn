@@ -12,7 +12,7 @@
 
 #include "gtest/gtest.h"
 
-#include "test/providers/qnn/infra/specs/builder/opbuilder/maxpool_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/pool/maxpool_specs.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 

@@ -257,6 +257,13 @@ static nlohmann::json GetQnnScalarParamJSON(const Qnn_Scalar_t& param) {
     case QNN_DATATYPE_FLOAT_32:
       param_json[ss.str()] = param.floatValue;
       break;
+    case QNN_DATATYPE_STRING:
+      if (param.stringValue != nullptr) {
+        param_json[ss.str()] = param.stringValue;
+      } else {
+        param_json[ss.str()] = nullptr;
+      }
+      break;
     default:
       // Do nothing for unsupported types.
       break;

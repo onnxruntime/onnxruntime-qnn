@@ -45,9 +45,12 @@ def build_repo(tmp_path: Path) -> Path:
         "get_android_sdk_root() { get_tools_dir; }\n"
         "get_android_ndk_root() { get_tools_dir; }\n"
     )
-    (scripts / "run_tests.sh").touch()
+    test_runner = scripts / "run_tests.sh"
+    test_runner.write_text("#!/bin/sh\nexit 0\n")
+    test_runner.chmod(0o755)
     all_scripts = tmp_path / "qcom/scripts/all"
     all_scripts.mkdir()
+    shutil.copy2(QCOM_ROOT / "scripts/all/ort_build_identity.py", all_scripts / "ort_build_identity.py")
     (all_scripts / "python_test_files.txt").touch()
     (all_scripts / "fetch_cmake_deps.py").touch()
     shutil.copy2(QCOM_ROOT / "scripts/all/qairt_sdk_identity.py", all_scripts / "qairt_sdk_identity.py")
@@ -208,6 +211,27 @@ def test_successful_mode_switches_reconfigure_and_replace_marker(build_repo: Pat
     calls = (build_repo / "build/linux-x86_64/calls.jsonl").read_text().splitlines()
     assert len(calls) == 4
     assert all(json.loads(call) == {"update": True, "marker_exists": False} for call in calls)
+
+
+@pytest.mark.parametrize("target_arch", ["x86_64", "x86_64_ubuntu_22_04", "aarch64_manylinux_2_34"])
+def test_source_test_mode_does_not_reconfigure_container_build(build_repo: Path, target_arch: str) -> None:
+    result = run_build(build_repo, "normal", target_arch=target_arch)
+    assert result.returncode == 0, result.stderr
+    root = build_repo / f"build/linux-{target_arch}"
+    cache = root / "RelWithDebInfo/CMakeCache.txt"
+    container_cache = (
+        f"CMAKE_CACHEFILE_DIR:INTERNAL=/ort/build/linux-{target_arch}/RelWithDebInfo\n"
+        "CMAKE_HOME_DIRECTORY:INTERNAL=/ort/cmake\n"
+    )
+    cache.write_text(container_cache)
+    # The container writes different SDK paths and may not export host-side markers.
+    (root / "qairt-sdk-path-RelWithDebInfo.txt").write_text("/ort_caches/qairt")
+    (root / "ort-build-identity-RelWithDebInfo.txt").unlink()
+    result = run_build(build_repo, "normal", task_mode="test", target_arch=target_arch)
+    assert result.returncode == 0, result.stderr
+    calls = (root / "calls.jsonl").read_text().splitlines()
+    assert len(calls) == 1
+    assert cache.read_text() == container_cache
 
 
 @pytest.mark.parametrize("initial_mode", ["normal", "coverage"])
@@ -511,6 +535,47 @@ def test_arm64_package_dependency_respects_fixture_selection(packages, external,
     assert all("archive_ort_linux_x86_64" not in deps for deps in dependencies.values())
 
 
+@pytest.fixture
+def ordinary_runner(build_repo):
+    build = build_repo / "build/Release"
+    build.mkdir(parents=True)
+    shutil.copy2(SCRIPT.parent / "run_tests.sh", build / "run_tests.sh")
+    (build / "onnxruntime_plugin_ep_onnx_test").write_text("#!/bin/sh\nexit 0\n")
+    (build / "onnxruntime_plugin_ep_onnx_test").chmod(0o755)
+    with (build_repo / "qcom/scripts/linux/tools.sh").open("a") as stream:
+        stream.write('get_onnx_models_dir() { echo "${REPO_ROOT}/models"; }\n')
+    (build_repo / "models/testdata/qdq-with-context-cache").mkdir(parents=True)
+    scripts = build_repo / "qcom/scripts/all"
+    (scripts / "model_test_filter.py").write_text(
+        "import sys\nfrom pathlib import Path\nPath(sys.argv[sys.argv.index('--destination')+1]).mkdir()\n"
+    )
+    (scripts / "model_test_log_to_junit_xml.py").write_text("print('<testsuite/>')\n")
+
+    def run(arch, accuracy=None, *, required=""):
+        tools = build_repo / "fake-tools"
+        (tools / "uname").write_text(f"#!/bin/sh\necho {arch}\n")
+        (tools / "uname").chmod(0o755)
+        env = os.environ | {
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+            "ORT_QNN_UDO_REQUIRED_HTP_ARCH": required,
+            "QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY": "",
+            "ORT_BUILD_XTRACE": "",
+        }
+        env.pop("QNN_UT_RUN_ACCURACY", None)
+        if accuracy is not None:
+            env["QNN_UT_RUN_ACCURACY"] = accuracy
+        return subprocess.run(
+            ["bash", str(build / "run_tests.sh")],
+            cwd=build_repo,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    return build, run
+
+
 @pytest.mark.parametrize(
     "arch,required,policy,fixture,executes",
     [
@@ -522,48 +587,47 @@ def test_arm64_package_dependency_respects_fixture_selection(packages, external,
         ("x86_64", "", "OFF", False, False),
     ],
 )
-def test_ordinary_runner_requires_arm64_cohort(build_repo, arch, required, policy, fixture, executes):
-    build = build_repo / "build/Release"
-    build.mkdir(parents=True)
-    shutil.copy2(SCRIPT.parent / "run_tests.sh", build / "run_tests.sh")
+def test_ordinary_runner_requires_arm64_cohort(ordinary_runner, arch, required, policy, fixture, executes):
+    build, run = ordinary_runner
     (build / "custom_op_policy.txt").write_text(policy + "\n")
     (build / "CTestTestfile.cmake").write_text(
         "# Build directory: /previous/build\nadd_test(onnxruntime_provider_test --gtest_filter=-QnnAcc_*)\n"
     )
-    tools = build_repo / "fake-tools"
-    (tools / "uname").write_text(f"#!/bin/sh\necho {arch}\n")
-    (tools / "uname").chmod(0o755)
-    for name in ("ctest", "onnxruntime_plugin_ep_onnx_test"):
-        (build / name).write_text("#!/bin/sh\nexit 0\n")
-        (build / name).chmod(0o755)
+    (build / "ctest").write_text("#!/bin/sh\nexit 0\n")
+    (build / "ctest").chmod(0o755)
     if fixture:
         (build / "custom_op").mkdir()
         (build / "custom_op/run_custom_op_tests.sh").write_text("#!/bin/sh\nexit 23\n")
-    with (build_repo / "qcom/scripts/linux/tools.sh").open("a") as stream:
-        stream.write('get_onnx_models_dir() { echo "${REPO_ROOT}/models"; }\n')
-    (build_repo / "models/testdata/qdq-with-context-cache").mkdir(parents=True)
-    scripts = build_repo / "qcom/scripts/all"
-    (scripts / "model_test_filter.py").write_text(
-        "import sys\nfrom pathlib import Path\nPath(sys.argv[sys.argv.index('--destination')+1]).mkdir()\n"
-    )
-    (scripts / "model_test_log_to_junit_xml.py").write_text("print('<testsuite/>')\n")
-    env = os.environ | {
-        "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
-        "ORT_QNN_UDO_REQUIRED_HTP_ARCH": required,
-        "QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY": "",
-        "ORT_BUILD_XTRACE": "",
-    }
-    result = subprocess.run(
-        ["bash", str(build / "run_tests.sh")],
-        cwd=build_repo,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = run(arch, required=required)
     # The mocked CustomOp test fails; ordinary ctest/model runners pass. This
     # checks both activation and failure propagation, including missing fixtures.
     assert result.returncode == int(executes), result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("disabled_value", ["0", None], ids=["explicit-off", "unset"])
+def test_x86_accuracy_filter_follows_each_test_run(ordinary_runner, disabled_value):
+    ctest = shutil.which("ctest")
+    if ctest is None:
+        pytest.skip("CTest is required to verify the provider test arguments")
+    build, run = ordinary_runner
+    (build / "ctest").symlink_to(ctest)
+    provider = build / "onnxruntime_provider_test"
+    provider.write_text('#!/bin/sh\nprintf "%s\\n" "$1" > provider-filter.txt\n')
+    provider.chmod(0o755)
+    testfile = build / "CTestTestfile.cmake"
+    other_test = 'add_test([=[onnxruntime_provider_test_other]=] "/bin/true" "--gtest_filter=*")'
+    testfile.write_text(
+        "# Build directory: /previous/build\n"
+        'add_test([=[onnxruntime_provider_test]=] "/previous/build/onnxruntime_provider_test" "--gtest_filter=-QnnAcc_*")\n'
+        + other_test
+        + "\n"
+    )
+
+    for accuracy, expected in [("1", "*"), (disabled_value, "-QnnAcc_*"), ("1", "*")]:
+        result = run("x86_64", accuracy)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (build / "provider-filter.txt").read_text().strip() == f"--gtest_filter={expected}"
+        assert other_test in testfile.read_text()
 
 
 @pytest.mark.parametrize("packages", ["ON", "OFF", "missing-library"])
@@ -638,3 +702,14 @@ def test_fresh_x86_build_schedules_custom_op_aot_without_archiving(build_repo, m
     ]
     assert not (build / "custom_op/contexts").exists()
     assert (build / "custom_op_contexts/81/myadd_ctx.onnx").is_file()
+
+
+def test_native_archive_packages_windows_metadata_without_generating_contexts(build_repo):
+    result = run_build(build_repo, "normal")
+    assert result.returncode == 0, result.stderr
+    result = run_build(build_repo, "normal", task_mode="archive")
+    assert result.returncode == 0, result.stderr
+    call = (build_repo / "custom-op-prepare.txt").read_text()
+    assert "--profile windows" in call
+    assert "custom_op_windows_targets.json" in call
+    assert "--host-build" not in call

@@ -1080,6 +1080,30 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
                                                              logger_);
 #endif
 
+  // HTP predication graph finalize config
+  htp_graph_configs_.enable_htp_predication = ParseBoolOption(ort_api,
+                                                              session_options_,
+                                                              FormatEPConfigKey("enable_htp_predication"),
+                                                              false,
+                                                              logger_);
+
+#ifndef QNN_HTP_PREDICATION_AVAILABLE
+  if (htp_graph_configs_.enable_htp_predication) {
+    ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_WARNING,
+                "enable_htp_predication was requested but the QNN HTP SDK in use does "
+                "not support it (requires QAIRT >= 2.49). Ignoring.");
+    htp_graph_configs_.enable_htp_predication = false;
+  }
+#endif
+
+  // HTP advacned activation fusion graph finalize config.
+  htp_graph_configs_.disable_htp_advanced_activation_fusion = ParseBoolOption(
+      ort_api,
+      session_options_,
+      FormatEPConfigKey("disable_htp_advanced_activation_fusion"),
+      false,
+      logger_);
+
   // Option to enable cross device prepare. Requires QAIRT >= 2.51.
   static constexpr const char* ENABLE_HTP_CROSS_DEVICE_PREPARE = "enable_htp_cross_device_prepare";
   auto enable_htp_cross_device_prepare = ParseBoolOption(ort_api,
@@ -2474,11 +2498,11 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
         char context_buffer[512] = {0};
         size_t context_len = 0;
         if (ep->ort_api.ReadOpAttr(ep_cache_context_attr, ORT_OP_ATTR_STRING, context_buffer, sizeof(context_buffer) - 1, &context_len) == nullptr) {
-          std::string context_bin_filepath(parent_path.string());
-          if (context_bin_filepath.empty()) {
-            context_bin_filepath.append(".");
-          }
-          context_bin_filepath.append("/").append(std::string(context_buffer, context_len));
+          std::filesystem::path resolved_context_path;
+          RETURN_IF_NOT_OK(qnn::ResolveEpContextBinaryPath(parent_path,
+                                                           std::string(context_buffer, context_len),
+                                                           resolved_context_path));
+          const std::string context_bin_filepath = resolved_context_path.string();
 
           if (context_bin_map.find(context_bin_filepath) == context_bin_map.end()) {
             context_bin_map.emplace(context_bin_filepath, std::make_unique<std::vector<std::string>>());
@@ -2876,6 +2900,10 @@ OrtStatus* QnnEp::CompileOnnxModel(const OrtGraph** graphs,
     }
 
     RETURN_IF_NOT_OK(qnn_model->ComposeGraph(context));
+    if (qnn_backend_manager_->GetQnnBackendType() == qnn::QnnBackendType::HTP &&
+        htp_graph_configs.enable_htp_predication) {
+      ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE, "HTP graph predication enabled during preparation.");
+    }
 #if defined(_WIN32) && QNN_ARCH_ARM64
     if (use_multithreaded_prepare) {
       auto& model_info = model_infos.emplace_back();
@@ -3413,7 +3441,8 @@ OrtStatus* QnnEp::CompileDlcContextModel(OrtEp* this_ptr,
   // Extract the DLC information
   std::string dlc_path;
   RETURN_IF_NOT_OK(qnn::GetEpContextDlcPath(graphs, count, ep->ort_api, dlc_path));
-  std::filesystem::path dlc_extracted_path(parent_path / dlc_path);
+  std::filesystem::path dlc_extracted_path;
+  RETURN_IF_NOT_OK(qnn::ResolveEpContextDlcPath(parent_path, dlc_path, dlc_extracted_path));
 
   // Populate the Genie APIs
   const GenieApi& genie_api_ = ep->genie_api_loader_->Get();
@@ -4046,7 +4075,10 @@ OrtStatus* ORT_API_CALL QnnEp::SetDynamicOptionsImpl(_In_ OrtEp* this_ptr,
     } else if (key == kOrtEpDynamicOptionsQnnHtpPerformanceMode) {
       auto backend_type = ep->qnn_backend_manager_->GetQnnBackendType();
       if (qnn::QnnBackendType::HTP != backend_type && qnn::QnnBackendType::DSP != backend_type) {
-        return nullptr;
+        // Not applicable to this backend; skip only this option so later options are still processed.
+        ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_VERBOSE,
+                    ("EP dynamic option \"" + key + "\" only applies to the HTP/DSP backend; ignoring.").c_str());
+        continue;
       }
       qnn::HtpPerformanceMode htp_performance_mode = qnn::HtpPerformanceMode::kHtpDefault;
       ParseHtpPerformanceMode(value, htp_performance_mode, ep->logger_);

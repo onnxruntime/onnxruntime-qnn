@@ -96,7 +96,6 @@ WINDOWS_FILES=(
     "onnxruntime_providers_qnn.dll"
     "onnxruntime_providers_shared.dll"
     "vcruntime140.dll"
-    "vcruntime140_1.dll"
 )
 
 LINUX_FILES=(
@@ -176,6 +175,9 @@ for ARCHIVE in "${ARCHIVES[@]}"; do
     # Choose file list
     if [[ "$ARCH" == windows-* ]]; then
         EXPECTED=("${WINDOWS_FILES[@]}")
+        if [[ "$ARCH" == windows-x86_64 ]]; then
+            EXPECTED+=("vcruntime140_1.dll")
+        fi
     else
         EXPECTED=("${LINUX_FILES[@]}")
     fi

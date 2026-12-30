@@ -144,9 +144,9 @@ Ort::Status InstanceNormalizationOpBuilder::ProcessInputs(QnnModelWrapper& qnn_m
                                          std::move(input0_info.quant_param), std::move(op_shape),
                                          std::move(initializer_data));
     RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(std::move(input_tensorwrapper)), "Failed to add tensor.");
-  } else if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
+  } else if (IsQpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
              input0_info.shape.size() == 3 && input0_info.shape[0] != 1) {
-    // HTP backend can only handle rank 3 inputs if the batch size is 1. If the batch size is not 1,
+    // HTP and GPU backends can only handle rank 3 inputs if the batch size is 1. If the batch size is not 1,
     // QNN EP must reshape the input and output to (N, 1, W, C) and process the InstanceNorm as rank 4.
     const std::string& orig_input0_name = inputs[0].name;
     const std::string op_input0_name = input0_info.is_initializer ? orig_input0_name
@@ -255,11 +255,11 @@ Ort::Status InstanceNormalizationOpBuilder::ProcessAttributesAndOutputs(QnnModel
   TensorInfo output_info = {};
   RETURN_IF_ERROR(qnn_model_wrapper.GetTensorInfo(outputs[0], output_info));
 
-  // HTP backend can only handle rank 3 inputs/outputs if the batch size is 1. If the batch size is not 1,
+  // HTP and GPU backends can only handle rank 3 inputs/outputs if the batch size is 1. If the batch size is not 1,
   // QNN EP must reshape the input and output to (N, 1, W, C) and process the InstanceNorm as rank 4.
   // Rank-5 outputs are flattened the same way (see ProcessInputs).
   const bool is_rank3_batch_wrap =
-      IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
+      IsQpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
       output_info.shape.size() == 3 && output_info.shape[0] != 1;
   const bool is_rank5_flatten = output_info.shape.size() == 5;
   if (!is_rank3_batch_wrap && !is_rank5_flatten) {
