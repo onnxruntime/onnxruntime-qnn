@@ -22,11 +22,10 @@ We'll keep the issue open for community discussion until it has been resolved or
 Note that if an issue isn't a high priority or has many open questions then it might stay open for a long time.
 
 3. **Owner Review**
-The ONNX Runtime QNN team will review the proposal and either approve or close the issue based on whether it broadly aligns with the [Onnx Runtime Roadmap - High Level Goals section](./docs/Roadmap.md) and contribution guidelines.
+The ONNX Runtime QNN team will review the proposal and either approve or close the issue based on whether it broadly aligns with the project's goals and contribution guidelines.
 
 4. **API Review**
 If the feature adds new APIs then we'll start an API review. All new public APIs must be reviewed before merging.
-For making changes to the C API refer to guidance [here](./docs/C_API_Guidelines.md).
 For making changes to the Windows Machine Learning WinRT API, please label your request as *api:WinML*, and someone from the Windows ML team will work with you.
 
 5. **Implementation**

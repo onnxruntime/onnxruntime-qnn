@@ -87,7 +87,7 @@ The build process involves:
 3. Building the QNN EP as an ABI-compatible plugin library
 
 After building, you'll have:
-- **ABI EP Plugin Library**: `onnxruntime_provider_qnn.dll`
+- **ABI EP Plugin Library**: `onnxruntime_providers_qnn.dll`
 - **Python Wheel** (optional): `onnxruntime_qnn-[version]-py3-none-[platform].whl`
 
 ### 3. Development Workflow
@@ -110,7 +110,7 @@ After building, you'll have:
 - `GetCapability` - Query operator support
 - `Compile` - Model compilation
 - `EPContext` ONNX models
-- LPBQ (Low Precision Binary Quantization)
+- LPBQ (Low-Power Block Quantization)
 - Data layout customization via `ShouldConvertDataLayoutForOp()`
 
 #### Debugging

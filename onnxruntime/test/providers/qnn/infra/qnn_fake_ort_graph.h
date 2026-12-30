@@ -113,63 +113,8 @@ struct FakeOrtValue {
   // Scalar payload (read by GetTensorMutableData)
   float float_data = 0.0f;
   double double_data = 0.0;
-  // Little-endian bytes of an integer scalar (e.g. a zero-point), see MakeInt.
-  alignas(8) unsigned char int_bytes[8] = {};
-  // Payload of a 1-D float tensor (e.g. a per-channel scale), see MakeFloats. Empty for scalars.
-  std::vector<float> float_values;
-  // Payload of a 1-D uint8 tensor (e.g. a per-channel zero-point), see MakeUint8s. Empty for scalars.
-  std::vector<uint8_t> uint8_values;
 
   const OrtValue* AsOrtValue() const { return reinterpret_cast<const OrtValue*>(this); }
-
-  // 1-D float tensor, e.g. a per-channel quantization scale.
-  static FakeOrtValue MakeFloats(std::vector<float> v) {
-    FakeOrtValue r;
-    r.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-    r.shape = {static_cast<int64_t>(v.size())};
-    r.float_values = std::move(v);
-    return r;
-  }
-
-  // 1-D uint8 tensor, e.g. a per-channel quantization zero-point.
-  static FakeOrtValue MakeUint8s(std::vector<uint8_t> v) {
-    FakeOrtValue r;
-    r.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
-    r.shape = {static_cast<int64_t>(v.size())};
-    r.uint8_values = std::move(v);
-    return r;
-  }
-
-  // Integer scalar of the given 8/16-bit element type (e.g. a quantization zero-point).
-  static FakeOrtValue MakeInt(ONNXTensorElementDataType type, int64_t v) {
-    FakeOrtValue r;
-    r.elem_type = type;
-    switch (type) {
-      case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8: {
-        const auto x = static_cast<uint8_t>(v);
-        std::memcpy(r.int_bytes, &x, sizeof(x));
-        break;
-      }
-      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8: {
-        const auto x = static_cast<int8_t>(v);
-        std::memcpy(r.int_bytes, &x, sizeof(x));
-        break;
-      }
-      case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16: {
-        const auto x = static_cast<uint16_t>(v);
-        std::memcpy(r.int_bytes, &x, sizeof(x));
-        break;
-      }
-      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16: {
-        const auto x = static_cast<int16_t>(v);
-        std::memcpy(r.int_bytes, &x, sizeof(x));
-        break;
-      }
-      default:
-        break;
-    }
-    return r;
-  }
 
   static FakeOrtValue MakeFloat(float v) {
     FakeOrtValue r;
@@ -197,7 +142,7 @@ static_assert(offsetof(FakeOrtValue, shape) == offsetof(FakeValueInfo, shape),
 // Acts as OrtOpAttr* in tests that exercise Node_GetAttributeByName /
 // OpAttr_GetType / ReadOpAttr stubs (e.g., OrtNodeAttrHelper::Get(...)).
 //
-// Holds a name + type + value. Supports string, int, and int-array attributes.
+// Holds a name + type + value. Supports string, float, int, and int-array attributes.
 // ---------------------------------------------------------------------------
 struct FakeOpAttr {
   // For debugging only. Node_GetAttributeByName looks up attrs by the map key in
@@ -205,6 +150,7 @@ struct FakeOpAttr {
   std::string name;
   OrtOpAttrType type = OrtOpAttrType::ORT_OP_ATTR_STRING;
   std::string string_value;
+  float float_value = 0.0f;
   int64_t int64_value = 0;
   std::vector<int64_t> int64_values;
 
@@ -222,6 +168,13 @@ struct FakeOpAttr {
     a.name = std::move(name);
     a.type = OrtOpAttrType::ORT_OP_ATTR_INT;
     a.int64_value = val;
+    return a;
+  }
+  static FakeOpAttr MakeFloat(std::string name, float val) {
+    FakeOpAttr a;
+    a.name = std::move(name);
+    a.type = OrtOpAttrType::ORT_OP_ATTR_FLOAT;
+    a.float_value = val;
     return a;
   }
   static FakeOpAttr MakeInt64s(std::string name, std::vector<int64_t> val) {
@@ -296,7 +249,7 @@ struct FakeGraph {
 //   - Node_GetNum{Inputs,Outputs,ImplicitInputs,Attributes,Subgraphs}
 //   - Node_Get{Inputs,Outputs,ImplicitInputs,Attributes,Subgraphs}
 //   - Node_GetAttributeByName (looks up FakeOpAttr in FakeNode::attrs)
-//   - OpAttr_GetType, ReadOpAttr (string, int, and int-array attributes)
+//   - OpAttr_GetType, ReadOpAttr (string, float, int, and int-array attributes)
 //
 // Anything not in this list is left untouched and the caller can replace it
 // with a more specific test stub.
@@ -521,35 +474,9 @@ inline void InstallFakeGraphApiStubs(OrtApi& api) {
   // GetTensorMutableData: production code (qdq_node_group_selector.cc) calls the mutable variant via api_ptrs_.
   api.GetTensorMutableData = [](OrtValue* v, void** out) noexcept -> OrtStatus* {
     auto* fov = reinterpret_cast<FakeOrtValue*>(v);
-    switch (fov->elem_type) {
-      case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:
-        *out = fov->float_values.empty() ? static_cast<void*>(&fov->float_data)
-                                         : static_cast<void*>(fov->float_values.data());
-        break;
-      case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8:
-        *out = fov->uint8_values.empty() ? static_cast<void*>(fov->int_bytes)
-                                         : static_cast<void*>(fov->uint8_values.data());
-        break;
-      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8:
-      case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16:
-      case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16:
-        *out = fov->int_bytes;
-        break;
-      default:
-        *out = &fov->double_data;
-        break;
-    }
-    return nullptr;
-  };
-
-  // GetTensorShapeElementCount: product of the dims (1 for a scalar). The info pointer is a
-  // FakeOrtValue or FakeValueInfo, which share the same leading layout.
-  api.GetTensorShapeElementCount = [](const OrtTensorTypeAndShapeInfo* info, size_t* out) noexcept -> OrtStatus* {
-    size_t count = 1;
-    for (int64_t dim : reinterpret_cast<const FakeValueInfo*>(info)->shape) {
-      count *= static_cast<size_t>(dim);
-    }
-    *out = count;
+    *out = (fov->elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+               ? static_cast<void*>(&fov->float_data)
+               : static_cast<void*>(&fov->double_data);
     return nullptr;
   };
 
@@ -591,7 +518,7 @@ inline void InstallFakeGraphApiStubs(OrtApi& api) {
   //   First call: buf=nullptr, buf_size=0 → write required size into *out_size.
   //   Second call: buf!=nullptr → copy at most buf_size bytes into buf, write
   //   actual size into *out_size.
-  // Handles string, scalar int, and int-array payloads.
+  // Handles string, scalar float/int, and int-array payloads.
   api.ReadOpAttr = [](const OrtOpAttr* attr, OrtOpAttrType expected_type,
                       void* buf, size_t buf_size, size_t* out_size) noexcept -> OrtStatus* {
     auto* fa = reinterpret_cast<const FakeOpAttr*>(attr);
@@ -613,6 +540,11 @@ inline void InstallFakeGraphApiStubs(OrtApi& api) {
       *out_size = fa->string_value.size();
       if (buf != nullptr && buf_size >= fa->string_value.size()) {
         std::memcpy(buf, fa->string_value.data(), fa->string_value.size());
+      }
+    } else if (expected_type == OrtOpAttrType::ORT_OP_ATTR_FLOAT) {
+      *out_size = sizeof(float);
+      if (buf != nullptr && buf_size >= sizeof(float)) {
+        std::memcpy(buf, &fa->float_value, sizeof(float));
       }
     } else if (expected_type == OrtOpAttrType::ORT_OP_ATTR_INT) {
       *out_size = sizeof(int64_t);

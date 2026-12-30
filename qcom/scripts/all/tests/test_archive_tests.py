@@ -2,6 +2,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: MIT
 
+import json
 import logging
 import os
 import tarfile
@@ -13,9 +14,11 @@ from archive_tests import (
     _TARGET_PLATFORMS,
     PerArchAcceptRules,
     _iter_msvc_redist,
+    archive_android,
     archive_linux,
     archive_windows,
 )
+from ort_build_identity import RUNTIME_VERSION_FILE, build_identity
 
 
 def _touch(p: Path, content: str = "") -> None:
@@ -26,6 +29,95 @@ def _touch(p: Path, content: str = "") -> None:
 @pytest.fixture
 def per_arch_rules() -> PerArchAcceptRules:
     return PerArchAcceptRules()
+
+
+@pytest.mark.parametrize("config", ("Release", "Debug", "RelWithDebInfo"))
+@pytest.mark.parametrize("platform", ("linux-x86_64", "windows-arm64", "windows-multi", "android-aarch64"))
+def test_archive_carries_successful_build_version_without_local_paths(tmp_path, platform, config):
+    sdk = tmp_path / "sdk"
+    _touch(sdk / "VERSION_NUMBER", "1.25.0")
+    target = "windows-arm64" if platform == "windows-multi" else platform
+    build = tmp_path / "build" / target
+    release = build / config
+    binaries = release / config if platform == "windows-multi" else release
+    _touch(binaries / "onnxruntime.dll", "runtime")
+    _touch(build / f"ort-build-identity-{config}.txt", build_identity(str(sdk), ""))
+    # Version comes from the successful snapshot, even if SDK contents subsequently change.
+    _touch(sdk / "VERSION_NUMBER", "1.26.0")
+    if platform.startswith("windows"):
+        archive_windows(target, config, repo_root=tmp_path)
+    elif platform.startswith("android"):
+        archive_android(target, config, tmp_path / "qairt", repo_root=tmp_path)
+    else:
+        archive_linux(target, config, repo_root=tmp_path)
+    suffix = "tar.bz2" if platform.startswith("linux") else "zip"
+    config_suffix = "" if config == "Release" or platform.startswith("android") else f"{config}-"
+    path = tmp_path / "build" / f"onnxruntime-tests-{config_suffix}{target}.{suffix}"
+    name = f"build/{target}/{config}/{RUNTIME_VERSION_FILE}"
+    if suffix == "zip":
+        with zipfile.ZipFile(path) as archive:
+            assert archive.read(name) == b"1.25.0"
+    else:
+        with tarfile.open(path, "r:bz2") as archive:
+            assert archive.extractfile(name).read() == b"1.25.0"
+
+
+def test_source_build_archive_omits_prebuilt_version(tmp_path):
+    release = tmp_path / "build/windows-arm64/Release"
+    _touch(release / "onnxruntime.dll", "source runtime")
+    _touch(release.parent / "ort-build-identity-Release.txt", json.dumps({"sdk": None, "assets": None}))
+    archive_windows("windows-arm64", repo_root=tmp_path)
+    with zipfile.ZipFile(tmp_path / "build/onnxruntime-tests-windows-arm64.zip") as archive:
+        assert not any(name.endswith(RUNTIME_VERSION_FILE) for name in archive.namelist())
+
+
+@pytest.mark.parametrize(
+    "platform,include_manifest",
+    [
+        ("linux-x86_64", False),
+        ("linux-x86_64_ubuntu_22_04", False),
+        ("linux-aarch64_manylinux_2_34", True),
+        ("windows-arm64", True),
+        ("windows-multi", True),
+        ("windows-x86_64", False),
+        ("android-aarch64", False),
+    ],
+)
+def test_source_archives_include_only_required_identity_files(tmp_path, platform, include_manifest):
+    target = "windows-arm64" if platform == "windows-multi" else platform
+    configured = tmp_path / "build" / target / "Release"
+    binaries = configured / "Release" if platform == "windows-multi" else configured
+    _touch(binaries / "onnxruntime.dll", "runtime")
+    _touch(configured / "qairt-sdk.yaml", "version: 2.53.0\n")
+    _touch(configured / "CMakeCache.txt", "onnxruntime_QNN_HOME:PATH=/producer/sdk\n")
+    _touch(configured / "_deps/ort_core-src/VERSION_NUMBER", "1.30.0\n")
+    if platform.startswith("windows"):
+        archive_windows(target, repo_root=tmp_path)
+    elif platform.startswith("android"):
+        archive_android(target, "Release", tmp_path / "qairt", repo_root=tmp_path)
+    else:
+        archive_linux(target, repo_root=tmp_path)
+    suffix = "tar.bz2" if platform.startswith("linux") else "zip"
+    path = tmp_path / "build" / f"onnxruntime-tests-{target}.{suffix}"
+    if suffix == "zip":
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+    else:
+        with tarfile.open(path) as archive:
+            names = archive.getnames()
+    manifests = [name for name in names if name.endswith("qairt-sdk.yaml")]
+    assert manifests == ([f"build/{target}/Release/qairt-sdk.yaml"] if include_manifest else [])
+    assert not any(
+        name.endswith(
+            (
+                "CMakeCache.txt",
+                "_deps/ort_core-src/VERSION_NUMBER",
+                RUNTIME_VERSION_FILE,
+                "ort-source-version.txt",
+            )
+        )
+        for name in names
+    )
 
 
 @pytest.mark.parametrize(

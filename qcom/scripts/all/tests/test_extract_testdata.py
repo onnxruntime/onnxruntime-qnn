@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from archive_testdata import _HANDLES
+from archive_tests import archive_linux
 from extract_testdata import MAPPING, extract
 
 
@@ -18,6 +19,32 @@ def _make_archive(path: Path, files: dict[str, str]) -> None:
     with zipfile.ZipFile(path, "w") as zf:
         for arcname, content in files.items():
             zf.writestr(arcname, content)
+
+
+@pytest.mark.parametrize(
+    "target", ["linux-x86_64_ubuntu_22_04-internal-symbols", "linux-aarch64_manylinux_2_34-internal-symbols"]
+)
+@pytest.mark.parametrize("config", ["Release", "Debug", "RelWithDebInfo"])
+def test_source_handoff_keeps_legacy_testdata_compatible(tmp_path, monkeypatch, target, config):
+    monkeypatch.delenv("ORT_PREBUILT_ROOT", raising=False)
+    monkeypatch.delenv("ORT_TEST_ASSETS_ROOT", raising=False)
+    producer = tmp_path / "producer"
+    source = producer / "build" / target / config / "_deps/ort_core-src/VERSION_NUMBER"
+    source.parent.mkdir(parents=True)
+    source.write_text("1.30.0\n")
+    archive_linux(target, config, repo_root=producer)
+    prefix = "" if config == "Release" else f"{config}-"
+    consumer = tmp_path / "consumer"
+    consumer.mkdir()
+    with tarfile.open(producer / "build" / f"onnxruntime-tests-{prefix}{target}.tar.bz2") as archive:
+        archive.extractall(consumer, filter="data")
+    testdata = tmp_path / "testdata.zip"
+    _make_archive(testdata, {"testdata/model.onnx": "source test model"})
+    extract(testdata, target, repo_root=consumer, build_config=config)
+    build = consumer / "build" / target / config
+    assert (build / "testdata/model.onnx").read_text() == "source test model"
+    assert (build / "ort-source-version.txt").read_text() == "1.30.0"
+    assert not (build / "ort-runtime-version.txt").exists()
 
 
 def test_mapping_contains_all_four_handles():
@@ -64,6 +91,26 @@ def test_extract_rejects_unknown_handle(tmp_path):
     repo_root.mkdir()
     with pytest.raises(ValueError, match="unexpected"):
         extract(archive=archive, target_platform="linux-x86_64", repo_root=repo_root)
+
+
+def test_extract_rejects_pinned_source_archive_for_prebuilt_tests(tmp_path, monkeypatch):
+    sdk = tmp_path / "sdk"
+    assets = tmp_path / "assets"
+    for root in (sdk, assets):
+        root.mkdir()
+        (root / "VERSION_NUMBER").write_text("1.25.0")
+    (assets / "onnxruntime/test/testdata").mkdir(parents=True)
+    monkeypatch.setenv("ORT_PREBUILT_ROOT", str(sdk))
+    monkeypatch.setenv("ORT_TEST_ASSETS_ROOT", str(assets))
+    archive = tmp_path / "pinned.zip"
+    _make_archive(archive, {"testdata/old.onnx": "pinned-version model"})
+    models = tmp_path / "device/build/android-aarch64/Release/testdata"
+    models.mkdir(parents=True)
+    (models / "selected.onnx").write_text("keep")
+    with pytest.raises(ValueError, match="rerun archive_testdata"):
+        extract(archive, "android-aarch64", tmp_path / "device")
+    assert (models / "selected.onnx").read_text() == "keep"
+    assert not (models / "old.onnx").exists()
 
 
 def test_extract_supports_tar_bz2(tmp_path):
@@ -138,6 +185,7 @@ def test_windows_arm64_extraction_task_consumes_selected_build(tmp_path, monkeyp
     script = tmp_path / "qcom/scripts/all/extract_testdata.py"
     script.parent.mkdir(parents=True)
     shutil.copyfile(Path(__file__).parent.parent / "extract_testdata.py", script)
+    shutil.copyfile(Path(__file__).parent.parent / "ort_build_identity.py", script.with_name("ort_build_identity.py"))
     build = tmp_path / "build"
     build.mkdir()
     prefix = "" if config == "Release" else f"{config}-"

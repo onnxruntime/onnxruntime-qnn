@@ -73,8 +73,10 @@ endif()
 
 if(DEFINED onnxruntime_target_platform)
   message(STATUS "onnxruntime_target_platform = ${onnxruntime_target_platform}")
+  file(WRITE "${CMAKE_BINARY_DIR}/onnxruntime_target_platform.txt" "${onnxruntime_target_platform}\n")
 else()
   message(WARNING "onnxruntime_target_platform is not set")
+  file(REMOVE "${CMAKE_BINARY_DIR}/onnxruntime_target_platform.txt")
 endif()
 
 endblock()

@@ -9,7 +9,7 @@
 # -cppcoreguidelines-macro-usage: There are a lot of false-positives like Function-like macro 'Foo' used; consider a 'constexpr' template function
 # -cppcoreguidelines-pro-type-reinterpret-cast: Originally turned off.
 # -google-readability-todo: Not enforced.
-# -google-runtime-references: https://github.com/microsoft/onnxruntime/blob/main/docs/Coding_Conventions_and_Standards.md#c-code-style.
+# -google-runtime-references: docs/Coding_Conventions_and_Standards.md#c-code-style.
 # -modernize-concat-nested-namespaces: We don't use it.
 # -modernize-use-trailing-return-type: Stylistic preference we do not enforce.
 # -readability-identifier-length: A lot of numerical code rely on short names to improve readability.
