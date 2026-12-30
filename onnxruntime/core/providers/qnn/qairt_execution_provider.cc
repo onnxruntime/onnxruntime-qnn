@@ -77,6 +77,7 @@ OrtStatus* QnnEp::ValidateQairtProviderOptions() try {
                              {"enable_htp_cross_device_prepare", "0"},
                              {"htp_share_resource_optimization", "0"},
                              {"htp_context_init_acceleration", "0"},
+                             {"htp_context_load_used_graphs_only", "0"},
                              {"num_graph_prepare_threads", "1"},
                              {"enable_htp_matmul_lut", ""},
                              {"disable_file_mapped_weights", "1"}}) {

@@ -74,6 +74,7 @@ class StubBackendManager {
   // QnnBackendManager::ReleaseContext() takes this lock first, so holding it pauses manager destruction before any
   // QNN context is released.
   std::mutex& EpContextHandleMapMutex();
+  bool& ContextLoadUsedGraphsOnly();
 
   std::weak_ptr<qnn::QnnBackendManager> Weak() const { return manager_; }
 
