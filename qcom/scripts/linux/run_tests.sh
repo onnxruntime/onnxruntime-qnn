@@ -124,7 +124,8 @@ onnx_models_root="$(get_onnx_models_dir)"
 orig_build_dir=$(sed -n "s@# Build directory: @@p" CTestTestfile.cmake)
 sed --in-place=".bak" "s@${orig_build_dir}@${build_dir}@g" CTestTestfile.cmake
 
-if [ "$(uname -m)" == "aarch64" ]; then
+host_arch="$(uname -m)"
+if [ "${host_arch}" == "aarch64" ]; then
     # Linux ARM64 has no snapshot golden producer or accuracy routing yet.
     sed --in-place=".bak" \
         '/onnxruntime_provider_test/s@--gtest_filter=-QnnAcc_\*@--gtest_filter=-QnnSnapshot_*@g' \
@@ -132,6 +133,23 @@ if [ "$(uname -m)" == "aarch64" ]; then
 
     grep -q -- '--gtest_filter=-QnnSnapshot_\*' CTestTestfile.cmake ||
         { echo "ERROR: failed to apply Linux ARM64 provider-test filter"; exit 1; }
+elif [ "${host_arch}" = "x86_64" ] &&
+     [ -z "${QNN_UT_TWO_PASS_SNAPSHOT_ACCURACY:-}" ]; then
+    # Normalize either filter left by a previous invocation of this runner.
+    provider_filter='-QnnAcc_*'
+    if [ "${QNN_UT_RUN_ACCURACY:-0}" = "1" ]; then
+        provider_filter='*'
+    fi
+    provider_test_entry='^[[:space:]]*add_test\((onnxruntime_provider_test|\[=*\[onnxruntime_provider_test\]=*\])[[:space:]]'
+    sed -E --in-place=".bak" \
+        "/${provider_test_entry}/s@\"--gtest_filter=(-QnnAcc_\\*|\\*)\"@\"--gtest_filter=${provider_filter}\"@g" \
+        CTestTestfile.cmake
+
+    if [ "${provider_filter}" = "*" ]; then
+        grep -Eq "${provider_test_entry}.*\"--gtest_filter=\\*\"" CTestTestfile.cmake ||
+            { echo "ERROR: failed to include QNN Accuracy in provider tests"; exit 1; }
+        log_info "Including QnnAcc_* in provider tests."
+    fi
 fi
 
 if [[ "$(uname -m)" == "aarch64" ]]; then

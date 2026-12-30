@@ -2,8 +2,8 @@
 
 Build and archive tasks package the CustomOp libraries, SDK identity, target
 metadata and test runner. They do not execute provider tests or generate AOT
-contexts. QA runs the packaged provider tests without Python, LLVM, the Hexagon
-SDK or an op-package generator.
+contexts. The packaged provider tests run without Python, LLVM, the Hexagon SDK
+or an op-package generator.
 
 Run beside the provider test executable:
 
@@ -94,7 +94,7 @@ On native ARM64 builders, `ORT_QNN_UDO_HOST_BUILD` selects an
 unpacked SDK-matched Linux x86 package containing `custom_op/`. Neither path
 runs tests during archiving.
 
-QA repacking preserves CustomOp libraries and metadata beside the matching
+When repacking, keep the CustomOp libraries and metadata beside the matching
 executable and loader libraries. `custom_op_policy.txt` records ON/OFF; OFF
 archives exclude stale CustomOp assets and remain usable for ordinary tests.
 Windows hybrid AOT requires a signed Custom Op package, as described below.
@@ -110,10 +110,10 @@ consumption on native Windows ARM64 with HTP V73 or V81. Windows JIT, graph
 preparation, x64, ARM64EC, and ARM64X are outside its scope. Both V73 and V81
 device runs must pass before the workflow establishes the planned Windows coverage.
 
-Windows Custom Op validation is a manual QA acceptance test. Its artifact
+Windows Custom Op validation is manual. Its artifact
 preparation and device runs are independent of required per-PR CI: the build
 owner obtains matching Linux and Windows outputs, stages the complete Windows
-package, and delivers it to QA. The standalone runner executes when a device
+package, and makes it available for device testing. The standalone runner executes when a device
 is available. Linux host generation and packaging regression checks can run
 without a Windows device. Windows Custom Op CI handoff and QDC integration
 are deferred.
@@ -129,8 +129,7 @@ using `custom_op_windows_targets.json`. The Linux test runner generates and
 validates contexts separately under `custom_op_windows_contexts/`. Windows
 staging consumes those test outputs, retains their target metadata and hashes,
 and shares only the architecture-matched
-DSP package from the Linux producer. QA does not regenerate contexts or edit
-manifests.
+DSP package from the Linux producer. Use the staged contexts and manifests as provided.
 
 QNN may report Dynamic SDM (`2147483647`) on Windows. The runner records both
 the reported target and the concrete context target. It requires exact HTP
@@ -216,5 +215,5 @@ directories cannot be reused. Move legacy results out of `custom_op/` before
 restaging; staging rejects packages containing acceptance records. A failed command, skipped or missing test, modified input, or target
 mismatch fails the run. Catalog presence alone does not establish that signing
 succeeded; successful on-device inference is the required evidence. Preserve both
-V73 and V81 results as manual QA acceptance evidence for Windows coverage.
+V73 and V81 results as evidence of manual validation for Windows coverage.
 Future Windows Custom Op CI integration requires a separate decision.

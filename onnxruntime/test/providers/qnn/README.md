@@ -168,6 +168,64 @@ pre-built SDK and an `onnxruntime/test/testdata` directory. Android test APK bui
 require these assets.
 
 ## Running the Tests
+The Linux x86_64 and Windows test runners accept `QNN_UT_RUN_ACCURACY=1` to include
+all registered `QnnAcc_*` cases in the provider-test run. Linux x86_64 and Windows
+ARM64 scheduled production tests enable this through `run_nightly_validation`.
+This option defaults to `false` for direct release and build-artifact runs; set it
+to `true` to opt in. The `nightly_build` wheel naming option does not select
+Accuracy tests or Linux cleanup.
+Linux internal-symbol two-pass routing and explicit Snapshot exclusions still
+apply, and individual tests keep their existing runtime skip conditions.
+
+To rerun the Linux x86_64 nightly production tests with Accuracy enabled, use
+the commit and QAIRT SDK from the failing run. With the matching build and test
+data already available, run:
+
+```bash
+QNN_UT_RUN_ACCURACY=1 python3 qcom/build_and_test.py \
+  --config Release --target-py-version 3.12 \
+  test_ort_linux_x86_64_ubuntu_22_04 --only
+```
+
+Use the configuration and Python version from the failing run. The `--only`
+flag runs the listed test task without rebuilding.
+
+To return to the default filter that excludes Accuracy, unset
+`QNN_UT_RUN_ACCURACY` or set it to `0` before rerunning the test task.
+
+Nightly production callers also enable `publish_test_results`. After a test step
+succeeds or fails, its JUnit XML files, available CTest logs, and `metadata.json`
+are bundled in a ZIP. The workflow attempts to upload the ZIP to Artifactory
+after required build artifact uploads, and keeps a copy in GitHub Actions for
+seven days. An Artifactory upload failure generates a warning and does not
+change the test result or block nightly publication. Metadata records the
+commit, run URL, platform, build configuration, Accuracy setting, and test-step
+outcome. It also records the QAIRT SDK version and manifest SHA-256 from the
+configured build.
+Test archives carry that manifest to runners on other machines. If the manifest
+is missing, empty, or cannot be read, both SDK fields are null. If the file can
+be read but its version cannot be parsed, only the version is null; the manifest
+SHA-256 is still recorded. Available results are published either way. Missing
+JUnit reports are recorded as an empty list, including when tests fail before
+writing a report. The artifact name includes the platform,
+configuration, Python version, run ID, and attempt. Existing GitHub test-result
+artifacts remain available.
+Results are stored under `qa/<qa_tag>/test-results/`, alongside the nightly build
+artifacts, using the existing 60-day retention policy for `qa/nightly-*` folders.
+The release workflow resolves the QA tag once and shares it with both build/test
+jobs and QA artifact publication. An invalid custom tag stops the release
+before any builds or tests start. Nightly test reports are published by default
+in the release workflow, even if `skip_publish_qa: true` skips the QA build
+artifacts. Set `publish_test_results: false` to turn off report publication.
+If you run the build-artifacts workflow directly, set `publish_test_results: true`
+and provide a destination `qa_tag` to publish reports for a nightly build. While
+nightly reporting is enabled, a failed matrix entry still fails the workflow,
+but other entries can finish and save their own test results.
+
+Linux x86_64 and manylinux ARM64 nightly jobs clean their local build or extracted
+test outputs after the upload steps, including when tests fail. Uploaded test
+archives and reports remain available.
+
 1. QNN supports several backends. You can use the standard Google‑Test syntax for filtering:
     - `onnxruntime_provider_test.exe --gtest_filter=QnnCPUBackendTests.*`
     - `onnxruntime_provider_test.exe --gtest_filter=QnnHTPBackendTests.*`
@@ -227,3 +285,45 @@ require these assets.
 # Note
 - An issue on QNN backends can prevent the test artifacts from being successfully saved.
 - The `onnxruntime_provider_test.exe` does not automatically delete the artifact directories, so you may want to prune them after a debugging session.
+
+## CustomOp tests
+
+MyAdd tests exercise HTP package registration, custom-domain registration, JIT,
+context generation and fresh-process AOT loading. The package's `:CPU` target is
+an HTP preparation library, not a QNN CPU backend implementation. Parsing tests
+in `component/qnn_custom_op_test.cc` are independent of the package-dependent
+inference tests in `udo_op_test.cc`.
+
+Run the packaged workflow beside `onnxruntime_provider_test` on Linux x86_64
+or Android:
+
+```sh
+sh custom_op/run_custom_op_tests.sh
+```
+
+Linux x86_64 tests use the HTP simulator. Android queries the device target,
+runs JIT and generates its context on-device before loading it in another
+process. Native Linux ARM64 runs the AOT-only fixture with same-SDK Linux
+producer contexts. Windows ARM64 uses the standalone PowerShell runner and
+staged Linux producer contexts; it does not run JIT or graph preparation.
+
+When generation is enabled, missing required packages fail package-dependent
+tests. When disabled, those tests may skip; independent configuration-error
+tests remain available. The packaged acceptance runners reject failed, skipped,
+missing or zero-executed tests. An OFF archive supports ordinary tests but does
+not constitute a CustomOp acceptance package.
+
+To run the packaged tests, you need the test executable, ORT/QNN runtime
+dependencies and complete `custom_op/` tree. Linux ARM64 additionally needs
+validated producer contexts;
+Windows needs the final staged package plus separately supplied signing
+catalogs/descriptors. Preserve the archive layout and metadata, and run from the
+binary directory. Keep reports, logs and input provenance for each tested
+configuration. Windows AOT results default beside `custom_op/`, so restaging
+does not replace them; move legacy results out of the package before restaging.
+
+See the [packaged CustomOp README](../../../../qcom/scripts/all/custom_op/README.md)
+for platform commands, handoff requirements and target selection, and the
+[CustomOp documentation](../../../../docs/execution_providers/QNN-ExecutionProvider.md#qnn-user-defined-operation-udo)
+for package roles and JIT/AOT registration. Windows acceptance remains manual;
+these documentation changes do not establish new device coverage.
