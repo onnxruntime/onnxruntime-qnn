@@ -25,6 +25,15 @@
     endif()
   endfunction()
 
+  # Preserve the configured SDK metadata for host-side validation after a
+  # Docker build; the SDK path in CMakeCache is container-local.
+  if(EXISTS "${onnxruntime_QNN_HOME}/sdk.yaml")
+    configure_file("${onnxruntime_QNN_HOME}/sdk.yaml"
+                   "${CMAKE_CURRENT_BINARY_DIR}/qairt-sdk.yaml" COPYONLY)
+  else()
+    file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/qairt-sdk.yaml")
+  endif()
+
   if(NOT QNN_SDK_VERSION)
     if(EXISTS "${onnxruntime_QNN_HOME}/sdk.yaml")
       extract_qnn_sdk_version_from_yaml("${onnxruntime_QNN_HOME}/sdk.yaml" QNN_SDK_VERSION)

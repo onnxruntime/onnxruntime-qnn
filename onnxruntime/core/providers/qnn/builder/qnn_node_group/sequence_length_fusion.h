@@ -3,12 +3,13 @@
 
 #pragma once
 
-#include <array>
 #include <memory>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
+#include "core/providers/qnn/builder/qnn_node_group/sequence_utils.h"
 #include "core/providers/qnn/ort_api.h"
 
 namespace onnxruntime {
@@ -33,20 +34,21 @@ class QnnModelWrapper;
 /// QNN_COMMON_ERROR_GENERAL Code 1100), so element tensors must be wired
 /// through the graph even though their values are irrelevant.
 ///
-/// Emitted QNN subgraph (per-element ReduceSum + scalar chain; 2N+3 nodes total):
+/// Emitted QNN subgraph (2N+3 nodes internally; 2N+4 for graph outputs):
 ///   ReduceSum(elem_i, all axes, keepdims=true) → sum_kd_i   (NATIVE, {1,...,1}, per element)
 ///   EWAdd(sum_kd_{i-1}, sum_kd_i) → chain_i   (NATIVE, {1,...,1}, N-1 ops; absent if N=1)
 ///   Reshape(accum, {1})            → float_sum (NATIVE, {1})
 ///   EWMul(float_sum, STATIC_ZERO)  → zero_float (NATIVE, {1}, ≈ 0.0f)
-///   Cast(zero_float, float→int64)  → zero_int64 (NATIVE, {1}, = 0)
-///   EWAdd(zero_int64, STATIC_N)    → length     (APP_READ or NATIVE, {1}, = N)
+///   Cast(zero_float, float→int32)  → zero_int32 (NATIVE, {1}, = 0)
+///   EWAdd(zero_int32, STATIC_N)    → length_int32 (NATIVE, {1}, = N)
+///   Cast(length_int32, int32→int64) → length (APP_READ, {1}; graph outputs only)
 ///
-/// Output is always registered as shape {1}. ONNX declares the output as scalar
-/// {} but QNN HTP rejects rank-0 output tensors (error 3110). The byte count is
-/// identical (8 bytes for int64) so ORT's buffer copy is correct either way.
+/// QNN output tensors use shape {1} because HTP rejects rank-0 tensors (error 3110).
+/// The ONNX graph output remains scalar INT64 with the same byte count (8 bytes).
+/// Internal outputs remain INT32, matching QNN's representation of ONNX INT64 tensors.
 ///
 /// Constraints (TryFusion returns nullptr if any is violated):
-///   - SequenceConstruct must have ≥ 1 input (N ≥ 1).
+///   - SequenceConstruct must have between 1 and INT32_MAX inputs.
 ///   - All element inputs must share the same fully-static shape.
 ///   - Element rank must be ≥ 1 (scalar {} elements → CPU fallback).
 ///   - All element dimensions must be positive (zero-dim → CPU fallback).
@@ -61,12 +63,12 @@ class QnnModelWrapper;
 ///
 /// Known limitation: element values containing NaN or ∞ propagate through the
 /// zero-multiply chain (0 × NaN = NaN under IEEE 754) and may produce undefined
-/// int64 output via Cast. QNN HTP typically operates in FP16 space internally
+/// integer output via Cast. QNN HTP typically operates in FP16 space internally
 /// and may flush such values, but the behavior is device-dependent.
 /// </summary>
 class SequenceLengthFusion : public IQnnNodeGroup {
  public:
-  SequenceLengthFusion(const OrtNodeUnit& seq_construct_unit,
+  SequenceLengthFusion(SequenceState&& sequence,
                        const OrtNodeUnit& seq_length_unit);
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(SequenceLengthFusion);
 
@@ -84,7 +86,9 @@ class SequenceLengthFusion : public IQnnNodeGroup {
       const Ort::Logger& logger);
 
  private:
-  std::array<const OrtNodeUnit*, 2> node_units_;  // [0] = SequenceConstruct, [1] = SequenceLength
+  SequenceState sequence_;
+  std::vector<const OrtNodeUnit*> node_units_;
+  const OrtNodeUnit* terminal_unit_;
 };
 
 }  // namespace qnn

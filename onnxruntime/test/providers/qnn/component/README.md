@@ -2,7 +2,10 @@
 
 ## Why this directory exists
 
-Tests in `onnxruntime/test/providers/qnn/` have historically been integration tests — they require a QNN SDK runtime, physical hardware, and a fully compiled EP stack. This makes them expensive to run and impossible to execute in most developer and CI environments.
+Many older tests in `onnxruntime/test/providers/qnn/` use a full ORT session to
+check operator accuracy. Their runtime and hardware requirements depend on the
+backend and platform. Component tests isolate behavior that can be checked without
+an ORT session, such as function logic, error handling, and op-builder validation.
 
 The `component/` subdirectory is the **component tier** in the tier-based test layout:
 function-level and component-level white-box tests that target the internal logic of the
@@ -55,8 +58,18 @@ All test code in this directory is guarded by `#if !defined(ORT_MINIMAL_BUILD) &
 Op-builder tests use `component/builder/opbuilder/<builder>_op_test.cc`, following
 the actual implementation owner and the shared
 [source-alignment and naming rules](../README.md#source-alignment-and-file-naming).
-Suite names identify the tested operator or contract. Keep component-only logic
-here and graph-structure / accuracy coverage in the sibling tiers.
+Suite names identify the tested operator or contract. Keep function/component
+behavior, error handling, and op-builder validation without an ORT session here.
+Use Snapshot for the op-builder QNN graph, Session Snapshot for the graph after
+ORT session initialization and transforms, Accuracy for numerical results and
+expected EP node assignment, and Integration for interactions between EP
+components through a real session. Creating a session alone does not determine
+the tier. Follow the [shared placement and migration rules](../README.md#directory-structure),
+including the maintained paths in legacy files whose HTP tests have migrated.
+
+The same scenario can need checks in several tiers. Reuse maintained specs from
+`test_support/` and use each tier to check a different part of the scenario.
+See the [test-tier examples](../README.md#test-tier-examples) for concrete test references.
 
 ## Benefits
 
