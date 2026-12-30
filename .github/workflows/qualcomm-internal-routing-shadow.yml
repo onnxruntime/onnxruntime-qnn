@@ -1,0 +1,124 @@
+# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+# SPDX-License-Identifier: MIT
+
+name: Windows ARM64 v73 routing shadow
+run-name: Windows ARM64 v73 routing shadow for CI ${{ github.event.workflow_run.id }}/attempt ${{ github.event.workflow_run.run_attempt }}
+
+# Keep the observation on the default branch, off the PR's check list.
+on:
+  workflow_run:
+    workflows: [Qualcomm Internal PR Workflow]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  observe:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/qualcomm-internal-ci.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+      SOURCE_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      SOURCE_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      # This marker exists only for runs that opted in through the PR path gate.
+      - name: Download routing shadow source run
+        id: source
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN_ID }}
+          name: qnn-routing-shadow-source
+          path: ${{ runner.temp }}/routing-shadow/source
+
+      - name: Resolve source identity and artifact names
+        id: identity
+        if: ${{ steps.source.outcome == 'success' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          env = os.environ
+          shadow_dir = Path(env["RUNNER_TEMP"]) / "routing-shadow"
+          source = json.loads((shadow_dir / "source/source.json").read_text(encoding="utf-8"))
+          repo, run_id, attempt = env["GITHUB_REPOSITORY"], env["SOURCE_RUN_ID"], env["SOURCE_RUN_ATTEMPT"]
+          if (source["repository"], source["run_id"], source["head_sha"]) != (repo, run_id, env["SOURCE_HEAD_SHA"]):
+              raise SystemExit("Shadow source does not match the triggering PR CI run")
+          workflow_ref, merge_sha = source["workflow_ref"], source["merge_sha"]
+          prefix = re.escape(f"{repo}/.github/workflows/qualcomm-internal-ci.yml@refs/pull/")
+          if not re.fullmatch(prefix + r"[1-9][0-9]*/merge", workflow_ref) or not re.fullmatch(r"[0-9a-f]{40}", merge_sha):
+              raise SystemExit("Invalid shadow source checkout identity")
+          linux_py, windows_py = source["linux_python"], source["windows_python"]
+          if not re.fullmatch(r"None|[0-9]+\.[0-9]+", linux_py) or not re.fullmatch(r"none|[0-9]+\.[0-9]+", windows_py):
+              raise SystemExit("Invalid shadow source Python versions")
+          (shadow_dir / "expected.json").write_text(json.dumps({
+              "repository": repo,
+              "run_id": run_id,
+              "run_attempt": attempt,
+              "workflow_ref": workflow_ref,
+              "source_commit_sha": merge_sha,
+              "workflow_sha": merge_sha,
+          }), encoding="utf-8")
+          with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
+              print(f"linux=qnn-routing-linux-x86_64-Release-py{linux_py}-{attempt}", file=outputs)
+              print(f"windows=ORT windows arm64-internal-symbols py{windows_py} Test Results", file=outputs)
+          PY
+
+      - uses: actions/checkout@v6
+        if: ${{ steps.identity.outcome == 'success' }}
+        with:
+          # workflow_run runs on the default branch. Never execute the PR checkout here.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download Linux routing result
+        if: ${{ steps.identity.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN_ID }}
+          name: ${{ steps.identity.outputs.linux }}
+          path: ${{ runner.temp }}/routing-shadow/linux
+
+      - name: Download Windows ARM64 target evidence
+        if: ${{ steps.identity.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN_ID }}
+          name: ${{ steps.identity.outputs.windows }}
+          path: ${{ runner.temp }}/routing-shadow/target
+
+      - name: Observe v73 Accuracy selection
+        id: observe_routing
+        if: ${{ steps.identity.outcome == 'success' }}
+        run: |
+          shadow_dir="$RUNNER_TEMP/routing-shadow"
+          python3 qcom/scripts/all/consume_accuracy_routing.py \
+            --artifact="$shadow_dir/linux/accuracy_routing.json" \
+            --target-evidence="$shadow_dir/target/routing_target_evidence.json" \
+            --policy=qcom/scripts/all/v73_accuracy_shadow_policy.json \
+            --source-identity="$shadow_dir/expected.json" \
+            --output="$shadow_dir/observation.json"
+
+      - name: Upload routing observation
+        if: ${{ steps.observe_routing.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: qnn-routing-windows-arm64-v73-shadow-${{ env.SOURCE_RUN_ID }}-${{ env.SOURCE_RUN_ATTEMPT }}
+          path: ${{ runner.temp }}/routing-shadow/observation.json
+          retention-days: 7
+          if-no-files-found: error

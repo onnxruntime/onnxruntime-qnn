@@ -1,9 +1,11 @@
 # Windows ARM64 v73 Accuracy Routing Shadow
 
-The per-PR `Windows ARM64 v73 routing shadow` job observes routing after both the
-active Ubuntu internal-symbol producer and Windows ARM64 internal-symbol test lane finish.
-The existing build/test jobs run in parallel. The observer reads artifacts and
-publishes `observation.json`; it never writes test filters or invokes inference.
+The `Windows ARM64 v73 routing shadow` workflow starts automatically after the PR
+CI workflow completes. It observes same-repository PRs with code changes and
+runs on the default branch, so it adds no job to the PR Checks list. It becomes
+active once the workflow exists on the default branch. The existing build/test
+jobs run in parallel. The observer reads artifacts and publishes
+`observation.json`; it never writes test filters or invokes inference.
 
 The Linux dependency is `build-and-test-linux-x86_64-ubuntu-22-04`, whose
 separate `test` job exports the testcase routing result. Its
@@ -56,9 +58,11 @@ mode are valid; versions and an explicit v73 profile agree; and the exact
 reviewed mapping connects matched Snapshot evidence to the observed target
 Accuracy testcase. A mismatch or missing input proposes run/fallback.
 
-Producer and consumer scripts must come from the same checkout/run; the Linux
-artifact has no `schema_version` field. Target evidence and policy retain their
-own local format markers. The #1156 producer exports testcase-level Snapshot
+Both producers must come from the same checkout and CI attempt. The path gate
+records the original checkout and PR head for the observer, which uses the
+default branch's consumer and policy. The Linux artifact has no `schema_version`
+field. Target evidence and policy retain their own local format markers.
+The #1156 producer exports testcase-level Snapshot
 statuses and Accuracy decisions in `mode: compare`. Trusted Snapshot matches can
 skip their exact paired Linux Accuracy cases; untrusted or missing evidence
 retains Accuracy execution, and conservative fallback records incomplete selection.
@@ -86,9 +90,10 @@ When target evidence is incomplete or unavailable, all three aggregate counts
 as `unknown` in the log. Observed testcase rows are retained and propose run/fallback;
 they do not establish a complete result for the target run.
 
-The observer uses a fresh temporary directory for each run attempt. If it writes
-a report, including a fallback report, it is uploaded as
-`qnn-routing-windows-arm64-v73-shadow-<run-attempt>`. Download or collection errors
-remain visible in this non-required observation lane and retain the existing
-full target test execution. Enforced skipping and Clip legacy disposition are
-separate follow-up PRs.
+To find a report, open **Actions → Windows ARM64 v73 routing shadow** and select
+the run labeled with the source CI run ID and attempt. Download
+`qnn-routing-windows-arm64-v73-shadow-<ci-run-id>-<ci-attempt>` from that run's
+artifacts. The artifact is retained for seven days. If either test artifact is
+missing or belongs to a different attempt, the report records fallback without
+affecting the existing target tests. Enforced skipping and Clip legacy disposition
+are separate follow-up PRs.

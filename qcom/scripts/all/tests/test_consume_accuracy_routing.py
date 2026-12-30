@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,8 @@ import yaml
 from export_accuracy_routing import routing_payload_sha256
 
 SCRIPT = Path(__file__).resolve().parents[1] / "consume_accuracy_routing.py"
+WORKFLOWS = SCRIPT.parents[3] / ".github/workflows"
+SHADOW_WORKFLOW = WORKFLOWS / "qualcomm-internal-routing-shadow.yml"
 SPEC = importlib.util.spec_from_file_location("routing_consumer", SCRIPT)
 CONSUMER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CONSUMER)
@@ -201,28 +204,12 @@ def test_actual_testcase_routing_contract_is_consumed(inputs, tmp_path):
     assert not any("identity_mismatch" in reason for reason in result["fallback_reasons"])
 
 
-def test_shadow_workflow_uses_existing_jobs_and_active_producer_artifact():
-    repo = SCRIPT.parents[3]
-    workflow = yaml.safe_load((repo / ".github/workflows/qualcomm-internal-build-and-test.yml").read_text())
-    jobs = workflow["jobs"]
-    shadow = jobs["windows-arm64-v73-routing-shadow"]
-    assert all(name in jobs for name in shadow["needs"])
-    assert "build-and-test-linux-x86_64-ubuntu-22-04" in shadow["needs"]
-    linux = next(step for step in shadow["steps"] if step.get("name") == "Download Linux routing result")
-    single_os = yaml.safe_load((repo / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml").read_text())
-    producer = next(
-        step
-        for step in single_os["jobs"]["test"]["steps"]
-        if step.get("name") == "Upload Linux snapshot routing result"
-    )
-    name = producer["with"]["name"].replace("${{ inputs.target_os }}", "linux")
-    name = name.replace("${{ inputs.target_arch }}", "x86_64_ubuntu_22_04")
-    name = name.replace("${{ inputs.build_config }}", "Release")
-    assert linux["with"]["name"] == name
-    windows = jobs["build-and-test-windows-arm64"]["with"]
-    assert windows["qnn_internal_test_symbols"] is True
-    assert windows["run_tests"] is True
-    assert windows["build_test_same_runner"] is False
+def test_shadow_observes_completed_ci_outside_pr_checks():
+    pr_workflow = yaml.safe_load((WORKFLOWS / "qualcomm-internal-ci.yml").read_text())
+    build_workflow = yaml.safe_load((WORKFLOWS / "qualcomm-internal-build-and-test.yml").read_text())
+    assert "windows-arm64-v73-routing-shadow" not in build_workflow["jobs"]
+    shadow = yaml.load(SHADOW_WORKFLOW.read_text(), Loader=yaml.BaseLoader)
+    assert shadow["on"] == {"workflow_run": {"workflows": [pr_workflow["name"]], "types": ["completed"]}}
 
 
 def test_shadow_preserves_the_manual_dispatch_input_limit_and_required_zip():
@@ -279,10 +266,12 @@ def _render_artifact_name(template, inputs):
 
 @pytest.mark.parametrize("runner_arch", ["ARM64", "X64"])
 @pytest.mark.parametrize("python_version", ["3.12", "None"])
-def test_shadow_windows_artifact_name_matches_producer(runner_arch, python_version):
-    repo = SCRIPT.parents[3]
-    workflow = yaml.safe_load((repo / ".github/workflows/qualcomm-internal-build-and-test.yml").read_text())
-    single_os = yaml.safe_load((repo / ".github/workflows/qualcomm-internal-build-and-test-single-os.yml").read_text())
+@pytest.mark.skipif(
+    not shutil.which("bash") or not shutil.which("python3"), reason="Workflow requires Bash and Python 3"
+)
+def test_shadow_resolves_producer_artifact_names_for_original_run(tmp_path, runner_arch, python_version):
+    workflow = yaml.safe_load((WORKFLOWS / "qualcomm-internal-build-and-test.yml").read_text())
+    single_os = yaml.safe_load((WORKFLOWS / "qualcomm-internal-build-and-test-single-os.yml").read_text())
     inputs = {"windows_arm64_runner_arch": runner_arch, "target_py_vsn": python_version}
     windows = workflow["jobs"]["build-and-test-windows-arm64"]["with"]
     target_python = _render_artifact_name(windows["target_py_vsn"], inputs)
@@ -294,12 +283,83 @@ def test_shadow_windows_artifact_name_matches_producer(runner_arch, python_versi
         "target_py_vsn": target_python,
     }
     produced_name = _render_artifact_name(producer["with"]["name"], target_inputs)
-    downloader = next(
+    linux_producer = next(
         step
-        for step in workflow["jobs"]["windows-arm64-v73-routing-shadow"]["steps"]
-        if step.get("name") == "Download Windows ARM64 target evidence"
+        for step in single_os["jobs"]["test"]["steps"]
+        if step.get("name") == "Upload Linux snapshot routing result"
     )
-    assert _render_artifact_name(downloader["with"]["name"], inputs) == produced_name
+    linux_name = _render_artifact_name(
+        linux_producer["with"]["name"].replace("${{ github.run_attempt }}", "2"),
+        {"build_config": "Release", "target_py_vsn": python_version},
+    )
+    writer = next(step for step in workflow["jobs"]["path-filter"]["steps"] if step.get("id") == "routing_source")
+    source_ref = "owner/repo/.github/workflows/qualcomm-internal-ci.yml@refs/pull/1/merge"
+    output = tmp_path / "outputs"
+    subprocess.run(
+        ["bash", "-c", writer["run"]],
+        env=os.environ
+        | {
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_RUN_ID": "10",
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_WORKFLOW_REF": source_ref,
+            "PR_HEAD_SHA": "b" * 40,
+            "LINUX_PYTHON": python_version,
+            "WINDOWS_PYTHON": _render_artifact_name(writer["env"]["WINDOWS_PYTHON"], inputs),
+        },
+        check=True,
+    )
+    marker = Path(output.read_text().strip().removeprefix("path="))
+    source = tmp_path / "routing-shadow/source/source.json"
+    source.parent.mkdir(parents=True)
+    shutil.copyfile(marker, source)
+    shadow = yaml.safe_load(SHADOW_WORKFLOW.read_text())["jobs"]["observe"]
+    resolver = next(step for step in shadow["steps"] if step.get("id") == "identity")
+    resolve_env = os.environ | {
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_REPOSITORY": "owner/repo",
+        "SOURCE_RUN_ID": "10",
+        "SOURCE_RUN_ATTEMPT": "2",
+        "SOURCE_HEAD_SHA": "b" * 40,
+    }
+    output.unlink()
+    subprocess.run(["bash", "-c", resolver["run"]], env=resolve_env, check=True)
+    assert output.read_text().splitlines() == [f"linux={linux_name}", f"windows={produced_name}"]
+    expected = json.loads((source.parent.parent / "expected.json").read_text())
+    assert expected == IDENTITY | {"run_attempt": "2", "workflow_ref": source_ref}
+    wrong_head = subprocess.run(
+        ["bash", "-c", resolver["run"]], env=resolve_env | {"SOURCE_HEAD_SHA": "c" * 40}, check=False
+    )
+    assert wrong_head.returncode != 0
+
+
+@pytest.mark.parametrize("observed_attempt", ["1", "2"])
+def test_cross_run_cli_uses_source_identity_instead_of_reporter_env(inputs, tmp_path, observed_attempt):
+    output = tmp_path / "observation.json"
+    fixtures = dict(zip(("artifact", "target-evidence", "policy"), inputs, strict=True))
+    fixtures["source-identity"] = IDENTITY | {"run_attempt": observed_attempt}
+    args = []
+    for label, value in fixtures.items():
+        path = tmp_path / f"{label}.json"
+        path.write_text(json.dumps(value))
+        args.append(f"--{label}={path}")
+    subprocess.run(
+        [sys.executable, str(SCRIPT), *args, f"--output={output}"],
+        env=os.environ | {"GITHUB_SHA": "f" * 40, "GITHUB_RUN_ID": "20", "GITHUB_RUN_ATTEMPT": "3"},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    result = json.loads(output.read_text())
+    assert result["expected_identity"] == IDENTITY | {"run_attempt": observed_attempt}
+    if observed_attempt == "1":
+        assert result["would_skip"] == 1
+    else:
+        assert result["would_skip"] is None
+        assert "target_identity_mismatch" in result["fallback_reasons"]
 
 
 @pytest.mark.parametrize(

@@ -97,6 +97,46 @@ jobs:
             echo "code=false" >> "${GITHUB_OUTPUT}"
           fi
 
+      - name: Record routing shadow source run
+        id: routing_source
+        if: ${{ inputs.do_all && steps.gate.outputs.code == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork != true }}
+        continue-on-error: true
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LINUX_PYTHON: ${{ inputs.target_py_vsn }}
+          WINDOWS_PYTHON: ${{ inputs.windows_arm64_runner_arch == 'ARM64' && inputs.target_py_vsn != 'None' && inputs.target_py_vsn || 'none' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import tempfile
+          from pathlib import Path
+
+          env = os.environ
+          marker = Path(tempfile.mkdtemp(dir=env["RUNNER_TEMP"])) / "source.json"
+          marker.write_text(json.dumps({
+              "repository": env["GITHUB_REPOSITORY"],
+              "run_id": env["GITHUB_RUN_ID"],
+              "head_sha": env["PR_HEAD_SHA"],
+              "merge_sha": env["GITHUB_SHA"],
+              "workflow_ref": env["GITHUB_WORKFLOW_REF"],
+              "linux_python": env["LINUX_PYTHON"],
+              "windows_python": env["WINDOWS_PYTHON"],
+          }), encoding="utf-8")
+          with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
+              print(f"path={marker}", file=outputs)
+          PY
+
+      - name: Upload routing shadow source run
+        if: ${{ steps.routing_source.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: qnn-routing-shadow-source
+          path: ${{ steps.routing_source.outputs.path }}
+          overwrite: true
+          retention-days: 7
+
       - name: Prune Git history from the runner workspace
         if: always()
         continue-on-error: true
@@ -192,69 +232,6 @@ jobs:
       nightly_build: ${{ inputs.nightly_build }}
       upload_wheel: ${{ inputs.windows_arm64_runner_arch == 'ARM64' && inputs.target_py_vsn != 'None' }}
       upload_test_archive: true
-
-  windows-arm64-v73-routing-shadow:
-    name: Windows ARM64 v73 routing shadow
-    if: ${{ !cancelled() && inputs.do_all && github.event_name == 'pull_request' && needs['path-filter'].outputs.code == 'true' && github.event.pull_request.head.repo.fork != true }}
-    needs: [path-filter, build-and-test-linux-x86_64-ubuntu-22-04, build-and-test-windows-arm64]
-    runs-on: ["self-hosted", "Windows", "ARM64", "Test"]
-    timeout-minutes: 10
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v6
-      - name: Prepare fresh routing observation directory
-        id: routing_shadow_dir
-        shell: powershell
-        run: |
-          $ObservationDir = Join-Path $env:RUNNER_TEMP ("qnn-routing-shadow-{0}-{1}" -f $env:GITHUB_RUN_ID, $env:GITHUB_RUN_ATTEMPT)
-          New-Item -Path $ObservationDir -ItemType Directory -ErrorAction Stop | Out-Null
-          "path=$ObservationDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      - name: Download Linux routing result
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: qnn-routing-linux-x86_64-Release-py${{ inputs.target_py_vsn }}-${{ github.run_attempt }}
-          path: ${{ steps.routing_shadow_dir.outputs.path }}/linux
-
-      - name: Download Windows ARM64 target evidence
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: ORT windows arm64-internal-symbols py${{ inputs.windows_arm64_runner_arch == 'ARM64' && inputs.target_py_vsn != 'None' && inputs.target_py_vsn || 'none' }} Test Results
-          path: ${{ steps.routing_shadow_dir.outputs.path }}/target
-
-      - name: Observe v73 Accuracy selection
-        id: observe_routing
-        shell: powershell
-        env:
-          OBSERVATION_DIR: ${{ steps.routing_shadow_dir.outputs.path }}
-        run: |
-          $SourceCommit = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $LinuxArtifact = Join-Path $env:OBSERVATION_DIR "linux/accuracy_routing.json"
-          $TargetEvidence = Join-Path $env:OBSERVATION_DIR "target/routing_target_evidence.json"
-          $ReportPath = Join-Path $env:OBSERVATION_DIR "observation.json"
-          python.exe qcom/scripts/all/consume_accuracy_routing.py `
-            "--artifact=$LinuxArtifact" `
-            "--target-evidence=$TargetEvidence" `
-            --policy=qcom/scripts/all/v73_accuracy_shadow_policy.json `
-            "--source-commit=$SourceCommit" `
-            "--output=$ReportPath"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path -LiteralPath $ReportPath -PathType Leaf)) {
-            throw "Routing observer did not write a report: $ReportPath"
-          }
-          "report_path=$ReportPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      - name: Upload routing observation
-        if: ${{ !cancelled() && steps.observe_routing.outcome == 'success' && steps.observe_routing.outputs.report_path != '' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: qnn-routing-windows-arm64-v73-shadow-${{ github.run_attempt }}
-          path: ${{ steps.observe_routing.outputs.report_path }}
-          retention-days: 7
-          if-no-files-found: warn
 
   build-and-test-windows-arm64ec:
     if: ${{ inputs.do_all }}

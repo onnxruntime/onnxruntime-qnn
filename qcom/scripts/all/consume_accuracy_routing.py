@@ -19,8 +19,8 @@ def validate_inputs(artifact: dict, target: dict, policy: dict, expected: dict) 
     reasons = []
     producer = artifact.get("producer", {})
     manifest = artifact.get("golden_manifest", {})
-    # Producer and consumer come from the same checkout/run. Validate fields,
-    # rather than requiring the schema_version removed by the Linux producer.
+    # Validate fields rather than requiring the schema_version removed by the
+    # Linux producer. The observer may run separately from the source CI.
     if (
         artifact.get("evidence_granularity") != "testcase"
         or artifact.get("decision_granularity") not in ("none", "testcase")
@@ -157,16 +157,27 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("artifact", "target-evidence", "policy", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--source-commit", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--source-commit")
+    source.add_argument("--source-identity", type=Path, help="Expected identity of the observed CI run")
     args = parser.parse_args()
-    expected = {
-        "source_commit_sha": args.source_commit,
-        "workflow_sha": os.environ.get("GITHUB_SHA"),
-        "repository": os.environ.get("GITHUB_REPOSITORY"),
-        "workflow_ref": os.environ.get("GITHUB_WORKFLOW_REF"),
-        "run_id": os.environ.get("GITHUB_RUN_ID"),
-        "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
-    }
+    if args.source_identity is None:
+        expected = {
+            "source_commit_sha": args.source_commit,
+            "workflow_sha": os.environ.get("GITHUB_SHA"),
+            "repository": os.environ.get("GITHUB_REPOSITORY"),
+            "workflow_ref": os.environ.get("GITHUB_WORKFLOW_REF"),
+            "run_id": os.environ.get("GITHUB_RUN_ID"),
+            "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+        }
+    else:
+        try:
+            identity = json.loads(args.source_identity.read_text(encoding="utf-8"))
+            expected = {key: identity[key] for key in IDENTITY_FIELDS}
+            if not all(isinstance(value, str) and value for value in expected.values()):
+                raise ValueError("Expected non-empty identity strings")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"Invalid source identity: {error}")
     inputs = []
     read_errors = []
     for label, path in (("artifact", args.artifact), ("target", args.target_evidence), ("policy", args.policy)):
