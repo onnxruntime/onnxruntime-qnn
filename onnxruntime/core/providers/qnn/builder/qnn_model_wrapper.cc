@@ -970,6 +970,16 @@ Ort::Status QnnModelWrapper::GetTensorInfo(const OrtNodeUnitIODef& tensor, Tenso
   return Ort::Status();
 }
 
+namespace {
+// Returns true if a node in `ops` already outputs `tensor_name`.
+bool HasProducerNode(const std::vector<QnnOpProperty>& ops, const std::string& tensor_name) {
+  return std::any_of(ops.begin(), ops.end(), [&tensor_name](const QnnOpProperty& op) {
+    const auto& output_names = op.GetOutputNames();
+    return std::find(output_names.begin(), output_names.end(), tensor_name) != output_names.end();
+  });
+}
+}  // namespace
+
 // Adds a Cast node to the graph mostly to convert the unsupported input tensor type to spec specified type.
 Ort::Status QnnModelWrapper::AddCastNode(const std::string& cast_node_name,
                                          const std::string& input_name,
@@ -979,7 +989,9 @@ Ort::Status QnnModelWrapper::AddCastNode(const std::string& cast_node_name,
                                          QnnQuantParamsWrapper&& output_quant_params,
                                          std::vector<uint32_t>&& output_shape,
                                          bool do_op_validation) {
-  if (IsQnnTensorWrapperExist(output_name)) {
+  // Skip only if a Cast (or other node) producing output_name was already emitted
+  if (IsQnnTensorWrapperExist(output_name) &&
+      (do_op_validation || HasProducerNode(qnn_op_property_list_, output_name))) {
     ORT_CXX_LOG(logger_, ORT_LOGGING_LEVEL_VERBOSE,
                 ("Tensor already added, skip it: " + output_name).c_str());
     return Ort::Status();
