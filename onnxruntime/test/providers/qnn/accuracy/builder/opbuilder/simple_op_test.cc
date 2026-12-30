@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -11,35 +12,39 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <gsl/gsl>
 #include "gtest/gtest.h"
 #include "QnnOpDef.h"
 
 #include "test/providers/qnn/qnn_test_utils.h"
+
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/add_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/and_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/boolean_graph_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/div_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/log_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/mul_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/neg_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/not_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/or_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/pow_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sub_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/xor_specs.h"
-
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/log_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/neg_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/round_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sign_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/spacetodepth_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sqrt_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sub_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/unary_qdq_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/xor_specs.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
@@ -557,27 +562,6 @@ INSTANTIATE_TEST_SUITE_P(
     , QnnAcc_Pow_AccuracyTest, ::testing::ValuesIn(kPowSpecs),
     [](const ::testing::TestParamInfo<PowSpec>& i) { return std::string(i.param.name); });
 
-}  // namespace test
-}  // namespace onnxruntime
-#endif
-
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
-
-#include <algorithm>
-#include <filesystem>
-#include <functional>
-#include <optional>
-#include <string>
-#include <type_traits>
-#include <vector>
-
-#include "gtest/gtest.h"
-
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/spacetodepth_utils.h"
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
-
-namespace onnxruntime::test {
 namespace {
 
 void AssertShuffleInputData(const ModelTestBuilder& builder, const char* input_name,
@@ -741,6 +725,6 @@ TEST_F(QnnAcc_SpaceToDepth_AccuracyTest, QDQU16Block2) {
   RunSpaceToDepthQDQAccuracy<uint16_t>(kSpaceToDepthQDQU16Block2);
 }
 
-}  // namespace onnxruntime::test
-
-#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+}  // namespace test
+}  // namespace onnxruntime
+#endif

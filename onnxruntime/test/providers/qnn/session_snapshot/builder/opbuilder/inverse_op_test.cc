@@ -1,8 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS && \
-    (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include "gtest/gtest.h"
 #define QNN_INVERSE_ENABLE_SESSION_TEST_SUPPORT
@@ -68,4 +67,4 @@ INSTANTIATE_TEST_SUITE_P(
 }  // namespace test
 }  // namespace onnxruntime
 
-#endif  // Internal symbols and legacy HTP compile gates
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS

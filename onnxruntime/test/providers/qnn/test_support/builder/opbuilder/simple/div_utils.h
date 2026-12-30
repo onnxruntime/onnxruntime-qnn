@@ -8,8 +8,8 @@
 #include <string_view>
 #include <vector>
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/div_specs.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {

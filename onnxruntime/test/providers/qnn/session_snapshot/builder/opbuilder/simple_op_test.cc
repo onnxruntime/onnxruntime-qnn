@@ -5,19 +5,24 @@
 #include <string>
 #include <vector>
 #include "gtest/gtest.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/add_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/div_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/log_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/mul_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/neg_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/pow_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/round_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sign_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sqrt_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sub_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/unary_qdq_utils.h"
 
 namespace onnxruntime {
@@ -249,25 +254,6 @@ TEST_F(QnnSnapshot_DepthToSpace_SessionTest, ConvQuantizedInputCrdU8) {
   AssertSessionSnapshotJson(BuildDepthToSpaceQDQU8ConvSessionModel(spec), options, spec.opset, spec.golden_name, "session_snapshot/builder/opbuilder/simple_g07", [&](const nlohmann::json& graph) { AssertDepthToSpaceQuantizedProducerGraph(graph, spec); }, __FILE__);
 }
 
-}  // namespace test
-}  // namespace onnxruntime
-#endif
-
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS && \
-    (defined(__linux__) || defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
-
-#include <string>
-#include <vector>
-#include "gtest/gtest.h"
-#include "test/providers/qnn/session_snapshot/session_snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/add_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/div_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/mul_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/pow_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sub_utils.h"
-
-namespace onnxruntime {
-namespace test {
 class QnnSnapshot_Add_SessionTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<AddSpec> {};
 
 TEST_P(QnnSnapshot_Add_SessionTest, Case) {

@@ -8,8 +8,8 @@
 #include <string_view>
 #include <vector>
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/mul_specs.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
@@ -81,7 +81,7 @@ inline void AssertMulOutputQuantization(const nlohmann::json& graph, const MulSp
     // Preserve the declared U16 output's encoded interval in 255 U8 steps.
     // 65535 / 255 is 257; adding 128 before division rounds to the nearest integer.
     AssertQnnGraphScaleZeroPoint(tensors.at("qdq_out_q_out_native"), params.scale * 257.0f,
-                              (static_cast<int32_t>(params.zero_point) + 128) / 257);
+                                 (static_cast<int32_t>(params.zero_point) + 128) / 257);
   }
 }
 
@@ -158,7 +158,7 @@ inline void AssertMulGraph(const nlohmann::json& graph, const MulSpec& spec) {
     // Widening the first input preserves its encoded interval with 257 U16 steps per U8 step.
     const auto params = GetTestInputQuantParams<uint8_t>(inputs[0]);
     AssertQnnGraphScaleZeroPoint(tensors.at("qdq_in0_q_out_convert"), params.scale / 257.0f,
-                              static_cast<int32_t>(params.zero_point) * 257);
+                                 static_cast<int32_t>(params.zero_point) * 257);
   }
   if (mode == "u16" || mode == "mixed_inputs" || mode == "mixed_output") {
     AssertMulOutputQuantization<uint16_t>(graph, spec);
