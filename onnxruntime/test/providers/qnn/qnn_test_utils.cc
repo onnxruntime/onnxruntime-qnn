@@ -420,7 +420,8 @@ void InferenceModel(const std::string& model_data,
                     const std::unordered_map<std::string, std::string>& session_option_pairs,
                     std::optional<GraphOptimizationLevel> graph_optimization_level,
                     std::function<void(const Ort::Session&)>* graph_checker,
-                    Ort::CustomOpDomain* custom_op_domain) {
+                    Ort::CustomOpDomain* custom_op_domain,
+                    QnnTestLogCapture* log_capture) {
   RegisteredEpDeviceUniquePtr registered_ep_device;
   const std::string& registration_name = "QNNExecutionProvider";
   Ort::SessionOptions session_options;
@@ -442,6 +443,9 @@ void InferenceModel(const std::string& model_data,
 
   for (auto key_value : session_option_pairs) {
     session_options.AddConfigEntry(key_value.first.c_str(), key_value.second.c_str());
+  }
+  if (log_capture != nullptr) {
+    AttachQnnTestLogCapture(session_options, *log_capture);
   }
 
   Ort::RunOptions ort_run_options;

@@ -40,13 +40,21 @@ GetTestModelFn BuildDQLayerNormSignFixupTestCase(bool x_signed, bool scale_signe
                                                  bool boundary_beta = false,
                                                  std::optional<int32_t> scale_zero_point = std::nullopt,
                                                  std::optional<int32_t> bias_zero_point = std::nullopt,
-                                                 int64_t axis = -1) {
+                                                 int64_t axis = -1,
+                                                 std::optional<std::vector<int64_t>> scale_bias_shape_arg = std::nullopt,
+                                                 std::optional<ONNXTensorElementDataType> output_type = std::nullopt,
+                                                 float scale_quant_step = 0.01f) {
   return [x_signed, scale_signed, scale_per_channel, bias_kind, boundary_gamma, boundary_beta,
-          scale_zero_point, bias_zero_point, axis](ModelTestBuilder& builder) -> void {
+          scale_zero_point, bias_zero_point, axis, scale_bias_shape_arg, output_type,
+          scale_quant_step](ModelTestBuilder& builder) -> void {
     constexpr int64_t N = 1;
     constexpr int64_t S = 8;
     constexpr int64_t C = 16;
-    const std::vector<int64_t> scale_bias_shape = {C};
+    const std::vector<int64_t> scale_bias_shape = scale_bias_shape_arg.value_or(std::vector<int64_t>{C});
+    size_t parameter_count = 1;
+    for (int64_t dim : scale_bias_shape) {
+      parameter_count *= static_cast<size_t>(dim);
+    }
 
     // X: quantized input, dequantized before feeding LayerNormalization.
     constexpr float kXScale = 0.02f;
@@ -64,15 +72,19 @@ GetTestModelFn BuildDQLayerNormSignFixupTestCase(bool x_signed, bool scale_signe
     }
     x_f32_name = "x_f32";
 
-    constexpr float kScaleScale = 0.01f;
-    // Scale (gamma): per-channel values in [0.8, 1.2]. When `boundary_gamma` is set, the first
-    // and last channel are pushed to +/-1.28 instead -- at kScaleScale=0.01 that's exactly the
+    constexpr float kDefaultScaleQuantStep = 0.01f;
+    // Scale (gamma): channel values in [0.8, 1.2], with a small row variation for broadcast shapes.
+    // When `boundary_gamma` is set, the first and last element are pushed to +/-1.28 instead --
+    // at the default scale step of 0.01 that's exactly the
     // raw-byte extremes (q=-128 signed / q=0 unsigned, q=127 signed / q=255 unsigned), so the
     // +/-128 zero-point shift in FlipFixedPoint8Sign gets exercised at both ends of the 8-bit
     // range instead of only the narrow mid-range values the other tests use.
-    std::vector<float> gamma_values(static_cast<size_t>(C));
-    for (int64_t i = 0; i < C; ++i) {
-      gamma_values[static_cast<size_t>(i)] = 0.8f + 0.4f * (static_cast<float>(i) / static_cast<float>(C - 1));
+    std::vector<float> gamma_values(parameter_count);
+    for (size_t i = 0; i < parameter_count; ++i) {
+      const size_t channel = i % static_cast<size_t>(C);
+      const size_t row = i / static_cast<size_t>(C);
+      gamma_values[i] = 0.8f + 0.4f * (static_cast<float>(channel) / static_cast<float>(C - 1)) +
+                        0.04f * (static_cast<float>(row) / static_cast<float>(S - 1));
     }
     if (boundary_gamma) {
       gamma_values.front() = -1.28f;
@@ -80,59 +92,64 @@ GetTestModelFn BuildDQLayerNormSignFixupTestCase(bool x_signed, bool scale_signe
     }
     if (scale_signed) {
       const int8_t zp = static_cast<int8_t>(scale_zero_point.value_or(0));
-      std::vector<int8_t> q_values(static_cast<size_t>(C));
-      for (int64_t i = 0; i < C; ++i) {
-        q_values[static_cast<size_t>(i)] =
-            static_cast<int8_t>(std::lround(gamma_values[static_cast<size_t>(i)] / kScaleScale) + zp);
+      std::vector<int8_t> q_values(parameter_count);
+      for (size_t i = 0; i < parameter_count; ++i) {
+        q_values[i] = static_cast<int8_t>(std::lround(gamma_values[i] / kDefaultScaleQuantStep) + zp);
       }
       builder.MakeInitializer<int8_t>("scale_q", scale_bias_shape, q_values);
       if (scale_per_channel) {
-        std::vector<float> scales(static_cast<size_t>(C), kScaleScale);
+        std::vector<float> scales(static_cast<size_t>(C), scale_quant_step);
         std::vector<int8_t> zps(static_cast<size_t>(C), zp);
         builder.AddDequantizeLinearNode<int8_t>("dq_scale", "scale_q", scales, zps, "scale_f32",
-                                                {builder.MakeScalarAttribute("axis", static_cast<int64_t>(0))});
+                                                {builder.MakeScalarAttribute("axis", static_cast<int64_t>(scale_bias_shape.size() - 1))});
       } else {
-        builder.AddDequantizeLinearNode<int8_t>("dq_scale", "scale_q", kScaleScale, zp, "scale_f32");
+        builder.AddDequantizeLinearNode<int8_t>("dq_scale", "scale_q", scale_quant_step, zp, "scale_f32");
       }
     } else {
       const uint8_t zp = static_cast<uint8_t>(scale_zero_point.value_or(128));
-      std::vector<uint8_t> q_values(static_cast<size_t>(C));
-      for (int64_t i = 0; i < C; ++i) {
-        const float shifted = gamma_values[static_cast<size_t>(i)] / kScaleScale + static_cast<float>(zp);
-        q_values[static_cast<size_t>(i)] = static_cast<uint8_t>(std::lround(shifted));
+      std::vector<uint8_t> q_values(parameter_count);
+      for (size_t i = 0; i < parameter_count; ++i) {
+        const float shifted = gamma_values[i] / kDefaultScaleQuantStep + static_cast<float>(zp);
+        q_values[i] = static_cast<uint8_t>(std::lround(shifted));
       }
       builder.MakeInitializer<uint8_t>("scale_q", scale_bias_shape, q_values);
       if (scale_per_channel) {
-        std::vector<float> scales(static_cast<size_t>(C), kScaleScale);
+        std::vector<float> scales(static_cast<size_t>(C), scale_quant_step);
         std::vector<uint8_t> zps(static_cast<size_t>(C), zp);
         builder.AddDequantizeLinearNode<uint8_t>("dq_scale", "scale_q", scales, zps, "scale_f32",
-                                                 {builder.MakeScalarAttribute("axis", static_cast<int64_t>(0))});
+                                                 {builder.MakeScalarAttribute("axis", static_cast<int64_t>(scale_bias_shape.size() - 1))});
       } else {
-        builder.AddDequantizeLinearNode<uint8_t>("dq_scale", "scale_q", kScaleScale, zp, "scale_f32");
+        builder.AddDequantizeLinearNode<uint8_t>("dq_scale", "scale_q", scale_quant_step, zp, "scale_f32");
       }
     }
 
-    // Bias (beta): values in [0, 0.5].
+    // Bias (beta): channel values in [0, 0.5], with a small row variation for broadcast shapes.
     //   kNone: no bias input at all.
     //   kInt32: plain SFIXED_POINT_32-style quantized bias via DequantizeLinear from int32,
     //           matching what real QDQ tooling emits for LayerNorm bias.
     //   kMatched8Bit / kMismatched8Bit: bias is 8-bit, either the same or the opposite sign as X.
     std::vector<std::string> layer_norm_inputs = {x_f32_name, "scale_f32"};
     if (bias_kind == BiasKind::kInt32) {
-      std::vector<int32_t> bias_q_values(static_cast<size_t>(C));
-      for (int64_t i = 0; i < C; ++i) {
-        const float beta = 0.5f * (static_cast<float>(i) / static_cast<float>(C - 1));
-        bias_q_values[static_cast<size_t>(i)] = static_cast<int32_t>(std::lround(beta / (kXScale * kScaleScale)));
+      std::vector<int32_t> bias_q_values(parameter_count);
+      for (size_t i = 0; i < parameter_count; ++i) {
+        const size_t channel = i % static_cast<size_t>(C);
+        const size_t row = i / static_cast<size_t>(C);
+        const float beta = 0.5f * (static_cast<float>(channel) / static_cast<float>(C - 1)) +
+                           0.1f * (static_cast<float>(row) / static_cast<float>(S - 1));
+        bias_q_values[i] = static_cast<int32_t>(std::lround(beta / (kXScale * scale_quant_step)));
       }
       builder.MakeInitializer<int32_t>("bias_q", scale_bias_shape, bias_q_values);
-      builder.AddDequantizeLinearNode<int32_t>("dq_bias", "bias_q", kXScale * kScaleScale, static_cast<int32_t>(0),
+      builder.AddDequantizeLinearNode<int32_t>("dq_bias", "bias_q", kXScale * scale_quant_step, static_cast<int32_t>(0),
                                                "bias_f32");
       layer_norm_inputs.push_back("bias_f32");
     } else if (bias_kind == BiasKind::kMatched8Bit || bias_kind == BiasKind::kMismatched8Bit) {
       constexpr float kBiasScale = 0.01f;
-      std::vector<float> beta_values(static_cast<size_t>(C));
-      for (int64_t i = 0; i < C; ++i) {
-        beta_values[static_cast<size_t>(i)] = 0.5f * (static_cast<float>(i) / static_cast<float>(C - 1));
+      std::vector<float> beta_values(parameter_count);
+      for (size_t i = 0; i < parameter_count; ++i) {
+        const size_t channel = i % static_cast<size_t>(C);
+        const size_t row = i / static_cast<size_t>(C);
+        beta_values[i] = 0.5f * (static_cast<float>(channel) / static_cast<float>(C - 1)) +
+                         0.1f * (static_cast<float>(row) / static_cast<float>(S - 1));
       }
       // boundary_beta forces the first/last channel to the raw-byte extremes, mirroring
       // boundary_gamma's coverage of the +/-128 shift's edge cases but for the bias operand.
@@ -143,19 +160,18 @@ GetTestModelFn BuildDQLayerNormSignFixupTestCase(bool x_signed, bool scale_signe
       const bool bias_signed = (bias_kind == BiasKind::kMatched8Bit) ? x_signed : !x_signed;
       if (bias_signed) {
         const int8_t zp = static_cast<int8_t>(bias_zero_point.value_or(0));
-        std::vector<int8_t> bias_q_values(static_cast<size_t>(C));
-        for (int64_t i = 0; i < C; ++i) {
-          bias_q_values[static_cast<size_t>(i)] =
-              static_cast<int8_t>(std::lround(beta_values[static_cast<size_t>(i)] / kBiasScale) + zp);
+        std::vector<int8_t> bias_q_values(parameter_count);
+        for (size_t i = 0; i < parameter_count; ++i) {
+          bias_q_values[i] = static_cast<int8_t>(std::lround(beta_values[i] / kBiasScale) + zp);
         }
         builder.MakeInitializer<int8_t>("bias_q", scale_bias_shape, bias_q_values);
         builder.AddDequantizeLinearNode<int8_t>("dq_bias", "bias_q", kBiasScale, zp, "bias_f32");
       } else {
         const uint8_t zp = static_cast<uint8_t>(bias_zero_point.value_or(128));
-        std::vector<uint8_t> bias_q_values(static_cast<size_t>(C));
-        for (int64_t i = 0; i < C; ++i) {
-          const float shifted = beta_values[static_cast<size_t>(i)] / kBiasScale + static_cast<float>(zp);
-          bias_q_values[static_cast<size_t>(i)] = static_cast<uint8_t>(std::lround(shifted));
+        std::vector<uint8_t> bias_q_values(parameter_count);
+        for (size_t i = 0; i < parameter_count; ++i) {
+          const float shifted = beta_values[i] / kBiasScale + static_cast<float>(zp);
+          bias_q_values[i] = static_cast<uint8_t>(std::lround(shifted));
         }
         builder.MakeInitializer<uint8_t>("bias_q", scale_bias_shape, bias_q_values);
         builder.AddDequantizeLinearNode<uint8_t>("dq_bias", "bias_q", kBiasScale, zp, "bias_f32");
@@ -167,7 +183,11 @@ GetTestModelFn BuildDQLayerNormSignFixupTestCase(bool x_signed, bool scale_signe
                     {builder.MakeScalarAttribute("axis", axis),
                      builder.MakeScalarAttribute("epsilon", 1e-5f)});
 
-    if (x_signed) {
+    const auto y_type = output_type.value_or(x_signed ? ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8
+                                                      : ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8);
+    if (y_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16) {
+      builder.AddQuantizeLinearNode<uint16_t>("q_y", "y_f32", 0.05f, uint16_t{128}, "output");
+    } else if (y_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8) {
       builder.AddQuantizeLinearNode<int8_t>("q_y", "y_f32", 0.05f, static_cast<int8_t>(0), "output");
     } else {
       builder.AddQuantizeLinearNode<uint8_t>("q_y", "y_f32", 0.05f, static_cast<uint8_t>(128), "output");
@@ -188,9 +208,24 @@ ProviderOptions GetProviderOptions() {
 
 // Compare CPU vs QNN outputs with ±1 LSB tolerance for quantized LayerNorm.
 // Tolerance accounts for benign rounding differences between CPU and HTP kernels.
+template <typename T>
+void VerifyQuantizedOutput(const Ort::Value& cpu_output, const Ort::Value& qnn_output,
+                           size_t element_count, int max_abs_diff) {
+  const T* expected = cpu_output.GetTensorData<T>();
+  const T* actual = qnn_output.GetTensorData<T>();
+  for (size_t i = 0; i < element_count; ++i) {
+    const int diff = std::abs(static_cast<int>(expected[i]) - static_cast<int>(actual[i]));
+    EXPECT_LE(diff, max_abs_diff) << "Output element " << i << " differs by " << diff
+                                  << " (cpu_ref=" << static_cast<int>(expected[i])
+                                  << ", qnn=" << static_cast<int>(actual[i]) << ")";
+  }
+}
+
 void RunAndVerifyLayerNormOutput(const GetTestModelFn& build_test_case, ProviderOptions provider_options,
                                  int opset_version, ExpectedEPNodeAssignment expected_ep_assignment,
-                                 int max_abs_diff = 1) {
+                                 int max_abs_diff = 1,
+                                 std::optional<ONNXTensorElementDataType> expected_output_type = std::nullopt,
+                                 QnnTestLogCapture* log_capture = nullptr) {
   ModelTestBuilder helper;
   build_test_case(helper);
 
@@ -210,32 +245,29 @@ void RunAndVerifyLayerNormOutput(const GetTestModelFn& build_test_case, Provider
 
   std::vector<Ort::Value> qnn_outputs;
   InferenceModel(model_data, "DQLayerNormFusion_qnn", provider_options, expected_ep_assignment,
-                 helper.feeds_, qnn_outputs);
+                 helper.feeds_, qnn_outputs,
+                 log_capture == nullptr ? OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR
+                                        : OrtLoggingLevel::ORT_LOGGING_LEVEL_VERBOSE,
+                 {}, std::nullopt, nullptr, nullptr, log_capture);
 
   ASSERT_EQ(cpu_outputs.size(), qnn_outputs.size());
   for (size_t out_idx = 0; out_idx < cpu_outputs.size(); ++out_idx) {
     auto type_info = cpu_outputs[out_idx].GetTensorTypeAndShapeInfo();
     const size_t element_count = type_info.GetElementCount();
     const auto elem_type = type_info.GetElementType();
+    const auto qnn_type_info = qnn_outputs[out_idx].GetTensorTypeAndShapeInfo();
+    ASSERT_EQ(qnn_type_info.GetElementType(), elem_type);
+    ASSERT_EQ(qnn_type_info.GetShape(), type_info.GetShape());
+    if (expected_output_type.has_value()) {
+      EXPECT_EQ(elem_type, expected_output_type.value());
+    }
 
     if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) {
-      const uint8_t* expected = cpu_outputs[out_idx].GetTensorData<uint8_t>();
-      const uint8_t* actual = qnn_outputs[out_idx].GetTensorData<uint8_t>();
-      for (size_t i = 0; i < element_count; ++i) {
-        const int diff = std::abs(static_cast<int>(expected[i]) - static_cast<int>(actual[i]));
-        EXPECT_LE(diff, max_abs_diff) << "Output element " << i << " differs by " << diff
-                                      << " (cpu_ref=" << static_cast<int>(expected[i])
-                                      << ", qnn=" << static_cast<int>(actual[i]) << ")";
-      }
+      VerifyQuantizedOutput<uint8_t>(cpu_outputs[out_idx], qnn_outputs[out_idx], element_count, max_abs_diff);
     } else if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8) {
-      const int8_t* expected = cpu_outputs[out_idx].GetTensorData<int8_t>();
-      const int8_t* actual = qnn_outputs[out_idx].GetTensorData<int8_t>();
-      for (size_t i = 0; i < element_count; ++i) {
-        const int diff = std::abs(static_cast<int>(expected[i]) - static_cast<int>(actual[i]));
-        EXPECT_LE(diff, max_abs_diff) << "Output element " << i << " differs by " << diff
-                                      << " (cpu_ref=" << static_cast<int>(expected[i])
-                                      << ", qnn=" << static_cast<int>(actual[i]) << ")";
-      }
+      VerifyQuantizedOutput<int8_t>(cpu_outputs[out_idx], qnn_outputs[out_idx], element_count, max_abs_diff);
+    } else if (elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16) {
+      VerifyQuantizedOutput<uint16_t>(cpu_outputs[out_idx], qnn_outputs[out_idx], element_count, max_abs_diff);
     } else {
       FAIL() << "RunAndVerifyLayerNormOutput: unexpected output element type " << elem_type;
     }
@@ -262,11 +294,14 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_UnsignedX_SignedScale) {
   opts["dump_json_qnn_graph"] = "1";
   opts["json_qnn_graph_dir"] = json_dir.string();
 
+  QnnTestLogCapture fusion_logs;
   RunAndVerifyLayerNormOutput(
       BuildDQLayerNormSignFixupTestCase(/*x_signed=*/false, /*scale_signed=*/true, /*scale_per_channel=*/false,
                                         BiasKind::kInt32),
-      opts, 17, ExpectedEPNodeAssignment::All);
+      opts, 17, ExpectedEPNodeAssignment::All, /*max_abs_diff=*/1,
+      ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, &fusion_logs);
 
+  EXPECT_GT(fusion_logs.CountContaining("DQLayerNormFusion matched and validated"), 0u);
   AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
   // Prove DQLayerNormFusion actually fired (not the default op-builder, which would leave the
   // scale as SFIXED_POINT_8): scale must be converted to UFIXED_POINT_8 with offset = 0 - 128 = -128.
@@ -387,13 +422,63 @@ TEST_F(QnnHTPBackendTests, DQLayerNormFusion_BiasOnly_SignedX_MismatchedUnsigned
 // CPU EP verifies the rejection behavior.
 TEST_F(QnnHTPBackendTests, DQLayerNormFusion_Skip_PerChannelScale) {
   ProviderOptions opts = GetProviderOptions();
+  QnnTestLogCapture fusion_logs;
 
   // Start from matched bias (int32) so the only rejection reason is per-channel scale.
-  RunQnnModelTest(
+  RunAndVerifyLayerNormOutput(
       BuildDQLayerNormSignFixupTestCase(/*x_signed=*/false, /*scale_signed=*/true, /*scale_per_channel=*/true,
                                         BiasKind::kInt32),
-      opts, 17,
-      EPVerificationParams{ExpectedEPNodeAssignment::None, ElementwiseAbsoluteVerifier(1e-2f)});
+      opts, 17, ExpectedEPNodeAssignment::None, /*max_abs_diff=*/1,
+      ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, &fusion_logs);
+  EXPECT_GT(fusion_logs.CountContaining("DQLayerNormFusion rejected: scale quant params are not per-tensor"), 0u);
+}
+
+// [S, C] scale and bias broadcast to [1, S, C]. The builder's decomposition needs an
+// identity scale, which this signed encoding cannot represent (127 * 0.005 < 1).
+TEST_F(QnnHTPBackendTests, DQLayerNormFusion_BroadcastScaleBiasShape_FallsBackToCpu) {
+  QnnTestLogCapture fusion_logs;
+
+  RunAndVerifyLayerNormOutput(
+      BuildDQLayerNormSignFixupTestCase(/*x_signed=*/false, /*scale_signed=*/true, /*scale_per_channel=*/false,
+                                        BiasKind::kInt32, /*boundary_gamma=*/false,
+                                        /*boundary_beta=*/false, std::nullopt, std::nullopt,
+                                        /*axis=*/2, std::vector<int64_t>{8, 16}, std::nullopt,
+                                        /*scale_quant_step=*/0.005f),
+      GetProviderOptions(), 17, ExpectedEPNodeAssignment::None, /*max_abs_diff=*/0,
+      ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, &fusion_logs);
+
+  EXPECT_GT(fusion_logs.CountContaining(
+                "DQLayerNormFusion rejected: scale shape requires the default op-builder's rank/decomposition handling"),
+            0u);
+}
+
+// The default builder widens the UINT8 activation before LayerNorm to produce the UINT16 output.
+TEST_F(QnnHTPBackendTests, DQLayerNormFusion_MixedInputOutputPrecision) {
+  const std::filesystem::path json_dir = "DQLayerNormFusion_MixedInputOutputPrecision";
+  std::filesystem::remove_all(json_dir);
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  ASSERT_TRUE(std::filesystem::create_directory(json_dir));
+  auto cleanup = gsl::finally([&json_dir]() { std::filesystem::remove_all(json_dir); });
+
+  ProviderOptions opts = GetProviderOptions();
+  opts["dump_json_qnn_graph"] = "1";
+  opts["json_qnn_graph_dir"] = json_dir.string();
+  QnnTestLogCapture fusion_logs;
+
+  RunAndVerifyLayerNormOutput(
+      BuildDQLayerNormSignFixupTestCase(/*x_signed=*/false, /*scale_signed=*/false, /*scale_per_channel=*/false,
+                                        BiasKind::kInt32, /*boundary_gamma=*/false,
+                                        /*boundary_beta=*/false, std::nullopt, std::nullopt,
+                                        /*axis=*/-1, std::nullopt, ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16),
+      opts, 21, ExpectedEPNodeAssignment::All, /*max_abs_diff=*/1,
+      ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16, &fusion_logs);
+
+  EXPECT_EQ(fusion_logs.CountContaining("DQLayerNormFusion matched and validated"), 0u);
+  EXPECT_GT(fusion_logs.CountContaining("DQLayerNormFusion rejected: neither scale nor bias needs resigning"), 0u);
+  AssertOpInQnnGraph(json_dir, "LayerNorm", 1);
+  AssertOpInQnnGraph(json_dir, "Convert", 1);
+  AssertOpInputInQnnGraph(json_dir, "LayerNorm", /*input_index=*/0, QNN_DATATYPE_UFIXED_POINT_16);
+  AssertOpOutputInQnnGraph(json_dir, "LayerNorm", QNN_DATATYPE_UFIXED_POINT_16);
 }
 
 // Unsigned X + mismatched signed scale + mismatched signed 8-bit bias. Even though the scale

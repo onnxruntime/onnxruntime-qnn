@@ -961,7 +961,8 @@ void InferenceModel(const std::string& model_data,
                     const std::unordered_map<std::string, std::string>& session_option_pairs = {},
                     std::optional<GraphOptimizationLevel> graph_optimization_level = std::nullopt,
                     std::function<void(const Ort::Session&)>* graph_checker = nullptr,
-                    Ort::CustomOpDomain* custom_op_domain = nullptr);
+                    Ort::CustomOpDomain* custom_op_domain = nullptr,
+                    QnnTestLogCapture* log_capture = nullptr);
 
 // Creates a session with the QNN EP for the given serialized model and verifies node-to-EP
 // assignment, WITHOUT running inference. Use for the qti_aisw block ops (Buffer / StatefulLstm /
