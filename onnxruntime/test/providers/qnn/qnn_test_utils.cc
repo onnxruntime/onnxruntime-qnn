@@ -8,6 +8,14 @@
 #if !defined(ORT_MINIMAL_BUILD)
 
 #include "test/providers/qnn/qnn_test_utils.h"
+
+#include <cstdlib>
+
+// QnnHtpDevice.h and QnnGpuDevice.h both define struct _QnnDevice_DeviceInfoExtension_t, so they cannot be
+// included in the same translation unit. Rename the GPU header's tag while including it.
+#define _QnnDevice_DeviceInfoExtension_t _QnnGpuDevice_DeviceInfoExtension_t
+#include "GPU/QnnGpuDevice.h"
+#undef _QnnDevice_DeviceInfoExtension_t
 #include <cassert>
 #include <cstring>
 #include <limits>
@@ -789,6 +797,12 @@ void QnnGPUBackendTests::SetUp() {
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_ERROR, "Failed to check if QNN GPU backend is available.");
     FAIL();
   }
+
+  Ort::Status query_status = EnsurePlatformAttributes(logger);
+  if (!query_status.IsOK()) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING,
+                ("QueryQnnPlatformAttributesDirectly failed: " + query_status.GetErrorMessage()).c_str());
+  }
 }
 
 static BackendSupport GetIRSupport();
@@ -872,6 +886,8 @@ BackendSupport QnnCPUBackendTests::cached_cpu_support_ = BackendSupport::SUPPORT
 BackendSupport QnnCPUBackendTests::cached_ir_support_ = BackendSupport::SUPPORT_UNKNOWN;
 BackendSupport QnnIRBackendTests::cached_ir_support_ = BackendSupport::SUPPORT_UNKNOWN;
 BackendSupport QnnGPUBackendTests::cached_gpu_support_ = BackendSupport::SUPPORT_UNKNOWN;
+
+std::optional<QnnGPUBackendTests::QnnPlatformAttributes> QnnGPUBackendTests::cached_platform_attrs_ = std::nullopt;
 
 std::optional<QnnHTPBackendTests::QnnPlatformAttributes> QnnHTPBackendTests::cached_platform_attrs_ = std::nullopt;
 
@@ -1014,6 +1030,174 @@ Ort::Status QnnHTPBackendTests::QueryQnnPlatformAttributesDirectly(QnnHTPBackend
         out.soc_model = oc.socModel;
         out.dlbc_supported = oc.dlbcSupport;
         out.htp_arch = oc.arch;
+        break;
+      }
+    }
+  } else {
+    ret = Ort::Status("Unsupported QNN device platform info version", ORT_FAIL);
+  }
+
+  // Free platform info
+  if (freePlatformInfoFn) {
+    freePlatformInfoFn(log_handle, platform_info_ptr);
+  }
+
+  // Free log handle
+  if (log_handle && logFreeFn) {
+    logFreeFn(log_handle);
+  }
+
+  // Unload library
+  UnloadDynamicLibraryImpl(qnn_lib_handle);
+
+  return ret;
+}
+
+Ort::Status QnnGPUBackendTests::EnsurePlatformAttributes(const Ort::Logger& logger) {
+  if (cached_platform_attrs_.has_value()) {
+    return Ort::Status();
+  }
+
+  QnnPlatformAttributes attrs;
+  Ort::Status query_status = QueryQnnPlatformAttributesDirectly(attrs, logger);
+  if (!query_status.IsOK()) {
+    return query_status;
+  }
+
+  std::stringstream ss;
+  ss << "QNN platform attributes: "
+     << "Adreno tier: " << attrs.adreno_tier
+     << ", SDK version: " << attrs.sdk_version;
+
+  std::cout << ss.str() << std::endl;
+  cached_platform_attrs_ = attrs;
+  return Ort::Status();
+}
+
+/**
+ * @brief Queries QNN platform attributes by directly calling QNN APIs.
+ *
+ * This function loads the QNN GPU backend library, and retrieves platform attributes
+ * such as version, platform ID, and platform name.
+ *
+ * @param[out] out
+ *   Reference to a QnnPlatformAttributes struct that will be populated with the queried attributes
+ *   if the function succeeds.
+ * @param[in] logger
+ *   Logger instance for logging warnings and errors.
+ *
+ * @return Status
+ *   Returns Status::OK() on success. On failure, returns a Status object with an appropriate error code and message.
+ *
+ * @error
+ *   - If the QNN backend library cannot be loaded, returns an error status.
+ *   - If required QNN API symbols cannot be resolved, returns an error status.
+ *   - If QNN context initialization or attribute querying fails, returns an error status.
+ *   - In all error cases, the output parameter 'out' is not modified.
+ */
+Ort::Status QnnGPUBackendTests::QueryQnnPlatformAttributesDirectly(QnnGPUBackendTests::QnnPlatformAttributes& out, const Ort::Logger& logger) {
+  void* qnn_lib_handle = nullptr;
+
+#if defined(_WIN32)
+  const std::string backend_path = "QnnGpu.dll";
+#else
+  const std::string backend_path = "libQnnGpu.so";
+#endif
+
+  // Load QNN GPU backend library using self-contained implementation
+  qnn_lib_handle = LoadDynamicLibraryImpl(backend_path);
+  if (!qnn_lib_handle) {
+    return Ort::Status(("Failed to load QNN GPU backend library: " + backend_path).c_str(), ORT_FAIL);
+  }
+
+  // Get QNN interface providers function
+  using QnnInterfaceGetProvidersFn_t = Qnn_ErrorHandle_t (*)(const QnnInterface_t***, uint32_t*);
+  QnnInterfaceGetProvidersFn_t qnn_interface_get_providers = nullptr;
+
+  qnn_interface_get_providers = reinterpret_cast<QnnInterfaceGetProvidersFn_t>(
+      GetSymbolFromLibraryImpl(qnn_lib_handle, "QnnInterface_getProviders"));
+  if (!qnn_interface_get_providers) {
+    UnloadDynamicLibraryImpl(qnn_lib_handle);
+    return Ort::Status("Failed to get QnnInterface_getProviders symbol", ORT_FAIL);
+  }
+
+  // Get QNN interface
+  const QnnInterface_t** interface_providers = nullptr;
+  uint32_t num_providers = 0;
+  Qnn_ErrorHandle_t qnn_status = qnn_interface_get_providers(&interface_providers, &num_providers);
+
+  if (qnn_status != QNN_SUCCESS || num_providers == 0 || !interface_providers) {
+    UnloadDynamicLibraryImpl(qnn_lib_handle);
+    return Ort::Status("QnnInterface_getProviders failed", ORT_FAIL);
+  }
+
+  // Use the first provider
+  const QnnInterface_t* qnn_interface = interface_providers[0];
+  if (!qnn_interface) {
+    UnloadDynamicLibraryImpl(qnn_lib_handle);
+    return Ort::Status("QnnInterface_getProviders failed", ORT_FAIL);
+  }
+
+  // Extract function pointers from the versioned interface
+  auto logCreateFn = qnn_interface->QNN_INTERFACE_VER_NAME.logCreate;
+  auto logFreeFn = qnn_interface->QNN_INTERFACE_VER_NAME.logFree;
+  auto getPlatformInfoFn = qnn_interface->QNN_INTERFACE_VER_NAME.deviceGetPlatformInfo;
+  auto freePlatformInfoFn = qnn_interface->QNN_INTERFACE_VER_NAME.deviceFreePlatformInfo;
+  auto backendGetBuildIdFn = qnn_interface->QNN_INTERFACE_VER_NAME.backendGetBuildId;
+
+  // Create a log handle (optional, can pass nullptr)
+  Qnn_LogHandle_t log_handle = nullptr;
+  if (logCreateFn) {
+    qnn_status = logCreateFn(nullptr, QNN_LOG_LEVEL_WARN, &log_handle);
+    if (qnn_status != QNN_SUCCESS) {
+      ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_WARNING, "Failed to create QNN log handle, continuing without logging");
+    }
+  }
+
+  // Get platform info
+  const QnnDevice_PlatformInfo_t* platform_info_ptr = nullptr;
+  if (!getPlatformInfoFn) {
+    if (log_handle && logFreeFn) {
+      logFreeFn(log_handle);
+    }
+    UnloadDynamicLibraryImpl(qnn_lib_handle);
+    return Ort::Status("deviceGetPlatformInfo function not available", ORT_FAIL);
+  }
+
+  qnn_status = getPlatformInfoFn(log_handle, &platform_info_ptr);
+
+  if (qnn_status != QNN_SUCCESS || !platform_info_ptr) {
+    if (log_handle && logFreeFn) {
+      logFreeFn(log_handle);
+    }
+    UnloadDynamicLibraryImpl(qnn_lib_handle);
+    return Ort::Status("deviceGetPlatformInfo failed", ORT_FAIL);
+  }
+
+  auto ret = Ort::Status();
+  // Extract platform attributes
+  if (platform_info_ptr->version == QNN_DEVICE_PLATFORM_INFO_VERSION_1) {
+    const QnnDevice_PlatformInfoV1_t& p = platform_info_ptr->v1;
+
+    // Get SDK version.
+    if (backendGetBuildIdFn) {
+      char* backend_build_id = nullptr;
+      qnn_status = backendGetBuildIdFn((const char**)&backend_build_id);
+      if (qnn_status == QNN_SUCCESS) {
+        out.sdk_version = std::string(backend_build_id);
+      }
+    }
+
+    // Extract GPU-specific device info
+    for (uint32_t i = 0; i < p.numHwDevices; ++i) {
+      const QnnDevice_HardwareDeviceInfo_t& dev = p.hwDevices[i];
+      if (dev.version != QNN_DEVICE_HARDWARE_DEVICE_INFO_VERSION_1) continue;
+
+      const QnnDevice_HardwareDeviceInfoV1_t& devV1 = dev.v1;
+      const auto* gpu_ext = reinterpret_cast<const QnnGpuDevice_DeviceInfoExtension_t*>(devV1.deviceInfoExtension);
+
+      if (gpu_ext && gpu_ext->option == QNN_GPU_DEVICE_INFO_EXTENSION_V1 && gpu_ext->deviceInfoV1.adrenoTier) {
+        out.adreno_tier = static_cast<uint32_t>(std::strtoul(gpu_ext->deviceInfoV1.adrenoTier, nullptr, 10));
         break;
       }
     }
