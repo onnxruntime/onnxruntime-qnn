@@ -23,9 +23,11 @@ struct QnnTestQparams {
   uint32_t zero_point;
 };
 
-// Generates the first draw of the legacy ModelTestBuilder random stream.
+// Samples the high 24 bits of a seeded MT19937 stream. Passing sample_offset
+// lets a multi-input fixture consume successive, non-overlapping draws.
 std::vector<float> MakeRandomFloatInput(const std::vector<int64_t>& shape,
-                                        const RandomFloatInputSpec& spec);
+                                        const RandomFloatInputSpec& spec,
+                                        uint64_t sample_offset = 0);
 
 QnnTestQparams ComputeTestQparams(float min, float max, QnnTestQuantType type,
                                   bool symmetric = false);

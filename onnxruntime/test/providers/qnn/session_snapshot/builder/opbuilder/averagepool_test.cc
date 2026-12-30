@@ -14,6 +14,7 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/test_support/builder/opbuilder/pool/averagepool_specs.h"
+#include "test/providers/qnn/test_support/qnn_test_data.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 #include "test/unittest_util/qdq_test_utils.h"
@@ -34,7 +35,10 @@ std::vector<ONNX_NAMESPACE::AttributeProto> MakeAveragePoolAttributes(const Aver
 
 TestInputDef<float> MakeAveragePoolInput(const AveragePoolSpec& spec) {
   if (spec.use_random_input) {
-    return TestInputDef<float>(spec.input_shape, false, spec.input_min, spec.input_max);
+    auto input = TestInputDef<float>(spec.input_shape, false,
+                                     MakeRandomFloatInput(spec.input_shape, {spec.input_min, spec.input_max, 2345}));
+    input.OverrideValueRange(spec.input_min, spec.input_max);
+    return input;
   }
   if (!spec.input_data.empty()) return TestInputDef<float>(spec.input_shape, false, spec.input_data);
   const int64_t count = std::accumulate(spec.input_shape.begin(), spec.input_shape.end(), int64_t{1}, std::multiplies<>{});
