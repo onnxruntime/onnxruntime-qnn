@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -27,8 +28,16 @@ def identity() -> dict:
 
 def collect_build(bin_dir: Path) -> dict:
     resolver = Path(__file__).with_name("resolve_tool_versions.sh")
+    bash = "bash"
+    if sys.platform == "win32":
+        # On Windows build runners git.exe is on PATH, but Git Bash is not.
+        program_files = os.environ.get("PROGRAMW6432") or os.environ["PROGRAMFILES"]
+        bash = str(Path(program_files) / "Git" / "bin" / "bash.exe")
     process = subprocess.run(
-        ["bash", str(resolver), f"--bin-dir={bin_dir}", "both"], capture_output=True, text=True, check=False
+        [bash, resolver.as_posix(), f"--bin-dir={bin_dir.as_posix()}", "both"],
+        capture_output=True,
+        text=True,
+        check=False,
     )
     versions = dict(line.split("=", 1) for line in process.stdout.splitlines() if "=" in line)
     return {

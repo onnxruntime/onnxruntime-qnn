@@ -5,6 +5,7 @@ import importlib.util
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,6 +26,31 @@ def gtest_report(suite, *cases):
 
 def passing_case(name):
     return f'<testcase name="{name}" status="run" result="completed" />'
+
+
+def test_collect_build_uses_git_bash_on_windows_without_path_lookup(tmp_path, monkeypatch):
+    program_files = tmp_path / "Program Files"
+    monkeypatch.setenv("PROGRAMW6432", str(program_files))
+    monkeypatch.setattr(COLLECTOR, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(COLLECTOR, "identity", lambda: {"run_id": "42"})
+    bin_dir = tmp_path / "build" / "Release" / "Release"
+
+    def resolve(args, **kwargs):
+        assert Path(args[0]) == program_files / "Git" / "bin" / "bash.exe"
+        assert args[1:] == [
+            SCRIPT.with_name("resolve_tool_versions.sh").as_posix(),
+            f"--bin-dir={bin_dir.as_posix()}",
+            "both",
+        ]
+        return SimpleNamespace(stdout="qairt=2.52.0\nort=1.30.0\n")
+
+    monkeypatch.setattr(COLLECTOR.subprocess, "run", resolve)
+    assert COLLECTOR.collect_build(bin_dir) == {
+        "schema_version": 1,
+        "identity": {"run_id": "42"},
+        "qairt_version": "2.52.0",
+        "ort_version": "1.30.0",
+    }
 
 
 @pytest.mark.parametrize(
