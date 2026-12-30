@@ -296,10 +296,11 @@ def archive_linux(target_platform: str, config: str = "Release", repo_root: Path
     with tarfile.open(archive_path, "w:bz2") as tf:
         portable_identity = target_platform in _LINUX_HANDOFF_TARGETS
         _add_runtime_version(tf, release_dir, config, repo_root, include_source_version=portable_identity)
-        if portable_identity:
+        # The native manylinux ARM64 production test runner also consumes this archive.
+        if portable_identity or target_platform == "linux-aarch64_manylinux_2_34":
             manifest = release_dir / "qairt-sdk.yaml"
             if manifest.is_file():
-                tf.add(manifest, str(manifest.relative_to(repo_root)))
+                tf.add(manifest, manifest.relative_to(repo_root).as_posix())
         if sdk_stamp is not None:
             tf.add(sdk_stamp, str(sdk_stamp.relative_to(repo_root)))
         for fs, arc in _select_release_entries(release_dir, rules, repo_root):
@@ -320,11 +321,16 @@ def archive_windows(
         archive_path = build_root / f"onnxruntime-tests-{config}-{target_platform}.zip"
     release_dir = build_root / target_platform / config
     rules = PerArchAcceptRules()
+    # Native ARM64 production validation reads the configured SDK from this archive.
+    manifest = release_dir / "qairt-sdk.yaml"
+    include_manifest = target_platform == "windows-arm64" and manifest.is_file()
 
     # Multi-config generators (VS) nest config again: build/<plat>/Release/Release/
     if (release_dir / config).is_dir():
         nested = release_dir / config
         outer_keep = ["CTestTestfile.cmake", "ctest.exe", "run_tests.ps1"]
+        if include_manifest:
+            outer_keep.append(manifest.name)
         archive_path.unlink(missing_ok=True)
         logging.info(f"Creating per-arch archive at {archive_path}")
         with zipfile.ZipFile(archive_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -350,6 +356,8 @@ def archive_windows(
     logging.info(f"Creating per-arch archive at {archive_path}")
     with zipfile.ZipFile(archive_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
         _add_runtime_version(zf, release_dir, config, repo_root)
+        if include_manifest:
+            zf.write(manifest, manifest.relative_to(repo_root).as_posix())
         for fs, arc in _select_release_entries(release_dir, rules, repo_root):
             zf.write(fs, str(arc))
         for p in _iter_qcom_scripts(repo_root):

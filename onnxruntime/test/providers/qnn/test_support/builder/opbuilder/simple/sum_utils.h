@@ -11,7 +11,7 @@
 namespace onnxruntime {
 namespace test {
 
-inline std::vector<TestInputDef<float>> MakeSimpleSumInputs(const SimpleSumSpec& spec) {
+inline std::vector<TestInputDef<float>> MakeSumInputs(const SimpleSumSpec& spec) {
   if (spec.broadcast) {
     return {TestInputDef<float>({2, 3, 4}, false, GetFloatDataInRange(-10.0f, 10.0f, 24)),
             TestInputDef<float>({4}, false, GetFloatDataInRange(-10.0f, 10.0f, 4)),
@@ -23,17 +23,17 @@ inline std::vector<TestInputDef<float>> MakeSimpleSumInputs(const SimpleSumSpec&
                                           TestInputDef<float>({1, 2, 2, 2}, false, -10.0f, 10.0f));
 }
 
-inline GetTestModelFn BuildSimpleSumF32(const SimpleSumSpec& spec) {
-  return BuildOpTestCase<float>("Sum_node", "Sum", MakeSimpleSumInputs(spec), {}, {});
+inline GetTestModelFn BuildSumFp32Model(const SimpleSumSpec& spec) {
+  return BuildOpTestCase<float>("Sum_node", "Sum", MakeSumInputs(spec), {}, {});
 }
 
 template <typename QType>
-inline GetTestQDQModelFn<QType> BuildSimpleSumQDQ(const SimpleSumSpec& spec) {
-  return BuildQDQOpTestCase<QType>("Sum_node", "Sum", MakeSimpleSumInputs(spec), {}, {},
+inline GetTestQDQModelFn<QType> BuildSumQDQModel(const SimpleSumSpec& spec) {
+  return BuildQDQOpTestCase<QType>("Sum_node", "Sum", MakeSumInputs(spec), {}, {},
                                    kOnnxDomain, spec.uint16);
 }
 
-inline ProviderOptions SimpleSumProviderOptions() {
+inline ProviderOptions MakeSumProviderOptions() {
   return {{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
 }
 
