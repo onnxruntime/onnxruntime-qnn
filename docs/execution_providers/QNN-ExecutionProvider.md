@@ -295,6 +295,8 @@ Warning: Enabling HTP Monolithic LSTM may improve session creation time, but thi
 
 For `onnxruntime_perf_test`, to use HTP shared-memory zero-copy, enable `enable_htp_shared_memory_allocator=1` and select a single QNN NPU device with `--select_ep_devices 1` (replace `1` with the appropriate device index).
 
+The QNN shared-memory allocators (HTP and DX12) and imported host allocations use one host-accessible `OrtMemoryInfo` (CPU, Qualcomm vendor ID, `HOST_ACCESSIBLE`). QNN EP creates it with the name `QnnHtpShared` while it still supports ORT runtimes that predate the name `QnnShared`, and switches to `QnnShared` once its minimum supported ORT version includes it. ORT runtimes that know the newer name `QnnShared` treat `QnnHtpShared` as a deprecated alias and report the memory info as `QnnShared`; older runtimes report `QnnHtpShared`. Because the alias is accepted, `Ort::MemoryInfo("QnnHtpShared", OrtDeviceAllocator, 0, OrtMemTypeCPU)` still requests the shared allocator on every supported runtime. Apps that compare the memory info name string should accept both names, or compare the device and memory type instead.
+
 |`"enable_dx12_shared_memory_allocator"`|Description|
 |---|---|
 |'0'|Default. Disabled.|
@@ -705,12 +707,12 @@ _aligned_free(buffer);
 
 - QNN EP registers the buffer with FastRPC (`remote_register_buf_attr2`) when it is imported. On the first run in each QNN context it registers a QNN memory handle for each tensor address. Later runs reuse those handles, so steady-state runs do no copying and no registration.
 - Releasing the import handle deregisters the QNN memory handles in every context still alive, and then removes the FastRPC mapping. If a session is destroyed first, its handles are released together with its QNN context.
-- The tensor's `OrtMemoryInfo` is `QnnHtpShared` (CPU, `HOST_ACCESSIBLE`). CPU EP nodes can read it directly, and `enable_htp_shared_memory_allocator` is not required. Sessions loaded from an EPContext model can bind imported memory too, whether or not the model was compiled with that option.
+- The tensor's `OrtMemoryInfo` is the QNN shared memory info (CPU, `HOST_ACCESSIBLE`), named `QnnShared` or `QnnHtpShared` depending on the ORT runtime (see `enable_htp_shared_memory_allocator`). CPU EP nodes can read it directly, and `enable_htp_shared_memory_allocator` is not required. Sessions loaded from an EPContext model can bind imported memory too, whether or not the model was compiled with that option.
 - Releasing an import while a session using it is being destroyed on another thread is safe: each QNN memory handle is deregistered exactly once, by whichever finishes first, and always before the FastRPC mapping is removed. A context keeps no record of handles whose memory has been released beyond its next registration.
 - Requirements:
   - Windows on Snapdragon with the HTP backend. Use an NPU `OrtEpDevice`. `CanImportMemory` reports which handle types the device type accepts (see the table below). FastRPC (`libcdsprpc`) is loaded on the first import, so a missing or too-old FastRPC library is reported by `ImportMemory`.
   - The buffer address and size must be multiples of the OS page size (4 KiB on Windows on Snapdragon; query it with `GetSystemInfo`). Imports must not overlap each other.
-  - Memory that FastRPC already maps cannot be imported: memory from the `QnnHtpShared` allocator, or the app's own `rpcmem_alloc` buffers. Bind those directly.
+  - Memory that FastRPC already maps cannot be imported: memory from the QNN shared-memory allocator (`QnnShared` / `QnnHtpShared`), or the app's own `rpcmem_alloc` buffers. Bind those directly.
   - `OrtExternalMemoryDescriptor::offset_bytes` may be non-zero. The whole `[buffer, buffer + size_bytes)` range is mapped, and tensors start at `buffer + offset_bytes` plus the tensor's own `offset_bytes`.
 - Lifetime:
   - The buffer must stay valid until its import handle is released.

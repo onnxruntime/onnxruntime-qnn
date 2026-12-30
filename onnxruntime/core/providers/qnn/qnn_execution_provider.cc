@@ -3943,7 +3943,7 @@ OrtStatus* ORT_API_CALL QnnEp::CreateAllocatorImpl(_In_ OrtEp* this_ptr,
       return create_dx12_allocator();
     }
 #endif
-    // The factory advertises QnnHtpShared so OrtEnv can create it before a
+    // The factory advertises the QNN shared memory info so OrtEnv can create this allocator before a
     // session exists. A session that did not opt into zero-copy may still ask
     // for that allocator explicitly; create it without changing this session's
     // default memory device or QNN memhandle binding policy.

@@ -385,7 +385,7 @@ static void RunGQATest(const GqaTestConfig<T, M>& config) {
     provider_options["op_affinity"] = *config.op_affinity_path;
   }
   if (config.use_shared_memory_allocator) {
-    // GPU and HTP use different shared-memory allocators. Both expose the same "QnnHtpShared"
+    // GPU and HTP use different shared-memory allocators. Both expose the same QNN shared
     // host-accessible MemoryInfo, but they are enabled via different provider options.
     if (config.backend_name == "gpu") {
       provider_options["enable_dx12_shared_memory_allocator"] = "1";
@@ -429,7 +429,8 @@ static void RunGQATest(const GqaTestConfig<T, M>& config) {
   Ort::Allocator allocator(nullptr);
   if (config.use_shared_memory_allocator && (config.backend_name == "gpu" || config.backend_name == "htp")) {
     // Both GPU and HTP share past/present in-place on QNN host-accessible shared memory, exposed
-    // via the "QnnHtpShared" allocator on the QNN session. HTP requires RPCMEM (libcdsprpc), which
+    // via the QNN shared allocator on the QNN session ("QnnHtpShared" requests it on every ORT
+    // runtime; newer runtimes name it "QnnShared"). HTP requires RPCMEM (libcdsprpc), which
     // is only available on-device, so this may be unavailable in host/emulator environments.
     try {
       memory_info = Ort::MemoryInfo("QnnHtpShared", OrtAllocatorType::OrtDeviceAllocator, 0, OrtMemTypeCPU);

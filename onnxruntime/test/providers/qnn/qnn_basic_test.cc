@@ -2783,8 +2783,8 @@ TEST_F(QnnGPUBackendTests, get_allocator_qnn_gpu_shared) {
   Ort::MemoryInfo info_qnn_shared(nullptr);
   Ort::Allocator qnn_gpu_shared_allocator(nullptr);
   try {
-    // Note: "QnnHtpShared" allocator is the correct name even when using the GPU allocator. Eventually, the plan is to
-    // migrate to "QnnShared".
+    // "QnnHtpShared" requests the QNN shared-memory allocator (HTP or GPU) on every ORT runtime; newer runtimes
+    // accept it as a deprecated alias of "QnnShared".
     info_qnn_shared = Ort::MemoryInfo("QnnHtpShared", OrtAllocatorType::OrtDeviceAllocator, 0, OrtMemTypeCPU);
     qnn_gpu_shared_allocator = Ort::Allocator(session, info_qnn_shared);
   } catch (const Ort::Exception&) {
@@ -2792,7 +2792,12 @@ TEST_F(QnnGPUBackendTests, get_allocator_qnn_gpu_shared) {
   }
 
   auto allocator_info = qnn_gpu_shared_allocator.GetInfo();
-  ASSERT_EQ(allocator_info, info_qnn_shared);
+  // The EP names its shared memory info per ORT runtime ("QnnShared" or "QnnHtpShared"), so compare
+  // against the memory info it advertises rather than the one used to request the allocator.
+  const OrtMemoryInfo* ep_shared_info =
+      Ort::GetApi().EpDevice_MemoryInfo(registered_ep_device.get(), OrtDeviceMemoryType_HOST_ACCESSIBLE);
+  ASSERT_NE(ep_shared_info, nullptr);
+  ASSERT_EQ(allocator_info, Ort::ConstMemoryInfo{ep_shared_info});
 
   void* p = qnn_gpu_shared_allocator.Alloc(1024);
   ASSERT_NE(p, nullptr);
@@ -2818,8 +2823,8 @@ TEST_F(QnnGPUBackendTests, io_binding_qnn_gpu_shared) {
   Ort::MemoryInfo info_qnn_shared(nullptr);
   Ort::Allocator qnn_gpu_shared_allocator(nullptr);
   try {
-    // Note: "QnnHtpShared" allocator is the correct name even when using the GPU allocator. Eventually, the plan is to
-    // migrate to "QnnShared".
+    // "QnnHtpShared" requests the QNN shared-memory allocator (HTP or GPU) on every ORT runtime; newer runtimes
+    // accept it as a deprecated alias of "QnnShared".
     info_qnn_shared = Ort::MemoryInfo("QnnHtpShared", OrtAllocatorType::OrtDeviceAllocator, 0, OrtMemTypeCPU);
     qnn_gpu_shared_allocator = Ort::Allocator(session, info_qnn_shared);
   } catch (const Ort::Exception&) {
@@ -2827,7 +2832,12 @@ TEST_F(QnnGPUBackendTests, io_binding_qnn_gpu_shared) {
   }
 
   auto allocator_info = qnn_gpu_shared_allocator.GetInfo();
-  ASSERT_EQ(info_qnn_shared, allocator_info);
+  // The EP names its shared memory info per ORT runtime ("QnnShared" or "QnnHtpShared"), so compare
+  // against the memory info it advertises rather than the one used to request the allocator.
+  const OrtMemoryInfo* ep_shared_info =
+      Ort::GetApi().EpDevice_MemoryInfo(registered_ep_device.get(), OrtDeviceMemoryType_HOST_ACCESSIBLE);
+  ASSERT_NE(ep_shared_info, nullptr);
+  ASSERT_EQ(Ort::ConstMemoryInfo{ep_shared_info}, allocator_info);
 
   const std::array<int64_t, 2> x_shape = {3, 2};
   std::array<float, 3 * 2> x_values = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
@@ -2922,12 +2932,17 @@ TEST_F(QnnGPUBackendTests, DISABLED_io_binding_qnn_gpu_shared_offset) {
   const ORTCHAR_T* ort_model_path = ORT_MODEL_FOLDER "mul_1.onnx";
   Ort::Session session = Ort::Session{*ort_env, ort_model_path, session_options};
 
-  // Note: "QnnHtpShared" allocator is the correct name even when using the GPU allocator. Eventually, the plan is to
-  // migrate to "QnnShared".
+  // "QnnHtpShared" requests the QNN shared-memory allocator (HTP or GPU) on every ORT runtime; newer runtimes
+  // accept it as a deprecated alias of "QnnShared".
   Ort::MemoryInfo info_qnn_shared("QnnHtpShared", OrtAllocatorType::OrtDeviceAllocator, 0, OrtMemTypeCPU);
   Ort::Allocator qnn_gpu_shared_allocator(session, info_qnn_shared);
   auto allocator_info = qnn_gpu_shared_allocator.GetInfo();
-  ASSERT_EQ(info_qnn_shared, allocator_info);
+  // The EP names its shared memory info per ORT runtime ("QnnShared" or "QnnHtpShared"), so compare
+  // against the memory info it advertises rather than the one used to request the allocator.
+  const OrtMemoryInfo* ep_shared_info =
+      Ort::GetApi().EpDevice_MemoryInfo(registered_ep_device.get(), OrtDeviceMemoryType_HOST_ACCESSIBLE);
+  ASSERT_NE(ep_shared_info, nullptr);
+  ASSERT_EQ(Ort::ConstMemoryInfo{ep_shared_info}, allocator_info);
 
   const std::array<int64_t, 2> x_shape = {3, 2};
   std::array<float, 3 * 2> x_values = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};

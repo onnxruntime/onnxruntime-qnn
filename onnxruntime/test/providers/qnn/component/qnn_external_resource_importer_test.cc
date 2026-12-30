@@ -15,6 +15,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -366,7 +367,8 @@ TEST_F(QnnUnit_HostAllocationImportTest, CreateTensorFromMemoryUsesHostAddressAn
   ASSERT_EQ(api_.GetTensorMemoryInfo(value, &info), nullptr);
   const char* name = nullptr;
   ASSERT_EQ(api_.MemoryInfoGetName(info, &name), nullptr);
-  EXPECT_STREQ(name, "QnnHtpShared");
+  // ORT runtimes that know the "QnnShared" name normalize the deprecated "QnnHtpShared" to it.
+  EXPECT_TRUE(std::string_view{name} == "QnnHtpShared" || std::string_view{name} == "QnnShared") << name;
   OrtMemoryInfoDeviceType device_type{};
   api_.MemoryInfoGetDeviceType(info, &device_type);
   EXPECT_EQ(device_type, OrtMemoryInfoDeviceType_CPU);
