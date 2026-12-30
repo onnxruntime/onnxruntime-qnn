@@ -1,16 +1,22 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <nlohmann/json.hpp>
 #include <set>
 #include <string>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-#include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "gtest/gtest.h"
+#include "QnnOpDef.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/max_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/min_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_specs.h"
@@ -398,6 +404,112 @@ INSTANTIATE_TEST_SUITE_P(
     , QnnUnit_SimpleOp_SingleInputTest, ::testing::Values("Sum", "Max", "Min"),
     [](const ::testing::TestParamInfo<const char*>& i) { return std::string(i.param); });
 
+namespace {
+
+// Common alpha construction: stub backend, no HTP validation or session.
+void AssertLeakyReluAlpha(const LeakyReluSpec& spec, bool explicit_alpha = true) {
+  OpBuilderTestContext ctx;
+  auto node = MakeLeakyReluNode(spec, explicit_alpha);
+  SetupMockInitRegistryStubs(ctx);
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  const auto* builder = qnn::GetOpBuilder("LeakyRelu");
+  ASSERT_NE(builder, nullptr);
+  auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+
+  const qnn::QnnTensorWrapper* alpha = nullptr;
+  for (const auto& entry : wrapper->GetModelTensorsMap()) {
+    if (entry.second.GetTensorType() == QNN_TENSOR_TYPE_STATIC) {
+      ASSERT_EQ(alpha, nullptr) << "Expected exactly one static alpha tensor";
+      alpha = &entry.second;
+    }
+  }
+  ASSERT_NE(alpha, nullptr);
+  EXPECT_EQ(alpha->GetTensorDims(), (std::vector<uint32_t>{1}));
+  const auto& buffer = qnn::GetQnnTensorClientBuf(alpha->GetQnnTensor());
+  ASSERT_NE(buffer.data, nullptr);
+  const auto& quant = qnn::GetQnnTensorQParams(alpha->GetQnnTensor());
+  const float expected_alpha = explicit_alpha ? spec.alpha : 0.01f;
+  if (spec.dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) {
+    EXPECT_EQ(alpha->GetTensorDataType(), QNN_DATATYPE_UFIXED_POINT_8);
+    EXPECT_EQ(quant.quantizationEncoding, QNN_QUANTIZATION_ENCODING_SCALE_OFFSET);
+    EXPECT_FLOAT_EQ(quant.scaleOffsetEncoding.scale, expected_alpha / 255.0f);
+    EXPECT_EQ(quant.scaleOffsetEncoding.offset, 0);
+    ASSERT_EQ(buffer.dataSize, 1u);
+    EXPECT_EQ(*static_cast<const uint8_t*>(buffer.data), 255u);
+  } else if (spec.dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+    EXPECT_EQ(alpha->GetTensorDataType(), QNN_DATATYPE_FLOAT_16);
+    EXPECT_EQ(quant.encodingDefinition, QNN_DEFINITION_UNDEFINED);
+    ASSERT_EQ(buffer.dataSize, sizeof(uint16_t));
+    uint16_t bits;
+    std::memcpy(&bits, buffer.data, sizeof(bits));
+    EXPECT_EQ(bits, Ort::Float16_t(expected_alpha).val);
+  } else {
+    EXPECT_EQ(alpha->GetTensorDataType(), QNN_DATATYPE_FLOAT_32);
+    EXPECT_EQ(quant.encodingDefinition, QNN_DEFINITION_UNDEFINED);
+    ASSERT_EQ(buffer.dataSize, sizeof(float));
+    float value;
+    std::memcpy(&value, buffer.data, sizeof(value));
+    EXPECT_FLOAT_EQ(value, expected_alpha);
+  }
+}
+
+}  // namespace
+
+TEST(QnnUnit_LeakyRelu_ComponentTest, QuantizedAlpha) {
+  AssertLeakyReluAlpha(kLeakyReluSpecs[0]);
+}
+
+TEST(QnnUnit_LeakyRelu_ComponentTest, FP16Alpha) {
+  AssertLeakyReluAlpha(kLeakyReluSpecs[2]);
+}
+
+TEST(QnnUnit_LeakyRelu_ComponentTest, DefaultAlpha) {
+  auto spec = kLeakyReluSpecs[2];
+  spec.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+  AssertLeakyReluAlpha(spec, false);
+}
+
+TEST(QnnUnit_Xor_ComponentTest, ReusedBooleanInput_PreservesBothEdges) {
+  const qnn::IOpBuilder* builder = qnn::GetOpBuilder("Xor");
+  ASSERT_NE(builder, nullptr);
+  OpBuilderTestContext ctx;
+  ctx.input_info.names = {"input"};
+  ctx.input_info.indices["input"] = 0;
+  ctx.output_info.names = {"Y"};
+  ctx.output_info.indices["Y"] = 0;
+  static int graph_token;
+  int context_token{};
+  ctx.qnn_interface.graphCreate = [](Qnn_ContextHandle_t, const char*, const QnnGraph_Config_t**, Qnn_GraphHandle_t* graph) -> Qnn_ErrorHandle_t {
+    *graph = &graph_token;
+    return QNN_GRAPH_NO_ERROR;
+  };
+  ctx.qnn_interface.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) -> Qnn_ErrorHandle_t { return QNN_TENSOR_NO_ERROR; };
+  ctx.qnn_interface.graphAddNode = [](Qnn_GraphHandle_t, Qnn_OpConfig_t) -> Qnn_ErrorHandle_t { return QNN_GRAPH_NO_ERROR; };
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::HTP);
+  ctx.graph_emitter = ctx.backend_manager.Get()->CreateGraphEmitter();
+  ASSERT_TRUE(wrapper->CreateQnnGraph(*ctx.graph_emitter, &context_token, "reused_boolean_input", nullptr));
+  const std::vector<int64_t> shape{1, 4};
+  const auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, shape);
+  const auto output = MakeMockIODef("Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, shape);
+  auto node = MakeMockNodeUnit("Xor", {input, input}, {output}, "Xor_node", "", 17);
+  const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_EQ(wrapper->GetModelTensorsMap().size(), 2u);
+  const auto& cached_input = wrapper->GetQnnTensorWrapper("input");
+  EXPECT_EQ(cached_input.GetTensorDataType(), QNN_DATATYPE_BOOL_8);
+  EXPECT_EQ(cached_input.GetTensorType(), QNN_TENSOR_TYPE_APP_WRITE);
+  EXPECT_FALSE(cached_input.GetQnnQuantParams().IsQuantized());
+  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  const auto& graph = wrapper->GetQnnJSONGraph().at("graph");
+  const auto& nodes = graph.at("nodes");
+  ASSERT_EQ(nodes.size(), 1u);
+  AssertQnnGraphNode(nodes.begin().value(), QNN_OP_ELEMENT_WISE_XOR, {"input", "input"}, {"Y"});
+  AssertQnnGraphTensor(graph.at("tensors").at("input"), shape, static_cast<uint32_t>(QNN_DATATYPE_BOOL_8));
+  AssertQnnGraphTensor(graph.at("tensors").at("Y"), shape, static_cast<uint32_t>(QNN_DATATYPE_BOOL_8));
+}
+
 }  // namespace test
 }  // namespace onnxruntime
+
 #endif

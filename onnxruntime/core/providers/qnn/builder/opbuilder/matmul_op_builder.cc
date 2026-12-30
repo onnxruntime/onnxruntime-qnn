@@ -393,7 +393,7 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
   //     input_0_uint16 ---> MatMul ---> output_uint16
   //                         ^
   //                         |
-  //     input_1_uint16 -----+
+  //     input_1_u16_asym ---+
   //
   // Dynamic asymmetric U16 input[1] uses the error heuristic unless the option forces symmetric U16.
   //     input_0_uint16 ----------------------------------> MatMul ---> output_uint16
@@ -411,7 +411,7 @@ Ort::Status MatMulOpBuilder::ProcessInputsForQnnMatMul(QnnModelWrapper& qnn_mode
   const Qnn_DataType_t activation_dtype =
       qnn_model_wrapper.GetQnnTensorWrapper(input_names[0]).GetTensorDataType();
   if (IsNpuBackend(qnn_model_wrapper.GetQnnBackendType()) &&
-      !input_info_0.is_initializer &&
+      (!input_info_0.is_initializer || !input_info_1.is_initializer) &&
       activation_dtype == input_info_1.qnn_data_type &&
       activation_dtype == QNN_DATATYPE_UFIXED_POINT_16) {
     RETURN_IF_NOT(input_info_1.quant_param.IsPerTensor(),
