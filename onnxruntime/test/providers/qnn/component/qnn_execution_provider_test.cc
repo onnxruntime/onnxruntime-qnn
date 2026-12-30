@@ -38,11 +38,11 @@
 
 #include "gtest/gtest.h"
 
-#include "core/providers/qnn/ort_api.h"
-#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 #include "core/providers/qnn/ep_options/qnn_ep_run_options.h"
+#include "core/providers/qnn/ort_api.h"
 #include "core/providers/qnn/qnn_execution_provider.h"
 #include "core/providers/qnn/qnn_provider_factory.h"
+#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
 #include "core/providers/qnn/shared_context.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 
@@ -1252,11 +1252,20 @@ TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EnableHtpMatmulLutUnsupportedInvalidV
 }
 #endif
 
-TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EmbedModeInvalidValue_Succeeds) {
+TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EmbedModeDefaultsToExternalContextAndPreservesInvalidFallback) {
+  EXPECT_FALSE(qnn::QnnEpOptions{}.context_embed_mode);
+
   EpStubContext ctx;
-  ctx.session_config["ep.context_embed_mode"] = "2";
+  // Use the QNN constructor path even when QAIRT is enabled.
+  ctx.session_config[EPKey("backend_path")] = "unused_qnn_backend";
   auto factory = MakeFactory(ctx);
-  EXPECT_NO_THROW({ auto ep = MakeEp(*factory, ctx); });
+  {
+    auto ep = MakeEp(*factory, ctx);
+    EXPECT_FALSE(GetOptionsForTest(*ep).context_embed_mode);
+  }
+  ctx.session_config["ep.context_embed_mode"] = "2";
+  auto ep = MakeEp(*factory, ctx);
+  EXPECT_TRUE(GetOptionsForTest(*ep).context_embed_mode);
 }
 
 TEST_F(QnnUnit_ExecutionProviderTest, Ctor_EmbedModeConflictsWithShareContexts_LogsError) {

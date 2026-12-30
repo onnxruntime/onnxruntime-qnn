@@ -15,7 +15,6 @@ namespace qnn {
 //   1. parse:  read each option and convert it to a value.
 //   2. adjust: derive values from other options or from build gates
 //   3. check:  validate combinations of options.
-// Throws std::runtime_error on an invalid option or combination.
 QnnEpOptions ParseQnnEpOptions(const OrtApi& ort_api,
                                const OrtSessionOptions& session_options,
                                const std::string& ep_name,

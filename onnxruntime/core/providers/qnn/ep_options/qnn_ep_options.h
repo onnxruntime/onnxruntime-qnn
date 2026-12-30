@@ -82,7 +82,7 @@ struct QnnEpOptions {
   // === ORT-defined session options ===
   bool disable_cpu_ep_fallback = false;  // kOrtSessionOptionsDisableCPUEPFallback
   bool context_cache_enabled = false;    // kOrtSessionOptionEpContextEnable
-  bool context_embed_mode = true;        // kOrtSessionOptionEpContextEmbedMode
+  bool context_embed_mode = false;       // kOrtSessionOptionEpContextEmbedMode
   std::string context_cache_path;        // kOrtSessionOptionEpContextFilePath
   std::string context_node_name_prefix;  // kOrtSessionOptionEpContextNodeNamePrefix
   bool share_ep_contexts = false;        // kOrtSessionOptionShareEpContexts

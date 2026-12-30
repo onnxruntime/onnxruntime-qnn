@@ -2,17 +2,19 @@
 // SPDX-License-Identifier: MIT
 #ifdef USE_QAIRT_API
 #include "core/providers/qnn/qnn_execution_provider.h"
-#include "core/providers/qnn/runtime/qairt/qairt_backend_manager.h"
-#include "core/providers/qnn/runtime/qairt/qairt_profiling_manager.h"
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+#include "core/providers/qnn/builder/ep_context_io_dispatch.h"
+#include "core/providers/qnn/builder/onnx_ctx_model_helper.h"
 #include "core/providers/qnn/builder/qnn_model.h"
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/ep_options/qnn_ep_options_utils.h"
 #include "core/providers/qnn/qnn_ep_profiler.h"
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include "core/providers/qnn/builder/onnx_ctx_model_helper.h"
-#include "core/providers/qnn/builder/ep_context_io_dispatch.h"
+#include "core/providers/qnn/runtime/qairt/qairt_backend_manager.h"
+#include "core/providers/qnn/runtime/qairt/qairt_profiling_manager.h"
 
 namespace onnxruntime {
 namespace {

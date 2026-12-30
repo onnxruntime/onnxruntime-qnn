@@ -24,23 +24,12 @@
 
 #include "HTP/QnnHtpGraph.h"
 
-#include "core/providers/qnn/common/qnn_graph_utils.h"
-#include "core/providers/qnn/ort_api.h"
-#include "core/providers/qnn/qnn_ep_profiler.h"
-#include "core/providers/qnn/qnn_provider_factory.h"
-#include "core/providers/qnn/shared_context.h"
-#include "core/providers/qnn/qnn_allocator.h"
 #include "core/providers/qnn/builder/ep_context_io_dispatch.h"
 #include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
-#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
-#ifdef USE_QAIRT_API
-#include "core/providers/qnn/runtime/qairt/qairt_backend_manager.h"
-#include "core/providers/qnn/runtime/qairt/qairt_profiling_manager.h"
-#endif
+#include "core/providers/qnn/builder/qdq_node_group_selector.h"
+#include "core/providers/qnn/builder/qnn_configs_helper.h"
 #include "core/providers/qnn/builder/qnn_ep_input_graph_dumper.h"
 #include "core/providers/qnn/builder/qnn_ep_sanitize_utils.h"
-#include "core/providers/qnn/genie/genie_backend_manager.h"
-#include "core/providers/qnn/builder/qnn_configs_helper.h"
 #include "core/providers/qnn/builder/qnn_htp_graph_configs.h"
 #include "core/providers/qnn/builder/qnn_model.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
@@ -48,13 +37,24 @@
 #include "core/providers/qnn/builder/qnn_utils.h"
 #include "core/providers/qnn/cache_compatibility/qnn_cache_compatibility_info.h"
 #include "core/providers/qnn/cache_compatibility/qnn_cache_compatibility_manager.h"
-#include "core/providers/qnn/htp_usr_drv_utils.h"
-#include "core/providers/qnn/op_affinity/qnn_op_affinity_map.h"
-#include "core/providers/qnn/builder/qdq_node_group_selector.h"
-#include "core/providers/qnn/qnn_ep_partition_utils.h"
+#include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "core/providers/qnn/ep_options/qnn_ep_options_utils.h"
 #include "core/providers/qnn/ep_options/qnn_ep_run_options.h"
 #include "core/providers/qnn/ep_options/qnn_ep_session_options.h"
+#include "core/providers/qnn/genie/genie_backend_manager.h"
+#include "core/providers/qnn/htp_usr_drv_utils.h"
+#include "core/providers/qnn/op_affinity/qnn_op_affinity_map.h"
+#include "core/providers/qnn/ort_api.h"
+#include "core/providers/qnn/qnn_allocator.h"
+#include "core/providers/qnn/qnn_ep_partition_utils.h"
+#include "core/providers/qnn/qnn_ep_profiler.h"
+#include "core/providers/qnn/qnn_provider_factory.h"
+#ifdef USE_QAIRT_API
+#include "core/providers/qnn/runtime/qairt/qairt_backend_manager.h"
+#include "core/providers/qnn/runtime/qairt/qairt_profiling_manager.h"
+#endif
+#include "core/providers/qnn/runtime/qnn/qnn_backend_manager.h"
+#include "core/providers/qnn/shared_context.h"
 
 // Forward declarations for NodeUnit-related classes
 namespace onnxruntime {
