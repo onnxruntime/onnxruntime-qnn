@@ -204,11 +204,11 @@ jobs:
       - uses: actions/checkout@v6
       - name: Prepare fresh routing observation directory
         id: routing_shadow_dir
-        shell: pwsh
+        shell: powershell
         run: |
           $ObservationDir = Join-Path $env:RUNNER_TEMP ("qnn-routing-shadow-{0}-{1}" -f $env:GITHUB_RUN_ID, $env:GITHUB_RUN_ATTEMPT)
           New-Item -Path $ObservationDir -ItemType Directory -ErrorAction Stop | Out-Null
-          "path=$ObservationDir" >> $env:GITHUB_OUTPUT
+          "path=$ObservationDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Download Linux routing result
         continue-on-error: true
@@ -226,7 +226,7 @@ jobs:
 
       - name: Observe v73 Accuracy selection
         id: observe_routing
-        shell: pwsh
+        shell: powershell
         env:
           OBSERVATION_DIR: ${{ steps.routing_shadow_dir.outputs.path }}
         run: |
@@ -245,7 +245,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $ReportPath -PathType Leaf)) {
             throw "Routing observer did not write a report: $ReportPath"
           }
-          "report_path=$ReportPath" >> $env:GITHUB_OUTPUT
+          "report_path=$ReportPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Upload routing observation
         if: ${{ !cancelled() && steps.observe_routing.outcome == 'success' && steps.observe_routing.outputs.report_path != '' }}
