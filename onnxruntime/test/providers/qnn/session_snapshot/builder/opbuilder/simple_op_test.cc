@@ -11,21 +11,20 @@
 
 #include "gtest/gtest.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/gelu_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/hardsigmoid_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/softplus_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
-
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/gelu_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/hardsigmoid_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/log_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/neg_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/round_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sign_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/softplus_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sqrt_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/unary_qdq_utils.h"
 
 namespace onnxruntime {

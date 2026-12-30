@@ -16,7 +16,6 @@
 #include "gtest/gtest.h"
 #include "QnnOpDef.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/max_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/min_specs.h"

@@ -3,7 +3,6 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
-#include <type_traits>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -12,47 +11,47 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <gsl/gsl>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
-#include <gsl/gsl>
 #include "gtest/gtest.h"
 #include "QnnOpDef.h"
 
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/spacetodepth_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/and_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/boolean_graph_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/not_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/or_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/xor_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/elu_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/gelu_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/hardsigmoid_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/hardswish_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/prelu_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/relu_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sigmoid_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/softplus_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/tanh_utils.h"
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
-
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/log_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/neg_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/not_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/or_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/prelu_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/relu_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/round_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sigmoid_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sign_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/softplus_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/spacetodepth_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sqrt_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/tanh_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/unary_qdq_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/xor_specs.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
