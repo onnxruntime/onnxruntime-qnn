@@ -352,8 +352,8 @@ The MyAdd test package is generated on a Linux x86_64 build host. HTP preparatio
 libraries use LLVM, and DSP libraries use the Hexagon toolchain. The wrapper
 fetches those tools only when CustomOp package generation is enabled. The
 op-package generator uses Python 3.10 or 3.12 independently of the wheel's
-Python target. QA consumers need the packaged runtime and tests, without these
-build tools.
+Python target. Running the packaged tests requires the packaged runtime and test artifacts.
+The build tools are only needed to generate the packages.
 
 `onnxruntime_QNN_BUILD_UDO_OP_PACKAGES` controls generation in CMake. The wrapper
 passes `ORT_QNN_BUILD_UDO_OP_PACKAGES` through the build environment, including

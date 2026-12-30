@@ -2019,7 +2019,7 @@ regenerating contexts for that configuration.
 See the [build guide](./build.md#customop-test-artifacts) for archive production,
 the [packaged test workflow](../../qcom/scripts/all/custom_op/README.md) for
 artifact handoff and execution, and the [test guide](../../onnxruntime/test/providers/qnn/README.md#customop-tests)
-for test selection. These workflows do not require generation tools on QA test hosts.
+for test selection. These workflows do not require generation tools on test hosts.
 
 #### Limitations
 
