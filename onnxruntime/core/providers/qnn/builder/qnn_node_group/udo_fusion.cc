@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -114,10 +115,16 @@ Ort::Status GetOutputNodeUnits(const QnnModelWrapper& qnn_model_wrapper,
   return Ort::Status();
 }
 
-// Fills an absent optional I/O slot; see the I/O contract on UDOQDQFusion.
+// Fills absent optional I/O slot `slot`; see the I/O contract on UDOQDQFusion. `direction` is "in" or "out".
+// The name is specific to the slot so it is unlikely to match an ONNX value name, and is regenerated if a tensor
+// of that name already exists, so the placeholder never reuses a real tensor.
 Ort::Status AddNullTensor(QnnModelWrapper& qnn_model_wrapper, const OrtNodeUnit& node_unit,
-                          /*out*/ std::vector<std::string>& names) {
-  std::string name = utils::UniqueNameGenerator().New(node_unit, "_null_tensor");
+                          std::string_view direction, size_t slot, /*out*/ std::vector<std::string>& names) {
+  const std::string suffix = "_udo_null_" + std::string(direction) + "_" + std::to_string(slot);
+  std::string name;
+  do {
+    name = utils::UniqueNameGenerator().New(node_unit, suffix);
+  } while (qnn_model_wrapper.IsQnnTensorWrapperExist(name));
   RETURN_IF_NOT(qnn_model_wrapper.AddTensorWrapper(QnnTensorWrapper::MakeNull(name)),
                 ("Failed to add null tensor: " + name).c_str());
   names.emplace_back(std::move(name));
@@ -144,7 +151,7 @@ static Ort::Status CreateOrValidateOnQnn(
   for (size_t i = 0; i < inputs.size(); i++) {
     const OrtNodeUnit* input_edge_src_node_unit = (input_node_units.find(i) != input_node_units.end()) ? input_node_units.at(i) : nullptr;
     if (!inputs[i].Exists()) {
-      RETURN_IF_ERROR(AddNullTensor(qnn_model_wrapper, node_unit, input_names));
+      RETURN_IF_ERROR(AddNullTensor(qnn_model_wrapper, node_unit, "in", i, input_names));
       continue;
     }
 
@@ -178,7 +185,7 @@ static Ort::Status CreateOrValidateOnQnn(
   for (size_t i = 0; i < outputs.size(); ++i) {
     const OrtNodeUnit* output_edge_dst_node_unit = (output_node_units.find(i) != output_node_units.end()) ? output_node_units.at(i) : nullptr;
     if (!outputs[i].Exists()) {
-      RETURN_IF_ERROR(AddNullTensor(qnn_model_wrapper, node_unit, output_names));
+      RETURN_IF_ERROR(AddNullTensor(qnn_model_wrapper, node_unit, "out", i, output_names));
       continue;
     }
     std::string output_name = outputs[i].name;
