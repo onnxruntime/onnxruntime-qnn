@@ -339,6 +339,7 @@ struct PendingRead {
   std::string name;
   void* read_state = nullptr;
   OrtReadNamedBufferFunc read_func = nullptr;
+  bool buffer_handed_off = false;
   // Declare this owner after ReadState; it joins the producer before state dies.
   std::future<PreparedRead> result;
 };
@@ -361,6 +362,7 @@ OrtStatus* ORT_API_CALL ReadPending(void* opaque, const char* name,
       return api.CreateStatus(ORT_FAIL, "pending read allocator or output mismatch");
     *size = prepared.size;
     *buffer = std::exchange(prepared.buffer, nullptr);
+    pending.buffer_handed_off = true;
     return nullptr;
   } catch (const std::exception& e) {
     return api.CreateStatus(ORT_FAIL, e.what());
@@ -562,17 +564,24 @@ int main(int argc, char** argv) {
         });
       }
       Ort::Session session(env, ctx_model.c_str(), session_options);
-      // Include cleanup in initialization timing; wait before starting inference.
+      // A session may finish without requesting the resource. Join the worker
+      // before waiting for unmap cleanup or accessing the callback statistics.
+      if (pending.result.valid()) pending.result.wait();
       rs.WaitForCleanup();
       const double init_ms = std::chrono::duration<double, std::milli>(Clock::now() - init_begin).count();
       std::printf("[init] source_mode=%s preload=%s init_ms=%.3f callbacks=%d bytes=%zu\n",
                   SourceModeName(source_mode), preload_name ? "on" : "off", init_ms,
                   rs.call_count, rs.bytes_returned);
 
-      if (rs.call_count == 0) {
-        std::fprintf(stderr,
-                     "[error] read callback never fired — the model may not have an "
-                     "external _qnn.bin, or file mapping bypassed the callback.\n");
+      const bool read_succeeded = preload_name ? pending.buffer_handed_off : rs.call_count != 0;
+      if (!read_succeeded) {
+        if (preload_name) {
+          std::fprintf(stderr, "[error] preloaded resource \"%s\" was not handed off to QNN.\n", preload_name);
+        } else {
+          std::fprintf(stderr,
+                       "[error] read callback never fired — the model may not have an "
+                       "external _qnn.bin, or file mapping bypassed the callback.\n");
+        }
         return 1;
       }
 
