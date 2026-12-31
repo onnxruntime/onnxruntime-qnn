@@ -172,6 +172,10 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_4D_NonCausal) {
 // MHA 4D causal — adds static lower-triangular causal mask.
 TEST_F(QnnHTPBackendTests, Attention_MHA_4D_Causal) {
   ProviderOptions opts = GetAttentionHtpProviderOptions();
+#if defined(__linux__) && defined(__x86_64__)
+  // A preceding session may select a different SoC. Pin the simulator reference target.
+  opts["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8350);
+#endif
 
   RunQnnModelTest(
       BuildAttentionTestCase(
