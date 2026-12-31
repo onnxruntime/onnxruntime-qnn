@@ -169,6 +169,13 @@ Accuracy scenario for safe fallback; Accuracy can also exist independently.
 Preserve existing golden identities when moving test files; use an explicit golden
 directory where the default depends on the caller filename.
 
+For goldens published by nightly CI, the last directory component must match the
+paired Accuracy group after lowercasing both names and removing underscores. If
+the directory derived from the test filename does not match, pass `golden_subdir`
+explicitly to `AssertSnapshotJson` or `AssertSessionSnapshotJson`. Use a path
+relative to the golden root, including the tier, such as
+`snapshot/builder/opbuilder/inverse` for the `Inverse` Accuracy group.
+
 The legacy file remains the migration audit/PR unit. Cases from one legacy file
 can be split across multiple builder-based focused files in the same PR. New files
 follow this convention; existing names and layouts may be retained with a separate
