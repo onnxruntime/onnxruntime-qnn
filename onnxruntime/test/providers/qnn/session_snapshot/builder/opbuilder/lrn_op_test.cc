@@ -50,7 +50,7 @@ TEST_P(QnnSnapshot_LRN_SessionTest, Case) {
   auto check = [spec, input_params = GetTestInputQuantParams<uint8_t>(input), output_params](const nlohmann::json& graph) {
     ASSERT_NO_FATAL_FAILURE(AssertLRNQDQU8Graph(graph, spec, input_params, output_params[0]));
   };
-  AssertSessionSnapshotJson(build, options, 13, spec.name, "", check, __FILE__);
+  AssertSessionSnapshotJson(build, options, 13, spec.name, "session_snapshot/builder/opbuilder/lrn", check);
 }
 
 INSTANTIATE_TEST_SUITE_P(
