@@ -5,10 +5,10 @@
 
 #include <cstring>
 
-#include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "gtest/gtest.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/stateful_lstm/statefullstm_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/stateful_lstm/stateful_lstm_utils.h"
 
 namespace onnxruntime::test {
 namespace {

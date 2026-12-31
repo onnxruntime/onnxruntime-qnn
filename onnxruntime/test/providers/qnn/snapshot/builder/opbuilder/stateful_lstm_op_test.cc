@@ -3,16 +3,16 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
-#include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "gtest/gtest.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/stateful_lstm/statefullstm_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/stateful_lstm/stateful_lstm_utils.h"
 
 namespace onnxruntime::test {
 namespace {
 
-MockNodeUnit MakeStatefulLstmSnapshotNode(const StatefulLstmSpec& spec) {
+MockNodeUnit MakeStatefulLstmNode(const StatefulLstmSpec& spec) {
   g_mock_init_reg.clear();
   std::vector<OrtNodeUnitIODef> inputs;
   for (size_t i = 0; i < 8; ++i) {
@@ -34,7 +34,7 @@ void RunStatefulLstmSnapshot(const StatefulLstmSpec& spec) {
     GTEST_SKIP() << "QNN HTP library/context unavailable";
   }
   OpBuilderTestContext ctx;
-  auto node = MakeStatefulLstmSnapshotNode(spec);
+  auto node = MakeStatefulLstmNode(spec);
   SetupMockInitRegistryStubs(ctx);
   auto wrapper = MakeSnapshotWrapperHtpJson(ctx, htp, {"X", "W", "R", "slstm_reset"}, {"Y", "Y_h", "Y_c"});
   ASSERT_NE(wrapper, nullptr);

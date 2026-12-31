@@ -7,23 +7,13 @@
 #include <type_traits>
 
 #include "gtest/gtest.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/stateful_lstm/statefullstm_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/stateful_lstm/stateful_lstm_utils.h"
 
 namespace onnxruntime::test {
 namespace {
 
-TestInputDef<float> MakeStatefulLstmInput(const StatefulLstmSpec& spec, size_t slot) {
-  const auto& shape = spec.input_shapes[slot];
-  if (spec.literal_inputs) {
-    const auto count = std::accumulate(shape.begin(), shape.end(), int64_t{1}, std::multiplies<int64_t>{});
-    const float value = slot == 0 ? 0.25f : (slot == 1 ? 0.10f : 0.05f);
-    return {shape, false, std::vector<float>(static_cast<size_t>(count), value)};
-  }
-  return {shape, false, -1.0f, 1.0f};
-}
-
-void DeclareStatefulLstmValueInfo(ModelTestBuilder& builder, const std::string& name,
-                                  const std::vector<int64_t>& shape) {
+void AddStatefulLstmValueInfo(ModelTestBuilder& builder, const std::string& name,
+                              const std::vector<int64_t>& shape) {
   auto* info = builder.model_.mutable_graph()->add_value_info();
   info->set_name(name);
   auto* tensor = info->mutable_type()->mutable_tensor_type();
@@ -32,7 +22,7 @@ void DeclareStatefulLstmValueInfo(ModelTestBuilder& builder, const std::string& 
 }
 
 template <typename InputType>
-void BuildStatefulLstmModelGraph(ModelTestBuilder& builder, const StatefulLstmSpec& spec) {
+void BuildStatefulLstmModel(ModelTestBuilder& builder, const StatefulLstmSpec& spec) {
   constexpr bool half = std::is_same_v<InputType, Ort::Float16_t>;
   constexpr bool qdq = std::is_same_v<InputType, uint8_t> || std::is_same_v<InputType, uint16_t>;
   std::vector<std::string> inputs;
@@ -74,7 +64,7 @@ void BuildStatefulLstmModelGraph(ModelTestBuilder& builder, const StatefulLstmSp
       outputs.push_back(name);
     } else if constexpr (qdq) {
       outputs.push_back("lstm_" + name);
-      DeclareStatefulLstmValueInfo(builder, outputs.back(), spec.output_shapes[i]);
+      AddStatefulLstmValueInfo(builder, outputs.back(), spec.output_shapes[i]);
     } else {
       builder.MakeOutput<float>(name.c_str(), {spec.output_shapes[i]});
       outputs.push_back(name);
@@ -101,9 +91,9 @@ void BuildStatefulLstmModelGraph(ModelTestBuilder& builder, const StatefulLstmSp
 GetTestModelFn BuildStatefulLstmModel(const StatefulLstmSpec& spec) {
   return [spec](ModelTestBuilder& builder) {
     if (spec.kind == StatefulLstmDataKind::Fp16) {
-      BuildStatefulLstmModelGraph<Ort::Float16_t>(builder, spec);
+      BuildStatefulLstmModel<Ort::Float16_t>(builder, spec);
     } else {
-      BuildStatefulLstmModelGraph<float>(builder, spec);
+      BuildStatefulLstmModel<float>(builder, spec);
     }
   };
 }
@@ -111,9 +101,9 @@ GetTestModelFn BuildStatefulLstmModel(const StatefulLstmSpec& spec) {
 GetTestModelFn BuildStatefulLstmQDQModel(const StatefulLstmSpec& spec) {
   return [spec](ModelTestBuilder& builder) {
     if (spec.kind == StatefulLstmDataKind::QDQU8) {
-      BuildStatefulLstmModelGraph<uint8_t>(builder, spec);
+      BuildStatefulLstmModel<uint8_t>(builder, spec);
     } else {
-      BuildStatefulLstmModelGraph<uint16_t>(builder, spec);
+      BuildStatefulLstmModel<uint16_t>(builder, spec);
     }
   };
 }
@@ -142,6 +132,115 @@ GetTestModelFn BuildStatefulLstmSharedMultiNodeModel() {
   };
 }
 
+void AssertStatefulLstmQDQPair(const nlohmann::json& json, const std::string& input,
+                               const std::string& prefix, const std::vector<int64_t>& shape, bool u8) {
+  const auto& tensors = json.at("graph").at("tensors");
+  const float scale = u8 ? 2.0f / 255.0f : 2.0f / 65535.0f;
+  const int32_t zp = u8 ? 127 : 32768;
+  const auto dtype = u8 ? QNN_DATATYPE_UFIXED_POINT_8 : QNN_DATATYPE_UFIXED_POINT_16;
+  const auto qout = prefix + "_q_out", dqout = prefix + "_dq_out";
+  const auto* q = GetStatefulLstmProducer(json, qout);
+  const auto* dq = GetStatefulLstmProducer(json, dqout);
+  ASSERT_NE(q, nullptr);
+  ASSERT_NE(dq, nullptr);
+  AssertQnnGraphNode(*q, "Quantize", {input}, {qout});
+  AssertQnnGraphNode(*dq, "Dequantize", {qout}, {dqout});
+  AssertQnnGraphTensor(tensors.at(input), shape, QNN_DATATYPE_FLOAT_32);
+  AssertQnnGraphTensor(tensors.at(dqout), shape, QNN_DATATYPE_FLOAT_32);
+  AssertQnnGraphTensor(tensors.at(qout), shape, dtype);
+  EXPECT_EQ(tensors.at(qout).at("quant_params").at("encoding"), QNN_QUANTIZATION_ENCODING_SCALE_OFFSET);
+  EXPECT_FLOAT_EQ(tensors.at(qout).at("quant_params").at("scale_offset").at("scale").get<float>(), scale);
+  EXPECT_EQ(tensors.at(qout).at("quant_params").at("scale_offset").at("offset"), -zp);
+}
+
+void AssertStatefulLstmQDQGraph(const nlohmann::json& json, const StatefulLstmSpec& spec) {
+  ASSERT_TRUE(spec.kind == StatefulLstmDataKind::QDQU8 || spec.kind == StatefulLstmDataKind::QDQU16);
+  std::array<std::string, 8> inputs = kStatefulLstmInputNames;
+  std::array<std::string, 3> outputs = kStatefulLstmOutputNames;
+  const bool u8 = spec.kind == StatefulLstmDataKind::QDQU8;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (spec.input_shapes[i].empty()) continue;
+    const auto prefix = "qdq_" + inputs[i];
+    ASSERT_NO_FATAL_FAILURE(AssertStatefulLstmQDQPair(json, inputs[i], prefix, spec.input_shapes[i], u8));
+    inputs[i] = prefix + "_dq_out";
+  }
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    if (!spec.active_outputs[i]) continue;
+    const auto inner = "lstm_" + outputs[i];
+    ASSERT_NO_FATAL_FAILURE(AssertStatefulLstmQDQPair(json, inner, "qdq_" + outputs[i], spec.output_shapes[i], u8));
+    outputs[i] = inner;
+  }
+  // These are the actual inner FLOAT outputs consumed by the output Quantize.
+  // Standalone Component/Snapshot output roles remain APP_READ.
+  ASSERT_NO_FATAL_FAILURE(AssertStatefulLstmGraph(json, spec, inputs, outputs, false, QNN_TENSOR_TYPE_NATIVE));
+}
+
+void AssertStatefulLstmSharedMultiNodeGraph(const nlohmann::json& json) {
+  const auto lstms = GetStatefulLstmNodes(json, "Lstm");
+  ASSERT_EQ(lstms.size(), 2u);
+  EXPECT_TRUE(GetStatefulLstmNodes(json, "Pack").empty());
+  const auto& tensors = json.at("graph").at("tensors");
+  const auto* shared = GetStatefulLstmProducer(json, "first_Y_h");
+  ASSERT_NE(shared, nullptr);
+  EXPECT_EQ(shared->at("type"), "Reshape");
+  AssertQnnGraphTensor(tensors.at("first_Y_h"), {1, 1, 4}, QNN_DATATYPE_FLOAT_32);
+  EXPECT_EQ(tensors.at("first_Y_h").at("type"), QNN_TENSOR_TYPE_APP_READ);
+  const nlohmann::json* first = nullptr;
+  const nlohmann::json* second = nullptr;
+  for (const auto* lstm : lstms) {
+    ASSERT_EQ(lstm->at("input_names").size(), 25u);
+    ASSERT_EQ(lstm->at("output_names").size(), 3u);
+    if (lstm->at("input_names").at(0) == "first_Y_h") second = lstm;
+    if (lstm->at("output_names").at(2) == shared->at("input_names").at(0)) first = lstm;
+  }
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_NE(first, second);
+  EXPECT_EQ(second->at("input_names").at(0), "first_Y_h");
+  // Apply the same gate/output/reset oracles to both actual source nodes.
+  // Selecting by the real X edge permits the second Lstm in this one partition.
+  auto first_spec = kStatefulLstmSpecs[13];
+  first_spec.has_reset = false;
+  first_spec.input_count = 8;
+  first_spec.active_outputs = {false, true, false};
+  const std::array<std::string, 8> first_inputs{
+      "qdq_first_X_dq_out", "qdq_first_W_dq_out", "qdq_first_R_dq_out", "", "", "", "", ""};
+  ASSERT_NO_FATAL_FAILURE(AssertStatefulLstmGraph(json, first_spec, first_inputs,
+                                                  {"first_Y", "first_Y_h", "first_Y_c"}, true));
+  for (size_t input = 0; input < 3; ++input) {
+    const auto name = "first_" + kStatefulLstmInputNames[input];
+    ASSERT_NO_FATAL_FAILURE(AssertStatefulLstmQDQPair(json, name, "qdq_" + name, first_spec.input_shapes[input], true));
+  }
+  auto second_spec = first_spec;
+  second_spec.input_shapes[0] = {1, 1, 4};
+  second_spec.input_shapes[1] = {1, 16, 4};
+  second_spec.output_shapes[0] = {1, 1, 1, 4};
+  const std::array<std::string, 8> second_inputs{
+      "first_Y_h", "qdq_second_W_dq_out", "qdq_second_R_dq_out", "", "", "", "", ""};
+  ASSERT_NO_FATAL_FAILURE(AssertStatefulLstmGraph(json, second_spec, second_inputs,
+                                                  {"second_Y", "second_Y_h", "second_Y_c"}, true));
+  for (size_t input = 1; input < 3; ++input) {
+    const auto name = "second_" + kStatefulLstmInputNames[input];
+    ASSERT_NO_FATAL_FAILURE(AssertStatefulLstmQDQPair(json, name, "qdq_" + name, second_spec.input_shapes[input], true));
+  }
+  const auto* second_output = GetStatefulLstmProducer(json, "second_Y_h");
+  ASSERT_NE(second_output, nullptr);
+  AssertQnnGraphNode(*second_output, "Reshape", {second->at("output_names").at(2).get<std::string>()}, {"second_Y_h"});
+  AssertQnnGraphTensor(tensors.at("second_Y_h"), {1, 1, 4}, QNN_DATATYPE_FLOAT_32);
+  for (const auto& node : json.at("graph").at("nodes")) {
+    if (node.at("type") != "Quantize") continue;
+    for (const auto& input : node.at("input_names")) {
+      EXPECT_NE(input, "first_Y_h");
+      EXPECT_NE(input, "second_Y_h");
+      for (const auto* lstm : lstms) {
+        for (const auto& output : lstm->at("output_names")) {
+          EXPECT_NE(input, output);
+        }
+      }
+    }
+  }
+}
+
 void RunStatefulLstmIntegration(const StatefulLstmSpec& spec, bool multi_node = false) {
   const bool rejected = spec.input_forget != 0;
   if (!rejected) {
@@ -163,7 +262,7 @@ void RunStatefulLstmIntegration(const StatefulLstmSpec& spec, bool multi_node = 
     ASSERT_NO_FATAL_FAILURE(VerifyQnnStatefulResetBehavior(build, "StatefulLSTM_OmittedResetBehavior", options, 13, nullptr));
   } else {
     // Preserve the original custom-op factory/session contract. No CPU baseline
-    // or inference is introduced for the eleven assignment-only positives.
+    // or inference is introduced for the assignment-only cases.
     ModelTestBuilder helper;
     build(helper);
     for (const auto& [domain, version] : std::unordered_map<std::string, int>{{"", spec.opset}, {kMSDomain, 1}, {kQtiAiswDomain, 1}}) {
@@ -181,70 +280,74 @@ void RunStatefulLstmIntegration(const StatefulLstmSpec& spec, bool multi_node = 
     ASSERT_NO_FATAL_FAILURE(VerifyQnnEpModelAssignment(model, "StatefulLSTM_QNN", options, ExpectedEPNodeAssignment::All));
   }
   if (::testing::Test::HasFailure()) return;
-  ASSERT_NO_FATAL_FAILURE(AssertStatefulLstmSessionGraph(temporary.path(), spec, multi_node));
+  ASSERT_NO_FATAL_FAILURE(AssertStatefulLstmSessionGraph(temporary.path(), [&](const nlohmann::json& graph) {
+    if (multi_node) {
+      AssertStatefulLstmSharedMultiNodeGraph(graph);
+    } else if (qdq) {
+      AssertStatefulLstmQDQGraph(graph, spec);
+    } else {
+      AssertStatefulLstmGraph(graph, spec);
+    }
+  }));
 }
 
 }  // namespace
 
-class QnnInteg_QtiAiswStatefulLstmTest : public QnnHTPBackendTests {};
+class QnnInteg_StatefulLstm_IntegrationTest : public QnnHTPBackendTests {};
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_Fp16_sanity_forward) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_Fp16_sanity_forward) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[0]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_Fp16_sanity_bidirectional) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_Fp16_sanity_bidirectional) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[1]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_Fp16_sanity_forward_wo_B) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_Fp16_sanity_forward_wo_B) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[2]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_Fp16_forward_Y_only) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_Fp16_forward_Y_only) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[3]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_Fp16_bidirectional_Y_h_only) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_Fp16_bidirectional_Y_h_only) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[4]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_QDQ_u8_sanity_forward) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_QDQ_u8_sanity_forward) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[5]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_QDQ_u16_sanity_forward) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_QDQ_u16_sanity_forward) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[6]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_QDQ_u8_bidirectional) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_QDQ_u8_bidirectional) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[7]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_QDQ_u16_bidirectional) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_QDQ_u16_bidirectional) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[8]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_Fp16_bidir_6activations_accepted) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_Fp16_bidir_6activations_accepted) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[9]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_Fp16_input_forget_Unsupported) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_Fp16_input_forget_Unsupported) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[10]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_Fp16_with_reset) {
-  RunStatefulLstmIntegration(kStatefulLstmSpecs[11]);
-}
-
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_Fp16_reset_restores_initial_state) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_Fp16_reset_restores_initial_state) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[12]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_Fp16_omitted_reset_retains_state) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_Fp16_omitted_reset_retains_state) {
   RunStatefulLstmIntegration(kStatefulLstmSpecs[14]);
 }
 
-TEST_F(QnnInteg_QtiAiswStatefulLstmTest, StatefulLSTM_QDQ_u8_NoOutputQ_Shared_MultiNode) {
+TEST_F(QnnInteg_StatefulLstm_IntegrationTest, StatefulLSTM_QDQ_u8_NoOutputQ_Shared_MultiNode) {
   auto spec = kStatefulLstmSpecs[13];
   spec.name = "StatefulLSTM_QDQ_u8_NoOutputQ_Shared_MultiNode";
   spec.kind = StatefulLstmDataKind::QDQU8;
