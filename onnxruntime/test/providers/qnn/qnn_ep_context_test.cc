@@ -406,6 +406,145 @@ TEST_F(QnnHTPBackendTests, CompileApi_DisableEpCompile_ThenCompileExplicitly) {
   std::filesystem::remove(input_model_file);
 }
 
+// Builds a QDQ LayerNormalization (axis -1, X [1,2,3], no bias) with a uint8 scale feeding a DequantizeLinear.
+// The scale is shaped [1,1,3] (LayerNorm reshapes it to [3]) or [3], and is one of:
+//   - a per-tensor quantized initializer (default; folded at compile time),
+//   - a per-channel quantized initializer (`per_channel_scale`; rejected by the builder, runs on CPU),
+//   - a graph input (`dynamic_scale`; keeps a runtime Reshape node).
+static GetTestModelFn BuildQDQLayerNormWithQuantizedScale(bool per_channel_scale, bool scale_leading_ones = true,
+                                                          bool dynamic_scale = false) {
+  return [per_channel_scale, scale_leading_ones, dynamic_scale](ModelTestBuilder& builder) {
+    const TestInputDef<float> input_def({1, 2, 3}, false, GetFloatDataInRange(0.0f, 10.0f, 6));
+    MakeTestInput(builder, "X", input_def);
+    QuantParams<uint8_t> input_qparams = GetTestInputQuantParams<uint8_t>(input_def);
+    std::string x_dq = AddQDQNodePair<uint8_t>(builder, "x_qdq", "X", input_qparams.scale, input_qparams.zero_point);
+
+    // [1,1,3] needs a reshape to [3] (quantization axis 2); plain [3] needs none (quantization axis 0).
+    const std::vector<int64_t> scale_shape = scale_leading_ones ? std::vector<int64_t>{1, 1, 3} : std::vector<int64_t>{3};
+    const std::vector<ONNX_NAMESPACE::AttributeProto> dq_attrs = {
+        test::MakeAttribute("axis", static_cast<int64_t>(scale_leading_ones ? 2 : 0))};
+    std::string scale_dq_out = "scale_dq_out";
+    if (dynamic_scale) {
+      // Scale is a graph input (not an initializer): scale -> Q -> DQ. Keeps the runtime Reshape path.
+      MakeTestInput(builder, "scale", TestInputDef<float>(scale_shape, false, GetFloatDataInRange(0.5f, 1.5f, 3)));
+      scale_dq_out = AddQDQNodePair<uint8_t>(builder, "scale_qdq", "scale", 0.006f, uint8_t{0});
+    } else if (per_channel_scale) {
+      builder.MakeInitializer<uint8_t>("scale", scale_shape, {100, 128, 200});
+      // One (scale, zero_point) pair per channel.
+      builder.AddDequantizeLinearNode<uint8_t>("scale_dq", "scale", std::vector<float>{0.004f, 0.006f, 0.008f},
+                                               std::vector<uint8_t>{0, 0, 0}, "scale_dq_out", dq_attrs);
+    } else {
+      builder.MakeInitializer<uint8_t>("scale", scale_shape, {100, 128, 200});
+      builder.AddDequantizeLinearNode<uint8_t>("scale_dq", "scale", 0.006f, uint8_t{0}, "scale_dq_out");
+    }
+
+    builder.AddNode("ln_node", "LayerNormalization", {x_dq, scale_dq_out}, {"Y"}, "",
+                    {test::MakeAttribute("axis", static_cast<int64_t>(-1))});
+
+    AddQDQNodePairWithOutputAsGraphOutput<uint8_t>(builder, "final_qdq", "Y", 0.05f, uint8_t{0});
+  };
+}
+
+// Compiles the model to an EPContext (context binary) model with the QNN HTP EP. Context binary generation must
+// succeed. If `expect_on_qnn`, the whole graph must be a single EPContext node (nothing fell back to CPU).
+// Otherwise the LayerNormalization node must have been left on CPU (still present in the compiled model).
+static void CompileQDQLayerNormToContextBinary(const ORTCHAR_T* input_model_file,
+                                               const ORTCHAR_T* output_model_file,
+                                               bool per_channel_scale,
+                                               bool scale_leading_ones,
+                                               bool expect_on_qnn,
+                                               bool dynamic_scale = false) {
+  std::filesystem::remove(input_model_file);
+  std::filesystem::remove(output_model_file);
+  auto cleanup = gsl::finally([&]() {
+    std::filesystem::remove(input_model_file);
+    std::filesystem::remove(output_model_file);
+  });
+
+  TestModel test_model;
+  CreateTestModel(BuildQDQLayerNormWithQuantizedScale(per_channel_scale, scale_leading_ones, dynamic_scale), 21,
+                  OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, test_model);
+  ASSERT_TRUE(test_model.Save(input_model_file));
+
+  ProviderOptions provider_options;
+  provider_options["backend_type"] = "htp";
+  provider_options["offload_graph_io_quantization"] = "0";
+#if defined(__linux__) && !defined(__aarch64__)
+  provider_options["soc_model"] = std::to_string(QNN_SOC_MODEL_SM8850);
+#endif
+
+  RegisteredEpDeviceUniquePtr registered_ep_device;
+  Ort::SessionOptions so;
+  RegisterQnnEpLibrary(registered_ep_device, so, kQnnExecutionProvider, provider_options);
+
+  Ort::ModelCompilationOptions compile_options(*ort_env, so);
+  compile_options.SetInputModelPath(input_model_file);
+  compile_options.SetOutputModelPath(output_model_file);
+  compile_options.SetGraphOptimizationLevel(ORT_ENABLE_BASIC);
+
+  Ort::Status status = Ort::CompileModel(*ort_env, compile_options);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+
+  ASSERT_TRUE(std::filesystem::exists(output_model_file));
+  ONNX_NAMESPACE::ModelProto compiled_model;
+  std::ifstream ifs(output_model_file, std::ios::in | std::ios::binary);
+  ASSERT_TRUE(ifs.good());
+  ASSERT_TRUE(compiled_model.ParseFromIstream(&ifs));
+  if (expect_on_qnn) {
+    // A dynamic scale is a second graph input, so the EPContext node has 2 inputs instead of 1.
+    CheckEpContextNodeCounts(compiled_model, /*expected_ep_context_node_count=*/1,
+                             /*expected_other_node_count=*/0,
+                             /*expected_ep_context_input_count=*/dynamic_scale ? 2 : 1);
+    return;
+  }
+
+  const auto& nodes = compiled_model.graph().node();
+  EXPECT_TRUE(std::any_of(nodes.begin(), nodes.end(),
+                          [](const ONNX_NAMESPACE::NodeProto& n) { return n.op_type() == "LayerNormalization"; }))
+      << "Expected LayerNormalization to fall back to CPU.";
+}
+
+// Control: per-tensor quantized scale [1,1,C] goes through the compile-time fold; context binary generation
+// should succeed. Establishes that the helper itself works.
+TEST_F(QnnHTPBackendTests, CompileApi_LayerNorm_QDQ_PerTensorScaleLeadingOnes) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  CompileQDQLayerNormToContextBinary(ORT_TSTR("./layernorm_ctx_per_tensor_input.onnx"),
+                                     ORT_TSTR("./layernorm_ctx_per_tensor_output.onnx"),
+                                     /*per_channel_scale=*/false, /*scale_leading_ones=*/true,
+                                     /*expect_on_qnn=*/true);
+}
+
+// Per-channel quantized scale [1,1,C]: HTP LayerNorm fails in graphAddNode on per-channel scale/bias, which broke
+// the whole graph compile. The builder now rejects it, so context binary generation succeeds and LayerNorm
+// runs on CPU.
+TEST_F(QnnHTPBackendTests, CompileApi_LayerNorm_QDQ_PerChannelScaleLeadingOnes) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  CompileQDQLayerNormToContextBinary(ORT_TSTR("./layernorm_ctx_per_channel_input.onnx"),
+                                     ORT_TSTR("./layernorm_ctx_per_channel_output.onnx"),
+                                     /*per_channel_scale=*/true, /*scale_leading_ones=*/true,
+                                     /*expect_on_qnn=*/false);
+}
+
+// Dynamic (graph input) per-tensor quantized scale [1,1,C]: cannot be folded, so it keeps the runtime Reshape
+// node. Context binary generation must succeed and the whole graph must stay on QNN.
+TEST_F(QnnHTPBackendTests, CompileApi_LayerNorm_QDQ_DynamicScaleLeadingOnes) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  CompileQDQLayerNormToContextBinary(ORT_TSTR("./layernorm_ctx_dynamic_scale_input.onnx"),
+                                     ORT_TSTR("./layernorm_ctx_dynamic_scale_output.onnx"),
+                                     /*per_channel_scale=*/false, /*scale_leading_ones=*/true,
+                                     /*expect_on_qnn=*/true, /*dynamic_scale=*/true);
+}
+
+// Per-channel scale that is already 1-D [C] (quantization axis 0): no reshape involved. Failed the same way
+// (graphAddNode) before the builder rejected per-channel scale/bias, showing the cause is not our Reshape.
+TEST_F(QnnHTPBackendTests, CompileApi_LayerNorm_QDQ_PerChannelScale1D) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  CompileQDQLayerNormToContextBinary(ORT_TSTR("./layernorm_ctx_per_channel_1d_input.onnx"),
+                                     ORT_TSTR("./layernorm_ctx_per_channel_1d_output.onnx"),
+                                     /*per_channel_scale=*/true, /*scale_leading_ones=*/false,
+                                     /*expect_on_qnn=*/false);
+}
+
 // Test using the CompileModel() API with settings:
 //   - input model file
 //   - output model file
