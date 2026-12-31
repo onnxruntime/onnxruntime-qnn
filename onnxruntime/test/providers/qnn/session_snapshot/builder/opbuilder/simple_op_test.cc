@@ -2,23 +2,27 @@
 // SPDX-License-Identifier: MIT
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
-#include <memory>
 #include <string>
 #include <vector>
 #include "gtest/gtest.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/session_snapshot/session_snapshot.h"
 
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/add_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/div_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/log_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/mul_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/neg_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/pow_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/round_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sign_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sqrt_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sub_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/unary_qdq_utils.h"
 
 namespace onnxruntime {
@@ -28,36 +32,7 @@ namespace {
 template <typename QType>
 GetTestModelFn BuildQDQSessionModel(const GetTestModelFn& f32,
                                     const GetTestQDQModelFn<QType>& qdq, int opset) {
-  return [f32, qdq, opset](ModelTestBuilder& builder) {
-    std::unique_ptr<ModelAndBuilder> model;
-    CreateModelInMemory(model, f32, opset);
-    std::vector<Ort::Value> outputs;
-    InferenceModelCPU(model->model_data, "unary_snapshot_f32", model->builder.feeds_, outputs);
-    ASSERT_EQ(outputs.size(), 1u);
-    const auto info = outputs[0].GetTensorTypeAndShapeInfo();
-    ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
-    std::vector<QuantParams<QType>> params{GetDataQuantParams<QType>(
-        gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()))};
-    qdq(builder, params);
-  };
-}
-
-template <typename QType>
-inline GetTestModelFn BuildSumQDQSessionModel(const SimpleSumSpec& spec) {
-  auto f32 = BuildSumFp32Model(spec);
-  auto qdq = BuildSumQDQModel<QType>(spec);
-  return [f32, qdq, opset = spec.opset](ModelTestBuilder& builder) {
-    std::unique_ptr<ModelAndBuilder> model;
-    CreateModelInMemory(model, f32, opset);
-    std::vector<Ort::Value> outputs;
-    InferenceModelCPU(model->model_data, "sum_snapshot_f32", model->builder.feeds_, outputs);
-    ASSERT_EQ(outputs.size(), 1u);
-    const auto info = outputs[0].GetTensorTypeAndShapeInfo();
-    ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
-    std::vector<QuantParams<QType>> params{GetDataQuantParams<QType>(
-        gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()))};
-    qdq(builder, params);
-  };
+  return BuildQDQModelWithReferenceOutputs<QType>(f32, qdq, opset, "unary_snapshot_f32");
 }
 
 void AssertSumGraph(const nlohmann::json& graph, const SimpleSumSpec& spec) {
@@ -113,8 +88,12 @@ TEST_P(QnnSnapshot_SimpleOp_Session_SumTest, Case) {
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
   options["num_graph_prepare_threads"] = "1";
 #endif
-  const auto model = spec.uint16 ? BuildSumQDQSessionModel<uint16_t>(spec)
-                                 : BuildSumQDQSessionModel<uint8_t>(spec);
+  const auto f32 = BuildSumFp32Model(spec);
+  const auto model = spec.uint16
+                         ? BuildQDQModelWithReferenceOutputs<uint16_t>(
+                               f32, BuildSumQDQModel<uint16_t>(spec), spec.opset, "sum_snapshot_f32")
+                         : BuildQDQModelWithReferenceOutputs<uint8_t>(
+                               f32, BuildSumQDQModel<uint8_t>(spec), spec.opset, "sum_snapshot_f32");
   AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { AssertSumGraph(graph, spec); }, __FILE__);
 }
 
@@ -274,6 +253,147 @@ TEST_F(QnnSnapshot_DepthToSpace_SessionTest, ConvQuantizedInputCrdU8) {
 #endif
   AssertSessionSnapshotJson(BuildDepthToSpaceQDQU8ConvSessionModel(spec), options, spec.opset, spec.golden_name, "session_snapshot/builder/opbuilder/simple_g07", [&](const nlohmann::json& graph) { AssertDepthToSpaceQuantizedProducerGraph(graph, spec); }, __FILE__);
 }
+
+class QnnSnapshot_Add_SessionTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<AddSpec> {};
+
+TEST_P(QnnSnapshot_Add_SessionTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = MakeAddProviderOptions(spec);
+#if defined(_WIN32)
+  if (mode == "fp64") {
+    SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  }
+#endif
+  if (mode == "fp64") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  } else if (mode == "u16" || mode == "convert_u16") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildAddReferenceModel(spec);
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  GetTestModelFn model;
+  if (mode == "fp64")
+    model = f32;
+  else if (mode == "u16" || mode == "convert_u16") {
+    model = BuildQDQModelWithReferenceOutputs<uint16_t>(f32, BuildAddQDQModel<uint16_t>(spec), spec.opset, "arithmetic_snapshot_f32");
+  } else {
+    model = BuildQDQModelWithReferenceOutputs<uint8_t>(f32, BuildAddQDQModel<uint8_t>(spec), spec.opset, "arithmetic_snapshot_f32");
+  }
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { AssertAddGraph(graph, spec); }, __FILE__);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnSnapshot_Add_SessionTest, ::testing::ValuesIn(kAddSpecs),
+    [](const ::testing::TestParamInfo<AddSpec>& i) { return std::string(i.param.name); });
+
+class QnnSnapshot_Sub_SessionTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<SubSpec> {};
+
+TEST_P(QnnSnapshot_Sub_SessionTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = MakeSubProviderOptions(spec);
+  if (mode == "u16") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildSubFp32Model(spec);
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  GetTestModelFn model;
+  if (mode == "u16") {
+    model = BuildQDQModelWithReferenceOutputs<uint16_t>(f32, BuildSubQDQModel<uint16_t>(spec), spec.opset, "arithmetic_snapshot_f32");
+  } else {
+    model = BuildQDQModelWithReferenceOutputs<uint8_t>(f32, BuildSubQDQModel<uint8_t>(spec), spec.opset, "arithmetic_snapshot_f32");
+  }
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { AssertSubGraph(graph, spec); }, __FILE__);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnSnapshot_Sub_SessionTest, ::testing::ValuesIn(kSubSpecs),
+    [](const ::testing::TestParamInfo<SubSpec>& i) { return std::string(i.param.name); });
+
+class QnnSnapshot_Mul_SessionTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<MulSpec> {};
+
+TEST_P(QnnSnapshot_Mul_SessionTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = MakeMulProviderOptions();
+  if (mode == "u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildMulFp32Model(spec);
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  GetTestModelFn model;
+  if (mode == "u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    model = BuildQDQModelWithReferenceOutputs<uint16_t>(f32, BuildMulQDQModel<uint16_t>(spec), spec.opset, "arithmetic_snapshot_f32");
+  } else {
+    model = BuildQDQModelWithReferenceOutputs<uint8_t>(f32, BuildMulQDQModel<uint8_t>(spec), spec.opset, "arithmetic_snapshot_f32");
+  }
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { AssertMulGraph(graph, spec); }, __FILE__);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnSnapshot_Mul_SessionTest, ::testing::ValuesIn(kMulSpecs),
+    [](const ::testing::TestParamInfo<MulSpec>& i) { return std::string(i.param.name); });
+
+class QnnSnapshot_Div_SessionTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<DivSpec> {};
+
+TEST_P(QnnSnapshot_Div_SessionTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = MakeDivProviderOptions(spec);
+  if (mode == "u16") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildDivFp32Model(spec);
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  GetTestModelFn model;
+  if (mode == "u16") {
+    model = BuildQDQModelWithReferenceOutputs<uint16_t>(f32, BuildDivQDQModel<uint16_t>(spec), spec.opset, "arithmetic_snapshot_f32");
+  } else {
+    model = BuildQDQModelWithReferenceOutputs<uint8_t>(f32, BuildDivQDQModel<uint8_t>(spec), spec.opset, "arithmetic_snapshot_f32");
+  }
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { AssertDivGraph(graph, spec); }, __FILE__);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnSnapshot_Div_SessionTest, ::testing::ValuesIn(kDivSpecs),
+    [](const ::testing::TestParamInfo<DivSpec>& i) { return std::string(i.param.name); });
+
+class QnnSnapshot_Pow_SessionTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<PowSpec> {};
+
+TEST_P(QnnSnapshot_Pow_SessionTest, Case) {
+  const auto& spec = GetParam();
+  auto options = MakePowProviderOptions(spec);
+  // Preserve the legacy Linux skip. The paired Accuracy case is skipped there too.
+  QNN_SKIP_TEST_ON_LINUX("Output value mismatch");
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  const auto f32 = BuildPowFp32Model(spec);
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))
+  options["num_graph_prepare_threads"] = "1";
+#endif
+  const auto model = BuildQDQModelWithReferenceOutputs<uint8_t>(f32, BuildPowQDQModel<uint8_t>(spec), spec.opset, "arithmetic_snapshot_f32");
+  AssertSessionSnapshotJson(model, options, spec.opset, spec.name, "", [&spec](const nlohmann::json& graph) { AssertPowGraph(graph, spec); }, __FILE__);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnSnapshot_Pow_SessionTest, ::testing::ValuesIn(kPowSpecs),
+    [](const ::testing::TestParamInfo<PowSpec>& i) { return std::string(i.param.name); });
 
 }  // namespace test
 }  // namespace onnxruntime

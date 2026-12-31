@@ -55,9 +55,11 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -69,6 +71,27 @@
 
 namespace onnxruntime {
 namespace test {
+
+// A graph-only session still needs the numerical test's CPU-derived output
+// encoding to compile the same QDQ model.
+template <typename QType>
+GetTestModelFn BuildQDQModelWithReferenceOutputs(const GetTestModelFn& f32,
+                                                 const GetTestQDQModelFn<QType>& qdq,
+                                                 int opset,
+                                                 std::string reference_name) {
+  return [f32, qdq, opset, reference_name = std::move(reference_name)](ModelTestBuilder& builder) {
+    std::unique_ptr<ModelAndBuilder> model;
+    CreateModelInMemory(model, f32, opset);
+    std::vector<Ort::Value> outputs;
+    InferenceModelCPU(model->model_data, reference_name.c_str(), model->builder.feeds_, outputs);
+    ASSERT_EQ(outputs.size(), 1u);
+    const auto info = outputs[0].GetTensorTypeAndShapeInfo();
+    ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+    std::vector<QuantParams<QType>> params{GetDataQuantParams<QType>(
+        gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()))};
+    qdq(builder, params);
+  };
+}
 
 inline void AssertSessionSnapshotJson(
     const GetTestModelFn& build_test_case,

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -11,31 +12,39 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <gsl/gsl>
 #include "gtest/gtest.h"
 #include "QnnOpDef.h"
 
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/and_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/boolean_graph_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/not_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/or_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/xor_specs.h"
-
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/add_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/and_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/boolean_graph_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/div_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/floor_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/log_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/mul_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/neg_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/not_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/or_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/pow_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/round_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sign_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/spacetodepth_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sqrt_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sub_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/unary_qdq_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/xor_specs.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
@@ -426,28 +435,133 @@ TEST_F(QnnAcc_Sqrt_AccuracyTest, QDQU8_Legacy) {
                                });
 }
 
-}  // namespace test
-}  // namespace onnxruntime
+class QnnAcc_Add_AccuracyTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<AddSpec> {};
 
+TEST_P(QnnAcc_Add_AccuracyTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = MakeAddProviderOptions(spec);
+#if defined(_WIN32)
+  if (mode == "fp64") {
+    SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  }
 #endif
+  if (mode == "fp64") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
+  } else if (mode == "u16" || mode == "convert_u16") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildAddReferenceModel(spec);
+  RunAccuracyWithQnnGraphAssertions(options, [&](const ProviderOptions& qnn_options) {
+    if (mode == "fp64") {
+      RunQnnModelTest(f32, qnn_options, spec.opset,
+                      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(1e-3)});
+    } else if (mode == "u16" || mode == "convert_u16") {
+      TestQDQModelAccuracy(f32, BuildAddQDQModel<uint16_t>(spec), qnn_options, spec.opset, ExpectedEPNodeAssignment::All);
+    } else {
+      TestQDQModelAccuracy(f32, BuildAddQDQModel<uint8_t>(spec), qnn_options, spec.opset,
+                           mode == "mixed_signed" ? ExpectedEPNodeAssignment::Some : ExpectedEPNodeAssignment::All);
+    } }, [&spec](const nlohmann::json& graph) { AssertAddGraph(graph, spec); });
+}
 
-#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+INSTANTIATE_TEST_SUITE_P(
+    , QnnAcc_Add_AccuracyTest, ::testing::ValuesIn(kAddSpecs),
+    [](const ::testing::TestParamInfo<AddSpec>& i) { return std::string(i.param.name); });
 
-#include <algorithm>
-#include <filesystem>
-#include <functional>
-#include <optional>
-#include <string>
-#include <type_traits>
-#include <vector>
+class QnnAcc_Sub_AccuracyTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<SubSpec> {};
 
-#include "gtest/gtest.h"
+TEST_P(QnnAcc_Sub_AccuracyTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = MakeSubProviderOptions(spec);
+  if (mode == "u16") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildSubFp32Model(spec);
+  RunAccuracyWithQnnGraphAssertions(options, [&](const ProviderOptions& qnn_options) {
+    if (mode == "u16") {
+      TestQDQModelAccuracy(f32, BuildSubQDQModel<uint16_t>(spec), qnn_options, spec.opset, ExpectedEPNodeAssignment::All);
+    } else {
+      TestQDQModelAccuracy(f32, BuildSubQDQModel<uint8_t>(spec), qnn_options, spec.opset,
+                           ExpectedEPNodeAssignment::All);
+    } }, [&spec](const nlohmann::json& graph) { AssertSubGraph(graph, spec); });
+}
 
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/depthtospace_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/spacetodepth_utils.h"
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
+INSTANTIATE_TEST_SUITE_P(
+    , QnnAcc_Sub_AccuracyTest, ::testing::ValuesIn(kSubSpecs),
+    [](const ::testing::TestParamInfo<SubSpec>& i) { return std::string(i.param.name); });
 
-namespace onnxruntime::test {
+class QnnAcc_Mul_AccuracyTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<MulSpec> {};
+
+TEST_P(QnnAcc_Mul_AccuracyTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = MakeMulProviderOptions();
+  if (mode == "u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildMulFp32Model(spec);
+  RunAccuracyWithQnnGraphAssertions(options, [&](const ProviderOptions& qnn_options) {
+    if (mode == "u16" || mode == "mixed_inputs" || mode == "mixed_output") {
+      TestQDQModelAccuracy(f32, BuildMulQDQModel<uint16_t>(spec), qnn_options, spec.opset, ExpectedEPNodeAssignment::All);
+    } else {
+      TestQDQModelAccuracy(f32, BuildMulQDQModel<uint8_t>(spec), qnn_options, spec.opset,
+                           ExpectedEPNodeAssignment::All);
+    } }, [&spec](const nlohmann::json& graph) { AssertMulGraph(graph, spec); });
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnAcc_Mul_AccuracyTest, ::testing::ValuesIn(kMulSpecs),
+    [](const ::testing::TestParamInfo<MulSpec>& i) { return std::string(i.param.name); });
+
+class QnnAcc_Div_AccuracyTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<DivSpec> {};
+
+TEST_P(QnnAcc_Div_AccuracyTest, Case) {
+  const auto& spec = GetParam();
+  const std::string mode = spec.mode;
+  auto options = MakeDivProviderOptions(spec);
+  if (mode == "u16") {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
+  } else {
+    CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  }
+  const auto f32 = BuildDivFp32Model(spec);
+  RunAccuracyWithQnnGraphAssertions(options, [&](const ProviderOptions& qnn_options) {
+    if (mode == "u16") {
+      TestQDQModelAccuracy(f32, BuildDivQDQModel<uint16_t>(spec), qnn_options, spec.opset, ExpectedEPNodeAssignment::All);
+    } else {
+      TestQDQModelAccuracy(f32, BuildDivQDQModel<uint8_t>(spec), qnn_options, spec.opset,
+                           ExpectedEPNodeAssignment::All);
+    } }, [&spec](const nlohmann::json& graph) { AssertDivGraph(graph, spec); });
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnAcc_Div_AccuracyTest, ::testing::ValuesIn(kDivSpecs),
+    [](const ::testing::TestParamInfo<DivSpec>& i) { return std::string(i.param.name); });
+
+class QnnAcc_Pow_AccuracyTest : public QnnHTPBackendTests, public ::testing::WithParamInterface<PowSpec> {};
+
+TEST_P(QnnAcc_Pow_AccuracyTest, Case) {
+  const auto& spec = GetParam();
+  auto options = MakePowProviderOptions(spec);
+  // Preserve the legacy Linux skip. The paired Snapshot is skipped there too.
+  QNN_SKIP_TEST_ON_LINUX("Output value mismatch");
+  CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint8_t);
+  const auto f32 = BuildPowFp32Model(spec);
+  RunAccuracyWithQnnGraphAssertions(options, [&](const ProviderOptions& qnn_options) { TestQDQModelAccuracy(f32, BuildPowQDQModel<uint8_t>(spec), qnn_options, spec.opset,
+                                                                                                            ExpectedEPNodeAssignment::All); }, [&spec](const nlohmann::json& graph) { AssertPowGraph(graph, spec); });
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    , QnnAcc_Pow_AccuracyTest, ::testing::ValuesIn(kPowSpecs),
+    [](const ::testing::TestParamInfo<PowSpec>& i) { return std::string(i.param.name); });
+
 namespace {
 
 void AssertShuffleInputData(const ModelTestBuilder& builder, const char* input_name,
@@ -611,6 +725,6 @@ TEST_F(QnnAcc_SpaceToDepth_AccuracyTest, QDQU16Block2) {
   RunSpaceToDepthQDQAccuracy<uint16_t>(kSpaceToDepthQDQU16Block2);
 }
 
-}  // namespace onnxruntime::test
-
-#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+}  // namespace test
+}  // namespace onnxruntime
+#endif
