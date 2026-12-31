@@ -17,9 +17,13 @@ namespace qnn {
 
 class QnnModelWrapper;
 /// <summary>
-/// Represents a fusion of a DQ - UDO - Q
-/// This is translated into a QNN custom op. One day this should be implemented in the QDQ actions.
-/// The contained OrtNodeUnits are of type SingleNode since they are not a part of a QDQ node unit.
+/// Represents a UDO node, routed to a QNN op package through op_packages, together with the adjacent DQ inputs and
+/// Q outputs it absorbs (possibly none). This is translated into a QNN custom op. One day this should be implemented
+/// in the QDQ actions. The contained OrtNodeUnits are of type SingleNode since they are not a part of a QDQ node unit.
+///
+/// I/O contract with the package: tensors are passed in ONNX order. An absent optional input or output is passed as a
+/// QNN NULL tensor at its ONNX position. The tensor count follows the ONNX node, so trailing optional I/O may be
+/// either omitted or NULL; packages must treat both as absent.
 /// </summary>
 class UDOQDQFusion : public IQnnNodeGroup {
  public:
@@ -38,11 +42,14 @@ class UDOQDQFusion : public IQnnNodeGroup {
   std::string_view Type() const override { return "UDOQDQFusion"; }
 
   /// <summary>
-  /// Traverses graph to check if the given starting OrtNodeUnit is part of a valid sequence.
-  /// If so, returns a IQnnNodeGroup that contains the UDO, 2x DQ and Q OrtNodeUnits.
+  /// Builds a candidate for the given UDO node and validates it against the op package. Adjacent standalone DQ
+  /// inputs and Q outputs are absorbed, so the package sees their quantized tensors instead of the float ones. No
+  /// candidate is built if an adjacent node is part of a QDQ node unit.
   /// </summary>
+  /// <param name="op_type">QNN op type of the custom op; the ONNX op type of the node.</param>
+  /// <param name="op_package">QNN package name to validate against.</param>
   /// <param name="qnn_model_wrapper">Used for validation and traverse/query the graph</param>
-  /// <param name="input_dq_unit">DQ  node unit that could start the sequence</param>
+  /// <param name="input_dq_unit">The UDO node unit</param>
   /// <param name="node_to_node_unit">Maps a Node to a OrtNodeUnit.</param>
   /// <param name="node_unit_to_qnn_node_group">Maps a OrtNodeUnit to a IQnnNodeGroup.</param>
   /// <param name="logger"></param>

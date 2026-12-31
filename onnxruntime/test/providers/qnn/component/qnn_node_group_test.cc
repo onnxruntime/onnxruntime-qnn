@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
@@ -54,6 +55,8 @@ struct TransposeValidationMetadata {
 struct FusionValidationState {
   bool reject_transpose = false;
   bool reject_first_transpose = false;
+  std::string reject_package;  // reject op configs from this op package
+  std::vector<std::string> packages;
   std::vector<std::string> op_types;
   std::vector<uint32_t> transpose_perm;
   std::vector<TransposeValidationMetadata> transposes;
@@ -63,6 +66,10 @@ FusionValidationState fusion_validation_state;
 
 Qnn_ErrorHandle_t ValidateFusionOp(Qnn_BackendHandle_t, Qnn_OpConfig_t op_config) {
   auto& state = fusion_validation_state;
+  state.packages.emplace_back(op_config.v1.packageName);
+  if (state.packages.back() == state.reject_package) {
+    return static_cast<Qnn_ErrorHandle_t>(1);
+  }
   state.op_types.emplace_back(op_config.v1.typeName);
   if (state.op_types.back() == QNN_OP_TRANSPOSE) {
     EXPECT_EQ(op_config.v1.numOfParams, 1u);
@@ -1124,6 +1131,286 @@ INSTANTIATE_TEST_SUITE_P(
                       SequenceLengthValidationCase{"AcceptedFp16", 0, 3, true},
                       SequenceLengthValidationCase{"AcceptedInternalOutput", 0, 3, false, false}),
     [](const ::testing::TestParamInfo<SequenceLengthValidationCase>& info) { return info.param.name; });
+
+// An op package routed to an op type that has native fusions: the package is tried first, and a rejection
+// falls through to the native fusions instead of replacing them.
+class QnnUnit_UdoNativeFusionTest : public QnnUnit_NodeGroupFusionValidationTest {
+ protected:
+  void SetUp() override {
+    QnnUnit_NodeGroupFusionValidationTest::SetUp();
+    // The package candidate adds the Reshape shape initializers as static tensors.
+    shape1_value_.dummy_name = "shape1";
+    shape1_value_.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    shape1_value_.shape = {6};
+    shape2_value_.dummy_name = "shape2";
+    shape2_value_.elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    shape2_value_.shape = {5};
+    shape1_.initializer_value = &shape1_value_;
+    shape2_.initializer_value = &shape2_value_;
+    ctx_.stub_ort_api.Graph_GetModelPath = [](const OrtGraph*, const ORTCHAR_T** path) noexcept -> OrtStatus* {
+      *path = ORT_TSTR("");
+      return nullptr;
+    };
+    ctx_.stub_ort_api.ValueInfo_GetExternalInitializerInfo =
+        [](const OrtValueInfo*, OrtExternalInitializerInfo** out) noexcept -> OrtStatus* {
+      *out = nullptr;
+      return nullptr;
+    };
+    ctx_.stub_ort_api.GetTensorData = [](const OrtValue* value, const void** out) noexcept -> OrtStatus* {
+      static constexpr std::array<int64_t, 6> kShape1{1, 2, 3, 4, 5, 6};
+      static constexpr std::array<int64_t, 5> kShape2{2, 3, 5, 4, 6};
+      const bool first = reinterpret_cast<const FakeOrtValue*>(value)->dummy_name == "shape1";
+      *out = first ? static_cast<const void*>(kShape1.data()) : static_cast<const void*>(kShape2.data());
+      return nullptr;
+    };
+    settings_.udo_packages["Reshape"] = {"TestPackage"};
+  }
+
+  FakeOrtValue shape1_value_;
+  FakeOrtValue shape2_value_;
+};
+
+TEST_F(QnnUnit_UdoNativeFusionTest, RejectedPackageFallsThroughToNativeFusion) {
+  fusion_validation_state.reject_package = "TestPackage";
+  ASSERT_NO_FATAL_FAILURE(InitializeFusionModel());
+  ASSERT_TRUE(qnn::GetQnnNodeGroups(groups_, *wrapper_, node_unit_map_, node_units_.size(), logger_).IsOK());
+
+  // reshape1 tried the package first; reshape2 was then absorbed by the native fusion.
+  ASSERT_FALSE(fusion_validation_state.packages.empty());
+  EXPECT_EQ(fusion_validation_state.packages[0], "TestPackage");
+  ASSERT_EQ(groups_.size(), 1u);
+  EXPECT_EQ(groups_[0]->Type(), "Rank6ToRank5Fusion");
+  // The rejected package candidate's tensors were rolled back: same tensors as the plain native fusion.
+  EXPECT_EQ(wrapper_->GetModelTensorsMap().size(), 5u);
+  EXPECT_FALSE(wrapper_->IsQnnTensorWrapperExist("shape1"));
+}
+
+TEST_F(QnnUnit_UdoNativeFusionTest, AcceptedPackageTakesPrecedenceOverNativeFusion) {
+  ASSERT_NO_FATAL_FAILURE(InitializeFusionModel());
+  ASSERT_TRUE(qnn::GetQnnNodeGroups(groups_, *wrapper_, node_unit_map_, node_units_.size(), logger_).IsOK());
+
+  ASSERT_EQ(groups_.size(), 3u);
+  EXPECT_EQ(groups_[0]->Type(), "UDOQDQFusion");
+  EXPECT_EQ(groups_[0]->GetTargetNodeUnit(), node_units_[0].get());
+  EXPECT_EQ(groups_[1]->Type(), "OrtNodeUnit");
+  EXPECT_EQ(groups_[2]->Type(), "UDOQDQFusion");
+  EXPECT_EQ(groups_[2]->GetTargetNodeUnit(), node_units_[2].get());
+}
+
+// ---------------------------------------------------------------------------
+// UDO routing: per-session op_packages, package order, affinity, absent optional I/O.
+// ---------------------------------------------------------------------------
+
+struct UdoAttempt {
+  std::string package;
+  std::vector<std::string> input_names;
+  std::vector<Qnn_DataType_t> input_types;
+  std::vector<std::string> output_names;
+  std::vector<Qnn_TensorType_t> input_tensor_types;
+  std::vector<Qnn_TensorType_t> output_tensor_types;
+};
+
+struct UdoValidationState {
+  std::unordered_set<std::string> rejected_packages;
+  std::vector<UdoAttempt> attempts;
+};
+
+UdoValidationState udo_validation_state;
+
+Qnn_ErrorHandle_t ValidateUdoOp(Qnn_BackendHandle_t, Qnn_OpConfig_t op_config) {
+  auto& state = udo_validation_state;
+  UdoAttempt attempt{op_config.v1.packageName, {}, {}, {}, {}, {}};
+  for (uint32_t i = 0; i < op_config.v1.numOfInputs; ++i) {
+    attempt.input_names.emplace_back(qnn::GetQnnTensorName(op_config.v1.inputTensors[i]));
+    attempt.input_types.push_back(qnn::GetQnnTensorDataType(op_config.v1.inputTensors[i]));
+    attempt.input_tensor_types.push_back(qnn::GetQnnTensorType(op_config.v1.inputTensors[i]));
+  }
+  for (uint32_t i = 0; i < op_config.v1.numOfOutputs; ++i) {
+    attempt.output_names.emplace_back(qnn::GetQnnTensorName(op_config.v1.outputTensors[i]));
+    attempt.output_tensor_types.push_back(qnn::GetQnnTensorType(op_config.v1.outputTensors[i]));
+  }
+  const bool reject = state.rejected_packages.count(attempt.package) != 0;
+  state.attempts.push_back(std::move(attempt));
+  return reject ? static_cast<Qnn_ErrorHandle_t>(1) : QNN_SUCCESS;
+}
+
+// DQ -> MyOp (custom domain) -> Q, with an optional standalone graph for absent-slot cases.
+class QnnUnit_UdoTest : public QnnUnit_NodeGroupTest {
+ protected:
+  void SetUp() override {
+    QnnUnit_NodeGroupTest::SetUp();
+    udo_validation_state = {};
+    settings_.udo_packages["MyOp"] = {"TestPackage"};
+    // UnpackInitializerData resolves external data relative to the model path.
+    ctx_.stub_ort_api.Graph_GetModelPath = [](const OrtGraph*, const ORTCHAR_T** path) noexcept -> OrtStatus* {
+      *path = ORT_TSTR("");
+      return nullptr;
+    };
+    ctx_.stub_ort_api.ValueInfo_GetExternalInitializerInfo =
+        [](const OrtValueInfo*, OrtExternalInitializerInfo** out) noexcept -> OrtStatus* {
+      *out = nullptr;
+      return nullptr;
+    };
+    ctx_.stub_ort_api.GetTensorData = [](const OrtValue* value, const void** out) noexcept -> OrtStatus* {
+      *out = &reinterpret_cast<const FakeOrtValue*>(value)->float_data;
+      return nullptr;
+    };
+    ctx_.stub_ort_api.ValueInfo_IsConstantInitializer = [](const OrtValueInfo* vi, bool* out) noexcept -> OrtStatus* {
+      *out = reinterpret_cast<const FakeValueInfo*>(vi)->initializer_value != nullptr;
+      return nullptr;
+    };
+    ctx_.stub_ort_api.ValueInfo_IsGraphOutput = [](const OrtValueInfo* vi, bool* out) noexcept -> OrtStatus* {
+      const auto& name = reinterpret_cast<const FakeValueInfo*>(vi)->name;
+      *out = name == "y" || name == "out";
+      return nullptr;
+    };
+    backend_->BackendType() = qnn::QnnBackendType::HTP;
+    backend_->QnnInterface().backendValidateOpConfig = ValidateUdoOp;
+
+    scale_.initializer_value = &scale_value_;
+    x_.consumers = {&qdq_graph_.nodes[0]};
+    dq_x_.producer = &qdq_graph_.nodes[0];
+    dq_x_.consumers = {&qdq_graph_.nodes[1]};
+    op_y_.producer = &qdq_graph_.nodes[1];
+    op_y_.consumers = {&qdq_graph_.nodes[2]};
+    y_.producer = &qdq_graph_.nodes[2];
+  }
+
+  void GetGroups(FakeGraph& graph) {
+    for (const auto& node : graph.nodes) {
+      node_units_.push_back(std::make_unique<OrtNodeUnit>(node.AsNode(), ctx_.stub_ort_api));
+      node_unit_map_.emplace(node.AsNode(), node_units_.back().get());
+    }
+    for (const auto* value : graph.inputs) {
+      inputs_.indices.emplace(value->name, inputs_.names.size());
+      inputs_.names.push_back(value->name);
+    }
+    for (const auto* value : graph.outputs) {
+      outputs_.indices.emplace(value->name, outputs_.names.size());
+      outputs_.names.push_back(value->name);
+    }
+    wrapper_ = std::make_unique<qnn::QnnModelWrapper>(*graph.AsGraph(), ctx_.MakeApiPtrs(), logger_,
+                                                      *backend_->Get(), inputs_, outputs_, settings_);
+    ASSERT_TRUE(qnn::GetQnnNodeGroups(groups_, *wrapper_, node_unit_map_, node_units_.size(), logger_).IsOK());
+  }
+
+  const qnn::IQnnNodeGroup* FindGroup(std::string_view type) const {
+    for (const auto& group : groups_) {
+      if (group->Type() == type) return group.get();
+    }
+    return nullptr;
+  }
+
+  FakeValueInfo x_{"x", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {2}};
+  FakeValueInfo dq_x_{"dq_x", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2}};
+  FakeValueInfo op_y_{"op_y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2}};
+  FakeValueInfo y_{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, {2}};
+  FakeValueInfo scale_{"scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {}};
+  FakeOrtValue scale_value_{FakeOrtValue::MakeFloat(0.5f)};
+  FakeGraph qdq_graph_{{
+                           {"dq", "DequantizeLinear", "", 13, {&x_, &scale_}, {&dq_x_}, {}, 0},
+                           {"my_op", "MyOp", "test.domain", 1, {&dq_x_}, {&op_y_}, {}, 1},
+                           {"q", "QuantizeLinear", "", 13, {&op_y_, &scale_}, {&y_}, {}, 2},
+                       },
+                       {&x_},
+                       {&y_},
+                       {&scale_}};
+
+  qnn::ModelSettings settings_;
+  std::vector<std::unique_ptr<OrtNodeUnit>> node_units_;
+  std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_unit_map_;
+  qnn::GraphInputOutputInfo inputs_;
+  qnn::GraphInputOutputInfo outputs_;
+  std::unique_ptr<qnn::QnnModelWrapper> wrapper_;
+  std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> groups_;
+};
+
+TEST_F(QnnUnit_UdoTest, AdjacentDqQAreFusedIntoPackageNode) {
+  ASSERT_NO_FATAL_FAILURE(GetGroups(qdq_graph_));
+  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  EXPECT_EQ(udo_validation_state.attempts[0].package, "TestPackage");
+  EXPECT_EQ(udo_validation_state.attempts[0].input_names, (std::vector<std::string>{"x"}));
+  EXPECT_EQ(udo_validation_state.attempts[0].input_types, (std::vector<Qnn_DataType_t>{QNN_DATATYPE_UFIXED_POINT_8}));
+  EXPECT_EQ(udo_validation_state.attempts[0].output_names, (std::vector<std::string>{"y"}));
+  ASSERT_EQ(groups_.size(), 1u);
+  EXPECT_EQ(groups_[0]->Type(), "UDOQDQFusion");
+  EXPECT_EQ(groups_[0]->GetNodeUnits().size(), 3u);
+}
+
+TEST_F(QnnUnit_UdoTest, RejectedPackageIsNotRoutedAndRollsBack) {
+  udo_validation_state.rejected_packages = {"TestPackage"};
+  ASSERT_NO_FATAL_FAILURE(GetGroups(qdq_graph_));
+  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  EXPECT_EQ(FindGroup("UDOQDQFusion"), nullptr);
+  // The rejected candidate must not leave its quantized boundary tensors behind.
+  EXPECT_FALSE(wrapper_->IsQnnTensorWrapperExist("y"));
+}
+
+TEST_F(QnnUnit_UdoTest, AbsorbedQuantizeExcludedByAffinityIsNotRouted) {
+  settings_.op_affinity.SeedDefaultIfAbsent("QuantizeLinear", qnn::QnnBackendType::CPU);
+  ASSERT_NO_FATAL_FAILURE(GetGroups(qdq_graph_));
+  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  EXPECT_EQ(FindGroup("UDOQDQFusion"), nullptr);
+  EXPECT_FALSE(wrapper_->IsQnnTensorWrapperExist("y"));
+}
+
+TEST_F(QnnUnit_UdoTest, TargetExcludedByAffinityIsNotRouted) {
+  settings_.op_affinity.SeedDefaultIfAbsent("MyOp", qnn::QnnBackendType::CPU);
+  ASSERT_NO_FATAL_FAILURE(GetGroups(qdq_graph_));
+  EXPECT_EQ(FindGroup("UDOQDQFusion"), nullptr);
+}
+
+TEST_F(QnnUnit_UdoTest, SessionWithoutPackagesDoesNotRoute) {
+  settings_.udo_packages.clear();
+  ASSERT_NO_FATAL_FAILURE(GetGroups(qdq_graph_));
+  EXPECT_TRUE(udo_validation_state.attempts.empty());
+  EXPECT_EQ(FindGroup("UDOQDQFusion"), nullptr);
+}
+
+TEST_F(QnnUnit_UdoTest, PackagesAreTriedInSessionOrder) {
+  settings_.udo_packages["MyOp"] = {"Preferred", "Fallback"};
+  udo_validation_state.rejected_packages = {"Preferred"};
+  ASSERT_NO_FATAL_FAILURE(GetGroups(qdq_graph_));
+  ASSERT_EQ(udo_validation_state.attempts.size(), 2u);
+  EXPECT_EQ(udo_validation_state.attempts[0].package, "Preferred");
+  EXPECT_EQ(udo_validation_state.attempts[1].package, "Fallback");
+  EXPECT_NE(FindGroup("UDOQDQFusion"), nullptr);
+}
+
+TEST_F(QnnUnit_UdoTest, AbsentOptionalIoBecomesNullTensorInPlace) {
+  FakeValueInfo in0{"in0", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2}};
+  FakeValueInfo in2{"in2", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2}};
+  FakeValueInfo out0{"out", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2}};
+  FakeValueInfo out2{"y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, {2}};
+  FakeGraph graph{{{"my_op", "MyOp", "test.domain", 1, {&in0, nullptr, &in2, nullptr}, {&out0, nullptr, &out2, nullptr}, {}, 0}},
+                  {&in0, &in2},
+                  {&out0, &out2},
+                  {}};
+  in0.consumers = {&graph.nodes[0]};
+  in2.consumers = {&graph.nodes[0]};
+  out0.producer = &graph.nodes[0];
+  out2.producer = &graph.nodes[0];
+  ASSERT_NO_FATAL_FAILURE(GetGroups(graph));
+  ASSERT_EQ(udo_validation_state.attempts.size(), 1u);
+  const UdoAttempt& attempt = udo_validation_state.attempts[0];
+
+  // A trailing "" slot is passed through as NULL too; the tensor count follows the ONNX node.
+  constexpr Qnn_TensorType_t kNull = QNN_TENSOR_TYPE_NULL;
+  ASSERT_EQ(attempt.input_names.size(), 4u);
+  EXPECT_EQ(attempt.input_names[0], "in0");
+  EXPECT_EQ(attempt.input_names[2], "in2");
+  EXPECT_EQ(attempt.input_tensor_types,
+            (std::vector<Qnn_TensorType_t>{QNN_TENSOR_TYPE_APP_WRITE, kNull, QNN_TENSOR_TYPE_APP_WRITE, kNull}));
+
+  ASSERT_EQ(attempt.output_names.size(), 4u);
+  EXPECT_EQ(attempt.output_names[0], "out");
+  EXPECT_EQ(attempt.output_names[2], "y");
+  EXPECT_EQ(attempt.output_tensor_types,
+            (std::vector<Qnn_TensorType_t>{QNN_TENSOR_TYPE_APP_READ, kNull, QNN_TENSOR_TYPE_APP_READ, kNull}));
+
+  ASSERT_EQ(groups_.size(), 1u);
+  EXPECT_EQ(groups_[0]->Type(), "UDOQDQFusion");
+}
 
 }  // namespace
 }  // namespace test

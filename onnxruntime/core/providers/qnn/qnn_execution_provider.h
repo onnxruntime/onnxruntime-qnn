@@ -287,6 +287,8 @@ class QnnEp : public OrtEp, public ApiPtrs {
   uint32_t default_rpc_polling_time_ = 0;
   uint32_t dynamic_rpc_polling_time_ = 0;
   qnn::ModelSettings model_settings_ = {};
+  // GetCapability can run twice; warn about op_packages routes excluded by op_affinity only once.
+  bool udo_affinity_warning_logged_ = false;
   qnn::HtpGraphConfigs_t htp_graph_configs_;
 
   bool dump_json_qnn_graph_ = false;

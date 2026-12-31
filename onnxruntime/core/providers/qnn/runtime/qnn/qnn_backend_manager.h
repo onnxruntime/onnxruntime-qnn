@@ -278,6 +278,9 @@ class QnnBackendManager : public IBackendManager,
       bool enable_htp_graph_splitting = false,
       uint32_t htp_graph_splitting_num_prepare_threads = UINT32_MAX);
 
+  // Op packages loaded into this backend; sessions sharing the backend must request the same list.
+  const std::vector<OpPackage>& GetOpPackages() const { return op_packages_; }
+
   // Below functions are especially for multi-SoC EP context scenarios.
   Ort::Status SetupBackendExceptDeviceAndContext();
 
