@@ -41,7 +41,14 @@ void RunBernoulliSessionConstruction(const BernoulliSpec& spec) {
 
   Ort::SessionOptions so;
   so.SetGraphOptimizationLevel(ORT_ENABLE_ALL);
-  ASSERT_TRUE(MakeQnnHtpSessionOptions(ep, so)) << "Failed to attach the QNN HTP backend to the session options.";
+#if defined(__linux__) && defined(__x86_64__)
+  // Match the legacy HTP device selection on Linux x86_64.
+  constexpr auto device_type = OrtHardwareDeviceType_NPU;
+#else
+  const auto device_type = QnnHtpDeviceType();
+#endif
+  ASSERT_TRUE(MakeQnnHtpSessionOptions(ep, so, {}, device_type))
+      << "Failed to attach the QNN HTP backend to device type " << device_type;
   // Preserve the legacy construction oracle; this does not prove QNN node assignment.
   ASSERT_NO_THROW({
     Ort::Session session(*ort_env, model->model_data.data(), model->model_data.size(), so);

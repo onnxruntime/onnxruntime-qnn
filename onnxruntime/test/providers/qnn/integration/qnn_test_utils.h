@@ -45,7 +45,7 @@ inline const char* QnnHtpBackendLibraryName() {
 }
 
 inline OrtHardwareDeviceType QnnHtpDeviceType() {
-  // x86 hosts attach HTP to a CPU-type virtual device. ARM64 hosts use NPU.
+  // The default device type is CPU for x86 hosts and NPU for ARM64 hosts.
 #if (defined(__linux__) && defined(__aarch64__)) || \
     (defined(_WIN32) && (defined(_M_ARM64) || defined(_M_ARM64EC)))
   return OrtHardwareDeviceType_NPU;
@@ -83,18 +83,17 @@ struct RegisteredQnnEp {
 };
 
 // Build Ort::SessionOptions targeting the QNN HTP backend.
-// Linux and Windows x86 attach the HTP simulator/emulator through a CPU-type
-// virtual device. Linux AArch64 and Windows ARM64 select an NPU-type device.
-// Returns false if the matching QNN EP device or HTP backend is unavailable.
-// Callers may supply test-specific provider options without changing the
-// defaults used by the other integration tests.
+// By default, Linux and Windows x86 select a CPU-type device for HTP simulation or emulation.
+// Linux AArch64 and Windows ARM64 select an NPU-type device.
+// Returns false if no matching QNN EP device can be attached.
+// Callers may supply additional provider options and select the QNN EP device type.
 inline bool MakeQnnHtpSessionOptions(
     const RegisteredQnnEp& ep, Ort::SessionOptions& out_opts,
-    const std::unordered_map<std::string, std::string>& extra_provider_opts = {}) {
+    const std::unordered_map<std::string, std::string>& extra_provider_opts = {},
+    OrtHardwareDeviceType target_device_type = QnnHtpDeviceType()) {
   const OrtApi& api = Ort::GetApi();
   std::vector<Ort::ConstEpDevice> ep_devices = ort_env->GetEpDevices();
 
-  const OrtHardwareDeviceType target_device_type = QnnHtpDeviceType();
   const OrtEpDevice* target = nullptr;
   for (const Ort::ConstEpDevice& dev : ep_devices) {
     if (api.EpDevice_EpName(dev) != ep.name) continue;
