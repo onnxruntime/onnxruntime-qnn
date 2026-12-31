@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
+
 #include "core/providers/qnn/builder/qdq_node_group_selector.h"
 #include "core/providers/qnn/builder/qnn_node_group/qnn_node_group.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/stateful_gru/statefulgru_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/stateful_gru/stateful_gru_utils.h"
 namespace onnxruntime::test {
 namespace {
 void AssertStatefulGruModelNode(const OrtNodeUnit& unit, const FakeNode& target, const StatefulGruSpec& spec) {
@@ -106,7 +107,7 @@ void RunStatefulGruSnapshot(const StatefulGruSpec& spec) {
   ModelTestBuilder model;
   BuildStatefulGruModel(spec)(model);
   CompleteStatefulGruModel(model, 21);
-  StatefulGruModelGraph graph(model);
+  auto graph = StatefulGruModelGraph(model);
   ASSERT_NE(graph.target, nullptr);
 
   OpBuilderTestContext ctx;

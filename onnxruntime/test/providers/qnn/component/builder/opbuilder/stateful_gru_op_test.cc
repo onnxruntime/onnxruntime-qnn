@@ -5,7 +5,7 @@
 #include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/stateful_gru/statefulgru_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/stateful_gru/stateful_gru_utils.h"
 namespace onnxruntime::test {
 namespace {
 // Use the maintained Component private-member access convention. Inspect the
@@ -64,7 +64,7 @@ void RunStatefulGruDefaultResetComponent(const StatefulGruSpec& s) {
   ModelTestBuilder model;
   BuildStatefulGruModel(s)(model);
   CompleteStatefulGruModel(model, 21);
-  StatefulGruModelGraph graph(model);
+  auto graph = StatefulGruModelGraph(model);
   ASSERT_NE(graph.target, nullptr);
   OpBuilderTestContext ctx;
   StatefulGruModelGraph::InstallStatefulGruGraphStubs(ctx.stub_ort_api);

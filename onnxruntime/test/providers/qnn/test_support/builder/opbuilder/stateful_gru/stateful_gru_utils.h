@@ -2,23 +2,29 @@
 // SPDX-License-Identifier: MIT
 
 #pragma once
+
 #include <algorithm>
 #include <array>
-#include <cstring>
-#include <deque>
 #include <map>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
+
 #include "gtest/gtest.h"
 #include "nlohmann/json.hpp"
 #include "QnnOpDef.h"
 #include "QnnTypes.h"
-#include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/stateful_gru/statefulgru_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/stateful_gru/stateful_gru_specs.h"
+
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+#include <cstring>
+#include <deque>
+
+#include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#endif
 
 namespace onnxruntime::test {
 inline TestInputDef<float> MakeStatefulGruInput(const StatefulGruSpec& s, const std::string& name) {
@@ -67,33 +73,7 @@ inline GetTestModelFn BuildStatefulGruFp32Model(const StatefulGruSpec& s) {
                     {builder.MakeStringAttribute("direction", s.direction), builder.MakeScalarAttribute("hidden_size", static_cast<int64_t>(s.hidden)), builder.MakeScalarAttribute("linear_before_reset", s.linear_before_reset)});
   };
 }
-// Follow each emitted Gru's consumed reset edge into the actual wrapper buffer.
-// JSON exposes metadata, so the synthesized byte must be read from the tensor.
-inline void AssertStatefulGruDefaultResetBuffer(qnn::QnnModelWrapper& wrapper, const StatefulGruSpec& s) {
-  ASSERT_FALSE(s.reset);
-  const auto& graph = wrapper.GetQnnJSONGraph();
-  const auto& tensors = wrapper.GetModelTensorsMap();
-  size_t resets = 0;
-  for (const auto& node : graph.at("graph").at("nodes")) {
-    if (node.at("type") != QNN_OP_GRU) continue;
-    ++resets;
-    ASSERT_EQ(node.at("input_names").size(), 15u);
-    const auto reset_name = node.at("input_names").at(14).get<std::string>();
-    const auto reset = tensors.find(reset_name);
-    ASSERT_NE(reset, tensors.end()) << reset_name;
-    const auto& tensor = reset->second;
-    EXPECT_EQ(tensor.GetTensorType(), QNN_TENSOR_TYPE_STATIC);
-    EXPECT_EQ(tensor.GetTensorDataType(), QNN_DATATYPE_BOOL_8);
-    ASSERT_EQ(tensor.GetTensorRank(), 1u);
-    EXPECT_EQ(tensor.GetTensorDims(), (std::vector<uint32_t>{1}));
-    EXPECT_EQ(tensor.GetQnnQuantParams().Get().encodingDefinition, QNN_DEFINITION_UNDEFINED);
-    const auto& buffer = qnn::GetQnnTensorClientBuf(tensor.GetQnnTensor());
-    ASSERT_EQ(buffer.dataSize, 1u);
-    ASSERT_NE(buffer.data, nullptr);
-    EXPECT_EQ(*static_cast<const uint8_t*>(buffer.data), 0);
-  }
-  EXPECT_EQ(resets, std::string(s.direction) == "bidirectional" ? 2u : 1u);
-}
+
 // Preserve legacy feed creation and RNG draw order: X, W, R, B, initial_h.
 template <typename QType>
 inline GetTestModelFn BuildStatefulGruQDQModel(const StatefulGruSpec& s) {
@@ -174,6 +154,36 @@ inline void CompleteStatefulGruModel(ModelTestBuilder& builder, int opset) {
     entry->set_version(version);
   }
   builder.model_.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+}
+
+#if QNN_EP_INTERNAL_SYMBOL_ACCESS
+
+// Follow each emitted Gru's consumed reset edge into the actual wrapper buffer.
+// JSON exposes metadata, so the synthesized byte must be read from the tensor.
+inline void AssertStatefulGruDefaultResetBuffer(qnn::QnnModelWrapper& wrapper, const StatefulGruSpec& s) {
+  ASSERT_FALSE(s.reset);
+  const auto& graph = wrapper.GetQnnJSONGraph();
+  const auto& tensors = wrapper.GetModelTensorsMap();
+  size_t resets = 0;
+  for (const auto& node : graph.at("graph").at("nodes")) {
+    if (node.at("type") != QNN_OP_GRU) continue;
+    ++resets;
+    ASSERT_EQ(node.at("input_names").size(), 15u);
+    const auto reset_name = node.at("input_names").at(14).get<std::string>();
+    const auto reset = tensors.find(reset_name);
+    ASSERT_NE(reset, tensors.end()) << reset_name;
+    const auto& tensor = reset->second;
+    EXPECT_EQ(tensor.GetTensorType(), QNN_TENSOR_TYPE_STATIC);
+    EXPECT_EQ(tensor.GetTensorDataType(), QNN_DATATYPE_BOOL_8);
+    ASSERT_EQ(tensor.GetTensorRank(), 1u);
+    EXPECT_EQ(tensor.GetTensorDims(), (std::vector<uint32_t>{1}));
+    EXPECT_EQ(tensor.GetQnnQuantParams().Get().encodingDefinition, QNN_DEFINITION_UNDEFINED);
+    const auto& buffer = qnn::GetQnnTensorClientBuf(tensor.GetQnnTensor());
+    ASSERT_EQ(buffer.dataSize, 1u);
+    ASSERT_NE(buffer.data, nullptr);
+    EXPECT_EQ(*static_cast<const uint8_t*>(buffer.data), 0);
+  }
+  EXPECT_EQ(resets, std::string(s.direction) == "bidirectional" ? 2u : 1u);
 }
 
 // Expose the actual legal test model through the maintained fake OrtGraph API.
@@ -340,6 +350,8 @@ inline std::unique_ptr<qnn::QnnModelWrapper> MakeStatefulGruWrapper(
                                                 *ctx.backend_manager.GetMutable(), ctx.input_info, ctx.output_info,
                                                 settings);
 }
+
+#endif  // QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 // Follow real producer edges, including common floating-point precision conversions.
 inline void AssertStatefulGruGraph(const nlohmann::json& json, const StatefulGruSpec& s) {
@@ -611,4 +623,5 @@ inline void AssertStatefulGruQDQGraph(const nlohmann::json& graph, const Statefu
   EXPECT_EQ(quantizers, 3u + static_cast<size_t>(s.initial_h) +
                             (fallback ? static_cast<size_t>(s.y) + static_cast<size_t>(s.yh) : 0u));
 }
+
 }  // namespace onnxruntime::test
