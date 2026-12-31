@@ -8,6 +8,7 @@
 #include <vector>
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/add_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/binary_qdq_utils.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {
@@ -111,31 +112,12 @@ inline void AssertAddOutputQuantization(const nlohmann::json& graph, const AddSp
 }
 
 inline void AssertAddGraph(const nlohmann::json& graph, const AddSpec& spec) {
-  if (std::string(spec.name) == "BinaryOp_Add4D") {
-    EXPECT_EQ(graph.at("graph").at("nodes").size(), 4u);
-    AssertQnnGraphNodeByOutput(graph, "ElementWiseAdd", {"qdq_in0_q_out", "qdq_in1_q_out"}, {"qdq_out_q_out"});
-    AssertQnnGraphNodeByOutput(graph, "Quantize", {"quant_input_defs_0"}, {"qdq_in0_q_out"});
-    AssertQnnGraphNodeByOutput(graph, "Quantize", {"quant_input_defs_1"}, {"qdq_in1_q_out"});
-    AssertQnnGraphNodeByOutput(graph, "Dequantize", {"qdq_out_q_out"}, {"qdq_out_dq_out"});
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_in0_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_8);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_in1_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_8);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_out_dq_out"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_out_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_8);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("quant_input_defs_0"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("quant_input_defs_1"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-  } else if (std::string(spec.name) == "BinaryOp_Add4D_U16") {
-    EXPECT_EQ(graph.at("graph").at("nodes").size(), 4u);
-    AssertQnnGraphNodeByOutput(graph, "ElementWiseAdd", {"qdq_in0_q_out", "qdq_in1_q_out"}, {"qdq_out_q_out"});
-    AssertQnnGraphNodeByOutput(graph, "Quantize", {"quant_input_defs_0"}, {"qdq_in0_q_out"});
-    AssertQnnGraphNodeByOutput(graph, "Quantize", {"quant_input_defs_1"}, {"qdq_in1_q_out"});
-    AssertQnnGraphNodeByOutput(graph, "Dequantize", {"qdq_out_q_out"}, {"qdq_out_dq_out"});
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_in0_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_16);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_in1_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_16);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_out_dq_out"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_out_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_16);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("quant_input_defs_0"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("quant_input_defs_1"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-  } else if (std::string(spec.name) == "BinaryOp_Add4D_FP64") {
+  const std::string_view mode = spec.mode;
+  if (mode == "u8" || mode == "u16") {
+    AssertBinaryQDQGraph(graph, QNN_OP_ELEMENT_WISE_ADD,
+                         spec.inputs[0].shape, spec.inputs[1].shape, spec.output_shape,
+                         mode == "u16" ? QNN_DATATYPE_UFIXED_POINT_16 : QNN_DATATYPE_UFIXED_POINT_8);
+  } else if (mode == "fp64") {
     EXPECT_EQ(graph.at("graph").at("nodes").size(), 3u);
     AssertQnnGraphNodeByOutput(graph, "ElementWiseAdd", {"cast1_output", "add_const"}, {"add_output"});
     AssertQnnGraphNodeByOutput(graph, "Cast", {"input"}, {"cast1_output"});
@@ -145,7 +127,7 @@ inline void AssertAddGraph(const nlohmann::json& graph, const AddSpec& spec) {
     AssertQnnGraphTensor(graph.at("graph").at("tensors").at("cast1_output"), {1, 2, 2, 3}, QNN_DATATYPE_FLOAT_32);
     AssertQnnGraphTensor(graph.at("graph").at("tensors").at("input"), {1, 2, 2, 3}, QNN_DATATYPE_FLOAT_32);
     AssertQnnGraphTensor(graph.at("graph").at("tensors").at("output"), {1, 2, 2, 3}, QNN_DATATYPE_FLOAT_32);
-  } else if (std::string(spec.name) == "Add_U8_U16_Convert") {
+  } else if (mode == "convert_u16") {
     EXPECT_EQ(graph.at("graph").at("nodes").size(), 5u);
     AssertQnnGraphNodeByOutput(graph, "ElementWiseAdd", {"input0_u16_q_out", "input1_u16_q_out"}, {"qdq_out_q_out"});
     AssertQnnGraphNodeByOutput(graph, "Convert", {"input0_u8_q_out"}, {"input0_u16_q_out"});
@@ -159,7 +141,7 @@ inline void AssertAddGraph(const nlohmann::json& graph, const AddSpec& spec) {
     AssertQnnGraphTensor(graph.at("graph").at("tensors").at("input1_u16_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_16);
     AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_out_dq_out"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
     AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_out_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_16);
-  } else if (std::string(spec.name) == "Add_U8_S8_SameWidthSignednessMixed") {
+  } else if (mode == "mixed_signed") {
     EXPECT_EQ(graph.at("graph").at("nodes").size(), 2u);
     AssertQnnGraphNodeByOutput(graph, "Quantize", {"input0"}, {"qdq_in0_q_out"});
     AssertQnnGraphNodeByOutput(graph, "Quantize", {"input1"}, {"qdq_in1_q_out"});
@@ -170,7 +152,6 @@ inline void AssertAddGraph(const nlohmann::json& graph, const AddSpec& spec) {
   } else {
     FAIL() << "Unknown Add scenario " << spec.name;
   }
-  const std::string mode = spec.mode;
   const auto inputs = MakeAddInputs(spec);
   if (mode == "fp64") return;
   const auto& tensors = graph.at("graph").at("tensors");
