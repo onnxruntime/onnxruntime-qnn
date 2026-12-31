@@ -198,13 +198,15 @@ class QnnBackendManager : public IBackendManager,
                                      /*out*/ unsigned char** context_buffer,
                                      /*out*/ uint64_t& buffer_size);
 
+  // Validates spill-fill declarations and group capacity before creating a context.
   Ort::Status LoadCachedQnnContextFromBuffer(
       char* buffer,
       uint64_t buffer_length,
       const std::string& context_bin_filepath,
       std::string node_name,
       std::unordered_map<std::string, std::unique_ptr<qnn::QnnModel>>& qnn_models,
-      int64_t max_spill_fill_size,
+      int64_t group_max_spill_fill_size,
+      int64_t declared_max_spill_fill_size,
       const qnn::EpContextIoDispatch& io_dispatch,
       bool is_multi_soc_buffer = false);
 

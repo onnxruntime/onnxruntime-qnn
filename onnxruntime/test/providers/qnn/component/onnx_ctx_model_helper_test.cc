@@ -448,6 +448,22 @@ TEST(QnnUnit_OnnxCtxModelHelperTest, TryGetMaxSpillFillSize_ZeroContexts_Returns
   EXPECT_EQ(max_size, 0);
 }
 
+TEST(QnnUnit_OnnxCtxModelHelperTest, TryGetMaxSpillFillSize_NegativeDeclarationReturnsError) {
+  CtxHelperTestContext ctx;
+  FakeOpAttr size = FakeOpAttr::MakeInt64(MAX_SIZE, -1);
+  FakeNode node{"negative", "EPContext", "", 1, {}, {}};
+  node.attrs[MAX_SIZE] = &size;
+  FakeGraph graph{{node}, {}, {}, {}};
+  const OrtGraph* graphs[] = {graph.AsGraph()};
+  std::vector<int> positions{0};
+  int64_t group_size = 0;
+
+  const auto status = TryGetMaxSpillFillSize(graphs, ctx.api, 1, group_size, positions);
+  EXPECT_FALSE(status.IsOK());
+  EXPECT_NE(status.GetErrorMessage().find("must not be negative"), std::string::npos);
+  EXPECT_EQ(positions, (std::vector<int>{0}));
+}
+
 TEST(QnnUnit_OnnxCtxModelHelperTest, TryGetMaxSpillFillSize_SingleContext_NoSwap) {
   CtxHelperTestContext ctx;
   FakeOpAttr max_size_attr = FakeOpAttr::MakeInt64(MAX_SIZE, 100);
