@@ -14,10 +14,13 @@ namespace qnn {
 // from QnnEpFactory::vendor_id_, which is the ACPI "QCOM" code.
 inline constexpr uint32_t kQualcommPciVendorId = 0x5143;
 
-// Creates the "QnnHtpShared" memory info: CPU-addressable, HOST_ACCESSIBLE memory that QNN binds by mem handle.
-// The shared-memory allocator and imported host allocations must use this exact definition for ORT to treat their
-// tensors as the same memory device (and as CPU-compatible, so no copy is inserted).
-inline OrtStatus* CreateHtpSharedMemoryInfo(const OrtApi& ort_api, OrtMemoryInfo** memory_info) {
+// Creates the QNN shared memory info: CPU-addressable, HOST_ACCESSIBLE memory that QNN binds by mem handle.
+// It is not HTP-specific: the HTP (RPCMEM) and DX12 shared-memory allocators and host-allocation imports all use this
+// exact definition so ORT treats their tensors as the same memory device (and as CPU-compatible, so no copy is
+// inserted).
+// The name is kept as "QnnHtpShared" for compatibility with ORT core's legacy CreateMemoryInfo API, which maps that
+// name to this memory device.
+inline OrtStatus* CreateQnnSharedMemoryInfo(const OrtApi& ort_api, OrtMemoryInfo** memory_info) {
   return ort_api.CreateMemoryInfo_V2("QnnHtpShared",
                                      OrtMemoryInfoDeviceType_CPU,
                                      kQualcommPciVendorId,

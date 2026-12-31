@@ -59,6 +59,11 @@ _AAR_APK_RE = re.compile(r"^java/androidtest/.*\.apk$")
 # Drop __pycache__ and .pytest_cache unconditionally.
 _ALWAYS_REJECT_RE = re.compile(r".*/(__pycache__|\.pytest_cache)/")
 
+_LINUX_HANDOFF_TARGETS = {
+    "linux-x86_64_ubuntu_22_04-internal-symbols",
+    "linux-aarch64_manylinux_2_34-internal-symbols",
+}
+
 # Microsoft Visual C++ runtime DLLs that onnxruntime.dll (from upstream MS prebuilt) imports.
 # Bundled into the Windows test archive so QA machines don't need vc_redist preinstalled.
 # Verified against the v1.26.0 prebuilt PE import tables: x64 onnxruntime.dll imports all four;
@@ -232,18 +237,31 @@ def _select_release_entries(release_dir: Path, rules: PerArchAcceptRules, repo_r
                 yield p, p.relative_to(repo_root)
 
 
-def _add_runtime_version(archive, release_dir: Path, config: str, repo_root: Path) -> None:
-    """Carry the successfully built SDK version to consumers without local SDK roots."""
+def _add_runtime_version(
+    archive, release_dir: Path, config: str, repo_root: Path, *, include_source_version: bool = False
+) -> None:
+    """Record the producer ORT version from its prebuilt snapshot or source tree."""
     marker = release_dir.parent / f"ort-build-identity-{config}.txt"
-    if not marker.is_file():
-        return  # Existing source builds do not have a prebuilt SDK snapshot.
-    sdk = json.loads(marker.read_text(encoding="utf-8"))["sdk"]
-    if sdk is None:
+    version_name = RUNTIME_VERSION_FILE
+    sdk = json.loads(marker.read_text(encoding="utf-8"))["sdk"] if marker.is_file() else None
+    if sdk is not None:
+        if not sdk["version"]:
+            raise ValueError("Prebuilt test archive requires a successful build with an ORT SDK version.")
+        version = sdk["version"]
+    elif include_source_version:
+        # The prebuilt stamp also enables testdata identity validation. Source
+        # archives retain the legacy testdata contract and use a routing-only file.
+        version_name = "ort-source-version.txt"
+        source_version = release_dir / "_deps/ort_core-src/VERSION_NUMBER"
+        if not source_version.is_file():
+            return
+        version = source_version.read_text(encoding="utf-8").strip()
+        if not version:
+            return
+    else:
         return
-    if not sdk["version"]:
-        raise ValueError("Prebuilt test archive requires a successful build with an ORT SDK version.")
-    name = (release_dir.relative_to(repo_root) / RUNTIME_VERSION_FILE).as_posix()
-    content = sdk["version"].encode("utf-8")
+    name = (release_dir.relative_to(repo_root) / version_name).as_posix()
+    content = version.encode("utf-8")
     if isinstance(archive, zipfile.ZipFile):
         archive.writestr(name, content)
     else:
@@ -260,10 +278,31 @@ def archive_linux(target_platform: str, config: str = "Release", repo_root: Path
     release_dir = build_root / target_platform / config
     rules = PerArchAcceptRules()
 
+    # Test-only CustomOp preparation checks this parent stamp against the local
+    # SDK. Retain it with the prepared assets so a clean consumer can validate
+    # the same SDK after producer cleanup.
+    sdk_stamp = None
+    custom_op_identity = release_dir / "custom_op/sdk-identity.json"
+    policy = release_dir / "custom_op_policy.txt"
+    if custom_op_identity.is_file() and (not policy.is_file() or policy.read_text().strip() != "OFF"):
+        sdk_stamp = release_dir.parent / f"qairt-sdk-identity-{config}.json"
+        if not sdk_stamp.is_file():
+            raise ValueError(f"Missing CustomOp build SDK identity: {sdk_stamp}")
+        if json.loads(sdk_stamp.read_text()) != json.loads(custom_op_identity.read_text()):
+            raise ValueError("CustomOp assets and build must use the same QAIRT SDK identity")
+
     archive_path.unlink(missing_ok=True)
     logging.info(f"Creating per-arch archive at {archive_path}")
     with tarfile.open(archive_path, "w:bz2") as tf:
-        _add_runtime_version(tf, release_dir, config, repo_root)
+        portable_identity = target_platform in _LINUX_HANDOFF_TARGETS
+        _add_runtime_version(tf, release_dir, config, repo_root, include_source_version=portable_identity)
+        # The native manylinux ARM64 production test runner also consumes this archive.
+        if portable_identity or target_platform == "linux-aarch64_manylinux_2_34":
+            manifest = release_dir / "qairt-sdk.yaml"
+            if manifest.is_file():
+                tf.add(manifest, manifest.relative_to(repo_root).as_posix())
+        if sdk_stamp is not None:
+            tf.add(sdk_stamp, str(sdk_stamp.relative_to(repo_root)))
         for fs, arc in _select_release_entries(release_dir, rules, repo_root):
             tf.add(fs, str(arc))
         for p in _iter_qcom_scripts(repo_root):
@@ -282,11 +321,16 @@ def archive_windows(
         archive_path = build_root / f"onnxruntime-tests-{config}-{target_platform}.zip"
     release_dir = build_root / target_platform / config
     rules = PerArchAcceptRules()
+    # Native ARM64 production validation reads the configured SDK from this archive.
+    manifest = release_dir / "qairt-sdk.yaml"
+    include_manifest = target_platform == "windows-arm64" and manifest.is_file()
 
     # Multi-config generators (VS) nest config again: build/<plat>/Release/Release/
     if (release_dir / config).is_dir():
         nested = release_dir / config
         outer_keep = ["CTestTestfile.cmake", "ctest.exe", "run_tests.ps1"]
+        if include_manifest:
+            outer_keep.append(manifest.name)
         archive_path.unlink(missing_ok=True)
         logging.info(f"Creating per-arch archive at {archive_path}")
         with zipfile.ZipFile(archive_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -312,6 +356,8 @@ def archive_windows(
     logging.info(f"Creating per-arch archive at {archive_path}")
     with zipfile.ZipFile(archive_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
         _add_runtime_version(zf, release_dir, config, repo_root)
+        if include_manifest:
+            zf.write(manifest, manifest.relative_to(repo_root).as_posix())
         for fs, arc in _select_release_entries(release_dir, rules, repo_root):
             zf.write(fs, str(arc))
         for p in _iter_qcom_scripts(repo_root):
