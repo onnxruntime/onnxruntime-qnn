@@ -284,7 +284,7 @@ const OrtNodeUnit* GetParentOfInput(const QnnModelWrapper& /*qnn_model_wrapper*/
 
   for (const OrtNode* node : node_unit.GetAllNodesInGroup()) {
     for (const Ort::ConstValueInfo& input_info : Ort::ConstNode(node).GetInputs()) {
-      if (input_info.GetName() == input.name) {
+      if (input_info.GetName() == input.OnnxName()) {
         p_child_node = node;
         break;
       }
@@ -302,7 +302,7 @@ const OrtNodeUnit* GetParentOfInput(const QnnModelWrapper& /*qnn_model_wrapper*/
   const Ort::ConstNode child_node(p_child_node);
 
   for (const Ort::ConstValueInfo& input_info : child_node.GetInputs()) {
-    if (input_info.GetName() != input.name) {
+    if (input_info.GetName() != input.OnnxName()) {
       continue;
     }
 

@@ -1977,7 +1977,8 @@ OrtStatus* QnnEp::GetSupportedNodes(const OrtGraph* graph,
                                     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map,
                                     const size_t node_unit_size,
                                     std::vector<const OrtNode*>& supported_nodes,
-                                    std::vector<qnn::UnsupportedNodeInfo>& unsupported_nodes) const {
+                                    std::vector<qnn::UnsupportedNodeInfo>& unsupported_nodes,
+                                    qnn::SharedConstantResolver& shared_constants) const {
   size_t num_graph_inputs = 0;
   size_t num_graph_outputs = 0;
   RETURN_IF_NOT_NULL(ort_api.Graph_GetNumInputs(graph, &num_graph_inputs));
@@ -2023,7 +2024,8 @@ OrtStatus* QnnEp::GetSupportedNodes(const OrtGraph* graph,
                                                         model_settings_,
                                                         &tensor_name_overrides_,
                                                         /*op_trace_collector=*/nullptr,
-                                                        /*is_post_layout_transform=*/is_post_layout_transform_);
+                                                        /*is_post_layout_transform=*/is_post_layout_transform_,
+                                                        &shared_constants);
   auto& qnn_model_wrapper = *wrapper;
 
   std::vector<std::unique_ptr<qnn::IQnnNodeGroup>> qnn_node_groups;
@@ -2072,7 +2074,8 @@ OrtStatus* QnnEp::GetMultiSocSupportedNodes(const OrtGraph* graph,
                                             const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_unit_map,
                                             const size_t node_unit_size,
                                             std::vector<const OrtNode*>& supported_nodes,
-                                            std::vector<qnn::UnsupportedNodeInfo>& unsupported_nodes) const {
+                                            std::vector<qnn::UnsupportedNodeInfo>& unsupported_nodes,
+                                            qnn::SharedConstantResolver& shared_constants) const {
   // Collect each SoC's rejections tagged with its SoC label, then merge into one
   // row per ONNX node via MergePerSocUnsupportedNodes.
   std::vector<qnn::PerSocUnsupportedNodes> per_soc_unsupported;
@@ -2099,7 +2102,8 @@ OrtStatus* QnnEp::GetMultiSocSupportedNodes(const OrtGraph* graph,
                                          node_unit_map,
                                          node_unit_size,
                                          supported_nodes_per_soc,
-                                         unsupported_nodes_per_soc));
+                                         unsupported_nodes_per_soc,
+                                         shared_constants));
 
     // Tag this SoC's rejections with its (htp_arch, soc_model) label for merging.
     // Identical (arch, soc_model) configs share a label and merge — acceptable,
@@ -2622,7 +2626,9 @@ OrtStatus* QnnEp::GetOnnxGraphCapability(const OrtGraph* graph, OrtEpGraphSuppor
   std::vector<std::unique_ptr<OrtNodeUnit>> node_unit_holder;
   std::unordered_map<const OrtNode*, const OrtNodeUnit*> node_unit_map;
 
-  std::tie(node_unit_holder, node_unit_map) = GetAllOrtNodeUnits(ep->ort_api, graph, ep->logger_);
+  qnn::SharedConstantResolver shared_constants(ep->ort_api, *graph);
+  std::tie(node_unit_holder, node_unit_map) =
+      GetAllOrtNodeUnits(ep->ort_api, graph, ep->logger_, &shared_constants);
 
   // Analyze nodes for QNN support
   std::vector<const OrtNode*> supported_nodes;
@@ -2631,13 +2637,15 @@ OrtStatus* QnnEp::GetOnnxGraphCapability(const OrtGraph* graph, OrtEpGraphSuppor
                                              node_unit_map,
                                              node_unit_holder.size(),
                                              supported_nodes,
-                                             ep->op_trace_builder_.UnsupportedNodes()));
+                                             ep->op_trace_builder_.UnsupportedNodes(),
+                                             shared_constants));
   } else {
     RETURN_IF_NOT_NULL(ep->GetMultiSocSupportedNodes(graph,
                                                      node_unit_map,
                                                      node_unit_holder.size(),
                                                      supported_nodes,
-                                                     ep->op_trace_builder_.UnsupportedNodes()));
+                                                     ep->op_trace_builder_.UnsupportedNodes(),
+                                                     shared_constants));
   }
 
   // Helper function that returns a string that lists all unsupported nodes.

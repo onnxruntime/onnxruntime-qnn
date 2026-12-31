@@ -158,7 +158,7 @@ void OpTraceCollector::Finalize(const std::string& graph_name,
   // First pass: group unique source names by qnn_name to deduplicate.
   InlinedHashMap<std::string, InlinedVector<std::string, 8>> grouped;
   for (const auto& [key, tensor_wrapper] : tensors_map) {
-    const std::string& onnx_name = tensor_wrapper.GetName();
+    const std::string& onnx_name = wrapper.GetOnnxTensorName(tensor_wrapper.GetName());
     const std::string& qnn_name = tensor_wrapper.GetResolvedTensorName();
     if (onnx_name == qnn_name || recorded_tensor_names_.count(qnn_name)) {
       continue;  // identity or already recorded by RecordOpMapping

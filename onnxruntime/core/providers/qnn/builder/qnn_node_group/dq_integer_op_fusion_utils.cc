@@ -84,7 +84,7 @@ DqlLookupResult FindParentDql(
   const Ort::ConstNode integer_op_node(&integer_op.GetNode());
   const OrtNode* dql_node_raw = nullptr;
   for (const Ort::ConstValueInfo& input_info : integer_op_node.GetInputs()) {
-    if (input_info.GetName() != a_q_input.name) {
+    if (input_info.GetName() != a_q_input.OnnxName()) {
       continue;
     }
     const Ort::ConstNode parent = input_info.GetProducerNode().node;

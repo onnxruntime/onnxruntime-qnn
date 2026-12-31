@@ -372,7 +372,7 @@ Ort::Status ProcessLPBQWeight(QnnModelWrapper& qnn_model_wrapper,
 
     for (const OrtNode* node : matmul_node_unit.GetAllNodesInGroup()) {
       for (const Ort::ConstValueInfo& input_info : Ort::ConstNode(node).GetInputs()) {
-        if (input_info.GetName() == weight_tensor_name) {
+        if (input_info.GetName() == qnn_model_wrapper.GetOnnxTensorName(weight_tensor_name)) {
           p_w_dql_node = node;
           break;
         }

@@ -99,6 +99,7 @@ Every helper takes both maps and refuses a neighbor already in `qnn_node_group_m
 - **Single fan-out** (parent has exactly one consumer) is enforced **only by child helpers** (`GetOnlyChildOfType`, `GetOnlyChildOfOutput`, `GetChildNodeUnitAllowQdq`). The **parent walkers do NOT** check it ([utils.cc](../onnxruntime/core/providers/qnn/builder/qnn_node_group/utils.cc)).
 - **`SingleNode` enforcement**: only `GetOnlyChildOfType`, `GetParentOfType`, `GetParentOfInputByName`. `GetParentOfInput` and `GetOnlyChildOfOutput` may return a `QDQGroup`; `GetChildNodeUnitAllowQdq` deliberately allows QDQ.
 - **Op-type matching**: done by `GetOnlyChildOfType` / `GetParentOfType` (against a list). `GetParentOfInput` / `GetOnlyChildOfOutput` match on a specific IODef name only — **you must check the returned NodeUnit's `OpType()` yourself.**
+- **Compare graph names with `IODef.OnnxName()`, not `IODef.name`**: `name` may be a shared-constant alias (see [qnn_op_builder_guidelines.md](qnn_op_builder_guidelines.md) §0.5).
 
 | Helper | Use |
 |---|---|

@@ -17,6 +17,10 @@ struct OrtNode;
 // Forward declaration
 namespace onnxruntime {
 
+namespace qnn {
+class SharedConstantResolver;
+}  // namespace qnn
+
 namespace QDQ {
 
 // Forward declaration
@@ -366,6 +370,7 @@ class OrtSelectorManager {
 
 // Function to get QDQ node units from OrtGraph
 std::pair<std::vector<std::unique_ptr<OrtNodeUnit>>, std::unordered_map<const OrtNode*, const OrtNodeUnit*>>
-GetAllOrtNodeUnits(OrtApi ort_api, const OrtGraph* graph, const Ort::Logger& logger);
+GetAllOrtNodeUnits(OrtApi ort_api, const OrtGraph* graph, const Ort::Logger& logger,
+                   qnn::SharedConstantResolver* shared_constants = nullptr);
 
 }  // namespace onnxruntime

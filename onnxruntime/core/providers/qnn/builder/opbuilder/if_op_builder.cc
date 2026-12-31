@@ -142,6 +142,10 @@ Ort::Status TranslateBranch(QnnModelWrapper& qmw,
 
   for (const OrtNode* node : nodes) {
     OrtNodeUnit unit(node, ort_api);
+    if (auto* shared_constants = qmw.GetSharedConstantResolver()) {
+      shared_constants->Apply(unit, [&qmw](const std::string& name) { return qmw.GetConstantTensor(name); });
+    }
+
     const auto* builder = qnn::GetOpBuilder(unit.OpType());
     if (builder == nullptr) {
       return MAKE_EP_FAIL(("If branch op `" + unit.OpType() +
