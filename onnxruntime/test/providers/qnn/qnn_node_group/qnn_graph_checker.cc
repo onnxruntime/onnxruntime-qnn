@@ -18,6 +18,21 @@
 namespace onnxruntime {
 namespace test {
 
+void RunRequantizationTest(const GetTestModelFn& build_model, float output_scale, size_t expected_converts) {
+  const std::string test_name = ::testing::UnitTest::GetInstance()->current_test_info()->name();
+  const auto directory = std::filesystem::temp_directory_path() / ("qnn_requantization_" + test_name);
+  std::filesystem::remove_all(directory);
+  std::filesystem::create_directory(directory);
+  auto cleanup = gsl::finally([&]() { std::filesystem::remove_all(directory); });
+  ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
+  options["dump_json_qnn_graph"] = "1";
+  options["json_qnn_graph_dir"] = directory.string();
+  const auto verifier = ElementwiseAbsoluteVerifier(output_scale * 1.01f);
+  RunQnnModelTest(build_model, options, 21, EPVerificationParams{ExpectedEPNodeAssignment::All, verifier});
+  if (::testing::Test::IsSkipped()) return;
+  AssertOpInQnnGraph(directory, "Convert", expected_converts);
+}
+
 namespace {
 
 // Never throws: a missing/unreadable dump dir must surface as a gtest failure,

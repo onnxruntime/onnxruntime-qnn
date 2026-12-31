@@ -62,7 +62,8 @@ Ort::Status ReshapeOpBuilder::ProcessInputs(QnnModelWrapper& qnn_model_wrapper,
   const auto& input_0 = node_unit.Inputs()[0];
   RETURN_IF_ERROR(ProcessInput(qnn_model_wrapper, input_0, logger, input_names));
 
-  return Ort::Status();
+  return RequantizeDataMovementInputIfNeeded(qnn_model_wrapper, node_unit, input_names, do_op_validation,
+                                             /*preserve_nearly_equal_scale=*/true);
 }
 
 Ort::Status ReshapeOpBuilder::OverrideOutputQuantParam(QnnModelWrapper& qnn_model_wrapper,
