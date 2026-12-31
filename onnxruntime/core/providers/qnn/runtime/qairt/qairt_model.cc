@@ -33,7 +33,7 @@ Ort::Status QnnModel::ExecuteQairtGraph(OrtKernelContext* context, const Ort::Lo
             "Inconsistent QAIRT graph input/output counts.");
   std::lock_guard<std::mutex> lock(graph_exec_mutex_);
   std::vector<Qnn_Tensor_t> qnn_inputs, qnn_outputs;
-  RETURN_IF_ERROR(BindGraphInputOutput(context, logger, qnn_inputs, qnn_outputs));
+  RETURN_IF_ERROR(BindGraphInputOutput(context, logger, {}, qnn_inputs, qnn_outputs));
   QairtProfilingManager::Scope scope;
   RETURN_IF_ERROR(qairt_profiler_->Begin(scope, graph_info_->Name(), OrtProfilingOperation::EXECUTE, profiler));
   const QairtGraphProfile graph_profile(scope.profile);
