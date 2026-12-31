@@ -55,13 +55,5 @@ inline std::vector<StftSpec> MakeStftGraphSpecs() {
   return specs;
 }
 
-inline std::vector<StftSpec> MakeStftFallbackSpecs() {
-  std::vector<StftSpec> specs;
-  for (const auto& spec : GetStftSpecs()) {
-    if (spec.IsStftFallback()) specs.push_back(spec);
-  }
-  return specs;
-}
-
 }  // namespace test
 }  // namespace onnxruntime

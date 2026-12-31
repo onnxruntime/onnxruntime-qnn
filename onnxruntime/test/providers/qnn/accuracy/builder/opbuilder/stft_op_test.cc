@@ -1,6 +1,8 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -40,15 +42,17 @@ TEST_P(QnnAcc_Stft_AccuracyTest, Case) {
     }
   };
   const auto slot = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_stft_accuracy_" + slot);
-  ASSERT_TRUE(std::filesystem::create_directory(directory));
+  const auto temporary = std::filesystem::temp_directory_path() / ("qnn_stft_accuracy_" + slot);
+  ASSERT_TRUE(std::filesystem::create_directory(temporary));
   struct Cleanup {
     std::filesystem::path directory;
     ~Cleanup() {
       std::error_code ec;
       std::filesystem::remove_all(directory, ec);
     }
-  } cleanup{directory};
+  } cleanup{temporary};
+  auto& test_environment = QNNTestEnvironment::GetInstance();
+  const auto directory = test_environment.dump_json() ? test_environment.CreateTestcaseDirs() : temporary;
   // Diagnostic-only additions to the legacy options, required to defend the
   // paired Snapshot's structure in the full-session Accuracy fallback.
   options["dump_json_qnn_graph"] = "1";
@@ -77,3 +81,5 @@ INSTANTIATE_TEST_SUITE_P(
 
 }  // namespace test
 }  // namespace onnxruntime
+
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
