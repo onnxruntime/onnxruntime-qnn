@@ -18,15 +18,15 @@
 #include "gtest/gtest.h"
 
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/nonmaxsuppression_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/nonmaxsuppression_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/non_max_suppression_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/non_max_suppression_utils.h"
 
 namespace onnxruntime {
 namespace test {
 
 namespace {
 
-void RunNmsAccuracy(const NmsRuntimeSpec& spec) {
+void RunNonMaxSuppressionAccuracy(const NmsRuntimeSpec& spec) {
   ProviderOptions options{{"backend_type", "htp"}, {"offload_graph_io_quantization", "0"}};
   if (spec.profile == NmsProfile::Float) {
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
@@ -38,7 +38,7 @@ void RunNmsAccuracy(const NmsRuntimeSpec& spec) {
     CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", uint16_t);
   }
   ModelTestBuilder helper;
-  BuildNmsModel(spec.profile)(helper);
+  BuildNonMaxSuppressionModel(spec.profile)(helper);
   for (const auto& domain : std::vector<std::pair<std::string, int>>{{"", 11}, {kMSDomain, 1}}) {
     auto* import = helper.model_.add_opset_import();
     import->set_domain(domain.first);
@@ -74,7 +74,7 @@ void RunNmsAccuracy(const NmsRuntimeSpec& spec) {
     std::ifstream stream(dumps[0]);
     ASSERT_TRUE(stream.good());
     const auto graph = nlohmann::json::parse(stream);
-    ASSERT_NO_FATAL_FAILURE(AssertNmsGraph(graph, {spec.name, {1, 4, 4}, {1, 1, 4}, 2, 0.5f, 0.0f}, true, spec.profile));
+    ASSERT_NO_FATAL_FAILURE(AssertNonMaxSuppressionGraph(graph, {spec.name, {1, 4, 4}, {1, 1, 4}, 2, 0.5f, 0.0f}, true, spec.profile));
     graph_checked = true;
   };
   std::vector<Ort::Value> actual;
@@ -119,7 +119,7 @@ class QnnAcc_NonMaxSuppression_AccuracyTest
       public ::testing::WithParamInterface<NmsRuntimeSpec> {};
 
 TEST_P(QnnAcc_NonMaxSuppression_AccuracyTest, Case) {
-  RunNmsAccuracy(GetParam());
+  RunNonMaxSuppressionAccuracy(GetParam());
 }
 
 INSTANTIATE_TEST_SUITE_P(, QnnAcc_NonMaxSuppression_AccuracyTest, ::testing::ValuesIn(kNmsRuntimeSpecs),

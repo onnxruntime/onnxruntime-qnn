@@ -13,16 +13,16 @@
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/nonmaxsuppression_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/nonmaxsuppression_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/non_max_suppression_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/non_max_suppression_utils.h"
 
 namespace onnxruntime {
 namespace test {
 
 namespace {
 
-void CheckNmsTranslation(const NmsTranslationSpec& spec, bool graph_output = true,
-                         bool omit_thresholds = false, bool omit_iou = false) {
+void AssertNonMaxSuppressionTranslation(const NmsTranslationSpec& spec, bool graph_output = true,
+                                        bool omit_thresholds = false, bool omit_iou = false) {
   g_mock_init_reg.clear();
   g_mock_init_reg.AddScalarInt64("max_boxes", spec.max_boxes);
   if (!omit_thresholds && !omit_iou) g_mock_init_reg.AddScalarFloat("iou", spec.iou);
@@ -67,15 +67,15 @@ void CheckNmsTranslation(const NmsTranslationSpec& spec, bool graph_output = tru
   const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
-  ASSERT_NO_FATAL_FAILURE(AssertNmsGraph(wrapper->GetQnnJSONGraph(), spec, graph_output));
+  ASSERT_NO_FATAL_FAILURE(AssertNonMaxSuppressionGraph(wrapper->GetQnnJSONGraph(), spec, graph_output));
 }
 
 // These guards return before backend dispatch. A mock HTP fixture does not
 // change their common classification; no numerical partner is required.
-void CheckNmsRejection(const char* error, int64_t center = 0, int dynamic_slot = -1,
-                       int64_t max_boxes = 3, bool absent_max = false,
-                       std::vector<int64_t> boxes_shape = {1, 3, 4},
-                       std::vector<int64_t> scores_shape = {1, 1, 3}) {
+void AssertNonMaxSuppressionRejection(const char* error, int64_t center = 0, int dynamic_slot = -1,
+                                      int64_t max_boxes = 3, bool absent_max = false,
+                                      std::vector<int64_t> boxes_shape = {1, 3, 4},
+                                      std::vector<int64_t> scores_shape = {1, 1, 3}) {
   g_mock_init_reg.clear();
   if (!absent_max && dynamic_slot != 2) g_mock_init_reg.AddScalarInt64("max_boxes", max_boxes);
   if (dynamic_slot != 3) g_mock_init_reg.AddScalarFloat("iou", 0.5f);
@@ -112,49 +112,49 @@ void CheckNmsRejection(const char* error, int64_t center = 0, int dynamic_slot =
 class QnnUnit_NonMaxSuppression_OpBuilderTest : public ::testing::TestWithParam<NmsTranslationSpec> {};
 
 TEST_P(QnnUnit_NonMaxSuppression_OpBuilderTest, EmitsScalarParamsPaddedIndicesAndCast) {
-  CheckNmsTranslation(GetParam());
+  AssertNonMaxSuppressionTranslation(GetParam());
 }
 
 INSTANTIATE_TEST_SUITE_P(, QnnUnit_NonMaxSuppression_OpBuilderTest, ::testing::ValuesIn(kNmsTranslationSpecs),
                          [](const ::testing::TestParamInfo<NmsTranslationSpec>& i) { return std::string(i.param.name); });
 
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, NonMaxSuppression_Fallback_CenterPointBox) {
-  CheckNmsRejection("center_point_box == 0", 1);
+  AssertNonMaxSuppressionRejection("center_point_box == 0", 1);
 }
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, NonMaxSuppression_Fallback_DynamicMaxBoxes) {
-  CheckNmsRejection("constant initializers", 0, 2);
+  AssertNonMaxSuppressionRejection("constant initializers", 0, 2);
 }
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, NonMaxSuppression_Fallback_DynamicIouThreshold) {
-  CheckNmsRejection("constant initializers", 0, 3);
+  AssertNonMaxSuppressionRejection("constant initializers", 0, 3);
 }
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, NonMaxSuppression_Fallback_ZeroMaxBoxes) {
-  CheckNmsRejection("must be > 0", 0, -1, 0);
+  AssertNonMaxSuppressionRejection("must be > 0", 0, -1, 0);
 }
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, NonMaxSuppression_Fallback_AbsentMaxBoxes) {
-  CheckNmsRejection("must be provided", 0, -1, 3, true);
+  AssertNonMaxSuppressionRejection("must be provided", 0, -1, 3, true);
 }
 
 // Enhancements: distinct optional-input, validation and internal-output contracts.
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, DynamicScoreThresholdIsRejected) {
-  CheckNmsRejection("constant initializers", 0, 4);
+  AssertNonMaxSuppressionRejection("constant initializers", 0, 4);
 }
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, InvalidBoxesRankIsRejected) {
-  CheckNmsRejection("boxes must be rank 3", 0, -1, 3, false, {3, 4});
+  AssertNonMaxSuppressionRejection("boxes must be rank 3", 0, -1, 3, false, {3, 4});
 }
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, InvalidBoxesLastDimensionIsRejected) {
-  CheckNmsRejection("last dimension must be 4", 0, -1, 3, false, {1, 3, 5});
+  AssertNonMaxSuppressionRejection("last dimension must be 4", 0, -1, 3, false, {1, 3, 5});
 }
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, InvalidScoresRankIsRejected) {
-  CheckNmsRejection("scores must be rank 3", 0, -1, 3, false, {1, 3, 4}, {1, 3});
+  AssertNonMaxSuppressionRejection("scores must be rank 3", 0, -1, 3, false, {1, 3, 4}, {1, 3});
 }
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, AbsentThresholdsEmitZeroDefaults) {
-  CheckNmsTranslation({"Defaults", {1, 3, 4}, {1, 1, 3}, 3, 0.0f, 0.0f}, true, true);
+  AssertNonMaxSuppressionTranslation({"Defaults", {1, 3, 4}, {1, 1, 3}, 3, 0.0f, 0.0f}, true, true);
 }
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, AbsentIouSlotPreservesScoreThreshold) {
-  CheckNmsTranslation({"AbsentIou", {1, 3, 4}, {1, 1, 3}, 3, 0.0f, 0.5f}, true, false, true);
+  AssertNonMaxSuppressionTranslation({"AbsentIou", {1, 3, 4}, {1, 1, 3}, 3, 0.0f, 0.5f}, true, false, true);
 }
 TEST(QnnUnit_NonMaxSuppression_ComponentTest, InternalOutputUsesNativeInt32WithoutCast) {
-  CheckNmsTranslation({"Internal", {2, 4, 4}, {2, 3, 4}, 2, 0.5f, 0.0f}, false);
+  AssertNonMaxSuppressionTranslation({"Internal", {2, 4, 4}, {2, 3, 4}, 2, 0.5f, 0.0f}, false);
 }
 
 }  // namespace test

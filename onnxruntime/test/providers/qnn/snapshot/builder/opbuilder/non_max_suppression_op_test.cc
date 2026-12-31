@@ -9,21 +9,19 @@
 
 #include "gtest/gtest.h"
 
-#include "QnnOpDef.h"
-#include "QnnTypes.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/nonmaxsuppression_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/nonmaxsuppression_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/non_max_suppression_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/non_max_suppression_utils.h"
 
 namespace onnxruntime {
 namespace test {
 
 namespace {
 
-std::vector<NmsRuntimeSpec> GetNmsSnapshotSpecs() {
+std::vector<NmsRuntimeSpec> MakeNonMaxSuppressionSnapshotSpecs() {
   std::vector<NmsRuntimeSpec> result;
   for (const auto& spec : kNmsRuntimeSpecs) {
     if (spec.profile == NmsProfile::Float) result.push_back(spec);
@@ -31,7 +29,7 @@ std::vector<NmsRuntimeSpec> GetNmsSnapshotSpecs() {
   return result;
 }
 
-void RunNmsSnapshot(const NmsRuntimeSpec& spec) {
+void RunNonMaxSuppressionSnapshot(const NmsRuntimeSpec& spec) {
   g_mock_init_reg.clear();
   g_mock_init_reg.AddScalarInt64("max_output_boxes", 2);
   g_mock_init_reg.AddScalarFloat("iou_threshold", 0.5f);
@@ -57,19 +55,8 @@ void RunNmsSnapshot(const NmsRuntimeSpec& spec) {
   ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
   ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
   const auto& graph = wrapper->GetQnnJSONGraph();
-  ASSERT_NO_FATAL_FAILURE(AssertNmsGraph(graph, {spec.name, {1, 4, 4}, {1, 1, 4}, 2, 0.5f, 0.0f}));
-  const auto& nodes = graph.at("graph").at("nodes");
-  ASSERT_EQ(nodes.size(), 2u);
-  for (const auto& node : nodes) {
-    if (node.at("type") == QNN_OP_NON_MAX_SUPPRESSION) {
-      EXPECT_EQ(node.at("input_names"), nlohmann::json::array({"boxes", "scores"}));
-    }
-  }
-  const auto& tensors = graph.at("graph").at("tensors");
-  for (const auto* name : {"boxes", "scores"}) {
-    EXPECT_EQ(tensors.at(name).at("data_type"), QNN_DATATYPE_FLOAT_32);
-    EXPECT_EQ(tensors.at(name).at("type"), QNN_TENSOR_TYPE_APP_WRITE);
-  }
+  ASSERT_NO_FATAL_FAILURE(AssertNonMaxSuppressionGraph(graph, {spec.name, {1, 4, 4}, {1, 1, 4}, 2, 0.5f, 0.0f}));
+  ASSERT_EQ(graph.at("graph").at("nodes").size(), 2u);
   if (::testing::Test::HasFailure()) return;
   AssertSnapshotJson(*wrapper, spec.name, "snapshot/builder/opbuilder/non_max_suppression");
 }
@@ -77,9 +64,9 @@ void RunNmsSnapshot(const NmsRuntimeSpec& spec) {
 }  // namespace
 
 class QnnSnapshot_NonMaxSuppression_OpBuilderTest : public ::testing::TestWithParam<NmsRuntimeSpec> {};
-TEST_P(QnnSnapshot_NonMaxSuppression_OpBuilderTest, Case) { RunNmsSnapshot(GetParam()); }
+TEST_P(QnnSnapshot_NonMaxSuppression_OpBuilderTest, Case) { RunNonMaxSuppressionSnapshot(GetParam()); }
 INSTANTIATE_TEST_SUITE_P(
-    , QnnSnapshot_NonMaxSuppression_OpBuilderTest, ::testing::ValuesIn(GetNmsSnapshotSpecs()),
+    , QnnSnapshot_NonMaxSuppression_OpBuilderTest, ::testing::ValuesIn(MakeNonMaxSuppressionSnapshotSpecs()),
     [](const ::testing::TestParamInfo<NmsRuntimeSpec>& info) { return std::string(info.param.name); });
 
 }  // namespace test

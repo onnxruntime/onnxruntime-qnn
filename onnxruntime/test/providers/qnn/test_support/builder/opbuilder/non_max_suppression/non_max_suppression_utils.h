@@ -11,7 +11,7 @@
 #include "QnnOpDef.h"
 #include "QnnTypes.h"
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/nonmaxsuppression_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/non_max_suppression/non_max_suppression_specs.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
@@ -19,7 +19,7 @@ namespace onnxruntime {
 namespace test {
 
 // Use the same inputs and initializer order for Accuracy and Session Snapshot.
-inline GetTestModelFn BuildNmsModel(NmsProfile profile) {
+inline GetTestModelFn BuildNonMaxSuppressionModel(NmsProfile profile) {
   return [profile](ModelTestBuilder& builder) {
     builder.MakeInput<float>("boxes", {1, 4, 4}, kNmsHtpBoxes);
     builder.MakeInput<float>("scores", {1, 1, 4}, kNmsHtpScores);
@@ -45,8 +45,8 @@ inline GetTestModelFn BuildNmsModel(NmsProfile profile) {
 
 // Shared by mock translation, real session snapshots and numerical fallback.
 // Locate nodes by type so legal backend-inserted input conversions remain visible.
-inline void AssertNmsGraph(const nlohmann::json& json, const NmsTranslationSpec& spec,
-                           bool graph_output = true, NmsProfile profile = NmsProfile::Float) {
+inline void AssertNonMaxSuppressionGraph(const nlohmann::json& json, const NmsTranslationSpec& spec,
+                                         bool graph_output = true, NmsProfile profile = NmsProfile::Float) {
   const auto& graph = json.at("graph");
   const auto& nodes = graph.at("nodes");
   const auto& tensors = graph.at("tensors");
@@ -113,12 +113,19 @@ inline void AssertNmsGraph(const nlohmann::json& json, const NmsTranslationSpec&
     EXPECT_EQ(output.at("type"), QNN_TENSOR_TYPE_APP_READ);
     EXPECT_EQ(output.at("quant_params").at("definition"), QNN_DEFINITION_UNDEFINED);
   }
+  if (profile == NmsProfile::Float) {
+    EXPECT_EQ(inputs, (std::vector<std::string>{"boxes", "scores"}));
+  }
   for (size_t i = 0; i < inputs.size(); ++i) {
     const auto& tensor = tensors.at(inputs[i]);
-    EXPECT_EQ(tensor.at("dims"), nlohmann::json(i == 0 ? spec.boxes_shape : spec.scores_shape));
-    const auto dtype = tensor.at("data_type").get<uint32_t>();
-    EXPECT_TRUE(dtype == QNN_DATATYPE_FLOAT_32 || dtype == QNN_DATATYPE_BFLOAT_16);
-    if (profile != NmsProfile::Float) {
+    const auto& input_shape = i == 0 ? spec.boxes_shape : spec.scores_shape;
+    if (profile == NmsProfile::Float) {
+      AssertQnnGraphTensor(tensor, input_shape, QNN_DATATYPE_FLOAT_32);
+      EXPECT_EQ(tensor.at("type"), QNN_TENSOR_TYPE_APP_WRITE);
+    } else {
+      EXPECT_EQ(tensor.at("dims"), nlohmann::json(input_shape));
+      const auto dtype = tensor.at("data_type").get<uint32_t>();
+      EXPECT_TRUE(dtype == QNN_DATATYPE_FLOAT_32 || dtype == QNN_DATATYPE_BFLOAT_16);
       // NMS is not selected as a QDQ group on this base. The complete legacy
       // model lowers to separate Quantize -> Dequantize -> NMS nodes.
       const nlohmann::json* dq = nullptr;
@@ -133,7 +140,7 @@ inline void AssertNmsGraph(const nlohmann::json& json, const NmsTranslationSpec&
       const auto quant_inputs = dq->at("input_names").get<std::vector<std::string>>();
       ASSERT_EQ(quant_inputs.size(), 1u);
       const auto& quant_tensor = tensors.at(quant_inputs[0]);
-      AssertQnnGraphTensor(quant_tensor, i == 0 ? spec.boxes_shape : spec.scores_shape,
+      AssertQnnGraphTensor(quant_tensor, input_shape,
                            profile == NmsProfile::Uint8 ? QNN_DATATYPE_UFIXED_POINT_8 : QNN_DATATYPE_UFIXED_POINT_16);
       const auto& quant = quant_tensor.at("quant_params");
       EXPECT_EQ(quant.at("definition"), QNN_DEFINITION_DEFINED);
@@ -146,7 +153,7 @@ inline void AssertNmsGraph(const nlohmann::json& json, const NmsTranslationSpec&
           EXPECT_EQ(node.at("type"), QNN_OP_QUANTIZE);
           const auto source = node.at("input_names").get<std::vector<std::string>>();
           ASSERT_EQ(source.size(), 1u);
-          AssertQnnGraphTensor(tensors.at(source[0]), i == 0 ? spec.boxes_shape : spec.scores_shape,
+          AssertQnnGraphTensor(tensors.at(source[0]), input_shape,
                                QNN_DATATYPE_FLOAT_32);
           EXPECT_EQ(tensors.at(source[0]).at("type"), QNN_TENSOR_TYPE_APP_WRITE);
           ++producers;
