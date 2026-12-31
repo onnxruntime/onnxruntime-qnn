@@ -30,7 +30,7 @@ struct AveragePoolSpec {
   float input_min;
   float input_max;
   bool expect_single_qnn_subgraph;
-  // Use ModelTestBuilder random input (seed 2345), as in the legacy case.
+  // Sample portable random inputs within [input_min, input_max].
   bool use_random_input = false;
 };
 

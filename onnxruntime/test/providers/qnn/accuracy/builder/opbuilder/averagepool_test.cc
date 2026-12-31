@@ -7,15 +7,13 @@
 
 #include <cstdint>
 #include <functional>
-#include <numeric>
 #include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
 
-#include "test/providers/qnn/test_support/builder/opbuilder/pool/averagepool_specs.h"
-#include "test/providers/qnn/test_support/qnn_test_data.h"
 #include "test/providers/qnn/qnn_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/pool/averagepool_utils.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
 namespace onnxruntime {
@@ -30,18 +28,6 @@ std::vector<ONNX_NAMESPACE::AttributeProto> MakeAveragePoolAttributes(const Aver
   if (spec.count_include_pad != 0) attrs.push_back(test::MakeAttribute("count_include_pad", spec.count_include_pad));
   if (std::string(spec.auto_pad) != "NOTSET") attrs.push_back(test::MakeAttribute("auto_pad", spec.auto_pad));
   return attrs;
-}
-
-TestInputDef<float> MakeAveragePoolInput(const AveragePoolSpec& spec) {
-  if (spec.use_random_input) {
-    auto input = TestInputDef<float>(spec.input_shape, false,
-                                     MakeRandomFloatInput(spec.input_shape, {spec.input_min, spec.input_max, 2345}));
-    input.OverrideValueRange(spec.input_min, spec.input_max);
-    return input;
-  }
-  if (!spec.input_data.empty()) return TestInputDef<float>(spec.input_shape, false, spec.input_data);
-  const int64_t count = std::accumulate(spec.input_shape.begin(), spec.input_shape.end(), int64_t{1}, std::multiplies<>{});
-  return TestInputDef<float>(spec.input_shape, false, GetFloatDataInRange(spec.input_min, spec.input_max, count));
 }
 
 GetTestModelFn BuildAveragePoolF32Model(const AveragePoolSpec& spec) {
