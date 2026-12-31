@@ -153,7 +153,8 @@ Linux ARM64 is an AOT-only consumer: generate contexts in the Linux x86 test
 stage and transfer the matching test outputs to the ARM64 test stage. Its
 archive contains DSP packages and runtime libraries, without generated
 contexts. See the packaged `custom_op/README.md` for the two-stage test flow
-and QDC selection. Windows hybrid AOT and signing are outside M2.
+and QDC selection. Windows hybrid AOT requires external Custom Op signing and is covered by the
+[manual Windows ARM64 hybrid AOT workflow](../../scripts/all/custom_op/README.md#windows-arm64-hybrid-aot).
 
 For Android archive production, enable the Android packages:
 
@@ -358,7 +359,8 @@ about `0.0314`.
 
 ## Step 5 — EPContext binary on-device (arm64)
 
-This step reuses the deployment from Step 4, including both op-package halves.
+This step reuses the deployment from Step 4. Generation uses both op-package
+halves; loading the pure EPContext uses only the DSP half.
 Context generation requires the custom-op schema; inference from the generated
 context model intentionally does not. Keep context artifacts outside
 `${DEVICE_DIR}`: the runner discovers every `.onnx` and subdirectory in that
@@ -391,13 +393,14 @@ adb -s ${DEVICE_SERIAL} shell "cd ${DEVICE_DIR} && \
   ./onnxruntime_plugin_ep_onnx_test \
     --plugin_ep_libs 'QNNExecutionProvider|${DEVICE_DIR}/libonnxruntime_providers_qnn.so' \
     --plugin_eps 'QNNExecutionProvider' \
-    --plugin_ep_options 'backend_type|htp offload_graph_io_quantization|0 op_packages|MyAdd:${DEVICE_DIR}/libQnnMyAddOpPackage.so:MyAddOpPackageInterfaceProvider:CPU,MyAdd:libQnnMyAddOpPackage.so:MyAddOpPackageInterfaceProvider:HTP' \
+    --plugin_ep_options 'backend_type|htp offload_graph_io_quantization|0 op_packages|MyAdd:libQnnMyAddOpPackage.so:MyAddOpPackageInterfaceProvider:HTP' \
     -a 0.04 -t 0.02 -j 1 ${DEVICE_DIR}"
 ```
 
 Expected output: `Succeeded: 1` for both runs. The generated `.onnx` and `.bin`
-must be non-empty. The context run still needs both `op_packages` entries, but
-must succeed without `ORT_QNN_CUSTOM_OP_DOMAINS`.
+must be non-empty. Pure-context loading registers only the DSP `:HTP` entry
+and succeeds without `ORT_QNN_CUSTOM_OP_DOMAINS`. The ARM preparation library
+is needed for generation, not for loading this pure EPContext.
 
 ---
 

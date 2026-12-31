@@ -278,7 +278,8 @@ void RegisterQnnEpLibrary(RegisteredEpDeviceUniquePtr& registered_ep_device,
 void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions provider_options,
                      int opset_version, const EPVerificationParams& verification_params,
                      OrtLoggingLevel log_severity,
-                     bool verify_outputs, Ort::CustomOpDomain* custom_op_domain) {
+                     bool verify_outputs, Ort::CustomOpDomain* custom_op_domain,
+                     const QnnGraphJsonVerifier* graph_json_verifier) {
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
   std::filesystem::path output_dir;
   if (QNNTestEnvironment::GetInstance().dump_onnx() ||
@@ -320,7 +321,13 @@ void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions prov
     provider_options["qnn_ir_backend_path"] = "libQnnIr.so";
 #endif  // defined(_WIN32)
   }
-  if (QNNTestEnvironment::GetInstance().dump_json()) {
+  const bool keep_graph_dump = QNNTestEnvironment::GetInstance().dump_json();
+  std::optional<QnnAccuracyGraphCapture> graph_capture;
+  if (graph_json_verifier) {
+    graph_capture.emplace(keep_graph_dump ? output_dir : std::filesystem::path{});
+    provider_options["dump_json_qnn_graph"] = "1";
+    provider_options["json_qnn_graph_dir"] = graph_capture->Directory().string();
+  } else if (keep_graph_dump) {
     provider_options["dump_json_qnn_graph"] = "1";
     provider_options["json_qnn_graph_dir"] = output_dir.string();
   }
@@ -355,6 +362,9 @@ void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions prov
                             verification_params,
                             verify_outputs,
                             custom_op_domain);
+  if (graph_capture && !::testing::Test::IsSkipped() && !::testing::Test::HasFatalFailure()) {
+    graph_capture->Verify(*graph_json_verifier);
+  }
 }
 
 void InferenceModelCPU(const std::string& model_data,
@@ -1046,6 +1056,7 @@ bool ReduceOpHasAxesInput(const std::string& op_type, int opset_version) {
       {"ReduceSum", 13},
       {"ReduceL2", 18},
       {"ReduceLogSumExp", 18},
+      {"ReduceSumSquare", 18},
   };
 
   const auto it = opset_with_axes_as_input.find(op_type);

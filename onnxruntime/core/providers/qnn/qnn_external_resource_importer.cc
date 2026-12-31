@@ -439,10 +439,11 @@ OrtStatus* ORT_API_CALL QnnExternalResourceImporterImpl::CreateTensorFromMemoryI
     }
 
     // The tensor points at the real CPU address so CPU consumers can read it directly. The HOST_ACCESSIBLE memory
-    // info matches the QnnHtpShared allocator so ORT treats it as CPU-compatible and does not copy it.
+    // info matches the one the QNN shared-memory allocators use, so ORT treats it as CPU-compatible and does not
+    // copy it.
     void* data_ptr = static_cast<char*>(qnn_handle->HostBase()) + import_offset + tensor_desc->offset_bytes;
     OrtMemoryInfo* memory_info = nullptr;
-    OrtStatus* status = qnn::CreateHtpSharedMemoryInfo(impl.ort_api_, &memory_info);
+    OrtStatus* status = qnn::CreateQnnSharedMemoryInfo(impl.ort_api_, &memory_info);
     if (status != nullptr) {
       return status;
     }

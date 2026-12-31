@@ -1093,6 +1093,14 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
   }
 #endif
 
+  // HTP advacned activation fusion graph finalize config.
+  htp_graph_configs_.disable_htp_advanced_activation_fusion = ParseBoolOption(
+      ort_api,
+      session_options_,
+      FormatEPConfigKey("disable_htp_advanced_activation_fusion"),
+      false,
+      logger_);
+
   // Option to enable cross device prepare. Requires QAIRT >= 2.51.
   static constexpr const char* ENABLE_HTP_CROSS_DEVICE_PREPARE = "enable_htp_cross_device_prepare";
   auto enable_htp_cross_device_prepare = ParseBoolOption(ort_api,
@@ -2147,10 +2155,7 @@ static bool EpSharedContextsHasAllGraphs(const OrtGraph* graph, const OrtApi& or
       return false;
     }
 
-    OrtNodeAttrHelper node_helper(*node);
-    std::string cache_source = qnn::utils::GetLowercaseString(node_helper.Get(qnn::SOURCE, ""));
-
-    if (op_type == qnn::EPCONTEXT_OP && (cache_source == "qnnexecutionprovider" || cache_source == "qnn")) {
+    if (qnn::IsQnnEpContextNode(node, op_type)) {
       const char* node_name = nullptr;
       if (ort_api.Node_GetName(node, &node_name) != nullptr) {
         return false;
@@ -2195,11 +2200,9 @@ static void GetMainEPCtxNodes(const OrtGraph* graph,
 
     OrtNodeAttrHelper node_helper(*node);
     bool is_main_context = node_helper.Get(qnn::MAIN_CONTEXT, static_cast<int64_t>(0));
-    std::string cache_source = qnn::utils::GetLowercaseString(node_helper.Get(qnn::SOURCE, ""));
 
     if (is_main_context &&
-        op_type == qnn::EPCONTEXT_OP &&
-        (cache_source == "qnnexecutionprovider" || cache_source == "qnn")) {
+        qnn::IsQnnEpContextNode(node, op_type)) {
       const char* node_name = nullptr;
       auto node_status = ort_api.Node_GetName(node, &node_name);
       if (node_status != nullptr) {
@@ -2243,10 +2246,7 @@ void QnnEp::PartitionCtxModel(const OrtGraph* graph, OrtEpGraphSupportInfo* grap
       continue;
     }
 
-    OrtNodeAttrHelper node_helper(*node);
-    std::string cache_source = qnn::utils::GetLowercaseString(node_helper.Get(qnn::SOURCE, ""));
-
-    if (op_type == qnn::EPCONTEXT_OP && (cache_source == "qnnexecutionprovider" || cache_source == "qnn")) {
+    if (qnn::IsQnnEpContextNode(node, op_type)) {
       const char* node_name = nullptr;
       auto partition_status = ort_api.Node_GetName(node, &node_name);
       if (partition_status != nullptr) {
@@ -2434,11 +2434,11 @@ OrtStatus* ORT_API_CALL QnnEp::GetCapabilityImpl(OrtEp* this_ptr,
         char context_buffer[512] = {0};
         size_t context_len = 0;
         if (ep->ort_api.ReadOpAttr(ep_cache_context_attr, ORT_OP_ATTR_STRING, context_buffer, sizeof(context_buffer) - 1, &context_len) == nullptr) {
-          std::string context_bin_filepath(parent_path.string());
-          if (context_bin_filepath.empty()) {
-            context_bin_filepath.append(".");
-          }
-          context_bin_filepath.append("/").append(std::string(context_buffer, context_len));
+          std::filesystem::path resolved_context_path;
+          RETURN_IF_NOT_OK(qnn::ResolveEpContextBinaryPath(parent_path,
+                                                           std::string(context_buffer, context_len),
+                                                           resolved_context_path));
+          const std::string context_bin_filepath = resolved_context_path.string();
 
           if (context_bin_map.find(context_bin_filepath) == context_bin_map.end()) {
             context_bin_map.emplace(context_bin_filepath, std::make_unique<std::vector<std::string>>());
@@ -3291,7 +3291,6 @@ OrtStatus* QnnEp::CreateEPContextNodes(const OrtGraph* graph,
                                              logger_,
                                              share_ep_contexts_,
                                              stop_share_ep_contexts_,
-                                             name_,
                                              tensor_name_overrides_,
                                              enable_multi_soc_ep_context_,
                                              *io_dispatch_));
@@ -3356,7 +3355,8 @@ OrtStatus* QnnEp::CompileDlcContextModel(OrtEp* this_ptr,
   // Extract the DLC information
   std::string dlc_path;
   RETURN_IF_NOT_OK(qnn::GetEpContextDlcPath(graphs, count, ep->ort_api, dlc_path));
-  std::filesystem::path dlc_extracted_path(parent_path / dlc_path);
+  std::filesystem::path dlc_extracted_path;
+  RETURN_IF_NOT_OK(qnn::ResolveEpContextDlcPath(parent_path, dlc_path, dlc_extracted_path));
 
   // Populate the Genie APIs
   const GenieApi& genie_api_ = ep->genie_api_loader_->Get();
@@ -3988,7 +3988,10 @@ OrtStatus* ORT_API_CALL QnnEp::SetDynamicOptionsImpl(_In_ OrtEp* this_ptr,
     } else if (key == kOrtEpDynamicOptionsQnnHtpPerformanceMode) {
       auto backend_type = ep->qnn_backend_manager_->GetQnnBackendType();
       if (qnn::QnnBackendType::HTP != backend_type && qnn::QnnBackendType::DSP != backend_type) {
-        return nullptr;
+        // Not applicable to this backend; skip only this option so later options are still processed.
+        ORT_CXX_LOG(ep->logger_, ORT_LOGGING_LEVEL_VERBOSE,
+                    ("EP dynamic option \"" + key + "\" only applies to the HTP/DSP backend; ignoring.").c_str());
+        continue;
       }
       qnn::HtpPerformanceMode htp_performance_mode = qnn::HtpPerformanceMode::kHtpDefault;
       ParseHtpPerformanceMode(value, htp_performance_mode, ep->logger_);

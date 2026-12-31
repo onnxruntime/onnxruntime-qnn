@@ -5,12 +5,14 @@
 #if !defined(ORT_MINIMAL_BUILD)
 
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <unordered_map>
 
 #include "test/providers/qnn/qnn_node_group/qnn_graph_checker.h"
 #include "test/providers/qnn/qnn_test_utils.h"
+#include "onnxruntime_session_options_config_keys.h"
 
 #include "gtest/gtest.h"
 
@@ -1057,6 +1059,78 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U8ActivationU16Output_U16Weight_DynamicI
                                                            QNN_DATATYPE_UFIXED_POINT_16);
 }
 
+enum class U16RhsMode { Asymmetric,
+                        ForceSymmetric,
+                        Symmetric };
+
+template <typename LhsQType>
+static void RunInitializerWithU16DynamicRhsTest(const char* graph_dir_name,
+                                                U16RhsMode rhs_mode = U16RhsMode::Asymmetric) {
+  namespace fs = std::filesystem;
+  const fs::path graph_dir = fs::temp_directory_path() / graph_dir_name;
+  fs::remove_all(graph_dir);
+  ASSERT_TRUE(fs::create_directories(graph_dir));
+  auto cleanup = gsl::finally([&graph_dir]() { fs::remove_all(graph_dir); });
+
+  const TestInputDef<float> lhs({2, 3}, true, {1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f});
+  const TestInputDef<float> rhs({3, 2}, false, {-1.0f, 2.0f, 2.0f, 1.0f, 0.0f, 1.0f});
+  constexpr QuantParams<uint16_t> symmetric_encoding{4.0f / 65535.0f, 32768};
+  const QuantParams<uint16_t> rhs_encoding =
+      rhs_mode == U16RhsMode::Symmetric ? symmetric_encoding : QuantParams<uint16_t>{3.0f / 65535.0f, 21845};
+  const GetTestQDQModelFn<uint16_t> qdq_model = [rhs, rhs_encoding](
+                                                    ModelTestBuilder& builder,
+                                                    std::vector<QuantParams<uint16_t>>& output_qparams) {
+    constexpr LhsQType max_value = std::numeric_limits<LhsQType>::max();
+    builder.MakeInitializer<LhsQType>("lhs", {2, 3}, {max_value, 0, max_value, 0, max_value, max_value});
+    builder.AddDequantizeLinearNode<LhsQType>("lhs_dq", "lhs", 1.0f / static_cast<float>(max_value), 0,
+                                              "lhs_dequantized");
+    MakeTestInput<float>(builder, "rhs", rhs);
+    const std::string rhs_dq = AddQDQNodePair<uint16_t>(builder, "rhs_qdq", "rhs",
+                                                        rhs_encoding.scale, rhs_encoding.zero_point);
+    builder.AddNode("MatMul", "MatMul", {"lhs_dequantized", rhs_dq}, {"Y"}, kOnnxDomain);
+    AddQDQNodePairWithOutputAsGraphOutput<uint16_t>(builder, "output_qdq", "Y",
+                                                    output_qparams[0].scale, output_qparams[0].zero_point);
+  };
+  ProviderOptions provider_options = GetQDQMatMulProviderOptions(graph_dir);
+  if (rhs_mode == U16RhsMode::ForceSymmetric) {
+    provider_options["force_symmetric_uint16_on_matmul"] = "1";
+  }
+  TestQDQModelAccuracy(BuildMatMulOpTestCase(lhs, rhs), qdq_model,
+                       provider_options, 21, ExpectedEPNodeAssignment::All, QDQTolerance(),
+                       OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR, "", {{kOrtSessionOptionsDisableCPUEPFallback, "1"}});
+  if (::testing::Test::IsSkipped()) {
+    return;
+  }
+  AssertOpInputInQnnGraph(graph_dir, "MatMul", 0, QNN_DATATYPE_UFIXED_POINT_16);
+  if (rhs_mode == U16RhsMode::Asymmetric) {
+    AssertOpInputInQnnGraph(graph_dir, "MatMul", 1, QNN_DATATYPE_UFIXED_POINT_8);
+  } else {
+    AssertOpInputInQnnGraph(graph_dir, "MatMul", 1, QNN_DATATYPE_UFIXED_POINT_16,
+                            std::make_pair(symmetric_encoding.scale, -static_cast<int32_t>(symmetric_encoding.zero_point)));
+  }
+  const size_t lhs_convert_count = std::is_same_v<LhsQType, uint8_t> ? 1 : 0;
+  AssertOpInQnnGraph(graph_dir, "Convert", lhs_convert_count + (rhs_mode == U16RhsMode::Symmetric ? 0 : 1));
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOpQdqU8InitializerWithAsymmetricU16DynamicRhs) {
+  RunInitializerWithU16DynamicRhsTest<uint8_t>("MatMulOpQdqU8InitializerAsymmetricU16Rhs");
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOpQdqU16InitializerWithAsymmetricU16DynamicRhs) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V68);
+  RunInitializerWithU16DynamicRhsTest<uint16_t>("MatMulOpQdqU16InitializerAsymmetricU16Rhs");
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOpQdqU16InitializerForcesSymmetricU16DynamicRhs) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
+  RunInitializerWithU16DynamicRhsTest<uint16_t>("MatMulOpQdqU16InitializerForcesSymmetricU16Rhs", U16RhsMode::ForceSymmetric);
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOpQdqU16InitializerPreservesSymmetricU16DynamicRhs) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
+  RunInitializerWithU16DynamicRhsTest<uint16_t>("MatMulOpQdqU16InitializerPreservesSymmetricU16Rhs", U16RhsMode::Symmetric);
+}
+
 // A dynamic U16 RHS requires a U16 activation even when the declared output is U8.
 TEST_F(QnnHTPBackendTests, MatMulOpQdqU8ActivationU8OutputU16WeightDynamicInput1) {
   namespace fs = std::filesystem;
@@ -1123,6 +1197,7 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_LowQuantErrorUsesAsymme
 
 // Symmetric U16 is no longer chosen automatically; it requires force_symmetric_uint16_on_matmul.
 TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_HighQuantErrorUsesSymmetricU16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
   RunDynamicInput1QuantErrorTest("high_error", 0.0f, 80.0f, QNN_DATATYPE_UFIXED_POINT_16, 1, "1");
 }
 
@@ -1134,6 +1209,7 @@ TEST_F(QnnHTPBackendTests, MatMulOpQdqU8ActivationU16DynamicInput1LowQuantErrorU
 }
 
 TEST_F(QnnHTPBackendTests, MatMulOpQdqU8ActivationU16DynamicInput1HighQuantErrorUsesSymmetricU16) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
   RunDynamicInput1QuantErrorTest<uint8_t, uint8_t>("u8U8HighError", 0.0f, 80.0f,
                                                    QNN_DATATYPE_UFIXED_POINT_16, /*expected_convert_count=*/3, "1");
   RunDynamicInput1QuantErrorTest<uint8_t, uint16_t>("u8U16HighError", 0.0f, 80.0f,
@@ -1152,6 +1228,14 @@ TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_LowRange
 
 TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_Disabled) {
   RunDynamicInput1QuantErrorTest("opt_in_disabled", 0.0f, 60.0f, QNN_DATATYPE_UFIXED_POINT_8, 1, "0");
+}
+
+TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_HeuristicHighRange) {
+  SKIP_HTP_TEST_ON_ARCH_LESS_THAN_OR_EQUAL_TO(QNN_HTP_DEVICE_ARCH_V69);
+  for (const char* option : {static_cast<const char*>(nullptr), "0"}) {
+    SCOPED_TRACE(option ? option : "default");
+    RunDynamicInput1QuantErrorTest("heuristic_high_range", 0.0f, 80.0f, QNN_DATATYPE_UFIXED_POINT_16, 1, option);
+  }
 }
 
 TEST_F(QnnHTPBackendTests, MatMulOp_QDQ_U16DynamicInput1_SymmetricOptIn_SymmetricPassThrough) {

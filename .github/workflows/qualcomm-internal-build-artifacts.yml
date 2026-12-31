@@ -14,8 +14,20 @@ on:
         description: "If true, include a verbose version string in wheel file names."
         type: boolean
         default: true
+      run_nightly_validation:
+        description: "Enable nightly production Accuracy tests and clean local Linux outputs after upload steps."
+        type: boolean
+        default: false
       version_suffix:
         description: "Version suffix for released package. If set, the specified suffix will be appended to the version string."
+        type: string
+        default: ""
+      publish_test_results:
+        description: "Publish nightly production test reports to Artifactory. Set qa_tag to choose the destination."
+        type: boolean
+        default: false
+      qa_tag:
+        description: "QA folder tag used as the destination for nightly production test reports."
         type: string
         default: ""
       build_android_aarch64:
@@ -96,6 +108,8 @@ jobs:
     if: ${{ inputs.publish_mode != 'maven' && toJSON(fromJSON(inputs.linux_target_py_vsns)) != '[]' }}
     needs: [archive-testdata]
     strategy:
+      # A sibling's failure must not cancel another job before it saves its test results.
+      fail-fast: &fail_fast_without_nightly_reports ${{ !(inputs.nightly_build && inputs.publish_test_results) }}
       matrix:
         target_py_vsn: ${{ fromJSON(inputs.linux_target_py_vsns) }}
     uses: ./.github/workflows/qualcomm-internal-build-and-test-single-os.yml
@@ -109,6 +123,9 @@ jobs:
       target_py_vsn: ${{ matrix.target_py_vsn }}
       # Validate once on a native ARM64 runner using the first Python-version archive.
       run_tests: ${{ matrix.target_py_vsn == fromJSON(inputs.linux_target_py_vsns)[0] }}
+      clean_nightly_outputs: ${{ inputs.run_nightly_validation }}
+      publish_test_results: ${{ inputs.publish_test_results }}
+      qa_tag: ${{ inputs.qa_tag }}
       build_test_same_runner: false
       test_runner_arch: arm64
       # Upload the test archive with the first Python version we encounter
@@ -146,6 +163,7 @@ jobs:
     if: ${{ inputs.publish_mode != 'maven' && toJSON(fromJSON(inputs.linux_target_py_vsns)) != '[]' }}
     needs: [archive-testdata]
     strategy:
+      fail-fast: *fail_fast_without_nightly_reports
       matrix:
         target_py_vsn: ${{ fromJSON(inputs.linux_target_py_vsns) }}
     uses: ./.github/workflows/qualcomm-internal-build-and-test-single-os.yml
@@ -159,6 +177,10 @@ jobs:
       target_py_vsn: ${{ matrix.target_py_vsn }}
       # Validate once on the X64 build runner using the first Python-version build.
       run_tests: ${{ matrix.target_py_vsn == fromJSON(inputs.linux_target_py_vsns)[0] }}
+      clean_nightly_outputs: ${{ inputs.run_nightly_validation }}
+      run_qnn_accuracy: ${{ inputs.run_nightly_validation }}
+      publish_test_results: ${{ inputs.publish_test_results }}
+      qa_tag: ${{ inputs.qa_tag }}
       build_test_same_runner: true
       test_wheel: false
       upload_test_archive: ${{ matrix.target_py_vsn == fromJSON(inputs.linux_target_py_vsns)[0] }}
@@ -170,6 +192,7 @@ jobs:
     if: ${{ inputs.publish_mode != 'maven' && toJSON(fromJSON(inputs.windows_target_archs)) != '[]' && toJSON(fromJSON(inputs.windows_target_py_vsns)) != '[]' }}
     needs: [archive-testdata]
     strategy:
+      fail-fast: *fail_fast_without_nightly_reports
       matrix:
         target_arch: ${{ fromJSON(inputs.windows_target_archs) }}
         target_py_vsn: ${{ fromJSON(inputs.windows_target_py_vsns) }}
@@ -188,6 +211,10 @@ jobs:
       # consume the archive uploaded by the first Python-version build.
       # Windows x86_64 validates locally once; ARM64 retains its cross-runner tests.
       run_tests: ${{ (matrix.target_arch == 'arm64' || matrix.target_arch == 'x86_64') && matrix.target_py_vsn == fromJSON(inputs.windows_target_py_vsns)[0] }}
+      # Nightly production ARM64 tests run the focused numerical checks as well.
+      run_qnn_accuracy: ${{ inputs.run_nightly_validation && matrix.target_arch == 'arm64' }}
+      publish_test_results: ${{ inputs.publish_test_results }}
+      qa_tag: ${{ inputs.qa_tag }}
       build_test_same_runner: ${{ matrix.target_arch == 'x86_64' }}
       test_wheel: false
       # For each arch, upload the test archive with the first Python version we encounter

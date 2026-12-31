@@ -201,6 +201,7 @@ if(onnxruntime_USE_QNN AND NOT onnxruntime_MINIMAL_BUILD AND NOT onnxruntime_RED
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/component/builder/opbuilder/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/infra/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/integration/*)
+  list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/legacy/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/optimizer/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/qnn_node_group/*)
   list(APPEND onnxruntime_test_framework_src_patterns ${TEST_SRC_DIR}/providers/qnn/session_snapshot/*)
@@ -524,6 +525,16 @@ endif()
 
     set_target_properties(prepare_app PROPERTIES FOLDER "ONNXRuntimeTest")
     set_target_properties(run_app PROPERTIES FOLDER "ONNXRuntimeTest")
+
+    # The test uses manual ORT API initialization to install its mock table.
+    if(onnxruntime_BUILD_SHARED_LIB)
+      onnxruntime_add_executable(run_app_preload_test ${qnn_enc_apps_src_dir}/run_app_preload_test.cc)
+      target_include_directories(run_app_preload_test PRIVATE ${ONNXRUNTIME_APPLICATION_INCLUDES})
+      target_link_libraries(run_app_preload_test PRIVATE ${qnn_enc_apps_libs})
+      set_target_properties(run_app_preload_test PROPERTIES FOLDER "ONNXRuntimeTest")
+      add_test(NAME run_app_preload_test COMMAND run_app_preload_test)
+      set_tests_properties(run_app_preload_test PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
   endif()
 
   #some ETW tools

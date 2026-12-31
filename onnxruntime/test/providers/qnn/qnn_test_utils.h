@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <unordered_map>
 
+#include "test/providers/qnn/infra/qnn_accuracy_graph_capture.h"
 #include "test/util/env_var_utils.h"
 
 #include "test/unittest_util/qdq_test_utils.h"
@@ -1240,6 +1241,7 @@ void VerifyQDQOutput(const std::vector<Ort::Value>& cpu_qdq_outputs,
  * \param log_severity The logger's severity setting.
  * \param ep_graph_checker Function called on the Session after EP assignment. Used to check node
  *                         EP assignment via public API.
+ * \param graph_json_verifier Optional verifier for the graph dumped by this QNN session.
  */
 
 // Helper macro to check if QuantType is a supported QDQ type
@@ -1279,10 +1281,13 @@ inline void TestQDQModelAccuracy(const GetTestModelFn& f32_model_fn,
                                  std::optional<GraphOptimizationLevel> graph_optimization_level = std::nullopt,
                                  std::function<void(const Ort::Session&)>* qnn_ep_graph_checker = nullptr,
                                  Ort::CustomOpDomain* custom_op_domain = nullptr,
-                                 bool skip_v68_qdq = true) {
+                                 bool skip_v68_qdq = true,
+                                 const QnnGraphJsonVerifier* graph_json_verifier = nullptr) {
   if (skip_v68_qdq) {
     CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(qnn_options, QNN_HTP_DEVICE_ARCH_V68, "QDQ", QuantType);
   }
+  ASSERT_TRUE(!graph_json_verifier || qnn_ctx_model_path.empty())
+      << "Graph verification requires compiling the QDQ model in this session.";
   std::filesystem::path output_dir;
   if (QNNTestEnvironment::GetInstance().dump_onnx() ||
       QNNTestEnvironment::GetInstance().dump_dlc() ||
@@ -1375,8 +1380,12 @@ inline void TestQDQModelAccuracy(const GetTestModelFn& f32_model_fn,
     qnn_options["qnn_ir_backend_path"] = "libQnnIr.so";
 #endif  // defined(_WIN32)
   }
-  if (QNNTestEnvironment::GetInstance().dump_json()) {
-    qnn_options["dump_json_qnn_graph"] = "1";
+  const bool keep_graph_dump = QNNTestEnvironment::GetInstance().dump_json();
+  std::optional<QnnAccuracyGraphCapture> graph_capture;
+  if (graph_json_verifier) {
+    graph_capture.emplace(keep_graph_dump ? output_dir : std::filesystem::path{});
+    qnn_options["json_qnn_graph_dir"] = graph_capture->Directory().string();
+  } else if (keep_graph_dump) {
     qnn_options["json_qnn_graph_dir"] = output_dir.string();
   }
 
@@ -1421,6 +1430,9 @@ inline void TestQDQModelAccuracy(const GetTestModelFn& f32_model_fn,
                    custom_op_domain);
   }
 
+  if (graph_capture && (::testing::Test::IsSkipped() || ::testing::Test::HasFatalFailure())) {
+    return;
+  }
   if (expected_ep_assignment != ExpectedEPNodeAssignment::None) {
     VerifyQDQOutput(cpu_qdq_outputs,
                     qnn_qdq_outputs,
@@ -1430,6 +1442,7 @@ inline void TestQDQModelAccuracy(const GetTestModelFn& f32_model_fn,
                     output_types,
                     tolerance);
   }
+  if (graph_capture) graph_capture->Verify(*graph_json_verifier);
 }
 
 inline void VerifyFp16Output(const std::vector<Ort::Value>& cpu_f16_outputs,
@@ -2006,14 +2019,14 @@ inline GetTestQDQModelFn<QuantType> BuildQDQOpTestCase(
  * \param verification_params Describes node assignment, output verification, and graph verification.
  * \param log_severity The logger's minimum severity level.
  * \param verify_outputs True to verify that the outputs match (within tolerance).
- * \param ep_graph_checker Function called on the Session after EP assignment. Used to check node
- *                         EP assignment via public API.
+ * \param graph_json_verifier Optional verifier for the graph dumped by this QNN session.
  */
 void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions provider_options,
                      int opset_version, const EPVerificationParams& verification_params,
                      OrtLoggingLevel log_severity = OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR,
                      bool verify_outputs = true,
-                     Ort::CustomOpDomain* custom_op_domain = nullptr);
+                     Ort::CustomOpDomain* custom_op_domain = nullptr,
+                     const QnnGraphJsonVerifier* graph_json_verifier = nullptr);
 
 enum class BackendSupport {
   SUPPORT_UNKNOWN,

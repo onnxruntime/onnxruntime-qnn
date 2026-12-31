@@ -12,12 +12,14 @@
 #   python encryption_test.py roundtrip <prepare_app.exe> <run_app.exe> <input_model.onnx>
 #                              <input.raw> [--xor-key 5a] [--tol 1e-3]
 #                              [--workdir DIR] [--htp-arch ARCH] [--source-mode read|map|map-overlap]
+#                              [--preload EPContext_resource_name]
 #
 # Cross-device usage (prepare_app and run_app run on different machines):
 #   python encryption_test.py prepare <prepare_app.exe> <input_model.onnx> <input.raw>
 #                              [--xor-key 5a] [--workdir DIR] [--htp-arch ARCH]
 #   python encryption_test.py run <run_app.exe> <ctx_model> <cipher_bin>
 #                              <input.raw> [--xor-key 5a] [--workdir DIR] [--source-mode read|map|map-overlap]
+#                              [--preload EPContext_resource_name]
 #   python encryption_test.py compare <answer_prepare.raw> <answer_run.raw> [--tol 1e-3]
 
 import argparse
@@ -121,6 +123,8 @@ def do_run(args):
     run_cmd = [args.run_app, args.ctx_model, args.cipher_bin, args.xor_key, args.input_raw, args.answer_run]
     if args.source_mode != "read":
         run_cmd += ["--source-mode", args.source_mode]
+    if args.preload:
+        run_cmd += ["--preload", args.preload]
     if not run_app(run_cmd, "run_app"):
         return 1
 
@@ -166,6 +170,11 @@ def main():
             "so unmapping can overlap QNN context loading"
         ),
     )
+    p_roundtrip.add_argument(
+        "--preload",
+        metavar="RESOURCE_NAME",
+        help="preload the single EPContext resource on an application worker; use its ORT callback name",
+    )
     p_roundtrip.set_defaults(func=do_roundtrip)
 
     p_prepare = sub.add_parser("prepare", help="run only prepare_app (e.g. on the x86 compile host)")
@@ -195,6 +204,11 @@ def main():
             "map-overlap: same as map, but unmap the encrypted file in a background worker "
             "so unmapping can overlap QNN context loading"
         ),
+    )
+    p_run.add_argument(
+        "--preload",
+        metavar="RESOURCE_NAME",
+        help="preload the single EPContext resource on an application worker; use its ORT callback name",
     )
     p_run.set_defaults(func=do_run)
 
