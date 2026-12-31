@@ -18,11 +18,11 @@
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/snapshot/snapshot.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducemax_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducemean_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducemin_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducesum_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reduce_l2_util.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reduce_max_util.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reduce_mean_util.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reduce_min_util.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reduce_sum_util.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
 namespace onnxruntime::test {

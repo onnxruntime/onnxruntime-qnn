@@ -9,7 +9,7 @@
 
 #include "gtest/gtest.h"
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducesum_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reduce_sum_util.h"
 
 namespace onnxruntime::test {
 

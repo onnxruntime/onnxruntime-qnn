@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "QnnTypes.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducemean_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reduce_mean_spec.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {

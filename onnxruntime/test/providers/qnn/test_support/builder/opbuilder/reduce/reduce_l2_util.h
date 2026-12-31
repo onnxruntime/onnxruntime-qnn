@@ -15,7 +15,7 @@
 #include "nlohmann/json.hpp"
 #include "QnnInterface.h"
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducel2_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reduce_l2_spec.h"
 
 namespace onnxruntime {
 namespace test {

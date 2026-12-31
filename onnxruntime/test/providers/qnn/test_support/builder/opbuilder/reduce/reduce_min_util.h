@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducemin_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reduce_min_spec.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {

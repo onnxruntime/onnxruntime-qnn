@@ -13,7 +13,7 @@
 
 #include "QnnTypes.h"
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reducemax_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/reduce/reduce_max_spec.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/unittest_util/qdq_test_utils.h"
 
