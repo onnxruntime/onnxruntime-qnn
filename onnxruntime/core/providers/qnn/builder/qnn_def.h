@@ -60,6 +60,12 @@ namespace qnn {
 #define QNN_HTP_PREDICATION_AVAILABLE
 #endif
 
+// HTP Flash Attention requires QNN API 2.44+ (QAIRT 2.55+).
+#if QNN_API_VERSION_MAJOR > 2 || \
+    (QNN_API_VERSION_MAJOR == 2 && QNN_API_VERSION_MINOR >= 44)
+#define QNN_HTP_FLASH_ATTENTION_AVAILABLE
+#endif
+
 // QNN_HTP_CONTEXT_CONFIG_OPTION_GRAPH_SPLITTING_NUM_PREPARE_THREADS is available from QAIRT SDK 2.51+.
 #if defined(QNN_SDK_VERSION_MAJOR) && defined(QNN_SDK_VERSION_MINOR) && \
     (QNN_SDK_VERSION_MAJOR > 2 || (QNN_SDK_VERSION_MAJOR == 2 && QNN_SDK_VERSION_MINOR >= 51))
@@ -215,9 +221,10 @@ typedef struct HtpGraphConfigs {
   bool enable_htp_monolithic_lstm = false;
   bool enable_htp_fp16_clamp_overflow = false;  // Intentionally undocumented; for internal/diagnostic use only.
   bool enable_htp_matmul_lut = ORT_QNN_HTP_MATMUL_LUT_SUPPORTED;
-  uint32_t htp_num_cores = 0;
   bool enable_htp_predication = false;
   bool disable_htp_advanced_activation_fusion = false;
+  uint32_t htp_num_cores = 0;
+  uint32_t htp_flash_attention_chunk_size = 0;
 } HtpGraphConfigs_t;
 
 enum class QnnAllocatorType : uint8_t {
