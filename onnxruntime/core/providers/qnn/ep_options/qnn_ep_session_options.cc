@@ -636,6 +636,7 @@ void ParseOptions(const OrtApi& ort_api,
     } else if ("0" == embed_mode) {
       options.context_embed_mode = false;
     } else {
+      options.context_embed_mode = true;
       ORT_CXX_LOG(logger,
                   ORT_LOGGING_LEVEL_VERBOSE,
                   ("Invalid ep.context_embed_mode: " + embed_mode + " only 0 or 1 allowed. Set to 1.").c_str());
