@@ -24,6 +24,7 @@
 // Session tiers opt in to the shared model helpers before including utils.
 #if !defined(ORT_MINIMAL_BUILD) && defined(QNN_INVERSE_ENABLE_SESSION_TEST_SUPPORT)
 #include "test/providers/qnn/qnn_test_utils.h"
+#include "test/providers/qnn/test_support/qnn_test_data.h"
 #endif
 
 namespace onnxruntime {
@@ -326,8 +327,7 @@ inline TestInputDef<float> MakeInverseInput(const InverseSpec& spec) {
   if (!spec.data.empty()) {
     return TestInputDef<float>(spec.shape, false, spec.data);
   }
-  RandomValueGenerator generator{std::optional<RandomValueGenerator::RandomSeedType>{2345}};
-  return TestInputDef<float>(spec.shape, false, generator.Uniform<float>(spec.shape, spec.min, spec.max));
+  return TestInputDef<float>(spec.shape, false, MakeRandomFloatInput(spec.shape, {spec.min, spec.max, 2345}));
 }
 
 // Shared QDQ model construction preserves contrib dtype/domain and

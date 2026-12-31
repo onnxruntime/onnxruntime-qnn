@@ -3,10 +3,13 @@
 
 #pragma once
 
+#include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_specs.h"
+#include "test/providers/qnn/test_support/qnn_test_data.h"
 
 namespace onnxruntime {
 namespace test {
@@ -17,10 +20,18 @@ inline std::vector<TestInputDef<float>> MakeSimpleSumInputs(const SimpleSumSpec&
             TestInputDef<float>({4}, false, GetFloatDataInRange(-10.0f, 10.0f, 4)),
             TestInputDef<float>({3, 1}, false, GetFloatDataInRange(-10.0f, 10.0f, 3))};
   }
-  // Keep RandomData rather than substituting interpolated or fixed inputs.
-  // Each ModelTestBuilder consumes draws in input-index order, as in legacy.
-  return std::vector<TestInputDef<float>>(spec.input_count,
-                                          TestInputDef<float>({1, 2, 2, 2}, false, -10.0f, 10.0f));
+  // Consume one stream in input-index order and preserve the declared QDQ range.
+  const std::vector<int64_t> shape{1, 2, 2, 2};
+  const RandomFloatInputSpec sampling{-10.0f, 10.0f, 2345};
+  std::vector<TestInputDef<float>> inputs;
+  uint64_t offset = 0;
+  for (size_t i = 0; i < spec.input_count; ++i) {
+    auto values = MakeRandomFloatInput(shape, sampling, offset);
+    offset += values.size();
+    inputs.emplace_back(shape, false, std::move(values));
+    inputs.back().OverrideValueRange(sampling.min, sampling.max);
+  }
+  return inputs;
 }
 
 inline GetTestModelFn BuildSimpleSumF32(const SimpleSumSpec& spec) {
