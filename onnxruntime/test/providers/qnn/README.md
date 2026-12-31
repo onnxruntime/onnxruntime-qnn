@@ -110,8 +110,9 @@ For a distinct flow across components, name the Integration test file after the
 flow it verifies. The test file does not need a matching production `.cc` file.
 For example, EPContext tests can be split by what they verify:
 
-- Direct checks of `IsQnnEpContextSource` belong in the existing
-  [ONNX context model helper tests](component/onnx_ctx_model_helper_test.cc).
+- Checks of which EPContext `source` values are accepted belong in the existing
+  [ONNX context model helper tests](component/onnx_ctx_model_helper_test.cc),
+  which exercise `GraphHasEpContextNode` with recognized and unknown sources.
 - Exporting an EPContext on a virtual NPU, then loading it on a physical NPU
   with compilation disabled and checking inference results, belongs in
   `integration/`, for example `integration/qnn_ep_context_roundtrip_test.cc`.
