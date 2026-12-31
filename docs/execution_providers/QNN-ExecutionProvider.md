@@ -1807,6 +1807,10 @@ Refers to the [EPContext design doc](https://onnxruntime.ai/docs/execution-provi
 
 Note: QNN EP requires **Linux x86_64** or **Windows x86_64** platform.
 
+All sessions that enable shared EP contexts must belong to the same trust domain. The shared
+registry binds each cached graph to its EP context source before allowing another session to
+reuse it.
+
 Additionally, a user can use [gen_qnn_ctx_onnx_model.py](../../onnxruntime/python/tools/qnn/gen_qnn_ctx_onnx_model.py) to generate wrapper ONNX models from an existing QNN context binary (`qnn_ctx.bin`). The required tools are:
 
 * A Python 3 executable with the `onnx` package installed.

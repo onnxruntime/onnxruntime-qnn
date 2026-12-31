@@ -429,8 +429,13 @@ class RunInTempDirectoryTask(Task):
                 try:
                     tmpdir.cleanup()
                     break
-                except PermissionError as error:
-                    if not is_host_windows() or attempt == 4:
+                except (PermissionError, NotADirectoryError) as error:
+                    # Python 3.12 may try to remove a locked file as a directory
+                    # and wrap the PermissionError in NotADirectoryError.
+                    permission_error = isinstance(error, PermissionError) or isinstance(
+                        error.__context__, PermissionError
+                    )
+                    if not is_host_windows() or not permission_error or attempt == 4:
                         raise
                     logging.warning("Temporary directory cleanup failed; retrying %s: %s", tmpdir.name, error)
                     time.sleep(0.5)
