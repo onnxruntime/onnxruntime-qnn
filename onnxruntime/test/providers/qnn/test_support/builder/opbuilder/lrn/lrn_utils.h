@@ -10,9 +10,9 @@
 #include "QnnOpDef.h"
 #include "QnnTypes.h"
 #include "test/providers/qnn/qnn_test_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/lrn/lrn_specs.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/test_support/qnn_test_data.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/lrn/lrn_specs.h"
 
 namespace onnxruntime {
 namespace test {

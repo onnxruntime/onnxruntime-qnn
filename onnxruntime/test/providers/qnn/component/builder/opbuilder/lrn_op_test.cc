@@ -3,8 +3,8 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
-#include "gtest/gtest.h"
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "gtest/gtest.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/lrn/lrn_specs.h"
 
