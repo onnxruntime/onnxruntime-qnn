@@ -525,6 +525,16 @@ endif()
 
     set_target_properties(prepare_app PROPERTIES FOLDER "ONNXRuntimeTest")
     set_target_properties(run_app PROPERTIES FOLDER "ONNXRuntimeTest")
+
+    # The test uses manual ORT API initialization to install its mock table.
+    if(onnxruntime_BUILD_SHARED_LIB)
+      onnxruntime_add_executable(run_app_preload_test ${qnn_enc_apps_src_dir}/run_app_preload_test.cc)
+      target_include_directories(run_app_preload_test PRIVATE ${ONNXRUNTIME_APPLICATION_INCLUDES})
+      target_link_libraries(run_app_preload_test PRIVATE ${qnn_enc_apps_libs})
+      set_target_properties(run_app_preload_test PROPERTIES FOLDER "ONNXRuntimeTest")
+      add_test(NAME run_app_preload_test COMMAND run_app_preload_test)
+      set_tests_properties(run_app_preload_test PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
   endif()
 
   #some ETW tools
