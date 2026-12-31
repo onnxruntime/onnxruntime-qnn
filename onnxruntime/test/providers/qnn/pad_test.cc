@@ -894,12 +894,12 @@ TEST_F(QnnHTPBackendTests, PadRequantizationModes) {
 
 TEST_F(QnnHTPBackendTests, PadRequantizationDefaultConstant) {
   RunPadRequantization<uint8_t>("constant", {0, 0, 1, 1, 0, 0, 1, 1},
-                       0.02f, 200, 0.05f, 30, false);
+                                0.02f, 200, 0.05f, 30, false);
 }
 
 TEST_F(QnnHTPBackendTests, PadRequantizationScaleOrZeroPoint) {
   RunPadRequantization<uint8_t>("edge", {0, 0, 1, 1, 0, 0, 1, 1},
-                       0.02819487f, 255, 0.02819487f, 88);
+                                0.02819487f, 255, 0.02819487f, 88);
   RunPadRequantization<uint8_t>("edge", {0, 0, 1, 1, 0, 0, 1, 1}, 0.02f, 128, 0.04f, 128);
 }
 
