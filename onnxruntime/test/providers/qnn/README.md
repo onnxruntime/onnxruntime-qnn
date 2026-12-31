@@ -257,6 +257,8 @@ archives and reports remain available.
 
         # All artifact files are placed under the current working directory from which the test binary is invoked.
         ```
+    - Pool Accuracy tests save their graph JSON in a fresh `qnn_accuracy_graph_*` child directory
+      per invocation when `QNN_DUMP_JSON` is enabled.
 3. Verbose
     - `QNN_VERBOSE`: Sets the ONNX Runtime log level to `ORT_LOGGING_LEVEL_VERBOSE`
 
