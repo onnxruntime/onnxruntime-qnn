@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -91,23 +92,46 @@ void RunArrayFeatureExtractorAccuracy(const ArrayFeatureExtractorSpec& spec) {
   if (!spec.qnn_only) {
     CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
   }
-  const auto slot = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-  const auto directory = std::filesystem::temp_directory_path() / ("qnn_array_feature_extractor_accuracy_" + slot);
-  ASSERT_TRUE(std::filesystem::create_directory(directory));
+  auto& test_environment = QNNTestEnvironment::GetInstance();
+  const bool use_diagnostic_directory = !spec.qnn_only && test_environment.dump_json();
+  std::filesystem::path directory;
+  if (use_diagnostic_directory) {
+    // RunQnnModelTest writes to the test's diagnostic directory in dump mode.
+    directory = test_environment.CreateTestcaseDirs();
+  } else {
+    const auto slot = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    directory = std::filesystem::temp_directory_path() / ("qnn_array_feature_extractor_accuracy_" + slot);
+    ASSERT_TRUE(std::filesystem::create_directory(directory));
+  }
   struct Cleanup {
     std::filesystem::path directory;
     ~Cleanup() {
-      std::error_code error;
-      std::filesystem::remove_all(directory, error);
+      if (!directory.empty()) {
+        std::error_code error;
+        std::filesystem::remove_all(directory, error);
+      }
     }
-  } cleanup{directory};
+  } cleanup{use_diagnostic_directory ? std::filesystem::path{} : directory};
   options["dump_json_qnn_graph"] = "1";
   options["json_qnn_graph_dir"] = directory.string();
+  const auto GetArrayFeatureExtractorGraphDumpTimes = [&directory] {
+    std::map<std::filesystem::path, std::filesystem::file_time_type> dumps;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".json" &&
+          entry.path().filename().string().find("_tensor_log") == std::string::npos) {
+        dumps.emplace(entry.path(), entry.last_write_time());
+      }
+    }
+    return dumps;
+  };
+  // Keep earlier diagnostic files and only check dumps from this session.
+  const auto previous_dumps = GetArrayFeatureExtractorGraphDumpTimes();
   const auto AssertArrayFeatureExtractorDumpedGraph = [&] {
     std::vector<std::filesystem::path> dumps;
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-      if (entry.path().extension() == ".json" && entry.path().filename().string().find("_tensor_log") == std::string::npos) {
-        dumps.push_back(entry.path());
+    for (const auto& [path, last_write_time] : GetArrayFeatureExtractorGraphDumpTimes()) {
+      const auto previous = previous_dumps.find(path);
+      if (previous == previous_dumps.end() || previous->second != last_write_time) {
+        dumps.push_back(path);
       }
     }
     ASSERT_EQ(dumps.size(), 1u);
