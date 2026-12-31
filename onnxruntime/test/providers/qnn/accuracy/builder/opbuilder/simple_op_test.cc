@@ -19,7 +19,7 @@
 #include "test/providers/qnn/qnn_test_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/abs_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/and_specs.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/simple/atan_asin_sin_cos_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/trigonometric_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/boolean_graph_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/ceil_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/exp_specs.h"
