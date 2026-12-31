@@ -34,7 +34,7 @@ TEST_P(QnnSnapshot_Inverse_OpBuilderTest, Case) {
   // asserts two independent rows and determinant broadcasting here; its
   // paired Accuracy owns the literal input and inverse-value oracle.
   ASSERT_NO_FATAL_FAILURE(AssertInverseFloatGraph(wrapper->GetQnnJSONGraph(), spec.shape, "X", "Y"));
-  AssertSnapshotJson(*wrapper, spec.name);
+  AssertSnapshotJson(*wrapper, spec.name, "snapshot/builder/opbuilder/inverse");
 }
 
 INSTANTIATE_TEST_SUITE_P(

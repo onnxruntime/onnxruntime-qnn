@@ -33,6 +33,8 @@ test/providers/qnn/
 
 Choose the tier by **what the test verifies**. Creating an ORT session alone does
 not make a test an Integration test: Accuracy and Session Snapshot also use sessions.
+A platform requirement such as Windows ARM64 or the number of production files
+the test exercises does not determine its tier.
 
 | Validation purpose | Where to add |
 |---|---|
@@ -100,6 +102,22 @@ cases can run independently until matching GPU Snapshot coverage is available.
 
 ## Source alignment and file naming
 
+After choosing a tier, add the case to an existing suite if it covers the same
+behavior and its fixture fits. If a file mixes independent checks that belong to
+different tiers, place each check in the tier for the behavior it verifies.
+
+For a distinct flow across components, name the Integration test file after the
+flow it verifies. The test file does not need a matching production `.cc` file.
+For example, EPContext tests can be split by what they verify:
+
+- Checks of which EPContext `source` values are accepted belong in the existing
+  [ONNX context model helper tests](component/onnx_ctx_model_helper_test.cc),
+  which exercise `GraphHasEpContextNode` with recognized and unknown sources.
+- Exporting an EPContext on a virtual NPU, then loading it on a physical NPU
+  with compilation disabled and checking inference results, belongs in
+  `integration/`, for example `integration/qnn_ep_context_roundtrip_test.cc`.
+  The existing `CrossDevicePrepare` test checks export only.
+
 Within each tier, follow the corresponding production directory structure where
 practical. Op-builder tests mirror `core/providers/qnn/builder/opbuilder/` under
 `test/providers/qnn/<tier>/builder/opbuilder/`.
@@ -150,6 +168,13 @@ assertions. Every Snapshot or Session Snapshot scenario requires a corresponding
 Accuracy scenario for safe fallback; Accuracy can also exist independently.
 Preserve existing golden identities when moving test files; use an explicit golden
 directory where the default depends on the caller filename.
+
+For goldens published by nightly CI, the last directory component must match the
+paired Accuracy group after lowercasing both names and removing underscores. If
+the directory derived from the test filename does not match, pass `golden_subdir`
+explicitly to `AssertSnapshotJson` or `AssertSessionSnapshotJson`. Use a path
+relative to the golden root, including the tier, such as
+`snapshot/builder/opbuilder/inverse` for the `Inverse` Accuracy group.
 
 The legacy file remains the migration audit/PR unit. Cases from one legacy file
 can be split across multiple builder-based focused files in the same PR. New files

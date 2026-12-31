@@ -11,6 +11,8 @@ import sys
 import zipfile
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parent.parent / "publish_goldens.sh"
 QAIRT_VERSION = "2.50.40"
 ORT_VERSION = "1.30.0"
@@ -50,22 +52,36 @@ def create_publisher_inputs(tmp_path: Path) -> tuple[Path, Path]:
             {
                 "testsuites": [
                     {
-                        "name": "QnnAcc_Clip_AccuracyTest",
-                        "testsuite": [{"result": "COMPLETED", "status": "RUN", "failures": []}],
+                        "name": f"QnnAcc_{group}_AccuracyTest",
+                        "testsuite": [{"result": result, "status": "RUN", "failures": []}],
                     }
+                    for group, result in (
+                        ("Clip", "COMPLETED"),
+                        ("Flatten", "SKIPPED"),
+                        ("Inverse", "COMPLETED"),
+                        ("Tile", "COMPLETED"),
+                    )
                 ]
             }
         )
     )
 
     golden_dir = tmp_path / "goldens"
-    golden_file = golden_dir / "snapshot/builder/opbuilder/clip/Case.json"
-    golden_file.parent.mkdir(parents=True)
-    golden_file.write_text("{}")
+    for tier, op in (
+        ("snapshot", "clip"),
+        ("snapshot", "flatten"),
+        ("snapshot", "inverse"),
+        ("session_snapshot", "inverse"),
+        ("snapshot", "tile"),
+    ):
+        golden_file = golden_dir / tier / "builder" / "opbuilder" / op / "Case.json"
+        golden_file.parent.mkdir(parents=True)
+        golden_file.write_text("{}")
     return build_dir, golden_dir
 
 
-def test_publish_sidecars_match_zip_manifest_and_upload_in_order(tmp_path: Path) -> None:
+@pytest.mark.parametrize("profile", [GOLDEN_PROFILE, "windows-arm64-htp-v73"])
+def test_publish_sidecars_match_zip_manifest_and_upload_in_order(tmp_path: Path, profile: str) -> None:
     build_dir, golden_dir = create_publisher_inputs(tmp_path)
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -96,6 +112,22 @@ def test_publish_sidecars_match_zip_manifest_and_upload_in_order(tmp_path: Path)
             "GITHUB_RUN_ATTEMPT": "1",
         }
     )
+    if profile == "windows-arm64-htp-v73":
+        # Reproduce Windows Python output as captured by Git Bash: only the final line has no CR.
+        windows_python = fake_bin / "windows-python"
+        write_executable(
+            windows_python,
+            "#!/usr/bin/env bash\n"
+            "set -o pipefail\n"
+            'if [[ "$1" == */filter_accuracy_pass_groups.py ]]; then\n'
+            '    "$TEST_PUBLISH_PYTHON" "$@" | sed \'$!s/$/\\r/\'\n'
+            "else\n"
+            '    exec "$TEST_PUBLISH_PYTHON" "$@"\n'
+            "fi\n",
+        )
+        env.update({"PYTHON_BIN": str(windows_python), "TEST_PUBLISH_PYTHON": sys.executable})
+    else:
+        env["PYTHON_BIN"] = sys.executable
 
     result = subprocess.run(
         [
@@ -104,7 +136,7 @@ def test_publish_sidecars_match_zip_manifest_and_upload_in_order(tmp_path: Path)
             f"--build-dir={build_dir}",
             f"--golden-dir={golden_dir}",
             f"--repo-subpath={SUBPATH}",
-            f"--golden-profile={GOLDEN_PROFILE}",
+            f"--golden-profile={profile}",
             "--skip-regen",
             "--publish",
         ],
@@ -121,20 +153,30 @@ def test_publish_sidecars_match_zip_manifest_and_upload_in_order(tmp_path: Path)
     assert uploads == [
         f"{archive_dir}/manifest.json",
         f"{archive_dir}/goldens.zip",
-        f"{REPO}/{SUBPATH}/{GOLDEN_PROFILE}/latest/manifest.json",
-        f"{REPO}/{SUBPATH}/{GOLDEN_PROFILE}/latest/goldens.zip",
+        f"{REPO}/{SUBPATH}/{profile}/latest/manifest.json",
+        f"{REPO}/{SUBPATH}/{profile}/latest/goldens.zip",
     ]
 
     archive_manifest = fake_store / f"{archive_dir}/manifest.json"
     archive_zip = fake_store / f"{archive_dir}/goldens.zip"
-    latest_manifest = fake_store / f"{REPO}/{SUBPATH}/{GOLDEN_PROFILE}/latest/manifest.json"
-    latest_zip = fake_store / f"{REPO}/{SUBPATH}/{GOLDEN_PROFILE}/latest/goldens.zip"
+    latest_manifest = fake_store / f"{REPO}/{SUBPATH}/{profile}/latest/manifest.json"
+    latest_zip = fake_store / f"{REPO}/{SUBPATH}/{profile}/latest/goldens.zip"
     assert archive_manifest.read_bytes() == latest_manifest.read_bytes()
     assert archive_zip.read_bytes() == latest_zip.read_bytes()
 
     with zipfile.ZipFile(latest_zip) as archive:
         assert archive.read("manifest.json") == latest_manifest.read_bytes()
-    assert json.loads(latest_manifest.read_text())["golden_profile"] == GOLDEN_PROFILE
+        assert set(archive.namelist()) == {
+            "manifest.json",
+            "snapshot/builder/opbuilder/clip/Case.json",
+            "snapshot/builder/opbuilder/inverse/Case.json",
+            "session_snapshot/builder/opbuilder/inverse/Case.json",
+            "snapshot/builder/opbuilder/tile/Case.json",
+        }
+    manifest = json.loads(latest_manifest.read_text())
+    assert manifest["golden_profile"] == profile
+    assert manifest["passing_groups"] == ["Clip", "Inverse", "Tile"]
+    assert manifest["golden_count"] == 4
 
 
 def test_publish_supports_windows_binary_and_build_root_cache(tmp_path: Path) -> None:
