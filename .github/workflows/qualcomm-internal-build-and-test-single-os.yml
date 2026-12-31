@@ -169,6 +169,9 @@ env:
   ORT_NIGHTLY_BUILD: "${{ inputs.nightly_build == true && '1' || '0' }}"
   QNN_UT_RUN_ACCURACY: "${{ inputs.run_qnn_accuracy && '1' || '0' }}"
 
+  # Collect evidence only for the existing same-repository PR test lane.
+  QNN_ACCURACY_ROUTING_SHADOW: "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork != true && inputs.has_code_changes && inputs.target_os == 'windows' && inputs.target_arch == 'arm64' && inputs.qnn_internal_test_symbols && inputs.run_tests && !inputs.build_test_same_runner && '1' || '' }}"
+
   # Cross compilation on Windows adds a folder to the build directory.
   BUILD_CONFIG_DIR: "${{ (inputs.target_os == 'windows' && ((inputs.build_runner_arch == 'X64' && inputs.target_arch != 'x86_64') || (inputs.build_runner_arch == 'ARM64' && inputs.target_arch != 'arm64'))) && format('{0}/{0}', inputs.build_config) || inputs.build_config }}"
 
@@ -234,6 +237,26 @@ jobs:
           ${{ inputs.build_archive == true && '--build-archive' || '' }}
           ${{ inputs.build_aar == true && '--build-aar' || '' }}
           ${{ (inputs.upload_test_archive || (inputs.qnn_internal_test_symbols && inputs.run_tests && !inputs.build_test_same_runner)) && 'archive' || 'build' }}_ort_${{inputs.target_os}}_${{ inputs.target_arch }}${{ inputs.qnn_internal_test_symbols && '_internal_symbols' || '' }}
+
+      - name: Capture Windows ARM64 routing build context
+        id: routing_build_context
+        if: ${{ env.QNN_ACCURACY_ROUTING_SHADOW == '1' }}
+        continue-on-error: true
+        run: >
+          python.exe qcom/scripts/all/collect_routing_target.py
+          --bin-dir="${{ github.workspace }}/build/windows-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}"
+          --output="${{ github.workspace }}/build/routing_target_build.json"
+
+      - name: Upload Windows ARM64 routing build context
+        if: ${{ env.QNN_ACCURACY_ROUTING_SHADOW == '1' && steps.routing_build_context.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: qnn-routing-windows-arm64-build-context
+          path: ${{ github.workspace }}/build/routing_target_build.json
+          overwrite: true
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: Setup JFrog CLI
         if: ${{ inputs.has_code_changes && env.BUILD_ARTIFACTORY_REPO != '' }}
@@ -462,6 +485,14 @@ jobs:
           name: qnn-internal-${{ inputs.target_os }}-${{ inputs.target_arch }}-test-inputs
           path: ${{ github.workspace }}/build/
 
+      - name: Download Windows ARM64 routing build context
+        if: ${{ env.QNN_ACCURACY_ROUTING_SHADOW == '1' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: qnn-routing-windows-arm64-build-context
+          path: ${{ github.workspace }}/build/
+
       - name: Download testdata from Artifactory
         if: ${{ inputs.has_code_changes && inputs.testdata_archive_artifact_name != '' }}
         uses: ./.github/actions/download-ci-artifact
@@ -559,6 +590,13 @@ jobs:
           extract_ort_${{ inputs.target_os }}_${{ inputs.target_arch }}
           test_ort_${{ inputs.target_os }}_${{ inputs.target_arch }} --only
 
+      - name: Mark Windows ARM64 routing observation start
+        if: ${{ env.QNN_ACCURACY_ROUTING_SHADOW == '1' }}
+        continue-on-error: true
+        run: >
+          python.exe qcom/scripts/all/collect_routing_target.py
+          --mark-start --output="${{ github.workspace }}/build/routing_target_started.txt"
+
       - name: Test Windows ARM64 QNN internal-symbol build
         if: ${{ inputs.has_code_changes && inputs.target_os == 'windows' && inputs.qnn_internal_test_symbols }}
         run: >
@@ -568,6 +606,18 @@ jobs:
           create_venv
           extract_ort_windows_arm64_internal_symbols
           test_ort_windows_arm64_internal_symbols --only
+
+      - name: Collect Windows ARM64 routing observation evidence
+        if: ${{ !cancelled() && env.QNN_ACCURACY_ROUTING_SHADOW == '1' }}
+        continue-on-error: true
+        run: >
+          python.exe qcom/scripts/all/collect_routing_target.py
+          --build-context="${{ github.workspace }}/build/routing_target_build.json"
+          --reports-dir="${{ github.workspace }}/build/windows-${{ env.BUILD_DIR_ARCH }}"
+          --started="${{ github.workspace }}/build/routing_target_started.txt"
+          --expected-report="onnxruntime_provider_test.exe.${{ inputs.build_config }}.shard0.results.xml"
+          --expected-report="onnxruntime_provider_test.exe.${{ inputs.build_config }}.shard1.results.xml"
+          --output="${{ github.workspace }}/build/windows-${{ env.BUILD_DIR_ARCH }}/${{ env.BUILD_CONFIG_DIR }}/routing_target_evidence.json"
 
       - name: Publish Snapshot Test Report (non-gating)
         uses: mikepenz/action-junit-report@v6
@@ -606,6 +656,7 @@ jobs:
 
             ${{ steps.linux_snapshot_routing.outputs.snapshot_junit_path }}
             ${{ github.workspace }}/build/${{inputs.target_os}}-${{env.BUILD_DIR_ARCH}}/${{ env.BUILD_CONFIG_DIR }}/snapshot_accuracy_results/*.json
+            ${{ env.QNN_ACCURACY_ROUTING_SHADOW == '1' && format('{0}/build/windows-{1}/{2}/routing_target_evidence.json', github.workspace, env.BUILD_DIR_ARCH, env.BUILD_CONFIG_DIR) || '' }}
 
       - name: Bundle Nightly Production Test Results and Upload to Artifactory
         id: nightly_test_results

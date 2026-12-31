@@ -97,6 +97,46 @@ jobs:
             echo "code=false" >> "${GITHUB_OUTPUT}"
           fi
 
+      - name: Record routing shadow source run
+        id: routing_source
+        if: ${{ inputs.do_all && steps.gate.outputs.code == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork != true }}
+        continue-on-error: true
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LINUX_PYTHON: ${{ inputs.target_py_vsn }}
+          WINDOWS_PYTHON: ${{ inputs.windows_arm64_runner_arch == 'ARM64' && inputs.target_py_vsn != 'None' && inputs.target_py_vsn || 'none' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import tempfile
+          from pathlib import Path
+
+          env = os.environ
+          marker = Path(tempfile.mkdtemp(dir=env["RUNNER_TEMP"])) / "source.json"
+          marker.write_text(json.dumps({
+              "repository": env["GITHUB_REPOSITORY"],
+              "run_id": env["GITHUB_RUN_ID"],
+              "head_sha": env["PR_HEAD_SHA"],
+              "merge_sha": env["GITHUB_SHA"],
+              "workflow_ref": env["GITHUB_WORKFLOW_REF"],
+              "linux_python": env["LINUX_PYTHON"],
+              "windows_python": env["WINDOWS_PYTHON"],
+          }), encoding="utf-8")
+          with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
+              print(f"path={marker}", file=outputs)
+          PY
+
+      - name: Upload routing shadow source run
+        if: ${{ steps.routing_source.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: qnn-routing-shadow-source
+          path: ${{ steps.routing_source.outputs.path }}
+          overwrite: true
+          retention-days: 7
+
       - name: Prune Git history from the runner workspace
         if: always()
         continue-on-error: true
