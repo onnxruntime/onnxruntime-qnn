@@ -33,6 +33,8 @@ test/providers/qnn/
 
 Choose the tier by **what the test verifies**. Creating an ORT session alone does
 not make a test an Integration test: Accuracy and Session Snapshot also use sessions.
+A platform requirement such as Windows ARM64 or the number of production files
+the test exercises does not determine its tier.
 
 | Validation purpose | Where to add |
 |---|---|
@@ -99,6 +101,21 @@ helpers support HTP only; GPU Snapshot support is a separate follow-up. Accuracy
 cases can run independently until matching GPU Snapshot coverage is available.
 
 ## Source alignment and file naming
+
+After choosing a tier, add the case to an existing suite if it covers the same
+behavior and its fixture fits. If a file mixes independent checks that belong to
+different tiers, place each check in the tier for the behavior it verifies.
+
+For a distinct flow across components, name the Integration test file after the
+flow it verifies. The test file does not need a matching production `.cc` file.
+For example, EPContext tests can be split by what they verify:
+
+- Direct checks of `IsQnnEpContextSource` belong in the existing
+  [ONNX context model helper tests](component/onnx_ctx_model_helper_test.cc).
+- Exporting an EPContext on a virtual NPU, then loading it on a physical NPU
+  with compilation disabled and checking inference results, belongs in
+  `integration/`, for example `integration/qnn_ep_context_roundtrip_test.cc`.
+  The existing `CrossDevicePrepare` test checks export only.
 
 Within each tier, follow the corresponding production directory structure where
 practical. Op-builder tests mirror `core/providers/qnn/builder/opbuilder/` under
