@@ -65,66 +65,17 @@ Qnn_ErrorHandle_t RecordGemmValidation(Qnn_BackendHandle_t user_data, Qnn_OpConf
 MockNodeUnit BuildGemmComponentNodeUnit(const std::vector<OrtNodeUnitIODef>& inputs,
                                         const std::vector<int64_t>& output, bool trans_a, bool trans_b,
                                         std::string_view float_attr, float float_value) {
-  auto impl = std::make_unique<detail::MockNodeUnitImpl>();
-  InstallFakeGraphApiStubs(impl->ctor_api);
-  // FakeOpAttr already handles integer attrs. Extend only this fixture's ReadOpAttr
-  // entry for the exact FLOAT attr. The C API uses a size probe before the read.
-  struct GemmFloatAttribute {
-    std::string name;
-    float value;
-  };
-  thread_local GemmFloatAttribute floating;
-  using ReadOpAttrFn = decltype(impl->ctor_api.ReadOpAttr);
-  thread_local ReadOpAttrFn read_non_float = nullptr;
-  read_non_float = impl->ctor_api.ReadOpAttr;
-  impl->ctor_api.ReadOpAttr = [](const OrtOpAttr* attr, OrtOpAttrType expected, void* buffer, size_t size,
-                                 size_t* out_size) noexcept -> OrtStatus* {
-    if (attr == reinterpret_cast<const OrtOpAttr*>(&floating) && expected == OrtOpAttrType::ORT_OP_ATTR_FLOAT) {
-      *out_size = sizeof(floating.value);
-      if (buffer && size >= *out_size) std::memcpy(buffer, &floating.value, *out_size);
-      return nullptr;
-    }
-    return read_non_float(attr, expected, buffer, size, out_size);
-  };
-  using GetAttrFn = decltype(impl->ctor_api.Node_GetAttributeByName);
-  thread_local GetAttrFn get_integer_attr = nullptr;
-  get_integer_attr = impl->ctor_api.Node_GetAttributeByName;
-  floating = {std::string(float_attr), float_value};
-  impl->ctor_api.Node_GetAttributeByName = [](const OrtNode* node, const char* name,
-                                              const OrtOpAttr** attribute) noexcept -> OrtStatus* {
-    if (floating.name == name) {
-      *attribute = reinterpret_cast<const OrtOpAttr*>(&floating);
-      return nullptr;
-    }
-    return get_integer_attr(node, name, attribute);
-  };
-  using GetAttrTypeFn = decltype(impl->ctor_api.OpAttr_GetType);
-  thread_local GetAttrTypeFn get_attr_type = nullptr;
-  get_attr_type = impl->ctor_api.OpAttr_GetType;
-  impl->ctor_api.OpAttr_GetType = [](const OrtOpAttr* attr, OrtOpAttrType* type) noexcept -> OrtStatus* {
-    if (attr == reinterpret_cast<const OrtOpAttr*>(&floating)) {
-      *type = OrtOpAttrType::ORT_OP_ATTR_FLOAT;
-      return nullptr;
-    }
-    return get_attr_type(attr, type);
-  };
-
-  FakeNode node;
-  node.name = "Gemm_node";
-  node.op_type = "Gemm";
-  node.since_version = 13;
-  for (const auto& input : inputs) node.inputs.push_back(detail::AddFakeVi(*impl, input.name, input.type, input.shape));
-  node.outputs.push_back(detail::AddFakeVi(*impl, "Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, output));
+  std::vector<FakeOpAttr> attrs;
   for (const auto& [name, value] : {std::pair{"transA", trans_a}, std::pair{"transB", trans_b}}) {
     if (value) {
-      impl->attrs.push_back(FakeOpAttr::MakeInt64(name, 1));
-      node.attrs.emplace(name, &impl->attrs.back());
+      attrs.push_back(FakeOpAttr::MakeInt64(name, 1));
     }
   }
-  impl->nodes.push_back(std::move(node));
-  impl->global_guard = std::make_unique<OrtGlobalApiOverride>(&impl->ctor_api);
-  impl->unit = std::make_unique<OrtNodeUnit>(impl->nodes.back().AsNode(), impl->ctor_api);
-  return MockNodeUnit(std::move(impl));
+  if (!float_attr.empty()) {
+    attrs.push_back(FakeOpAttr::MakeFloat(std::string(float_attr), float_value));
+  }
+  return MakeMockNodeUnit("Gemm", inputs, {MakeMockIODef("Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, output)},
+                          "Gemm_node", "", 13, 0, std::move(attrs));
 }
 
 void AssertGemmValidatedTensor(const GemmValidatedTensor& tensor, const std::vector<uint32_t>& shape,
