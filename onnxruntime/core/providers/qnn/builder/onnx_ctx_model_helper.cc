@@ -17,9 +17,21 @@
 namespace onnxruntime {
 namespace qnn {
 
+bool IsQnnEpContextSource(const std::string& source) {
+  const std::string lowercase_source = qnn::utils::GetLowercaseString(source);
+  return lowercase_source == "qnnexecutionprovider" ||
+         lowercase_source == "qnn" || lowercase_source == "qairtexport";
+}
+
+bool IsQnnEpContextNode(const OrtNode* node, const char* op_type) {
+  if (op_type == nullptr || EPCONTEXT_OP != op_type) {
+    return false;
+  }
+
+  return IsQnnEpContextSource(OrtNodeAttrHelper(*node).Get(SOURCE, ""));
+}
+
 bool GraphHasEpContextNode(const OrtGraph* graph, const OrtApi& ort_api, const std::string& ep_context_type) {
-  // It's an Onnx model with Qnn context cache binary if it has a node with EPContext type
-  // and the source is QNN or QNNExecutionProvider.
   size_t num_nodes = 0;
   RETURN_DEFAULT_IF_API_FAIL(ort_api.Graph_GetNumNodes(graph, &num_nodes), ort_api, false);
 
@@ -30,11 +42,10 @@ bool GraphHasEpContextNode(const OrtGraph* graph, const OrtApi& ort_api, const s
     const char* op_type = nullptr;
     RETURN_DEFAULT_IF_API_FAIL(ort_api.Node_GetOperatorType(node, &op_type), ort_api, false);
 
-    if (op_type == EPCONTEXT_OP) {
+    if (IsQnnEpContextNode(node, op_type)) {
       OrtNodeAttrHelper node_helper(*node);
-      std::string cache_source = qnn::utils::GetLowercaseString(node_helper.Get(SOURCE, ""));
       std::string ep_context_type_of_node = qnn::utils::GetLowercaseString(node_helper.Get(EP_CONTEXT_TYPE, EP_CONTEXT_TYPE_BIN));
-      if ((cache_source == "qnnexecutionprovider" || cache_source == "qnn" || cache_source == "qairtexport") && ep_context_type == ep_context_type_of_node) {
+      if (ep_context_type == ep_context_type_of_node) {
         return true;
       }
     }
@@ -381,7 +392,6 @@ Ort::Status CreateEPContextNodes(const OrtNode** fused_nodes,
                                  const Ort::Logger& logger,
                                  bool share_ep_contexts,
                                  bool stop_share_ep_contexts,
-                                 const std::string& ep_name,
                                  const std::unordered_map<std::string, std::string>& tensor_name_overrides,
                                  bool enable_multi_soc_ep_context,
                                  const qnn::EpContextIoDispatch& io_dispatch) {
@@ -536,8 +546,8 @@ Ort::Status CreateEPContextNodes(const OrtNode** fused_nodes,
 
     attr = nullptr;
     ORT_CXX_RETURN_ON_API_FAIL(ort_api.CreateOpAttr(SOURCE.c_str(),
-                                                    ep_name.c_str(),
-                                                    static_cast<int>(ep_name.length()),
+                                                    kQnnEpContextSource,
+                                                    static_cast<int>(sizeof(kQnnEpContextSource) - 1),
                                                     ORT_OP_ATTR_STRING,
                                                     &attr));
     attributes.push_back(attr);
