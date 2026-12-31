@@ -1280,7 +1280,12 @@ TEST_F(QnnHTPBackendTests, get_allocator_qnn_htp_shared) {
     Ort::Allocator qnn_htp_shared_allocator(session, info_qnn_htp_shared);
 
     auto allocator_info = qnn_htp_shared_allocator.GetInfo();
-    ASSERT_EQ(allocator_info, info_qnn_htp_shared);
+    // The EP names its shared memory info per ORT runtime ("QnnShared" or "QnnHtpShared"), so compare
+    // against the memory info it advertises rather than the one used to request the allocator.
+    const OrtMemoryInfo* ep_shared_info =
+        Ort::GetApi().EpDevice_MemoryInfo(registered_ep_device.get(), OrtDeviceMemoryType_HOST_ACCESSIBLE);
+    ASSERT_NE(ep_shared_info, nullptr);
+    ASSERT_EQ(allocator_info, Ort::ConstMemoryInfo{ep_shared_info});
 
     void* p = qnn_htp_shared_allocator.Alloc(1024);
     ASSERT_NE(p, nullptr);
@@ -1305,7 +1310,12 @@ TEST_F(QnnHTPBackendTests, io_binding_qnn_htp_shared) {
 
     Ort::Allocator qnn_htp_shared_allocator(session, info_qnn_htp_shared);
     auto allocator_info = qnn_htp_shared_allocator.GetInfo();
-    ASSERT_EQ(info_qnn_htp_shared, allocator_info);
+    // The EP names its shared memory info per ORT runtime ("QnnShared" or "QnnHtpShared"), so compare
+    // against the memory info it advertises rather than the one used to request the allocator.
+    const OrtMemoryInfo* ep_shared_info =
+        Ort::GetApi().EpDevice_MemoryInfo(registered_ep_device.get(), OrtDeviceMemoryType_HOST_ACCESSIBLE);
+    ASSERT_NE(ep_shared_info, nullptr);
+    ASSERT_EQ(Ort::ConstMemoryInfo{ep_shared_info}, allocator_info);
 
     const std::array<int64_t, 2> x_shape = {3, 2};
     std::array<float, 3 * 2> x_values = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
@@ -1403,7 +1413,12 @@ TEST_F(QnnHTPBackendTests, io_binding_qnn_htp_shared_offset) {
 
     Ort::Allocator qnn_htp_shared_allocator(session, info_qnn_htp_shared);
     auto allocator_info = qnn_htp_shared_allocator.GetInfo();
-    ASSERT_EQ(info_qnn_htp_shared, allocator_info);
+    // The EP names its shared memory info per ORT runtime ("QnnShared" or "QnnHtpShared"), so compare
+    // against the memory info it advertises rather than the one used to request the allocator.
+    const OrtMemoryInfo* ep_shared_info =
+        Ort::GetApi().EpDevice_MemoryInfo(registered_ep_device.get(), OrtDeviceMemoryType_HOST_ACCESSIBLE);
+    ASSERT_NE(ep_shared_info, nullptr);
+    ASSERT_EQ(Ort::ConstMemoryInfo{ep_shared_info}, allocator_info);
 
     const std::array<int64_t, 2> x_shape = {3, 2};
     std::array<float, 3 * 2> x_values = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};

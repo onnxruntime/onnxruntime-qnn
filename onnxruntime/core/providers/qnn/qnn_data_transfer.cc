@@ -5,8 +5,16 @@
 
 #include <cstring>
 
+#include "qnn_ep_min_ort_api_version.h"
+
 namespace onnxruntime {
 namespace qnn {
+
+const char* QnnSharedMemoryInfoName() noexcept {
+  constexpr uint32_t kMinOrtApiVersion = QNN_EP_MIN_ORT_API_VERSION;
+  constexpr bool kAllRuntimesKnowQnnShared = kMinOrtApiVersion >= kQnnSharedMemoryInfoNameMinApiVersion;
+  return kAllRuntimesKnowQnnShared ? "QnnShared" : "QnnHtpShared";
+}
 
 QnnHostAccessibleDataTransfer::QnnHostAccessibleDataTransfer(const OrtApi& ort_api_in,
                                                              const OrtEpApi& ep_api_in)

@@ -282,7 +282,7 @@ OrtStatus* ORT_API_CALL QnnEpFactory::GetSupportedDevicesImpl(OrtEpFactory* this
     RETURN_IF_NOT_NULL(factory->ep_api.CreateEpDevice(factory, device, metadata, nullptr, &ep_device));
 
     // Advertise HOST_ACCESSIBLE memory for NPU devices so OrtEnv can create a
-    // QnnHtpShared allocator before a QNN session exists. Loading RPCMEM is deferred
+    // QNN shared-memory allocator before a QNN session exists. Loading RPCMEM is deferred
     // until that allocator (or an opted-in session) actually needs it.
     const auto device_type = factory->ort_api.HardwareDevice_Type(device);
     if (device_type == OrtHardwareDeviceType_NPU &&

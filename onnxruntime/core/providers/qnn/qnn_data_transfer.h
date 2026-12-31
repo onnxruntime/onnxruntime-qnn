@@ -14,14 +14,25 @@ namespace qnn {
 // from QnnEpFactory::vendor_id_, which is the ACPI "QCOM" code.
 inline constexpr uint32_t kQualcommPciVendorId = 0x5143;
 
+// ORT API version of the first ORT release whose core knows the name "QnnShared" (and normalizes the deprecated
+// "QnnHtpShared" to it in CreateMemoryInfo and CreateMemoryInfo_V2).
+// TODO: confirm once the upstream "QnnShared" name ships: must equal ORT_API_VERSION of the first ORT release
+// containing it.
+inline constexpr uint32_t kQnnSharedMemoryInfoNameMinApiVersion = 33;
+
+// Name this EP creates the QNN shared memory info with. It is "QnnHtpShared" while the EP still supports ORT runtimes
+// older than kQnnSharedMemoryInfoNameMinApiVersion, because that is the only name their legacy CreateMemoryInfo API
+// maps to this memory device; newer runtimes report it as "QnnShared" anyway. Once the EP's minimum supported ORT API
+// version (QNN_EP_MIN_ORT_API_VERSION) reaches kQnnSharedMemoryInfoNameMinApiVersion, the EP uses "QnnShared".
+const char* QnnSharedMemoryInfoName() noexcept;
+
 // Creates the QNN shared memory info: CPU-addressable, HOST_ACCESSIBLE memory that QNN binds by mem handle.
 // It is not HTP-specific: the HTP (RPCMEM) and DX12 shared-memory allocators and host-allocation imports all use this
 // exact definition so ORT treats their tensors as the same memory device (and as CPU-compatible, so no copy is
 // inserted).
-// The name is kept as "QnnHtpShared" for compatibility with ORT core's legacy CreateMemoryInfo API, which maps that
-// name to this memory device.
+// See QnnSharedMemoryInfoName() for the name it is created with.
 inline OrtStatus* CreateQnnSharedMemoryInfo(const OrtApi& ort_api, OrtMemoryInfo** memory_info) {
-  return ort_api.CreateMemoryInfo_V2("QnnHtpShared",
+  return ort_api.CreateMemoryInfo_V2(QnnSharedMemoryInfoName(),
                                      OrtMemoryInfoDeviceType_CPU,
                                      kQualcommPciVendorId,
                                      /*device_id*/ 0,
