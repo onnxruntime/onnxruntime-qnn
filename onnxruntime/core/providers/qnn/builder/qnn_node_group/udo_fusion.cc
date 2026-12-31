@@ -329,12 +329,15 @@ std::unique_ptr<IQnnNodeGroup> UDOQDQFusion::TryFusion(
   const std::string candidate = "UDO node '" + udo_node_unit.Name() + "', package '" + op_package + "'";
   // find all input DequantizeLinear nodes
   std::map<size_t, const OrtNodeUnit*> input_node_units;
+  Ort::Status status = GetInputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, node_unit_to_qnn_node_group, input_node_units);
+  if (!status.IsOK()) {
+    ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (candidate + " rejected: " + status.GetErrorMessage()).c_str());
+    return nullptr;
+  }
+
   // find all output QuantizeLinear nodes
   std::map<size_t, const OrtNodeUnit*> output_node_units;
-  Ort::Status status = GetInputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, node_unit_to_qnn_node_group, input_node_units);
-  if (status.IsOK()) {
-    status = GetOutputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, output_node_units);
-  }
+  status = GetOutputNodeUnits(qnn_model_wrapper, udo_node_unit, node_to_node_unit, output_node_units);
   if (!status.IsOK()) {
     ORT_CXX_LOG(logger, ORT_LOGGING_LEVEL_VERBOSE, (candidate + " rejected: " + status.GetErrorMessage()).c_str());
     return nullptr;

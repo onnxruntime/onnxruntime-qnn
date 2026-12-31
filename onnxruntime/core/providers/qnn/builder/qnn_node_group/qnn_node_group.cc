@@ -190,6 +190,8 @@ static std::unique_ptr<IQnnNodeGroup> TryQnnFusions(
     const std::unordered_map<const OrtNode*, const OrtNodeUnit*>& node_to_node_unit,
     const std::unordered_map<const OrtNodeUnit*, const IQnnNodeGroup*>& node_unit_to_qnn_node_group,
     const Ort::Logger& logger) {
+  // This session's op_packages take precedence over native fusions for their op types. If no package accepts the
+  // node, it falls through to the native fusions below and then the op builders.
   if (auto udo = TryUdoFusions(qnn_model_wrapper, starting_node_unit, node_to_node_unit,
                                node_unit_to_qnn_node_group, logger)) {
     return udo;

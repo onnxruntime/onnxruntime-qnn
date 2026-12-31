@@ -1702,7 +1702,8 @@ QnnEp::QnnEp(const QnnEpFactory& factory,
     }
     backend_manager_ = qnn_backend_manager_;
 
-    // Per-session UDO routing. Later entries take precedence; host and DSP registrations of one package share a route.
+    // Per-session UDO routing. Iterate in reverse so a later op_packages entry is tried before an earlier one for the
+    // same op type. Registrations of one package for several targets (e.g. CPU and HTP) share one route.
     for (auto it = op_packages.rbegin(); it != op_packages.rend(); ++it) {
       auto& names = model_settings_.udo_packages[it->op_type];
       std::string package_name = it->PackageName();
@@ -2558,8 +2559,9 @@ OrtStatus* QnnEp::ValidateCapabilityPreconditions(bool is_qnn_ctx_model) {
     return ort_api.CreateStatus(ORT_EP_FAIL, message.c_str());
   }
 
-  // A package routed through op_packages is never tried for an op type that op_affinity keeps off this backend,
-  // e.g. GroupQueryAttention on HTP by default. Say so once instead of only in per-node VERBOSE logs.
+  // TryUdoFusions checks op_affinity before using an op package, so a package configured in op_packages is skipped for
+  // an op type that op_affinity keeps off this backend (e.g. GroupQueryAttention on HTP, by the default above). Warn
+  // once per session, since the per-node rejection is only logged at VERBOSE.
   if (!udo_affinity_warning_logged_) {
     udo_affinity_warning_logged_ = true;
     for (const auto& route : model_settings_.udo_packages) {
