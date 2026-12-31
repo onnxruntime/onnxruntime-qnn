@@ -6,7 +6,7 @@
 #include <string>
 
 #include "QnnTypes.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/array_feature_extractor/arrayfeatureextractor_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/array_feature_extractor/array_feature_extractor_specs.h"
 #include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {

@@ -322,7 +322,8 @@ void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions prov
   }
   if (QNNTestEnvironment::GetInstance().dump_json()) {
     provider_options["dump_json_qnn_graph"] = "1";
-    provider_options["json_qnn_graph_dir"] = output_dir.string();
+    // A caller may already read graph dumps from an explicitly selected directory.
+    provider_options.try_emplace("json_qnn_graph_dir", output_dir.string());
   }
 
 #if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC))

@@ -1,6 +1,8 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
+#if !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS
+
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -9,7 +11,7 @@
 #include <vector>
 
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/array_feature_extractor/arrayfeatureextractor_utils.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/array_feature_extractor/array_feature_extractor_utils.h"
 
 namespace onnxruntime {
 namespace test {
@@ -152,3 +154,5 @@ TEST_F(QnnAcc_ArrayFeatureExtractor_Accuracy_EnhancementTest, Int32_DynamicInt64
 
 }  // namespace test
 }  // namespace onnxruntime
+
+#endif  // !defined(ORT_MINIMAL_BUILD) && QNN_EP_ENABLE_ACCURACY_TESTS

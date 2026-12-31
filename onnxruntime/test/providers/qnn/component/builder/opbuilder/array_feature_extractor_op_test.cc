@@ -11,7 +11,7 @@
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
-#include "test/providers/qnn/test_support/builder/opbuilder/array_feature_extractor/arrayfeatureextractor_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/array_feature_extractor/array_feature_extractor_specs.h"
 
 namespace onnxruntime {
 namespace test {
