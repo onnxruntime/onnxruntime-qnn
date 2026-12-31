@@ -18,19 +18,25 @@ namespace onnxruntime {
 namespace test {
 namespace {
 
-std::string CheckGroupCount(int64_t groups, bool translate, bool channel_last = false) {
+MockNodeUnit MakeGroupNormalizationNode(int64_t groups,
+                                        bool channel_last,
+                                        const std::vector<int64_t>& scale_shape = {4},
+                                        const std::vector<int64_t>& bias_shape = {4}) {
+  const std::vector<int64_t> shape = channel_last ? std::vector<int64_t>{1, 2, 4} : std::vector<int64_t>{1, 4, 2};
+  auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, shape);
+  auto scale = MakeMockIODef("scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, scale_shape);
+  auto bias = MakeMockIODef("bias", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, bias_shape);
+  auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, shape);
+  return MakeMockNodeUnit("GroupNormalization", {input, scale, bias}, {output}, "groupnorm",
+                          channel_last ? kMSInternalNHWCDomain : "", 21, 0,
+                          {FakeOpAttr::MakeInt64("num_groups", groups)});
+}
+
+std::string GetGroupNormalizationGroupCountError(int64_t groups, bool translate, bool channel_last = false) {
   g_mock_init_reg.clear();
   OpBuilderTestContext ctx;
   auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::CPU);
-  const bool nhwc = translate || channel_last;
-  const std::vector<int64_t> shape = nhwc ? std::vector<int64_t>{1, 2, 4} : std::vector<int64_t>{1, 4, 2};
-  auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, shape);
-  auto scale = MakeMockIODef("scale", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{4});
-  auto bias = MakeMockIODef("bias", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, std::vector<int64_t>{4});
-  auto output = MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, shape);
-  auto node = MakeMockNodeUnit("GroupNormalization", {input, scale, bias}, {output}, "groupnorm",
-                               nhwc ? kMSInternalNHWCDomain : "", 21, 0,
-                               {FakeOpAttr::MakeInt64("num_groups", groups)});
+  auto node = MakeGroupNormalizationNode(groups, translate || channel_last);
   const auto* builder = qnn::GetOpBuilder("GroupNormalization");
   auto status = translate ? builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false)
                           : builder->IsOpSupported(*wrapper, node, ctx.ort_logger);
@@ -46,7 +52,7 @@ TEST(QnnUnit_GroupNormalization_ComponentTest, IsOpSupported_RejectsInvalidGroup
     for (int64_t groups : {int64_t{-1}, int64_t{0}, int64_t{5}, int64_t{1} << 32,
                            (int64_t{1} << 32) + 2, std::numeric_limits<int64_t>::max()}) {
       SCOPED_TRACE(groups);
-      auto error = CheckGroupCount(groups, false, channel_last);
+      auto error = GetGroupNormalizationGroupCountError(groups, false, channel_last);
       ASSERT_FALSE(error.empty());
       EXPECT_NE(error.find("range [1, num_channels]"), std::string::npos);
     }
@@ -58,14 +64,14 @@ TEST(QnnUnit_GroupNormalization_ComponentTest, AddToModelBuilder_RejectsInvalidG
   for (int64_t groups : {int64_t{-1}, int64_t{0}, int64_t{1} << 32,
                          (int64_t{1} << 32) + 2, std::numeric_limits<int64_t>::max()}) {
     SCOPED_TRACE(groups);
-    auto error = CheckGroupCount(groups, true);
+    auto error = GetGroupNormalizationGroupCountError(groups, true);
     ASSERT_FALSE(error.empty());
     EXPECT_NE(error.find("outside the supported uint32 range"), std::string::npos);
   }
 }
 
 TEST(QnnUnit_GroupNormalization_ComponentTest, IsOpSupported_RejectsNonDivisor) {
-  auto error = CheckGroupCount(3, false);
+  auto error = GetGroupNormalizationGroupCountError(3, false);
   ASSERT_FALSE(error.empty());
   EXPECT_NE(error.find("divisible by num_groups"), std::string::npos);
 }
@@ -73,8 +79,30 @@ TEST(QnnUnit_GroupNormalization_ComponentTest, IsOpSupported_RejectsNonDivisor) 
 TEST(QnnUnit_GroupNormalization_ComponentTest, ValidGroupCounts_SupportAndTranslationSucceed) {
   for (int64_t groups : {1, 2, 4}) {
     SCOPED_TRACE(groups);
-    EXPECT_TRUE(CheckGroupCount(groups, false).empty());
-    EXPECT_TRUE(CheckGroupCount(groups, true).empty());
+    EXPECT_TRUE(GetGroupNormalizationGroupCountError(groups, false).empty());
+    EXPECT_TRUE(GetGroupNormalizationGroupCountError(groups, true).empty());
+  }
+}
+
+TEST(QnnUnit_GroupNormalization_ComponentTest, IsOpSupported_RejectsWrongPerChannelAffineShape) {
+  const auto* builder = qnn::GetOpBuilder("GroupNormalization");
+  ASSERT_NE(builder, nullptr);
+  OpBuilderTestContext ctx;
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::HTP);
+  for (bool channel_last : {false, true}) {
+    SCOPED_TRACE(channel_last);
+    {
+      auto node = MakeGroupNormalizationNode(2, channel_last, {2}, {4});
+      auto status = builder->IsOpSupported(*wrapper, node, ctx.ort_logger);
+      ASSERT_FALSE(status.IsOK());
+      EXPECT_NE(status.GetErrorMessage().find("input 1 (scale) must have 1D shape [channel]"), std::string::npos);
+    }
+    {
+      auto node = MakeGroupNormalizationNode(2, channel_last, {4}, {2});
+      auto status = builder->IsOpSupported(*wrapper, node, ctx.ort_logger);
+      ASSERT_FALSE(status.IsOK());
+      EXPECT_NE(status.GetErrorMessage().find("input 2 (bias) must have 1D shape [channel]"), std::string::npos);
+    }
   }
 }
 
