@@ -1,8 +1,7 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
 
-#if !defined(ORT_MINIMAL_BUILD) && \
-    (defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__linux__))
+#if !defined(ORT_MINIMAL_BUILD) && (defined(__linux__) || defined(_WIN32))
 
 #include <chrono>
 #include <filesystem>
@@ -20,9 +19,9 @@ extern std::unique_ptr<Ort::Env> ort_env;
 namespace onnxruntime {
 namespace test {
 
-class QnnIntegration_RandomNormalLike_Test : public QnnHTPBackendTests {};
+class QnnInteg_RandomNormalLike_IntegrationTest : public QnnHTPBackendTests {};
 
-TEST_F(QnnIntegration_RandomNormalLike_Test, GraphInputRegistered) {
+TEST_F(QnnInteg_RandomNormalLike_IntegrationTest, GraphInputRegistered) {
   // This solo-generator session has no inference contract: the source input
   // supplies shape but is not a runtime QNN node input. Preserve the public
   // registration/session boundary rather than inventing an Accuracy partner.
@@ -93,4 +92,4 @@ TEST_F(QnnIntegration_RandomNormalLike_Test, GraphInputRegistered) {
 }  // namespace test
 }  // namespace onnxruntime
 
-#endif  // non-minimal build on legacy HTP platforms
+#endif  // !defined(ORT_MINIMAL_BUILD) && (defined(__linux__) || defined(_WIN32))

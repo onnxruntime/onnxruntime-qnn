@@ -4,14 +4,15 @@
 #pragma once
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 #include "QnnTypes.h"
 #include "test/providers/qnn/qnn_test_utils.h"
-#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/randomnormallike/randomnormallike_specs.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 
 namespace onnxruntime {
 namespace test {
@@ -253,11 +254,13 @@ inline void AssertRandomNormalLikeGraph(const nlohmann::json& root, const Random
     EXPECT_EQ(tensors.at("random_out").at("type"), QNN_TENSOR_TYPE_APP_READ);
   }
 
+  std::set<std::string> quantizer_outputs;
   for (const auto& quantizer : quantizers) {
     const auto outputs = quantizer.at("output_names").get<std::vector<std::string>>();
     ASSERT_EQ(outputs.size(), 1u);
     ASSERT_TRUE(outputs[0] == "quant_out" ||
                 (spec.output_use == RandomNormalLikeOutputUse::TwoQuantizeConsumers && outputs[0] == "quant_out2"));
+    ASSERT_TRUE(quantizer_outputs.insert(outputs[0]).second) << "Duplicate Quantize producer for " << outputs[0];
     AssertQnnGraphNode(quantizer, "Quantize", {"random_out"}, outputs);
     const bool second = outputs[0] == "quant_out2";
     AssertQnnGraphTensor(tensors.at(outputs[0]), spec.shape,
@@ -267,11 +270,13 @@ inline void AssertRandomNormalLikeGraph(const nlohmann::json& root, const Random
   }
 
   ASSERT_EQ(adds.size(), spec.output_use == RandomNormalLikeOutputUse::FloatConsumer ? 2u : 1u);
+  std::set<std::string> add_outputs;
   for (const auto& add : adds) {
     const auto outputs = add.at("output_names").get<std::vector<std::string>>();
     ASSERT_EQ(outputs.size(), 1u);
     const bool float_consumer = outputs[0] == "float_sum";
     ASSERT_TRUE(outputs[0] == "Y" || (spec.output_use == RandomNormalLikeOutputUse::FloatConsumer && float_consumer));
+    ASSERT_TRUE(add_outputs.insert(outputs[0]).second) << "Duplicate ElementWiseAdd producer for " << outputs[0];
     const auto inputs = add.at("input_names").get<std::vector<std::string>>();
     ASSERT_EQ(inputs.size(), 2u);
     const std::string runtime_input = qdq ? "runtime_input" : (spec.input_fp16 != spec.output_fp16 ? "add_input" : "input");
