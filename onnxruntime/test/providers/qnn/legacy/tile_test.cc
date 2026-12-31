@@ -14,7 +14,7 @@
 // Add HTP scenarios to:
 //   test_support/builder/opbuilder/tile/tile_specs.h
 // and extend the focused Tile tests under test/providers/qnn/:
-//   component/builder/opbuilder/tile_test.cc
+//   component/builder/opbuilder/tile_op_test.cc
 //   snapshot/builder/opbuilder/tile_test.cc
 //   accuracy/builder/opbuilder/tile_test.cc
 // For new GPU accuracy coverage, also use:

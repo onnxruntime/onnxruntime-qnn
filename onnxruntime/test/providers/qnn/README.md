@@ -49,7 +49,7 @@ across three tiers. Clip and Transpose show two other validation purposes.
 
 | Tier | What this example checks | Existing test |
 |---|---|---|
-| Component | Tile rejects dynamic repeats without an ORT session; checks the failure status and the `dynamic repeats` error message. | [Tile Component](component/builder/opbuilder/tile_test.cc): `QnnUnit_Tile_ComponentTest.Tile_DynamicRepeats_Unsupported` |
+| Component | Tile rejects dynamic repeats without an ORT session; checks the failure status and the `dynamic repeats` error message. | [Tile Component](component/builder/opbuilder/tile_op_test.cc): `QnnUnit_Tile_ComponentTest.Tile_DynamicRepeats_Unsupported` |
 | Snapshot | Tile's op builder composes a QNN graph and compares it with a golden for U8/U16 cases. | [Tile Snapshot](snapshot/builder/opbuilder/tile_test.cc): `QnnSnapshot_Tile_OpBuilder_QDQTest.Case/Tile_U8_Rank4` and `Case/Tile_U16_Rank4` |
 | Accuracy | Tile runs U8/U16 QDQ models, checks numerical results against CPU references, and requires all nodes to be assigned to QNN EP. | [Tile Accuracy](accuracy/builder/opbuilder/tile_test.cc): `QnnAcc_Tile_Accuracy_QDQTest.Case/Tile_U8_Rank4` and `Case/Tile_U16_Rank4` |
 | Session Snapshot | Clip compares the QNN graph dumped during ORT session initialization, after pre-partition optimization and partition transforms, with a golden. | [Clip Session Snapshot](session_snapshot/builder/opbuilder/clip_test.cc): `QnnSnapshot_Clip_Session_QDQFloatTest.Case/Clip_U8_DefaultMinMax_Rank4` |
