@@ -15,23 +15,24 @@
 
 #include "HTP/QnnHtpGraph.h"
 
-#include "core/providers/qnn/ort_api.h"
 #include "core/providers/qnn/builder/ep_context_io_dispatch.h"
+#include "core/providers/qnn/builder/onnx_ctx_model_helper.h"
+#include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
+#include "core/providers/qnn/builder/op_tracing/qnn_op_tracing_types.h"
 #include "core/providers/qnn/builder/qnn_configs_helper.h"
 #include "core/providers/qnn/builder/qnn_def.h"
 #include "core/providers/qnn/builder/qnn_model.h"
 #include "core/providers/qnn/builder/qnn_model_wrapper.h"
-#include "core/providers/qnn/builder/op_tracing/qnn_op_tracing.h"
-#include "core/providers/qnn/builder/op_tracing/qnn_op_tracing_types.h"
-#include "core/providers/qnn/builder/onnx_ctx_model_helper.h"
+#include "core/providers/qnn/builder/shape_inference/qnn_shape.h"
 #include "core/providers/qnn/cache_compatibility/qnn_cache_compatibility_info.h"
 #include "core/providers/qnn/cache_compatibility/qnn_cache_compatibility_manager.h"
-#include "core/providers/qnn/qnn_telemetry.h"
-#include "core/providers/qnn/rpcmem_library.h"
-#include "core/providers/qnn/qnn_node_compute_info_base.h"
 #include "core/providers/qnn/genie/genie_api_loader.h"
 #include "core/providers/qnn/genie/genie_node.h"
 #include "core/providers/qnn/genie/genie_node_compute_info.h"
+#include "core/providers/qnn/ort_api.h"
+#include "core/providers/qnn/qnn_node_compute_info_base.h"
+#include "core/providers/qnn/qnn_telemetry.h"
+#include "core/providers/qnn/rpcmem_library.h"
 #include "core/providers/qnn/runtime/qnn/qnn_htp_power_state_guard.h"
 
 namespace onnxruntime {
@@ -120,7 +121,8 @@ class QnnEp : public OrtEp, public ApiPtrs {
   SelectedBackendInfo GetSelectedBackendInfo() const;
   qnn::QnnBackendType GetSelectedBackendType() const;
   OrtStatus* ValidateCapabilityPreconditions(bool is_qnn_ctx_model);
-  OrtStatus* GetOnnxGraphCapability(const OrtGraph*, OrtEpGraphSupportInfo*, size_t, bool);
+  OrtStatus* GetOnnxGraphCapability(const OrtGraph*, OrtEpGraphSupportInfo*, size_t, bool,
+                                    bool enable_shape_inference);
 #ifdef USE_QAIRT_API
   OrtStatus* ValidateQairtProviderOptions();
   OrtStatus* GetQairtCapability(const OrtGraph*, OrtEpGraphSupportInfo*, size_t);
@@ -210,6 +212,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
     std::unique_ptr<qnn::QnnModel> model;
     Ort::Status result;
     size_t graph_idx;
+    std::optional<qnn::shape::ShapeContract> shape_contract;
 
   } GraphFinalizationInfo_t;
 
@@ -365,6 +368,10 @@ class QnnEp : public OrtEp, public ApiPtrs {
   mutable std::unordered_map<std::string, std::string> tensor_name_overrides_;
   // ONNX graph I/O in declaration order.
   mutable std::optional<qnn::OnnxGraphIo> onnx_graph_io_;
+
+  qnn::QnnEpShape shape_;
+  // Full-model signature validation runs in GetCapability; Compile reports the error.
+  std::string artifact_signature_error_;
 
   // Genie pathway-specific variables
   std::shared_ptr<qnn::GenieBackendManager> genie_backend_manager_;
