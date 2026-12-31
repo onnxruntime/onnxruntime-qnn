@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "HTP/QnnHtpDeviceConfigShared.h"
@@ -39,6 +40,17 @@ struct TensorInfo {
   QnnQuantParamsWrapper quant_param;
   bool is_initializer;
   const OrtValueInfo* initializer_tensor;
+};
+
+struct RankCompactionTensorShape {
+  std::vector<uint32_t> logical_shape;
+  std::vector<uint32_t> physical_shape;
+  Qnn_DataType_t qnn_data_type;
+};
+
+struct RankCompactionGraphPlan {
+  std::unordered_set<const OrtNode*> eligible_nodes;
+  std::unordered_map<std::string, RankCompactionTensorShape> tensor_shapes;
 };
 
 struct ModelSettings {
@@ -405,6 +417,18 @@ class QnnModelWrapper {
 
   const OrtApi& GetOrtApi() const { return api_ptrs_.ort_api; }
 
+  // The graph is immutable for this wrapper's lifetime. A null cached plan is
+  // unevaluated; an empty completed plan records an ineligible graph.
+  const RankCompactionGraphPlan* GetCachedRankCompactionGraphPlan() const {
+    return rank_compaction_plan_ ? &*rank_compaction_plan_ : nullptr;
+  }
+  const RankCompactionGraphPlan& GetRankCompactionGraphPlan() const;
+  bool IsRankCompactionEnabled(const OrtNodeUnit& node_unit) const;
+  Ort::Status GetPhysicalTensorShape(const std::string& tensor_name, const TensorInfo& tensor_info,
+                                     std::vector<uint32_t>& shape) const;
+  bool IsTensorCompatibleWithRankCompaction(const QnnTensorWrapper& tensor) const;
+  bool IsValidationGuardActive() const { return active_fusion_validation_guard_ != nullptr; }
+
   // Unpack scales from initializer (1 scale for per-tensor, > 1 for per-axis or per-block).
   // Template parameter T allows handling both float and uint8_t scale types.
   template <typename T = float>
@@ -586,6 +610,7 @@ class QnnModelWrapper {
   const std::string* GetTensorNameOverride(const std::string& internal) const;
 
   const OrtGraph& ort_graph_;
+  mutable std::optional<RankCompactionGraphPlan> rank_compaction_plan_;
   const Ort::Logger& logger_;
   IBackendManager* backend_manager_ = nullptr;
   std::unique_ptr<IGraphEmitter> owned_graph_emitter_;
