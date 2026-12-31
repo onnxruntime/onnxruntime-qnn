@@ -8,14 +8,12 @@
 
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
-#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <numeric>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -242,6 +240,93 @@ TEST(QnnUnit_UtilsTest, InvertPerm_OutOfRangeElementReturnsError) {
     std::vector<int64_t> inverse(perm.size());
     EXPECT_FALSE(qnn::utils::InvertPerm(gsl::make_span(perm), gsl::make_span(inverse)).IsOK());
   }
+}
+
+// =============================================================================
+// qnn::utils::FlipFixedPoint8Sign
+// =============================================================================
+
+// Exercises all 256 possible byte values in both conversion directions, across multiple zero
+// points, verifying the core invariant that DQLayerNormFusion depends on:
+//   q + offset == converted_q + converted_offset  (so scale * (q + offset) is preserved exactly).
+TEST(QnnUnit_UtilsTest, FlipFixedPoint8Sign_SignedToUnsigned_PreservesValueForAllBytesAndOffsets) {
+  constexpr float kScale = 0.01f;
+  // Zero point 0 is the common symmetric case; 5 and -17 cover arbitrary non-default zero points.
+  for (const int32_t src_offset : {0, 5, -17}) {
+    std::vector<int8_t> src_signed(256);
+    for (int i = -128; i <= 127; ++i) {
+      src_signed[static_cast<size_t>(i + 128)] = static_cast<int8_t>(i);
+    }
+    std::vector<uint8_t> src_bytes(256);
+    std::memcpy(src_bytes.data(), src_signed.data(), 256);
+
+    std::vector<uint8_t> dst_bytes;
+    Qnn_DataType_t dst_dtype = QNN_DATATYPE_UNDEFINED;
+    float dst_scale = 0.0f;
+    int32_t dst_offset = 0;
+    const auto status = qnn::utils::FlipFixedPoint8Sign(
+        gsl::make_span(src_bytes), QNN_DATATYPE_SFIXED_POINT_8, kScale, src_offset,
+        dst_bytes, dst_dtype, dst_scale, dst_offset);
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+
+    EXPECT_EQ(dst_dtype, QNN_DATATYPE_UFIXED_POINT_8);
+    EXPECT_FLOAT_EQ(dst_scale, kScale);  // Scale must be unchanged.
+    ASSERT_EQ(dst_bytes.size(), 256u);
+
+    for (size_t i = 0; i < 256; ++i) {
+      const int32_t src_q = static_cast<int32_t>(src_signed[i]);
+      // Destination bytes must be interpreted using the destination (unsigned) signedness.
+      const int32_t dst_q = static_cast<int32_t>(dst_bytes[i]);
+      EXPECT_EQ(src_q + src_offset, dst_q + dst_offset)
+          << "byte index " << i << ", src_offset=" << src_offset;
+      EXPECT_FLOAT_EQ(kScale * static_cast<float>(src_q + src_offset),
+                      kScale * static_cast<float>(dst_q + dst_offset));
+    }
+  }
+}
+
+TEST(QnnUnit_UtilsTest, FlipFixedPoint8Sign_UnsignedToSigned_PreservesValueForAllBytesAndOffsets) {
+  constexpr float kScale = 0.01f;
+  for (const int32_t src_offset : {-128, 0, 13}) {
+    std::vector<uint8_t> src_bytes(256);
+    for (int i = 0; i <= 255; ++i) {
+      src_bytes[static_cast<size_t>(i)] = static_cast<uint8_t>(i);
+    }
+
+    std::vector<uint8_t> dst_bytes;
+    Qnn_DataType_t dst_dtype = QNN_DATATYPE_UNDEFINED;
+    float dst_scale = 0.0f;
+    int32_t dst_offset = 0;
+    const auto status = qnn::utils::FlipFixedPoint8Sign(
+        gsl::make_span(src_bytes), QNN_DATATYPE_UFIXED_POINT_8, kScale, src_offset,
+        dst_bytes, dst_dtype, dst_scale, dst_offset);
+    ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+
+    EXPECT_EQ(dst_dtype, QNN_DATATYPE_SFIXED_POINT_8);
+    EXPECT_FLOAT_EQ(dst_scale, kScale);
+    ASSERT_EQ(dst_bytes.size(), 256u);
+
+    for (size_t i = 0; i < 256; ++i) {
+      const int32_t src_q = static_cast<int32_t>(src_bytes[i]);
+      const int32_t dst_q = static_cast<int32_t>(reinterpret_cast<const int8_t&>(dst_bytes[i]));
+      EXPECT_EQ(src_q + src_offset, dst_q + dst_offset)
+          << "byte index " << i << ", src_offset=" << src_offset;
+      EXPECT_FLOAT_EQ(kScale * static_cast<float>(src_q + src_offset),
+                      kScale * static_cast<float>(dst_q + dst_offset));
+    }
+  }
+}
+
+TEST(QnnUnit_UtilsTest, FlipFixedPoint8Sign_RejectsNon8BitDtype) {
+  const std::vector<uint8_t> src_bytes(4, 0);
+  std::vector<uint8_t> dst_bytes;
+  Qnn_DataType_t dst_dtype = QNN_DATATYPE_UNDEFINED;
+  float dst_scale = 0.0f;
+  int32_t dst_offset = 0;
+  const auto status = qnn::utils::FlipFixedPoint8Sign(
+      gsl::make_span(src_bytes), QNN_DATATYPE_SFIXED_POINT_32, 1.0f, 0,
+      dst_bytes, dst_dtype, dst_scale, dst_offset);
+  EXPECT_FALSE(status.IsOK());
 }
 
 // =============================================================================

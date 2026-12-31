@@ -796,6 +796,24 @@ Ort::Status DeriveScaleOffsetForDtype(Qnn_DataType_t from_dtype, int32_t from_of
                                       Qnn_DataType_t to_dtype, bool to_symmetric,
                                       float& to_scale, int32_t& to_offset);
 
+// Requantizes a per-tensor-quantized 8-bit fixed-point byte buffer from SFIXED_POINT_8 to
+// UFIXED_POINT_8 (or vice versa) via an exact +/-128 zero-point shift. QNN's per-tensor encoding
+// is real = scale * (q + offset); shifting q by `delta` while shifting offset by `-delta` leaves
+// `real` unchanged for every element, so this is an exact bit-level relabeling -- no rounding, no
+// clipping, `dst_scale` always equals `src_scale`. This is distinct from DeriveScaleOffsetForDtype
+// above, which re-derives a new scale/offset from the dequantized value range and is meant to pair
+// with a runtime Convert op (lossy in general for arbitrary dtype pairs); this only handles the
+// 8-bit-to-8-bit sign flip, where an exact relabeling is possible without touching `real` at all.
+//
+// `src_dtype` must be QNN_DATATYPE_SFIXED_POINT_8 or QNN_DATATYPE_UFIXED_POINT_8; `dst_dtype` is
+// set to the other one. Used by DQLayerNormFusion (see dq_layernorm_fusion.cc) to flip the
+// signedness of static scale/bias initializers offline, since QNN's HTP LayerNorm validator
+// requires X and its scale/bias to agree on signedness.
+Ort::Status FlipFixedPoint8Sign(gsl::span<const uint8_t> src_bytes, Qnn_DataType_t src_dtype,
+                                float src_scale, int32_t src_offset,
+                                std::vector<uint8_t>& dst_bytes, Qnn_DataType_t& dst_dtype,
+                                float& dst_scale, int32_t& dst_offset);
+
 /**
  * Get permutation to transpose given axis to the last one.
  *
