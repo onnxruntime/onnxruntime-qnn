@@ -278,7 +278,8 @@ void RegisterQnnEpLibrary(RegisteredEpDeviceUniquePtr& registered_ep_device,
 void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions provider_options,
                      int opset_version, const EPVerificationParams& verification_params,
                      OrtLoggingLevel log_severity,
-                     bool verify_outputs, Ort::CustomOpDomain* custom_op_domain) {
+                     bool verify_outputs, Ort::CustomOpDomain* custom_op_domain,
+                     bool enable_cpu_avx2_precision) {
   CONDITIONAL_SKIP_TEST_ON_LINUX_ARM64(provider_options, QNN_HTP_DEVICE_ARCH_V68, "FP16");
   std::filesystem::path output_dir;
   if (QNNTestEnvironment::GetInstance().dump_onnx() ||
@@ -347,14 +348,41 @@ void RunQnnModelTest(const GetTestModelFn& build_test_case, ProviderOptions prov
 
   TryEnableQNNSaver(provider_options);
   RegisterQnnEpLibrary(registered_ep_device, session_options, registration_name, provider_options);
-  RunAndVerifyOutputsWithEP(AsByteSpan(model_data.data(), model_data.size()),
-                            session_options,
-                            registration_name,
-                            "QNN_EP_TestLogID",
-                            helper.feeds_,
-                            verification_params,
-                            verify_outputs,
-                            custom_op_domain);
+  constexpr char log_id[] = "QNN_EP_TestLogID";
+  if (!verify_outputs || !enable_cpu_avx2_precision) {
+    RunAndVerifyOutputsWithEP(AsByteSpan(model_data.data(), model_data.size()),
+                              session_options, registration_name, log_id, helper.feeds_,
+                              verification_params, verify_outputs, custom_op_domain);
+    return;
+  }
+
+  Ort::RunOptions run_options;
+  run_options.SetRunTag(log_id);
+  std::vector<Ort::Value> expected_outputs;
+  std::vector<std::string> output_names;
+  {
+    Ort::SessionOptions cpu_options;
+    cpu_options.AddConfigEntry(kOrtSessionOptionsAvx2PrecisionMode, "1");
+    if (custom_op_domain != nullptr) {
+      cpu_options.Add(*custom_op_domain);
+    }
+    Ort::Session cpu_session(*GetOrtEnv(), model_data.data(), model_data.size(), cpu_options);
+    output_names = cpu_session.GetOutputNames();
+    RunWithEP(cpu_session, run_options, helper.feeds_, expected_outputs);
+  }
+
+  Ort::Session qnn_session(*GetOrtEnv(), model_data.data(), model_data.size(), session_options);
+  ASSERT_NO_FATAL_FAILURE(VerifyEPNodeAssignment(qnn_session, registration_name,
+                                                 verification_params.ep_node_assignment));
+  std::vector<Ort::Value> qnn_outputs;
+  RunWithEP(qnn_session, run_options, helper.feeds_, qnn_outputs);
+  ASSERT_EQ(expected_outputs.size(), qnn_outputs.size());
+  for (size_t i = 0; i < expected_outputs.size(); ++i) {
+    VerifyOutput(output_names[i], expected_outputs[i], qnn_outputs[i], verification_params.tensor_verifier);
+  }
+  if (verification_params.graph_verifier) {
+    (*verification_params.graph_verifier)(qnn_session);
+  }
 }
 
 void InferenceModelCPU(const std::string& model_data,
