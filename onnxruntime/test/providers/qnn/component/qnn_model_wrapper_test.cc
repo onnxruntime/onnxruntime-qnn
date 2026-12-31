@@ -68,11 +68,7 @@ struct QnnModelWrapperTestContext : public OrtApiStubContext {
 
   QNN_INTERFACE_VER_TYPE& qnn_interface = backend_manager.QnnInterface();
   Qnn_BackendHandle_t& backend_handle = backend_manager.BackendHandle();
-  qnn::QnnGraphEmitter graph_emitter{qnn_interface, [this](const Qnn_OpConfig_t& op) {
-                                       const auto status = qnn::QnnGraphEmitter::ValidateOp(qnn_interface, backend_handle, op);
-                                       RETURN_IF(status != QNN_SUCCESS, "Stub operation validation failed.");
-                                       return Ort::Status();
-                                     }};
+  qnn::QnnGraphEmitter graph_emitter{qnn_interface};
 
   // No validator interface in unit tests — validator_backend_handle stays null so
   // ValidateQnnNode routes through qnn_interface / backend_handle. Tests that want

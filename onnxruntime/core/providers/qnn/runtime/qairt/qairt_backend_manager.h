@@ -1,8 +1,10 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #pragma once
 
 #ifdef USE_QAIRT_API
+
 #include <memory>
 #include <mutex>
 #include "HTP/QnnHtpDevice.h"
@@ -53,7 +55,7 @@ class QairtBackendManager final : public IBackendManager,
                             LibraryLoad,
                             BackendInitialization };
   Ort::Status Setup(SetupFailure* failure = nullptr);
-  Ort::Status ValidateOp(const Qnn_OpConfig_t& op);
+  Ort::Status ValidateOp(const Qnn_OpConfig_t& op) override;
   Ort::Status ExportContext(std::vector<unsigned char>& buffer);
   std::string GetSystemLibraryPath() const;
   // Setup must succeed before publishing the manager to graph/profile callers.
@@ -84,4 +86,5 @@ class QairtBackendManager final : public IBackendManager,
   std::shared_ptr<qairt::Context> qairt_context_;
 };
 }  // namespace onnxruntime::qnn
+
 #endif

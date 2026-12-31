@@ -23,6 +23,8 @@
 namespace onnxruntime {
 namespace qnn {
 
+class IBackendManager;
+
 #if QNN_API_VERSION_MAJOR > 2 || \
     (QNN_API_VERSION_MAJOR == 2 && (QNN_API_VERSION_MINOR >= 29))
 #define QNN_SYSTEM_PROFILE_API_ENABLED
@@ -765,7 +767,7 @@ class QnnOpConfigWrapper {
                             std::string& error_msg);
 
   // IGraphEmitter overload.
-  bool QnnGraphOpValidation(IGraphEmitter& emitter,
+  bool QnnGraphOpValidation(IBackendManager& backend_manager,
                             std::string& error_msg);
 
   bool CreateQnnGraphOp(const QNN_INTERFACE_VER_TYPE& qnn_interface,

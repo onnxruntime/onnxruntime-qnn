@@ -1,16 +1,21 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #pragma once
+
 #ifdef USE_QAIRT_API
+
 #include <functional>
 #include <memory>
 #include <unordered_map>
 #include "QairtCpp/QairtGraph.hpp"
 #include "QairtCpp/QairtContext.hpp"
 #include "core/providers/qnn/runtime/interfaces/graph_emitter_interface.h"
+
 namespace qairt {
 class Api;
 }
+
 namespace onnxruntime::qnn {
 class QairtProfileAdapter;
 
@@ -31,7 +36,6 @@ class QairtGraphEmitter final : public IGraphEmitter {
     std::function<std::shared_ptr<qairt::Context>()> get_context;
     std::function<qairt::GraphConfiguration()> create_graph_config;
     std::function<Ort::Status(qairt::Graph&)> configure_retrieved_graph;
-    std::function<Ort::Status(const Qnn_OpConfig_t&)> validate_op;
   };
   explicit QairtGraphEmitter(Dependencies dependencies);
   ~QairtGraphEmitter() override = default;
@@ -40,7 +44,6 @@ class QairtGraphEmitter final : public IGraphEmitter {
                           const QnnGraph_Config_t** graph_configs = nullptr) override;
   Ort::Status CreateTensor(Qnn_Tensor_t& tensor) override;
   Ort::Status AddNode(const Qnn_OpConfig_t& op) override;
-  Ort::Status ValidateOp(const Qnn_OpConfig_t& op) override;
   Ort::Status Finalize(const IGraphProfile* profile) override;
   Ort::Status Execute(Qnn_Tensor_t* inputs, uint32_t n_inputs,
                       Qnn_Tensor_t* outputs, uint32_t n_outputs,
@@ -61,4 +64,5 @@ class QairtGraphEmitter final : public IGraphEmitter {
   bool io_metadata_initialized_ = false;
 };
 }  // namespace onnxruntime::qnn
+
 #endif

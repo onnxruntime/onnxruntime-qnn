@@ -1,6 +1,8 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #ifdef USE_QAIRT_API
+
 #include "core/providers/qnn/runtime/qairt/qairt_backend_manager.h"
 #include "QairtCpp/QairtBackend.hpp"
 #include "QairtCpp/QairtContext.hpp"
@@ -74,9 +76,11 @@ std::string QairtBackendManager::GetSystemLibraryPath() const {
 #endif
   return (std::filesystem::path(config_.backend_lib_path).parent_path() / name).string();
 }
+
 std::string QairtBackendManager::GetSdkVersion() {
   return qairt_api_->make<qairt::Info>().getBuildId();
 }
+
 Ort::Status QairtBackendManager::LoadContext(std::vector<char>& buffer, std::vector<CachedGraph>& graphs, qairt::Profile* profile) {
   try {
     RETURN_IF(buffer.empty(), "Empty QAIRT context binary.");
@@ -116,4 +120,5 @@ Ort::Status QairtBackendManager::LoadContext(std::vector<char>& buffer, std::vec
   }
 }
 }  // namespace onnxruntime::qnn
+
 #endif

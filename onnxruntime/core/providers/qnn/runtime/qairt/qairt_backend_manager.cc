@@ -1,6 +1,8 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #ifdef USE_QAIRT_API
+
 #include <stdexcept>
 #include "core/providers/qnn/runtime/qairt/qairt_backend_manager.h"
 #include "core/providers/qnn/runtime/qairt/qairt_backend_configuration.h"
@@ -12,17 +14,18 @@
 #include "QairtCpp/QairtLog.hpp"
 
 namespace onnxruntime::qnn {
+
 QairtBackendManager::QairtBackendManager(Config config) : config_(std::move(config)) {}
 QairtBackendManager::~QairtBackendManager() = default;
 
 std::unique_ptr<IGraphEmitter> QairtBackendManager::CreateGraphEmitter() {
+  // SDK objects depend on the API library; callbacks keep its owner alive.
   auto owner = shared_from_this();
   return std::make_unique<QairtGraphEmitter>(QairtGraphEmitter::Dependencies{
       GetApi(),
       [owner] { return owner->GetContext(); },
       [owner] { return owner->CreateGraphConfiguration(); },
-      [owner](qairt::Graph& graph) { return owner->ConfigureRetrievedGraph(graph); },
-      [owner](const Qnn_OpConfig_t& op) { return owner->ValidateOp(op); }});
+      [owner](qairt::Graph& graph) { return owner->ConfigureRetrievedGraph(graph); }});
 }
 
 Ort::Status QairtBackendManager::Setup(SetupFailure* failure) {
@@ -70,18 +73,21 @@ Ort::Status QairtBackendManager::Setup(SetupFailure* failure) {
     return MAKE_EP_FAIL(("Failed to initialize QAIRT backend " + config_.backend_lib_path + ": " + e.what()).c_str());
   }
 }
+
 qairt::Api& QairtBackendManager::GetApi() {
   if (!qairt_api_) {
     throw std::logic_error("QAIRT Setup must complete before API access.");
   }
   return *qairt_api_;
 }
+
 qairt::Backend& QairtBackendManager::GetBackend() {
   if (!qairt_backend_) {
     throw std::logic_error("QAIRT Setup must complete before backend access.");
   }
   return *qairt_backend_;
 }
+
 std::shared_ptr<qairt::Context> QairtBackendManager::GetContext() {
   std::lock_guard<std::mutex> lock(initialization_mutex_);
   if (!qairt_backend_) {
@@ -95,23 +101,28 @@ std::shared_ptr<qairt::Context> QairtBackendManager::GetContext() {
   }
   return qairt_context_;
 }
+
 qairt::ContextConfiguration QairtBackendManager::CreateContextConfiguration() {
   return config_.configuration && config_.configuration->context
              ? config_.configuration->context(*qairt_api_)
              : qairt_api_->make<qairt::ContextConfiguration>();
 }
+
 qairt::GraphConfiguration QairtBackendManager::CreateGraphConfiguration() {
   return config_.configuration && config_.configuration->graph
              ? config_.configuration->graph(*qairt_api_)
              : qairt_api_->make<qairt::GraphConfiguration>();
 }
+
 Ort::Status QairtBackendManager::ConfigureRetrievedGraph(qairt::Graph& graph) {
   return config_.configuration && config_.configuration->after_retrieve
              ? config_.configuration->after_retrieve(graph)
              : Ort::Status();
 }
+
 Ort::Status QairtBackendManager::ValidateOp(const Qnn_OpConfig_t& op) {
   try {
+    RETURN_IF(!qairt_api_ || !qairt_backend_, "QAIRT Setup must complete before operation validation.");
     qairt::OpConfig converted;
     RETURN_IF_ERROR(qairt_convert::FromQnnOpConfig(op, *qairt_api_, converted));
     qairt_backend_->validateOpConfig(converted);
@@ -120,6 +131,7 @@ Ort::Status QairtBackendManager::ValidateOp(const Qnn_OpConfig_t& op) {
     return MAKE_EP_FAIL(e.what());
   }
 }
+
 Ort::Status QairtBackendManager::ExportContext(std::vector<unsigned char>& buffer) {
   try {
     RETURN_IF(!qairt_context_, "QAIRT context has not been created.");
@@ -134,4 +146,5 @@ Ort::Status QairtBackendManager::ExportContext(std::vector<unsigned char>& buffe
   }
 }
 }  // namespace onnxruntime::qnn
+
 #endif

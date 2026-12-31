@@ -587,8 +587,8 @@ class QnnModelWrapper {
 
   const OrtGraph& ort_graph_;
   const Ort::Logger& logger_;
-  IBackendManager* backend_manager_ = nullptr;
-  std::unique_ptr<IGraphEmitter> owned_graph_emitter_;
+  IBackendManager& backend_manager_;
+  // QnnModel owns the emitter and outlives this composition wrapper.
   IGraphEmitter* graph_emitter_ = nullptr;
   std::string graph_name_ = "";
 

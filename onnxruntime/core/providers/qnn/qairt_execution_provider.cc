@@ -1,6 +1,8 @@
 // Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 // SPDX-License-Identifier: MIT
+
 #ifdef USE_QAIRT_API
+
 #include "core/providers/qnn/qnn_execution_provider.h"
 #include "core/providers/qnn/runtime/qairt/qairt_backend_manager.h"
 #include "core/providers/qnn/runtime/qairt/qairt_profiling_manager.h"
@@ -18,6 +20,7 @@ namespace {
 std::filesystem::path ContextPath(const OrtGraph* graph, const OrtApi& api, const std::string& configured) {
   return configured.empty() ? std::filesystem::path(GetModelPathString(graph, api)) : std::filesystem::path(configured);
 }
+
 Ort::Status ReadContext(const OrtNode* node, const std::filesystem::path& model_path,
                         const qnn::EpContextIoDispatch& io, std::vector<char>& bytes) {
   OrtNodeAttrHelper attrs(*node);
@@ -127,6 +130,7 @@ OrtStatus* QnnEp::GetQairtCapability(const OrtGraph* graph, OrtEpGraphSupportInf
 } catch (...) {
   return ort_api.CreateStatus(ORT_EP_FAIL, "Unknown QAIRT capability error.");
 }
+
 OrtStatus* QnnEp::CompileQairtModels(const OrtGraph** graphs, const OrtNode** fused_nodes, size_t count,
                                      OrtNodeComputeInfo** node_compute_infos, OrtNode** ep_context_nodes) try {
   if (qnn::IsOrtGraphHasCtxNode(graphs, count, ort_api)) {
@@ -229,6 +233,7 @@ OrtStatus* QnnEp::CompileQairtModels(const OrtGraph** graphs, const OrtNode** fu
 } catch (...) {
   return ort_api.CreateStatus(ORT_EP_FAIL, "Unknown QAIRT compilation error.");
 }
+
 OrtStatus* QnnEp::OnQairtRunStart(const OrtRunOptions* options) {
   for (const char* key : {kOrtRunOptionsConfigQnnLoraConfig, kOrtRunOptionsConfigQnnPerfMode,
                           kOrtRunOptionsConfigQnnPerfModePostRun, kOrtRunOptionsConfigQnnRpcControlLatency}) {

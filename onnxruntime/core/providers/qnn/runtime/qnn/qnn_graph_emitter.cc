@@ -7,8 +7,8 @@
 
 namespace onnxruntime::qnn {
 
-QnnGraphEmitter::QnnGraphEmitter(const QNN_INTERFACE_VER_TYPE& qnn_interface, OpValidator validator)
-    : qnn_interface_(qnn_interface), validator_(std::move(validator)) {}
+QnnGraphEmitter::QnnGraphEmitter(const QNN_INTERFACE_VER_TYPE& qnn_interface)
+    : qnn_interface_(qnn_interface) {}
 
 Ort::Status QnnGraphEmitter::CreateGraph(Qnn_ContextHandle_t context, const char* name,
                                          const QnnGraph_Config_t** graph_configs) {
@@ -46,11 +46,6 @@ Ort::Status QnnGraphEmitter::AddNode(const Qnn_OpConfig_t& op) {
   const auto status = AddNode(qnn_interface_, graph_, op);
   RETURN_IF(status != QNN_GRAPH_NO_ERROR, ("QNN graphAddNode failed with error code " + std::to_string(status)).c_str());
   return Ort::Status();
-}
-
-Ort::Status QnnGraphEmitter::ValidateOp(const Qnn_OpConfig_t& op) {
-  RETURN_IF(!validator_, "QNN op validator is not initialized.");
-  return validator_(op);
 }
 
 Ort::Status QnnGraphEmitter::RetrieveGraph(Qnn_ContextHandle_t context, const std::string& name) {

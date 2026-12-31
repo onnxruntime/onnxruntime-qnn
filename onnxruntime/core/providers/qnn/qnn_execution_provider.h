@@ -112,13 +112,7 @@ class QnnEp : public OrtEp, public ApiPtrs {
                                    const OrtNode** fused_nodes,
                                    size_t count);
 
-  struct SelectedBackendInfo {
-    qnn::QnnBackendType backend_type;
-    QnnHtpDevice_Arch_t htp_arch;
-    uint32_t soc_model;
-  };
-  SelectedBackendInfo GetSelectedBackendInfo() const;
-  qnn::QnnBackendType GetSelectedBackendType() const;
+  qnn::IBackendManager& GetBackendManager() const;
   OrtStatus* ValidateCapabilityPreconditions(bool is_qnn_ctx_model);
   OrtStatus* GetOnnxGraphCapability(const OrtGraph*, OrtEpGraphSupportInfo*, size_t, bool);
 #ifdef USE_QAIRT_API
@@ -269,7 +263,6 @@ class QnnEp : public OrtEp, public ApiPtrs {
   mutable std::unordered_map<uint64_t, int> model_metadef_id_;
 
   // QNN-related.
-  std::shared_ptr<qnn::IBackendManager> backend_manager_;
   std::shared_ptr<qnn::QnnBackendManager> qnn_backend_manager_;
 #ifdef USE_QAIRT_API
   std::shared_ptr<qnn::QairtBackendManager> qairt_backend_manager_;

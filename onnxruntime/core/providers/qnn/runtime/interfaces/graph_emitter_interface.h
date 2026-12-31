@@ -33,7 +33,6 @@ class IGraphEmitter {
                                   const QnnGraph_Config_t** graph_configs = nullptr) = 0;
   virtual Ort::Status CreateTensor(Qnn_Tensor_t& tensor) = 0;
   virtual Ort::Status AddNode(const Qnn_OpConfig_t& op) = 0;
-  virtual Ort::Status ValidateOp(const Qnn_OpConfig_t& op) = 0;
   virtual Ort::Status Finalize(const IGraphProfile* profile) = 0;
   virtual Ort::Status Execute(Qnn_Tensor_t* inputs, uint32_t num_inputs,
                               Qnn_Tensor_t* outputs, uint32_t num_outputs,
