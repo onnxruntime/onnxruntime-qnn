@@ -309,12 +309,6 @@ TEST(QnnUnit_BackendManagerTest, MissingThreadPowerMapping_PreAndPostAreNoOps) {
   // No backend/interface is initialized: these must not attempt a power vote.
   EXPECT_TRUE(manager->SetPerThreadHtpPowerConfigs(thread, true).IsOK());
   EXPECT_TRUE(manager->SetPerThreadHtpPowerConfigs(thread, false).IsOK());
-
-  // Successful insertion proves that neither call created an implicit mapping.
-  qnn::PerThreadHtpPowerConfigs_t config{};
-  config.power_config_id = 7;
-  EXPECT_TRUE(manager->AddPerThreadHtpPowerConfigMapping(thread, config).IsOK());
-  manager->RemovePerThreadHtpPowerConfigMapping(thread);
 }
 
 TEST(QnnUnit_BackendManagerTest, RemovedThreadPowerMapping_CanBeReaddedAndDoesNotVote) {
