@@ -67,7 +67,8 @@ inline GetTestQDQModelFn<QType> BuildMulQDQModel(const MulSpec& spec) {
 }
 
 template <typename QType>
-inline void AssertMulOutputQuantization(const nlohmann::json& graph, const MulSpec& spec) {
+inline void AssertMulOutputQuantization(const nlohmann::json& quantized_output, const MulSpec& spec,
+                                        const nlohmann::json* native_output = nullptr) {
   std::unique_ptr<ModelAndBuilder> model;
   CreateModelInMemory(model, BuildMulFp32Model(spec), spec.opset);
   std::vector<Ort::Value> outputs;
@@ -76,75 +77,135 @@ inline void AssertMulOutputQuantization(const nlohmann::json& graph, const MulSp
   const auto info = outputs[0].GetTensorTypeAndShapeInfo();
   ASSERT_EQ(info.GetElementType(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
   const auto params = GetDataQuantParams<QType>(gsl::span<const float>(outputs[0].GetTensorData<float>(), info.GetElementCount()));
-  const auto& tensors = graph.at("graph").at("tensors");
-  AssertQnnGraphScaleZeroPoint(tensors.at("qdq_out_q_out"), params.scale, params.zero_point);
-  if (std::string_view(spec.mode) == "mixed_output") {
+  AssertQnnGraphScaleZeroPoint(quantized_output, params.scale, params.zero_point);
+  if (native_output != nullptr) {
     // Preserve the declared U16 output's encoded interval in 255 U8 steps.
     // 65535 / 255 is 257; adding 128 before division rounds to the nearest integer.
-    AssertQnnGraphScaleZeroPoint(tensors.at("qdq_out_q_out_native"), params.scale * 257.0f,
+    AssertQnnGraphScaleZeroPoint(*native_output, params.scale * 257.0f,
                                  (static_cast<int32_t>(params.zero_point) + 128) / 257);
   }
 }
 
+inline void AssertMulGraphProducerInputs(const nlohmann::json& graph, const std::string& output,
+                                         const char* type, size_t input_count, std::vector<std::string>& inputs) {
+  const nlohmann::json* producer = nullptr;
+  for (const auto& node : graph.at("graph").at("nodes")) {
+    if (node.at("output_names") == nlohmann::json::array({output})) {
+      ASSERT_EQ(producer, nullptr) << "Duplicate producer for " << output;
+      producer = &node;
+    }
+  }
+  ASSERT_NE(producer, nullptr) << "Missing producer for " << output;
+  ASSERT_EQ(producer->at("type"), type) << "Producer of " << output;
+  const auto& edges = producer->at("input_names");
+  ASSERT_EQ(edges.size(), input_count) << "Inputs of " << type << " producing " << output;
+  inputs = edges.get<std::vector<std::string>>();
+}
+
+struct MulMixedQDQEdges {
+  std::string lhs_quantized;
+  std::string rhs_quantized;
+  std::string output_quantized;
+  std::string converted_lhs;
+  std::string native_output;
+};
+
+inline void AssertMulInputConvertGraph(const nlohmann::json& graph, const std::vector<int64_t>& lhs_shape,
+                                       const std::string& converted_lhs, std::string& lhs_quantized) {
+  std::vector<std::string> inputs;
+  ASSERT_NO_FATAL_FAILURE(AssertMulGraphProducerInputs(graph, converted_lhs, QNN_OP_CONVERT, 1u, inputs));
+  lhs_quantized = inputs.front();
+  AssertQnnGraphTensor(graph.at("graph").at("tensors").at(converted_lhs), lhs_shape, QNN_DATATYPE_UFIXED_POINT_16);
+}
+
+inline void AssertMulOutputConvertGraph(const nlohmann::json& graph, const std::vector<int64_t>& output_shape,
+                                        const std::string& output_quantized, std::string& native_output) {
+  std::vector<std::string> inputs;
+  ASSERT_NO_FATAL_FAILURE(AssertMulGraphProducerInputs(graph, output_quantized, QNN_OP_CONVERT, 1u, inputs));
+  native_output = inputs.front();
+  AssertQnnGraphTensor(graph.at("graph").at("tensors").at(native_output), output_shape, QNN_DATATYPE_UFIXED_POINT_8);
+}
+
+inline void AssertMulMixedQDQGraph(const nlohmann::json& graph, const MulSpec& spec, bool convert_input,
+                                   MulMixedQDQEdges& edges) {
+  const auto& qnn_graph = graph.at("graph");
+  const auto& tensors = qnn_graph.at("tensors");
+  ASSERT_EQ(qnn_graph.at("nodes").size(), 5u);
+  ASSERT_EQ(spec.inputs.size(), 2u);
+
+  // Walk back from the model output. Intermediate names come from the compiled graph.
+  const std::string output = "qdq_out_dq_out";
+  std::vector<std::string> producer_inputs;
+  ASSERT_NO_FATAL_FAILURE(AssertMulGraphProducerInputs(graph, output, QNN_OP_DEQUANTIZE, 1u, producer_inputs));
+  edges.output_quantized = producer_inputs.front();
+  if (!convert_input) {
+    ASSERT_NO_FATAL_FAILURE(AssertMulOutputConvertGraph(graph, spec.output_shape, edges.output_quantized, edges.native_output));
+  }
+  const auto& mul_output = convert_input ? edges.output_quantized : edges.native_output;
+  ASSERT_NO_FATAL_FAILURE(AssertMulGraphProducerInputs(graph, mul_output, QNN_OP_ELEMENT_WISE_MULTIPLY, 2u, producer_inputs));
+  edges.lhs_quantized = producer_inputs[0];
+  edges.rhs_quantized = producer_inputs[1];
+  if (convert_input) {
+    edges.converted_lhs = edges.lhs_quantized;
+    ASSERT_NO_FATAL_FAILURE(AssertMulInputConvertGraph(graph, spec.inputs[0].shape, edges.converted_lhs, edges.lhs_quantized));
+  }
+
+  AssertQnnGraphNodeByOutput(graph, QNN_OP_QUANTIZE, {"input0"}, {edges.lhs_quantized});
+  AssertQnnGraphNodeByOutput(graph, QNN_OP_QUANTIZE, {"input1"}, {edges.rhs_quantized});
+  AssertQnnGraphTensor(tensors.at("input0"), spec.inputs[0].shape, QNN_DATATYPE_FLOAT_32);
+  AssertQnnGraphTensor(tensors.at("input1"), spec.inputs[1].shape, QNN_DATATYPE_FLOAT_32);
+  AssertQnnGraphTensor(tensors.at(edges.lhs_quantized), spec.inputs[0].shape, QNN_DATATYPE_UFIXED_POINT_8);
+  AssertQnnGraphTensor(tensors.at(edges.rhs_quantized), spec.inputs[1].shape,
+                       convert_input ? QNN_DATATYPE_UFIXED_POINT_16 : QNN_DATATYPE_UFIXED_POINT_8);
+  AssertQnnGraphTensor(tensors.at(edges.output_quantized), spec.output_shape, QNN_DATATYPE_UFIXED_POINT_16);
+  AssertQnnGraphTensor(tensors.at(output), spec.output_shape, QNN_DATATYPE_FLOAT_32);
+}
+
 inline void AssertMulGraph(const nlohmann::json& graph, const MulSpec& spec) {
   const std::string_view mode = spec.mode;
-  if (mode == "u8" || mode == "u16") {
+  const bool mixed_inputs = mode == "mixed_inputs";
+  const bool mixed_output = mode == "mixed_output";
+  const bool use_u16 = mode == "u16";
+  MulMixedQDQEdges edges;
+  if (mixed_inputs || mixed_output) {
+    ASSERT_NO_FATAL_FAILURE(AssertMulMixedQDQGraph(graph, spec, mixed_inputs, edges));
+  } else if (mode == "u8" || use_u16) {
     AssertBinaryQDQGraph(graph, QNN_OP_ELEMENT_WISE_MULTIPLY,
                          spec.inputs[0].shape, spec.inputs[1].shape, spec.output_shape,
-                         mode == "u16" ? QNN_DATATYPE_UFIXED_POINT_16 : QNN_DATATYPE_UFIXED_POINT_8);
-  } else if (mode == "mixed_inputs") {
-    EXPECT_EQ(graph.at("graph").at("nodes").size(), 5u);
-    AssertQnnGraphNodeByOutput(graph, "ElementWiseMultiply", {"qdq_in0_q_out_convert", "qdq_in1_q_out"}, {"qdq_out_q_out"});
-    AssertQnnGraphNodeByOutput(graph, "Quantize", {"input0"}, {"qdq_in0_q_out"});
-    AssertQnnGraphNodeByOutput(graph, "Convert", {"qdq_in0_q_out"}, {"qdq_in0_q_out_convert"});
-    AssertQnnGraphNodeByOutput(graph, "Quantize", {"input1"}, {"qdq_in1_q_out"});
-    AssertQnnGraphNodeByOutput(graph, "Dequantize", {"qdq_out_q_out"}, {"qdq_out_dq_out"});
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("input0"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("input1"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_in0_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_8);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_in0_q_out_convert"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_16);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_in1_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_16);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_out_dq_out"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_out_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_16);
-  } else if (mode == "mixed_output") {
-    EXPECT_EQ(graph.at("graph").at("nodes").size(), 5u);
-    AssertQnnGraphNodeByOutput(graph, "ElementWiseMultiply", {"qdq_in0_q_out", "qdq_in1_q_out"}, {"qdq_out_q_out_native"});
-    AssertQnnGraphNodeByOutput(graph, "Quantize", {"input0"}, {"qdq_in0_q_out"});
-    AssertQnnGraphNodeByOutput(graph, "Quantize", {"input1"}, {"qdq_in1_q_out"});
-    AssertQnnGraphNodeByOutput(graph, "Dequantize", {"qdq_out_q_out"}, {"qdq_out_dq_out"});
-    AssertQnnGraphNodeByOutput(graph, "Convert", {"qdq_out_q_out_native"}, {"qdq_out_q_out"});
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("input0"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("input1"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_in0_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_8);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_in1_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_8);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_out_dq_out"), {1, 2, 2, 2}, QNN_DATATYPE_FLOAT_32);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_out_q_out"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_16);
-    AssertQnnGraphTensor(graph.at("graph").at("tensors").at("qdq_out_q_out_native"), {1, 2, 2, 2}, QNN_DATATYPE_UFIXED_POINT_8);
+                         use_u16 ? QNN_DATATYPE_UFIXED_POINT_16 : QNN_DATATYPE_UFIXED_POINT_8);
+    edges.lhs_quantized = "qdq_in0_q_out";
+    edges.rhs_quantized = "qdq_in1_q_out";
+    edges.output_quantized = "qdq_out_q_out";
   } else {
     FAIL() << "Unknown Mul scenario " << spec.name;
   }
+
   const auto inputs = MakeMulInputs(spec);
   const auto& tensors = graph.at("graph").at("tensors");
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    const std::string name = "qdq_in" + std::to_string(i) + "_q_out";
-    if (mode == "u16" || (mode == "mixed_inputs" && i == 1)) {
-      const auto params = GetTestInputQuantParams<uint16_t>(inputs[i]);
-      AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
-    } else {
-      const auto params = GetTestInputQuantParams<uint8_t>(inputs[i]);
-      AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
+  const auto assert_input_quantization = [&](const std::string& name, const auto& params) {
+    AssertQnnGraphScaleZeroPoint(tensors.at(name), params.scale, params.zero_point);
+  };
+  if (use_u16) {
+    assert_input_quantization(edges.lhs_quantized, GetTestInputQuantParams<uint16_t>(inputs[0]));
+  } else {
+    const auto lhs_params = GetTestInputQuantParams<uint8_t>(inputs[0]);
+    assert_input_quantization(edges.lhs_quantized, lhs_params);
+    if (mixed_inputs) {
+      // Widening the first input preserves its encoded interval with 257 U16 steps per U8 step.
+      AssertQnnGraphScaleZeroPoint(tensors.at(edges.converted_lhs), lhs_params.scale / 257.0f,
+                                   static_cast<int32_t>(lhs_params.zero_point) * 257);
     }
   }
-  if (mode == "mixed_inputs") {
-    // Widening the first input preserves its encoded interval with 257 U16 steps per U8 step.
-    const auto params = GetTestInputQuantParams<uint8_t>(inputs[0]);
-    AssertQnnGraphScaleZeroPoint(tensors.at("qdq_in0_q_out_convert"), params.scale / 257.0f,
-                                 static_cast<int32_t>(params.zero_point) * 257);
-  }
-  if (mode == "u16" || mode == "mixed_inputs" || mode == "mixed_output") {
-    AssertMulOutputQuantization<uint16_t>(graph, spec);
+  if (use_u16 || mixed_inputs) {
+    assert_input_quantization(edges.rhs_quantized, GetTestInputQuantParams<uint16_t>(inputs[1]));
   } else {
-    AssertMulOutputQuantization<uint8_t>(graph, spec);
+    assert_input_quantization(edges.rhs_quantized, GetTestInputQuantParams<uint8_t>(inputs[1]));
+  }
+  if (use_u16 || mixed_inputs || mixed_output) {
+    AssertMulOutputQuantization<uint16_t>(tensors.at(edges.output_quantized), spec,
+                                          mixed_output ? &tensors.at(edges.native_output) : nullptr);
+  } else {
+    AssertMulOutputQuantization<uint8_t>(tensors.at(edges.output_quantized), spec);
   }
 }
 
