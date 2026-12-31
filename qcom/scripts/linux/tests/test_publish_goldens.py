@@ -70,8 +70,8 @@ def create_publisher_inputs(tmp_path: Path) -> tuple[Path, Path]:
     for tier, op in (
         ("snapshot", "clip"),
         ("snapshot", "flatten"),
-        ("snapshot", "inverse_op"),
-        ("session_snapshot", "inverse_op"),
+        ("snapshot", "inverse"),
+        ("session_snapshot", "inverse"),
         ("snapshot", "tile"),
     ):
         golden_file = golden_dir / tier / "builder" / "opbuilder" / op / "Case.json"
@@ -169,8 +169,8 @@ def test_publish_sidecars_match_zip_manifest_and_upload_in_order(tmp_path: Path,
         assert set(archive.namelist()) == {
             "manifest.json",
             "snapshot/builder/opbuilder/clip/Case.json",
-            "snapshot/builder/opbuilder/inverse_op/Case.json",
-            "session_snapshot/builder/opbuilder/inverse_op/Case.json",
+            "snapshot/builder/opbuilder/inverse/Case.json",
+            "session_snapshot/builder/opbuilder/inverse/Case.json",
             "snapshot/builder/opbuilder/tile/Case.json",
         }
     manifest = json.loads(latest_manifest.read_text())

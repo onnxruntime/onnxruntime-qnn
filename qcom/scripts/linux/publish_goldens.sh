@@ -284,10 +284,6 @@ while IFS= read -r -d '' jf_file; do
     rel="${jf_file#"${golden_dir_abs}"/}"
     leaf_dir="$(dirname "${rel}")"
     leaf_name="$(basename "${leaf_dir}")"
-    # Inverse's golden directory comes from inverse_op_test.cc in both tiers.
-    if [ "${leaf_name}" = "inverse_op" ]; then
-        leaf_name="inverse"
-    fi
     if [ -n "${pass_munged[$(_munge "${leaf_name}")]:-}" ]; then
         mkdir -p "${staging}/${leaf_dir}"
         cp "${jf_file}" "${staging}/${rel}"
