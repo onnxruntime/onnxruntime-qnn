@@ -150,7 +150,7 @@ QnnEpFactory::QnnEpFactory(const char* ep_name,
 
   // HOST_ACCESSIBLE memory for HTP and GPU backends.
   OrtMemoryInfo* mem_info = nullptr;
-  auto* status = qnn::CreateHtpSharedMemoryInfo(ort_api, &mem_info);
+  auto* status = qnn::CreateQnnSharedMemoryInfo(ort_api, &mem_info);
   if (status != nullptr) {
     ort_api.ReleaseMemoryInfo(mem_info);
     ort_api.ReleaseStatus(status);

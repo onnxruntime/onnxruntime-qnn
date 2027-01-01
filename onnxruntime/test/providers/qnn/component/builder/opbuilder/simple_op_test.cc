@@ -4,6 +4,7 @@
 #if !defined(ORT_MINIMAL_BUILD) && QNN_EP_INTERNAL_SYMBOL_ACCESS
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -11,11 +12,15 @@
 #include <vector>
 
 #include "core/providers/qnn/builder/op_builder_factory.h"
+#include "core/providers/qnn/common/qnn_graph_utils.h"
 #include "gtest/gtest.h"
+#include "QnnOpDef.h"
 #include "test/providers/qnn/infra/qnn_unit_test_utils.h"
+#include "test/providers/qnn/test_support/qnn_graph_assertions.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/leakyrelu_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/max_specs.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/min_specs.h"
+#include "test/providers/qnn/test_support/builder/opbuilder/simple/spacetodepth_utils.h"
 #include "test/providers/qnn/test_support/builder/opbuilder/simple/sum_specs.h"
 
 namespace onnxruntime {
@@ -451,6 +456,29 @@ void AssertLeakyReluAlpha(const LeakyReluSpec& spec, bool explicit_alpha = true)
   }
 }
 
+void RunSpaceToDepthFp32Component(const SpaceToDepthSpec& spec) {
+  OpBuilderTestContext ctx;
+  InstallGraphStubs(ctx);
+  ctx.input_info.names = {"input"};
+  ctx.input_info.indices["input"] = 0;
+  ctx.output_info.names = {"output"};
+  ctx.output_info.indices["output"] = 0;
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{});
+  ASSERT_NO_FATAL_FAILURE(InitializeGraph(ctx, *wrapper));
+
+  auto node = MakeMockNodeUnit("SpaceToDepth",
+                               {MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.input_nhwc)},
+                               {MakeMockIODef("output", ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, spec.output_nhwc)},
+                               "SpaceToDepth_node", kMSInternalNHWCDomain, 1, 0,
+                               {FakeOpAttr::MakeInt64("blocksize", spec.block_size)});
+  const auto* builder = qnn::GetOpBuilder("SpaceToDepth");
+  ASSERT_NE(builder, nullptr);
+  const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  AssertSpaceToDepthGraph(wrapper->GetQnnJSONGraph(), spec, QNN_DATATYPE_FLOAT_32, true);
+}
+
 }  // namespace
 
 TEST(QnnUnit_LeakyRelu_ComponentTest, QuantizedAlpha) {
@@ -465,6 +493,53 @@ TEST(QnnUnit_LeakyRelu_ComponentTest, DefaultAlpha) {
   auto spec = kLeakyReluSpecs[2];
   spec.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
   AssertLeakyReluAlpha(spec, false);
+}
+
+TEST(QnnUnit_Xor_ComponentTest, ReusedBooleanInput_PreservesBothEdges) {
+  const qnn::IOpBuilder* builder = qnn::GetOpBuilder("Xor");
+  ASSERT_NE(builder, nullptr);
+  OpBuilderTestContext ctx;
+  ctx.input_info.names = {"input"};
+  ctx.input_info.indices["input"] = 0;
+  ctx.output_info.names = {"Y"};
+  ctx.output_info.indices["Y"] = 0;
+  static int graph_token;
+  int context_token{};
+  ctx.qnn_interface.graphCreate = [](Qnn_ContextHandle_t, const char*, const QnnGraph_Config_t**, Qnn_GraphHandle_t* graph) -> Qnn_ErrorHandle_t {
+    *graph = &graph_token;
+    return QNN_GRAPH_NO_ERROR;
+  };
+  ctx.qnn_interface.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t*) -> Qnn_ErrorHandle_t { return QNN_TENSOR_NO_ERROR; };
+  ctx.qnn_interface.graphAddNode = [](Qnn_GraphHandle_t, Qnn_OpConfig_t) -> Qnn_ErrorHandle_t { return QNN_GRAPH_NO_ERROR; };
+  auto wrapper = ctx.CreateWrapper(qnn::ModelSettings{}, qnn::QnnBackendType::HTP);
+  ctx.graph_emitter = ctx.backend_manager.Get()->CreateGraphEmitter();
+  ASSERT_TRUE(wrapper->CreateQnnGraph(*ctx.graph_emitter, &context_token, "reused_boolean_input", nullptr));
+  const std::vector<int64_t> shape{1, 4};
+  const auto input = MakeMockIODef("input", ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, shape);
+  const auto output = MakeMockIODef("Y", ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, shape);
+  auto node = MakeMockNodeUnit("Xor", {input, input}, {output}, "Xor_node", "", 17);
+  const auto status = builder->AddToModelBuilder(*wrapper, node, ctx.ort_logger, false);
+  ASSERT_TRUE(status.IsOK()) << status.GetErrorMessage();
+  ASSERT_EQ(wrapper->GetModelTensorsMap().size(), 2u);
+  const auto& cached_input = wrapper->GetQnnTensorWrapper("input");
+  EXPECT_EQ(cached_input.GetTensorDataType(), QNN_DATATYPE_BOOL_8);
+  EXPECT_EQ(cached_input.GetTensorType(), QNN_TENSOR_TYPE_APP_WRITE);
+  EXPECT_FALSE(cached_input.GetQnnQuantParams().IsQuantized());
+  ASSERT_TRUE(wrapper->ComposeQnnGraph(true));
+  const auto& graph = wrapper->GetQnnJSONGraph().at("graph");
+  const auto& nodes = graph.at("nodes");
+  ASSERT_EQ(nodes.size(), 1u);
+  AssertQnnGraphNode(nodes.begin().value(), QNN_OP_ELEMENT_WISE_XOR, {"input", "input"}, {"Y"});
+  AssertQnnGraphTensor(graph.at("tensors").at("input"), shape, static_cast<uint32_t>(QNN_DATATYPE_BOOL_8));
+  AssertQnnGraphTensor(graph.at("tensors").at("Y"), shape, static_cast<uint32_t>(QNN_DATATYPE_BOOL_8));
+}
+
+TEST(QnnUnit_SpaceToDepth_ComponentTest, Fp32Block2AttributesAndLayout) {
+  RunSpaceToDepthFp32Component(kSpaceToDepthFp32Block2);
+}
+
+TEST(QnnUnit_SpaceToDepth_ComponentTest, Fp32Block3AttributesAndLayout) {
+  RunSpaceToDepthFp32Component(kSpaceToDepthFp32Block3);
 }
 
 }  // namespace test

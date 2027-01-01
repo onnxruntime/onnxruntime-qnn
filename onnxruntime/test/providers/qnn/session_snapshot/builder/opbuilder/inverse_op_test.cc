@@ -58,7 +58,7 @@ TEST_P(QnnSnapshot_Inverse_SessionTest, Case) {
   auto check = [shape = spec.shape, input_params, output_params](const nlohmann::json& graph) {
     ASSERT_NO_FATAL_FAILURE(AssertInverseQdqGraph(graph, shape, input_params, output_params[0]));
   };
-  AssertSessionSnapshotJson(build, options, 18, spec.name, "", check, __FILE__);
+  AssertSessionSnapshotJson(build, options, 18, spec.name, "session_snapshot/builder/opbuilder/inverse", check);
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -54,6 +54,7 @@ class CTestPlan:
                     # CTestTestfiles.cmake produced on Windows uses both / and \\ as path separators.
                     m.replace("\\\\", "/").replace(build_directory, device_test_root)
                     for m in matches.groups()[1:]
+                    if m is not None
                 ]
                 tests[test_name] = cmd
         return tests

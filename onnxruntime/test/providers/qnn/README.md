@@ -33,6 +33,8 @@ test/providers/qnn/
 
 Choose the tier by **what the test verifies**. Creating an ORT session alone does
 not make a test an Integration test: Accuracy and Session Snapshot also use sessions.
+A platform requirement such as Windows ARM64 or the number of production files
+the test exercises does not determine its tier.
 
 | Validation purpose | Where to add |
 |---|---|
@@ -100,6 +102,22 @@ cases can run independently until matching GPU Snapshot coverage is available.
 
 ## Source alignment and file naming
 
+After choosing a tier, add the case to an existing suite if it covers the same
+behavior and its fixture fits. If a file mixes independent checks that belong to
+different tiers, place each check in the tier for the behavior it verifies.
+
+For a distinct flow across components, name the Integration test file after the
+flow it verifies. The test file does not need a matching production `.cc` file.
+For example, EPContext tests can be split by what they verify:
+
+- Checks of which EPContext `source` values are accepted belong in the existing
+  [ONNX context model helper tests](component/onnx_ctx_model_helper_test.cc),
+  which exercise `GraphHasEpContextNode` with recognized and unknown sources.
+- Exporting an EPContext on a virtual NPU, then loading it on a physical NPU
+  with compilation disabled and checking inference results, belongs in
+  `integration/`, for example `integration/qnn_ep_context_roundtrip_test.cc`.
+  The existing `CrossDevicePrepare` test checks export only.
+
 Within each tier, follow the corresponding production directory structure where
 practical. Op-builder tests mirror `core/providers/qnn/builder/opbuilder/` under
 `test/providers/qnn/<tier>/builder/opbuilder/`.
@@ -150,6 +168,13 @@ assertions. Every Snapshot or Session Snapshot scenario requires a corresponding
 Accuracy scenario for safe fallback; Accuracy can also exist independently.
 Preserve existing golden identities when moving test files; use an explicit golden
 directory where the default depends on the caller filename.
+
+For goldens published by nightly CI, the last directory component must match the
+paired Accuracy group after lowercasing both names and removing underscores. If
+the directory derived from the test filename does not match, pass `golden_subdir`
+explicitly to `AssertSnapshotJson` or `AssertSessionSnapshotJson`. Use a path
+relative to the golden root, including the tier, such as
+`snapshot/builder/opbuilder/inverse` for the `Inverse` Accuracy group.
 
 The legacy file remains the migration audit/PR unit. Cases from one legacy file
 can be split across multiple builder-based focused files in the same PR. New files
@@ -257,6 +282,8 @@ archives and reports remain available.
 
         # All artifact files are placed under the current working directory from which the test binary is invoked.
         ```
+    - Pool Accuracy tests save their graph JSON in a fresh `qnn_accuracy_graph_*` child directory
+      per invocation when `QNN_DUMP_JSON` is enabled.
 3. Verbose
     - `QNN_VERBOSE`: Sets the ONNX Runtime log level to `ORT_LOGGING_LEVEL_VERBOSE`
 
@@ -285,3 +312,45 @@ archives and reports remain available.
 # Note
 - An issue on QNN backends can prevent the test artifacts from being successfully saved.
 - The `onnxruntime_provider_test.exe` does not automatically delete the artifact directories, so you may want to prune them after a debugging session.
+
+## CustomOp tests
+
+MyAdd tests exercise HTP package registration, custom-domain registration, JIT,
+context generation and fresh-process AOT loading. The package's `:CPU` target is
+an HTP preparation library, not a QNN CPU backend implementation. Parsing tests
+in `component/qnn_custom_op_test.cc` are independent of the package-dependent
+inference tests in `udo_op_test.cc`.
+
+Run the packaged workflow beside `onnxruntime_provider_test` on Linux x86_64
+or Android:
+
+```sh
+sh custom_op/run_custom_op_tests.sh
+```
+
+Linux x86_64 tests use the HTP simulator. Android queries the device target,
+runs JIT and generates its context on-device before loading it in another
+process. Native Linux ARM64 runs the AOT-only fixture with same-SDK Linux
+producer contexts. Windows ARM64 uses the standalone PowerShell runner and
+staged Linux producer contexts; it does not run JIT or graph preparation.
+
+When generation is enabled, missing required packages fail package-dependent
+tests. When disabled, those tests may skip; independent configuration-error
+tests remain available. The packaged acceptance runners reject failed, skipped,
+missing or zero-executed tests. An OFF archive supports ordinary tests but does
+not constitute a CustomOp acceptance package.
+
+To run the packaged tests, you need the test executable, ORT/QNN runtime
+dependencies and complete `custom_op/` tree. Linux ARM64 additionally needs
+validated producer contexts;
+Windows needs the final staged package plus separately supplied signing
+catalogs/descriptors. Preserve the archive layout and metadata, and run from the
+binary directory. Keep reports, logs and input provenance for each tested
+configuration. Windows AOT results default beside `custom_op/`, so restaging
+does not replace them; move legacy results out of the package before restaging.
+
+See the [packaged CustomOp README](../../../../qcom/scripts/all/custom_op/README.md)
+for platform commands, handoff requirements and target selection, and the
+[CustomOp documentation](../../../../docs/execution_providers/QNN-ExecutionProvider.md#qnn-user-defined-operation-udo)
+for package roles and JIT/AOT registration. Windows acceptance remains manual;
+these documentation changes do not establish new device coverage.
