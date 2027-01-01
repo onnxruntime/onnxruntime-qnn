@@ -77,10 +77,7 @@ class HtpPowerConfigManager {
 
   void ReleaseTimerThread();
 
-  // Best-effort release of an id's vote before the id is destroyed (acquires
-  // perf_mutex_). Drops the id from the boosted set so the shared timer never
-  // touches a destroyed id, then applies the idle vote (no corner requirement)
-  // so the release does not depend on the driver clearing a destroyed voter. Errors are logged, not returned.
+  // Best-effort: drops id from boosted set and applies idle vote before the id is destroyed.
   void ReleaseVote(uint32_t htp_power_config_client_id, const Ort::Logger& logger);
 
   Ort::Status SetState(GraphState state, const HtpPerfConfig_t& config, const Ort::Logger& logger);
