@@ -55,7 +55,13 @@ void Timer::BkgTimer() {
         lk.unlock();
         timeout_fn_(timeout_arg_);
         lk.lock();
-        thread_status_ = threadState::IDLE;
+        // A launch queued during the callback starts the next countdown instead of going idle.
+        if (is_relaunch_queued_) {
+          is_relaunch_queued_ = false;
+          thread_status_ = threadState::LAUNCH;
+        } else {
+          thread_status_ = threadState::IDLE;
+        }
         cv_.notify_all();
       }
       is_timer_launched_ = false;
@@ -89,6 +95,7 @@ void Timer::AbortTimer() {
       thread_status_ == threadState::FAILED) {
     return;
   }
+  is_relaunch_queued_ = false;
   is_timer_stopped_ = true;
   cv_.notify_all();
   cv_.wait(lk, [&] { return thread_status_ == threadState::IDLE; });
@@ -97,6 +104,16 @@ void Timer::AbortTimer() {
 bool Timer::TimerInUse() {
   std::unique_lock<std::mutex> lk(mtx_);
   return thread_status_ == threadState::LAUNCH || thread_status_ == threadState::CALLING;
+}
+
+bool Timer::IsArmed() {
+  std::unique_lock<std::mutex> lk(mtx_);
+  return thread_status_ == threadState::LAUNCH || is_relaunch_queued_;
+}
+
+bool Timer::RelaunchQueued() {
+  std::unique_lock<std::mutex> lk(mtx_);
+  return is_relaunch_queued_;
 }
 
 }  // namespace power
