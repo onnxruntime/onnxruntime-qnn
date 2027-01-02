@@ -299,12 +299,26 @@ class QnnBackendManager : public IBackendManager,
 
   Ort::Status CreateHtpPowerCfgId(uint32_t deviceId, uint32_t coreId, uint32_t& htp_power_config_id);
 
-  Ort::Status SetHtpPowerConfigs(uint32_t htp_power_config_client_id,
-                                 HtpPerformanceMode htp_performance_mode,
-                                 uint32_t rpc_polling_time,
-                                 uint32_t rpc_control_latency);
+  // Creates the power-config id and starts the deferred-release worker. Does not vote.
+  Ort::Status InitializePowerCfgId(uint32_t deviceId, uint32_t coreId, uint32_t& htp_power_config_id);
 
   Ort::Status SetPerThreadHtpPowerConfigs(const std::thread::id& thread_id, bool pre_run);
+
+  // Votes the perf mode on this id for the duration of a compile.
+  Ort::Status BeginHtpCompilePowerVote(uint32_t htp_power_config_client_id,
+                                       HtpPerformanceMode htp_performance_mode,
+                                       uint32_t rpc_polling_time,
+                                       uint32_t rpc_control_latency);
+
+  // Applies the idle vote (no corner requirement) on this id once a compile ends.
+  Ort::Status EndHtpCompilePowerVote(uint32_t htp_power_config_client_id,
+                                     HtpPerformanceMode htp_performance_mode,
+                                     uint32_t rpc_polling_time,
+                                     uint32_t rpc_control_latency);
+
+  // Best-effort: applies the idle vote and forgets this id. Call before DestroyHTPPowerConfigID
+  // so no elevated vote outlives the session.
+  void ReleaseHtpPowerVote(uint32_t htp_power_config_client_id);
 
   Ort::Status AddPerThreadHtpPowerConfigMapping(const std::thread::id& thread_id,
                                                 const PerThreadHtpPowerConfigs_t& htp_power_configs);
