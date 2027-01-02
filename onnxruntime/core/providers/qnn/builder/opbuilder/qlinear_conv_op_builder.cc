@@ -66,6 +66,10 @@ class QLinearConvOpBuilder : public BaseOpBuilder {
                             const OrtNodeUnit& node_unit,
                             const Ort::Logger& logger) const override final ORT_MUST_USE_RESULT;
 
+  // FP32 scale initializers at indices 1 (x_scale), 4 (w_scale), 6 (y_scale) are quantization
+  // metadata consumed directly by the builder; they are never registered as floating QNN tensors.
+  bool IsValidV68FloatInput(size_t idx) const override { return idx == 1 || idx == 4 || idx == 6; }
+
  protected:
   // The whole QNN subgraph (input Transpose -> Conv -> output Transpose) is emitted in ProcessInputs
   // because the internal Transpose nodes tie input and output handling together. The base
