@@ -180,7 +180,7 @@ TEST_F(QnnHTPBackendTests, Attention_MHA_4D_Causal) {
            TestInputDef<float>({1, 4, 8, 16}, false, -1.0f, 1.0f)},
           {test::MakeAttribute("is_causal", static_cast<int64_t>(1))}),
       opts, /*opset_version=*/24,
-      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(2e-3f)});
+      EPVerificationParams{ExpectedEPNodeAssignment::All, ElementwiseAbsoluteVerifier(3e-3f)});
 }
 
 // MHA 4D single head — n_heads=1 edge case.

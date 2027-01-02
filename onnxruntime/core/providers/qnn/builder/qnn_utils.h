@@ -140,6 +140,11 @@ inline bool IsQuant4bit(Qnn_DataType_t qnn_data_type) {
          qnn_data_type == QNN_DATATYPE_SFIXED_POINT_4;
 }
 
+// Returns true if the QNN data type is a 32- or 16-bit floating-point type.
+inline bool IsQnnFloatDataType(Qnn_DataType_t qnn_data_type) {
+  return qnn_data_type == QNN_DATATYPE_FLOAT_32 || qnn_data_type == QNN_DATATYPE_FLOAT_16;
+}
+
 // Bit width (4, 8, 16) of a fixed-point QNN type, or 0 if not fixed-point.
 inline int FixedPointBitWidth(Qnn_DataType_t qnn_data_type) {
   if (IsQuant4bit(qnn_data_type)) return 4;
